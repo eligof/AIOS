@@ -7,6 +7,7 @@ mod finalize;
 mod packages;
 mod pkgdirs;
 mod prepare;
+mod sentinel;
 mod services;
 mod uki;
 

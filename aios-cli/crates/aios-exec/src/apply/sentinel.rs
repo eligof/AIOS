@@ -1,0 +1,212 @@
+//! Telling the running daemon about a new generation (spec §11.3).
+
+use super::{Mode, Run};
+use aios_render::RULES_DIR;
+use std::path::Path;
+
+/// What `LoadGeneration` did, for the apply report.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Loaded {
+    /// The daemon swapped the rules; the lines are its change summary.
+    Swapped(Vec<String>),
+    /// The daemon rejected them and kept the rules it had.
+    Rejected(Vec<String>),
+    /// No daemon answered: the rules take effect at the next boot.
+    NotRunning(String),
+}
+
+impl Loaded {
+    /// The warnings this outcome adds to the apply report. A swap is not a
+    /// warning: it is what was asked for.
+    pub fn warnings(&self) -> Vec<String> {
+        match self {
+            Loaded::Swapped(_) => Vec::new(),
+            Loaded::Rejected(errors) => vec![format!(
+                "sentineld rejected the new rules and kept the running set: {}",
+                errors.join("; ")
+            )],
+            Loaded::NotRunning(why) => vec![format!(
+                "sentineld is not reachable ({why}); the new rules take effect at the next boot"
+            )],
+        }
+    }
+}
+
+/// The strings of `v[parameters][key]`, when it is an array.
+fn strings(v: &serde_json::Value, key: &str) -> Vec<String> {
+    v.get("parameters")
+        .and_then(|p| p.get(key))
+        .and_then(|a| a.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|s| s.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Call `LoadGeneration` on `socket` for generation `generation` and rule directory `dir`.
+pub fn load_generation(socket: &Path, generation: &str, dir: &Path) -> Loaded {
+    let mut c = match sentinel_client::Client::connect(&socket.to_string_lossy()) {
+        Ok(c) => c,
+        Err(e) => return Loaded::NotRunning(e.to_string()),
+    };
+    let params = serde_json::json!({ "gen": generation, "dir": dir.to_string_lossy() });
+    match c.call_raw("LoadGeneration", params) {
+        Ok(v) => match sentinel_client::reply_error_name(&v) {
+            Some(name) => {
+                let mut errors = strings(&v, "errors");
+                if errors.is_empty() {
+                    errors.push(name);
+                }
+                Loaded::Rejected(errors)
+            }
+            None => Loaded::Swapped(strings(&v, "changes")),
+        },
+        Err(e) => Loaded::NotRunning(e.to_string()),
+    }
+}
+
+impl Run<'_> {
+    /// Spec §11.3: after the generation is built, load its rules into the running
+    /// sentineld. The rules are read from the NEW generation's etc subvolume: `/etc` is
+    /// the booted generation's, so `/etc/aios/sentinel/rules.d` would reload the old set.
+    /// Every outcome is a warning, never an error: the generation is installed, so the
+    /// caller adds the returned warnings to its own list, in order.
+    /// Nothing happens in bootstrap (the target has no daemon yet) or when the manifest
+    /// being applied disables Sentinel (the daemon is not wanted at the next boot).
+    pub(super) fn load_sentinel(&self) -> Vec<String> {
+        if !matches!(self.ctx.mode, Mode::Apply { .. }) {
+            return Vec::new();
+        }
+        let config = self
+            .ctx
+            .manifest
+            .sentinel
+            .clone()
+            .unwrap_or_default()
+            .config;
+        if !config.enable {
+            return Vec::new();
+        }
+        let l = self.ctx.layout;
+        // The subvolume's root is `/etc` (`@etc-cand` is mounted at `cand/etc`).
+        let rel = RULES_DIR.strip_prefix("/etc/").unwrap_or(RULES_DIR);
+        let dir = l.subvol(&self.gen.etc_subvol()).join(rel);
+        let loaded = load_generation(&l.sentinel_socket, &format!("gen-{}", self.gen), &dir);
+        if let Loaded::Swapped(changes) = &loaded {
+            for line in changes {
+                eprintln!("aios: sentinel: {line}");
+            }
+        }
+        loaded.warnings()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::mpsc;
+
+    /// A fake daemon: bound before the thread starts, it accepts once, reads one frame,
+    /// sends the request on the channel and answers with `reply` plus a NUL.
+    fn daemon(sock: &Path, reply: &'static str) -> mpsc::Receiver<serde_json::Value> {
+        let listener = UnixListener::bind(sock).unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = Vec::new();
+            let mut b = [0u8; 1024];
+            while !req.ends_with(&[0]) {
+                let n = s.read(&mut b).unwrap();
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&b[..n]);
+            }
+            req.pop();
+            tx.send(serde_json::from_slice(&req).unwrap()).unwrap();
+            s.write_all(reply.as_bytes()).unwrap();
+            s.write_all(&[0]).unwrap();
+        });
+        rx
+    }
+
+    fn load(reply: &'static str) -> (Loaded, serde_json::Value) {
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("s");
+        let rx = daemon(&sock, reply);
+        let loaded = load_generation(&sock, "gen-0008", Path::new("/top/@etc-gen-0008/r"));
+        (loaded, rx.recv().unwrap())
+    }
+
+    #[test]
+    fn a_swap_reports_the_changes_and_no_warning() {
+        let (loaded, req) = load(
+            r#"{"parameters":{"ok":true,"changes":["+ exec-shm","reverse-shell: action freeze → kill"]}}"#,
+        );
+        assert_eq!(
+            loaded,
+            Loaded::Swapped(vec![
+                "+ exec-shm".into(),
+                "reverse-shell: action freeze → kill".into()
+            ])
+        );
+        assert!(loaded.warnings().is_empty());
+        assert_eq!(req["method"], "io.aios.Sentinel.LoadGeneration");
+        assert_eq!(req["parameters"]["gen"], "gen-0008");
+        assert_eq!(req["parameters"]["dir"], "/top/@etc-gen-0008/r");
+    }
+
+    #[test]
+    fn rejected_rules_warn_that_the_running_set_was_kept() {
+        let (loaded, _) = load(
+            r#"{"error":"io.aios.Sentinel.InvalidRules","parameters":{"errors":["bad.toml: no id"]}}"#,
+        );
+        let w = loaded.warnings();
+        assert_eq!(w.len(), 1);
+        assert!(w[0].contains("kept the running set") && w[0].contains("bad.toml: no id"));
+    }
+
+    #[test]
+    fn an_absent_socket_means_the_next_boot() {
+        let d = tempfile::tempdir().unwrap();
+        let loaded = load_generation(&d.path().join("none"), "gen-0008", Path::new("/x"));
+        assert!(matches!(loaded, Loaded::NotRunning(_)));
+        let w = loaded.warnings();
+        assert_eq!(w.len(), 1);
+        assert!(w[0].contains("next boot"), "{w:?}");
+    }
+
+    #[test]
+    fn a_reply_without_changes_is_an_empty_swap() {
+        let (loaded, _) = load(r#"{"parameters":{"ok":true}}"#);
+        assert_eq!(loaded, Loaded::Swapped(vec![]));
+    }
+
+    #[test]
+    fn an_error_without_a_list_still_names_itself() {
+        for reply in [
+            r#"{"error":"io.aios.Sentinel.PermissionDenied","parameters":{}}"#,
+            r#"{"error":"io.aios.Sentinel.PermissionDenied","parameters":{"errors":[]}}"#,
+        ] {
+            let (loaded, _) = load(reply);
+            assert!(
+                loaded.warnings()[0].contains("PermissionDenied"),
+                "{loaded:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_daemon_that_dies_mid_call_is_not_running() {
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("s");
+        let l = UnixListener::bind(&sock).unwrap();
+        std::thread::spawn(move || drop(l.accept()));
+        let loaded = load_generation(&sock, "gen-0008", Path::new("/x"));
+        assert!(matches!(loaded, Loaded::NotRunning(_)), "{loaded:?}");
+    }
+}

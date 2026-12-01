@@ -149,6 +149,7 @@ impl Machine {
             ("AIOS_LIVE_ETC", "live-etc"),
             ("AIOS_EFIVARS", "efivars"),
             ("AIOS_LOCK", "aios.lock"),
+            ("AIOS_SENTINEL_SOCKET", "sentinel.sock"),
         ] {
             cmd.env(var, self.path(rel));
         }

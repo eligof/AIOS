@@ -11,6 +11,7 @@ aios-gen = { path = "../aios-gen" }
 aios-manifest = { path = "../aios-manifest" }
 aios-plan = { path = "../aios-plan" }
 aios-render = { path = "../aios-render" }
+sentinel-client = { path = "../../../sentinel/crates/sentinel-client" }
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true

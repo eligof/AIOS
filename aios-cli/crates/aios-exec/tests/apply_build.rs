@@ -232,6 +232,7 @@ fn package_tree(fx: &mut Fixture) {
 fn package_paths_outside_the_generation_are_recreated_or_reported() {
     let mut fx = Fixture::booted();
     package_tree(&mut fx);
+    let _daemon = fx.sentinel_daemon(common::SENTINEL_OK);
     let outcome = fx.run().unwrap();
     let cand = &fx.layout.cand;
     let owner = |dir: &str| {

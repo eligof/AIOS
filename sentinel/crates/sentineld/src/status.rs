@@ -71,6 +71,18 @@ pub fn ready_payload() -> Vec<u8> {
     b"READY=1\n".to_vec()
 }
 
+/// The exit code of a daemon its configuration disabled: the LSB "program is not
+/// running" code. The unit lists it in `SuccessExitStatus=` and
+/// `RestartPreventExitStatus=`, so a generation that set `enable = false` ends with a
+/// clean, inactive unit instead of a restart loop.
+pub const EXIT_DISABLED: i32 = 3;
+
+/// The datagram for a disabled daemon: ready (so `Type=notify` counts the start as
+/// successful) and a status line `systemctl status` shows.
+pub fn disabled_payload() -> Vec<u8> {
+    b"READY=1\nSTATUS=disabled by configuration\n".to_vec()
+}
+
 /// `NOTIFY_SOCKET` as a connectable address: a leading `@` means the abstract
 /// namespace, which is a leading NUL on the wire. Kept as its own function
 /// because the two cases need different send calls — a path holding an
@@ -88,6 +100,11 @@ pub fn notify_addr(raw: &str) -> Option<String> {
 /// Tell systemd the unit is ready (`Type=notify`, spec §11.4). Silent when
 /// `NOTIFY_SOCKET` is unset, which is the case outside systemd.
 pub fn notify_ready() {
+    notify(&ready_payload());
+}
+
+/// Send one `sd_notify` datagram. Silent when `NOTIFY_SOCKET` is unset.
+pub fn notify(payload: &[u8]) {
     let Ok(raw) = std::env::var("NOTIFY_SOCKET") else {
         return;
     };
@@ -97,17 +114,16 @@ pub fn notify_ready() {
     let Ok(sock) = std::os::unix::net::UnixDatagram::unbound() else {
         return;
     };
-    let payload = ready_payload();
     match raw.strip_prefix('@') {
         Some(name) => {
             // An abstract socket is addressed by name, not by path.
             use std::os::linux::net::SocketAddrExt;
             if let Ok(addr) = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes()) {
-                let _ = sock.send_to_addr(&payload, &addr);
+                let _ = sock.send_to_addr(payload, &addr);
             }
         }
         None => {
-            let _ = sock.send_to(&payload, &raw);
+            let _ = sock.send_to(payload, &raw);
         }
     }
 }
@@ -115,6 +131,13 @@ pub fn notify_ready() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_disabled_daemon_is_ready_and_says_why() {
+        let p = String::from_utf8(disabled_payload()).unwrap();
+        assert_eq!(p, "READY=1\nSTATUS=disabled by configuration\n");
+        assert_eq!(EXIT_DISABLED, 3);
+    }
 
     #[test]
     fn the_state_file_holds_ok_or_degraded() {

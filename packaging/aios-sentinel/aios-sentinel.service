@@ -1,0 +1,37 @@
+# AIOS Sentinel (spec §11.4). Starts before the network and before any login,
+# so a home-directory autostart is watched from its first instruction.
+#
+# RefuseManualStop: stopping the daemon is what the kernel-side lockdown exists
+# to punish (§8.3). `systemctl kill` is the documented escape.
+
+[Unit]
+Description=AIOS: Sentinel runtime security
+DefaultDependencies=no
+After=local-fs.target
+Before=sysinit.target network-pre.target
+Wants=network-pre.target
+RefuseManualStop=yes
+# PID 1 mounts bpffs itself as an API filesystem and exposes no mount unit for
+# it, so Requires=sys-fs-bpf.mount would fail every boot. The daemon pins its
+# maps there and exits non-zero without it (§12); a failed assertion says so
+# plainly. An assertion, not a Condition: a Condition would skip silently and
+# leave the machine unprotected.
+AssertPathIsMountPoint=/sys/fs/bpf
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/sentineld
+Restart=always
+RestartSec=1
+# A generation with `enable = false` makes sentineld send READY=1 and exit 3.
+# Without these two lines that exit would be a failed start restarted every
+# second; with them the unit ends inactive and stays that way until the next
+# boot.
+SuccessExitStatus=3
+RestartPreventExitStatus=3
+OOMScoreAdjust=-1000
+LogsDirectory=aios/sentinel
+LogsDirectoryMode=0700
+
+[Install]
+WantedBy=sysinit.target

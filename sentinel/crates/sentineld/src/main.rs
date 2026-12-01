@@ -72,8 +72,10 @@ fn main() -> Result<()> {
     }
     if !config.enable {
         // Nothing is loaded, so nothing is enforced and there is no lockdown.
+        // Ready first: under `Type=notify` an exit before READY=1 is a failed start.
+        status::notify(&status::disabled_payload());
         eprintln!("sentineld: disabled by configuration; exiting");
-        return Ok(());
+        std::process::exit(status::EXIT_DISABLED);
     }
 
     // 2. Rules. Invalid rules at boot are the same path as a load failure (§12).

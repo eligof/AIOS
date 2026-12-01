@@ -9,6 +9,7 @@ mod fstab;
 mod home;
 mod managed;
 mod merge;
+mod sentinel;
 mod simple;
 mod tmpfiles;
 mod users;
@@ -19,6 +20,7 @@ pub use fstab::{fstab, fstab_escape};
 pub use home::{home_binds, HomeBind};
 pub use managed::{managed_list, parse_managed_list, ManagedListError};
 pub use merge::{merge_users, MANAGED_IDS};
+pub use sentinel::{sentinel_toml, RULES_DIR, SENTINEL_TOML};
 pub use simple::{hostname, loader_conf, locale_conf, locale_gen, localtime_target, vconsole_conf};
 pub use tmpfiles::{
     home_tmpfiles, parse_pkgdirs_tmpfiles, persist_dirs, persist_tmpfiles, pkgdirs_tmpfiles,

@@ -75,6 +75,8 @@ version = "0.1.0"
 dependencies = [
  "aios-gen",
  "aios-manifest",
+ "sentinel-rules",
+ "toml",
 ]
 
 [[package]]

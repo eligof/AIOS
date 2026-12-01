@@ -1,6 +1,7 @@
 //! The daemon state and the hot path: one raw event in, alerts and actions out.
 
 use sentinel_common::event::{Action, EventKind};
+use sentinel_common::facts::{F_DELETED, F_MEMFD, G_FLAGS};
 use sentinel_common::wire::RawEvent;
 use sentinel_rules::config::SentinelConfig;
 
@@ -405,6 +406,19 @@ impl Daemon {
             return;
         };
 
+        // The table's entry for an exec'ing pid was read from /proc, which at
+        // bprm_check_security can still be the caller's image (the alert's
+        // `process` and every later event come from that entry). Name the
+        // program that was executed, unless it is a memfd or deleted image,
+        // whose kernel string is no path.
+        if r.kind == EventKind::Exec
+            && !r.facts.has(G_FLAGS, F_MEMFD)
+            && !r.facts.has(G_FLAGS, F_DELETED)
+            && r.exe.starts_with('/')
+        {
+            self.table.set_exe(r.pid, &r.exe);
+        }
+
         // 3. Context ring.
         self.table.record_context(r.pid, r.detail.clone(), now_ms);
 
@@ -673,6 +687,23 @@ match = { env_ld = true }
 
     fn files(name: &str, text: &str) -> RuleSource {
         RuleSource::Files([(name.to_string(), text.to_string())].into())
+    }
+
+    #[test]
+    fn an_exec_alert_names_the_program_not_the_callers_image() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        let mut ev = exec_event(200); // the table still holds bash for pid 200
+        let path = b"/tmp/marker";
+        // SAFETY: exec_event built the exec variant.
+        unsafe {
+            ev.payload.exec.exe[..path.len()].copy_from_slice(path);
+            ev.payload.exec.exe_len = path.len() as u16;
+        }
+        d.on_event(&ev, k.as_mut());
+        let alerts = d.read_view().alerts;
+        let a = alerts.iter().find(|a| a.rule == "ld-preload").unwrap();
+        assert_eq!(a.process.as_ref().unwrap().exe, "/tmp/marker");
     }
 
     #[test]

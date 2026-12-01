@@ -118,6 +118,16 @@ impl Table {
         }
     }
 
+    /// Record the image an exec event named. The hook runs before the new
+    /// image is installed, so the `/proc` read in `on_exec` may still show the
+    /// caller's; the kernel's path for this very exec is the better answer
+    /// for every later event and alert that reads this entry.
+    pub fn set_exe(&mut self, pid: u32, exe: &str) {
+        if let Some(p) = self.procs.get_mut(&pid) {
+            p.exe = exe.to_string();
+        }
+    }
+
     /// An exit: drop the pid, or keep it as a tombstone while anything below
     /// it is still running. Its context events age out of the ring on their
     /// own, so an alert raised moments later still has them.

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 import shutil
+import time
 
 import pytest
 
@@ -42,6 +43,22 @@ INSTALL_FAILURE = r"aios-install: (?:error: |step \d+ \([^)\n]*\) failed)[^\n]*\
 # (f): gen-3's main UKI after three failed boots: no tries left (UkiName: +LEFT-DONE).
 GEN3_BAD_UKI = "aios-gen-0003-cachyos+0-3.efi"
 UKI_DIR = "/efi/EFI/Linux"
+
+# What a generation renders for Sentinel (spec §5.5), and the manifest repo's rule file.
+SENTINEL_TOML = "/etc/aios/sentinel/sentinel.toml"
+SENTINEL_HOME_BINDS = "/etc/aios/sentinel/home-binds"
+SENTINEL_RULES = "/etc/aios/sentinel/rules.d/default.toml"
+RULES_REPO = "/persist/aios/config/sentinel/rules"
+# The persistence-write rule, from its id line to the next [[rule]]: lower its severity.
+LOWER_PERSISTENCE_SEVERITY = (
+    "sed -i '/^id       = \"persistence-write\"/,/^\\[\\[rule\\]\\]/"
+    f" s/^severity = \"medium\"/severity = \"low\"/' {RULES_REPO}/default.toml"
+)
+# A rule the validator rejects: `nope` is no predicate.
+BAD_RULE = (
+    "printf '[[rule]]\\nid = \"x\"\\non = \"exec\"\\nseverity = \"low\"\\naction = \"alert\"\\n"
+    f"match = {{ nope = true }}\\n' > {RULES_REPO}/bad.toml"
+)
 
 INSTALL_TIMEOUT = 90 * 60
 SHUTDOWN_TIMEOUT = 5 * 60
@@ -112,6 +129,42 @@ class Machine:
         """Run `cmd` as the test user. runuser keeps root's $HOME, so use absolute paths."""
         assert self.shell is not None
         return self.shell.check(f"runuser -u {USER} -- sh -c '{cmd}'")
+
+
+def wait_for_output(shell: Shell, cmd: str, needle: str, timeout: float = 30) -> str:
+    """Run `cmd` once a second until its output holds `needle`; returns that output. Fails
+    with the last output when `timeout` seconds pass (the daemon is asynchronous)."""
+    deadline = time.monotonic() + timeout
+    while True:
+        output = shell.run(cmd).output
+        if needle in output:
+            return output
+        assert time.monotonic() < deadline, f"no {needle!r} in `{cmd}` within {timeout:.0f}s:\n{output}"
+        time.sleep(1)
+
+
+def assert_sentinel_running(shell: Shell) -> None:
+    """The daemon is up and reports `ok` (spec §5.5); the journal says why when it is not."""
+    unit = shell.run("systemctl is-active aios-sentinel.service").output
+    state = shell.run("cat /run/aios-sentinel/state").output
+    if unit != "active" or state != "ok":
+        journal = shell.run("journalctl -b -u aios-sentinel --no-pager | tail -50").output
+        raise AssertionError(f"aios-sentinel is {unit!r}, state {state!r}:\n{journal}")
+
+
+def assert_sentinel_rendered(shell: Shell) -> None:
+    """The generation rendered Sentinel's config, home-binds and rules, and lists them as
+    managed files; the CLI reaches the daemon."""
+    for path in (SENTINEL_TOML, SENTINEL_HOME_BINDS, SENTINEL_RULES):
+        shell.check(f"test -f {path}")
+    toml = shell.check(f"cat {SENTINEL_TOML}")
+    assert toml.startswith("# Written by aios. Do not edit."), toml
+    assert re.search(r"^enable = true$", toml, re.M), toml
+    assert f"/home/{USER}/.config/autostart/" in shell.check(f"cat {SENTINEL_HOME_BINDS}")
+    managed = shell.check("cat /etc/aios/managed-files")
+    for path in (SENTINEL_TOML, SENTINEL_HOME_BINDS, SENTINEL_RULES):
+        assert path in managed.splitlines(), f"{path} is not in /etc/aios/managed-files"
+    shell.check("sentinel status")
 
 
 def bad_gens(status: str) -> list[int]:
@@ -186,10 +239,12 @@ def test_02_gen1_boots_with_secure_boot_and_plan_is_clean(machine: Machine) -> N
     # A hardening service that fails to start (USBGuard did) leaves the system degraded.
     state = shell.run("systemctl is-system-running --wait", 300)
     assert state.output == "running", shell.run("systemctl --failed --no-legend").output
+    assert_sentinel_running(shell)
     assert "enabled (user)" in shell.check("bootctl status 2>/dev/null | grep -i 'secure boot'")
     plan = shell.run("aios plan", 300)
     assert plan.rc == 0, plan.output
     assert "no changes" in plan.output
+    assert_sentinel_rendered(shell)
 
 
 def test_03_runtime_state_is_ephemeral_and_declared_state_persists(machine: Machine) -> None:
@@ -248,21 +303,60 @@ def test_04_a_planted_symlink_does_not_redirect_the_home_bind(machine: Machine) 
     )
 
 
-def test_05_apply_builds_gen2_with_a_new_package(machine: Machine) -> None:
-    """(d) after adding tree to the manifest, aios apply --yes + reboot boots gen-2 with tree."""
+def test_05_sentinel_alerts_on_persistence_and_guards_the_plan(machine: Machine) -> None:
+    """(spec §11.2, §11.3, §5.5) a refused write into a managed home bind raises the
+    persistence-write alert; a rule file the validator rejects fails aios plan, naming the
+    file and the predicate; an edited rule is summarised in the plan's Sentinel section.
+    The edit stays for the next test's apply."""
+    shell = machine.shell
+    assert shell is not None
+    # The bind is read-only: the write is refused, which the daemon sees as write_refused.
+    # as_user would raise on the failure, so run it here.
+    write = shell.run(f"runuser -u {USER} -- touch /home/{USER}/.config/autostart/aios-e2e.desktop")
+    assert write.rc != 0, write.output
+    assert "Read-only file system" in write.output
+    alerts = wait_for_output(shell, "sentinel alerts --json", "persistence-write")
+    assert "persistence-write" in alerts
+
+    shell.check(BAD_RULE)
+    bad = shell.run("aios plan", 300)
+    assert bad.rc != 0, bad.output
+    assert "bad.toml" in bad.output and "nope" in bad.output, bad.output
+    shell.check(f"rm {RULES_REPO}/bad.toml")
+    clean = shell.run("aios plan", 300)
+    assert clean.rc == 0, clean.output
+    assert "no changes" in clean.output
+
+    shell.check(LOWER_PERSISTENCE_SEVERITY)
+    plan = shell.run("aios plan", 300)
+    assert plan.rc == 0, plan.output
+    assert "Sentinel:" in plan.output, plan.output
+    assert "persistence-write: severity medium \u2192 low" in plan.output, plan.output
+
+
+def test_06_apply_builds_gen2_with_a_new_package(machine: Machine) -> None:
+    """(d) after adding tree to the manifest, aios apply --yes + reboot boots gen-2 with tree.
+    The apply also carries the lowered persistence-write severity: the daemon accepts the new
+    rules at once (no warning, so the plain reboot line), reports gen-2, and gen-2 renders them."""
     shell = machine.shell
     assert shell is not None
     shell.check(ADD_TREE)
-    assert "reboot to activate gen-0002" in shell.check("aios apply --yes", APPLY_TIMEOUT)
+    applied = shell.check("aios apply --yes", APPLY_TIMEOUT)
+    assert "reboot to activate gen-0002" in applied, applied
+    assert "aios: sentinel: persistence-write: severity medium \u2192 low" in applied, applied
     assert_no_aios_mounts(shell, "apply leaked mounts under /run/aios")
+    wait_for_output(shell, "sentinel status", "gen-0002")
 
     shell = machine.reboot()
 
     assert machine.gen() == 2
     shell.check("command -v tree")
+    assert shell.check("systemctl is-active aios-sentinel.service") == "active"
+    rule = shell.check(f"grep -A4 'persistence-write' {SENTINEL_RULES}")
+    assert 'severity = "low"' in rule, rule
 
 
-def test_06_rollback_boots_gen1_without_the_package(machine: Machine) -> None:
+def test_07_rollback_boots_gen1_without_the_package(machine: Machine) -> None:
     """(e) aios rollback 1 + reboot boots gen-1, where tree does not exist."""
     shell = machine.shell
     assert shell is not None
@@ -274,7 +368,7 @@ def test_06_rollback_boots_gen1_without_the_package(machine: Machine) -> None:
     assert shell.run("command -v tree").rc == 1
 
 
-def test_07_a_failing_generation_falls_back_after_three_boots(machine: Machine) -> None:
+def test_08_a_failing_generation_falls_back_after_three_boots(machine: Machine) -> None:
     """(f) gen-3 with aios.test.fail_health=1 fails its health check on each of 3 boots; the
     next boot is the previous good generation (gen-2, the newest blessed one)."""
     shell = machine.shell
@@ -296,7 +390,7 @@ def test_07_a_failing_generation_falls_back_after_three_boots(machine: Machine) 
     assert 3 in bad_gens(shell.check("aios status"))
 
 
-def test_08_a_second_apply_without_rebooting_succeeds_and_leaks_no_mounts(machine: Machine) -> None:
+def test_09_a_second_apply_without_rebooting_succeeds_and_leaks_no_mounts(machine: Machine) -> None:
     """No stale state (mounts, candidate, lock) from the earlier applies blocks a new one."""
     shell = machine.shell
     assert shell is not None

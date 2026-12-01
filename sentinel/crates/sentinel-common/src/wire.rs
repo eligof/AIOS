@@ -138,7 +138,7 @@ pub struct RawEvent {
 // ---- map value types (shared so the loader fills them identically) ----
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct CidrEntry {
     pub addr: [u8; 16],
     pub prefix: u8,
@@ -148,7 +148,7 @@ pub struct CidrEntry {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct PortRange {
     pub lo: u16,
     pub hi: u16,

@@ -4,6 +4,9 @@
 use std::path::{Path, PathBuf};
 
 use crate::kernel::{Kernel, KernelError, NHOOKS};
+use crate::plan::{apply_tables, TableSink};
+use sentinel_common::rule::KRule;
+use sentinel_common::wire::{CidrEntry, PortRange};
 
 /// Where programs, links and maps are pinned (spec §8.1).
 pub const PIN_ROOT: &str = "/sys/fs/bpf/aios-sentinel";
@@ -507,175 +510,128 @@ fn usr_mnt_id() -> Result<u32, KernelError> {
         .ok_or_else(|| KernelError("no mount found for /usr".to_string()))
 }
 
-/// Write RULES, the lookup tables, then RULE_COUNT — count last, so a hook
-/// never walks a half-written set.
+/// The swap's map writes against the loaded object.
+struct BpfSink<'a>(&'a mut aya::Ebpf);
+
+fn map_err(name: &str, i: impl std::fmt::Display, e: impl std::fmt::Display) -> KernelError {
+    KernelError(format!("{name}[{i}]: {e}"))
+}
+
+impl TableSink for BpfSink<'_> {
+    fn set_rule_count(&mut self, n: u32) -> Result<(), KernelError> {
+        set_array(self.0, "RULE_COUNT", 0, n)
+    }
+    fn set_rule(&mut self, i: u32, r: &KRule) -> Result<(), KernelError> {
+        set_array(self.0, "RULES", i, PodRule(*r))
+    }
+    fn mount_keys(&mut self) -> Result<Vec<u64>, KernelError> {
+        let m = hash_map::<u64, u32>(self.0, "MOUNTS")?;
+        Ok(m.keys().filter_map(Result::ok).collect())
+    }
+    fn mount_set(&mut self, id: u64, bits: u32) -> Result<(), KernelError> {
+        let mut m = hash_map::<u64, u32>(self.0, "MOUNTS")?;
+        m.insert(&id, &bits, 0)
+            .map_err(|e| map_err("MOUNTS", id, e))
+    }
+    fn mount_del(&mut self, id: u64) -> Result<(), KernelError> {
+        let mut m = hash_map::<u64, u32>(self.0, "MOUNTS")?;
+        m.remove(&id).map_err(|e| map_err("MOUNTS", id, e))
+    }
+    fn set_cidr(&mut self, i: u32, e: &CidrEntry) -> Result<(), KernelError> {
+        set_array(self.0, "CIDRS", i, PodCidr(*e))
+    }
+    fn set_port(&mut self, i: u32, p: &PortRange) -> Result<(), KernelError> {
+        set_array(self.0, "PORTS", i, PodPort(*p))
+    }
+    fn set_uid(&mut self, i: u32, v: u32) -> Result<(), KernelError> {
+        set_array(self.0, "UID_LITERALS", i, v)
+    }
+}
+
+/// The same writes against the pinned maps, for a restart that reused the
+/// pins: the loaded object's own maps are not the ones the attached programs
+/// read. Every map is opened up front, so a missing pin fails before any write.
+struct PinnedSink {
+    count: aya::maps::Array<aya::maps::MapData, u32>,
+    rules: aya::maps::Array<aya::maps::MapData, PodRule>,
+    mounts: aya::maps::HashMap<aya::maps::MapData, u64, u32>,
+    cidrs: aya::maps::Array<aya::maps::MapData, PodCidr>,
+    ports: aya::maps::Array<aya::maps::MapData, PodPort>,
+    uids: aya::maps::Array<aya::maps::MapData, u32>,
+}
+
+impl PinnedSink {
+    fn open() -> Result<PinnedSink, KernelError> {
+        Ok(PinnedSink {
+            count: pinned_array("RULE_COUNT")?,
+            rules: pinned_array("RULES")?,
+            mounts: pinned_hash("MOUNTS")?,
+            cidrs: pinned_array("CIDRS")?,
+            ports: pinned_array("PORTS")?,
+            uids: pinned_array("UID_LITERALS")?,
+        })
+    }
+}
+
+impl TableSink for PinnedSink {
+    fn set_rule_count(&mut self, n: u32) -> Result<(), KernelError> {
+        self.count
+            .set(0, &n, 0)
+            .map_err(|e| map_err("RULE_COUNT", 0, e))
+    }
+    fn set_rule(&mut self, i: u32, r: &KRule) -> Result<(), KernelError> {
+        self.rules
+            .set(i, &PodRule(*r), 0)
+            .map_err(|e| map_err("RULES", i, e))
+    }
+    fn mount_keys(&mut self) -> Result<Vec<u64>, KernelError> {
+        Ok(self.mounts.keys().filter_map(Result::ok).collect())
+    }
+    fn mount_set(&mut self, id: u64, bits: u32) -> Result<(), KernelError> {
+        self.mounts
+            .insert(&id, &bits, 0)
+            .map_err(|e| map_err("MOUNTS", id, e))
+    }
+    fn mount_del(&mut self, id: u64) -> Result<(), KernelError> {
+        self.mounts
+            .remove(&id)
+            .map_err(|e| map_err("MOUNTS", id, e))
+    }
+    fn set_cidr(&mut self, i: u32, e: &CidrEntry) -> Result<(), KernelError> {
+        self.cidrs
+            .set(i, &PodCidr(*e), 0)
+            .map_err(|e| map_err("CIDRS", i, e))
+    }
+    fn set_port(&mut self, i: u32, p: &PortRange) -> Result<(), KernelError> {
+        self.ports
+            .set(i, &PodPort(*p), 0)
+            .map_err(|e| map_err("PORTS", i, e))
+    }
+    fn set_uid(&mut self, i: u32, v: u32) -> Result<(), KernelError> {
+        self.uids
+            .set(i, &v, 0)
+            .map_err(|e| map_err("UID_LITERALS", i, e))
+    }
+}
+
+/// `mount_id_for`, warning about an `exe_on` path that is not a mount point.
+fn resolve_mount(path: &str) -> Option<u64> {
+    let id = mount_id_for(path);
+    if id.is_none() {
+        eprintln!("sentineld: exe_on path {path} is not a mount point; rules on it cannot match");
+    }
+    id
+}
+
 fn write_tables(
     bpf: &mut aya::Ebpf,
     t: &sentinel_rules::compile::Tables,
 ) -> Result<(), KernelError> {
-    use sentinel_common::facts::slot_bit;
-    use sentinel_common::rule::{MAX_CIDRS, MAX_PORT_SETS, MAX_UID_LITERALS};
-    use sentinel_common::wire::{CidrEntry, PortRange};
-
-    {
-        let mut a = array::<PodRule>(bpf, "RULES")?;
-        for (i, kr) in t.rules.iter().enumerate() {
-            a.set(i as u32, &PodRule(*kr), 0)
-                .map_err(|e| KernelError(format!("RULES[{i}]: {e}")))?;
-        }
-    }
-    {
-        let mut m = hash_map::<u64, u32>(bpf, "MOUNTS")?;
-        for (slot, path) in t.mounts.iter().enumerate() {
-            match mount_id_for(path) {
-                Some(id) => {
-                    let cur = m.get(&id, 0).unwrap_or(0);
-                    let _ = m.insert(&id, &(cur | slot_bit(slot)), 0);
-                }
-                None => eprintln!(
-                    "sentineld: exe_on path {path} is not a mount point; rules on it cannot match"
-                ),
-            }
-        }
-    }
-    {
-        let mut a = array::<PodCidr>(bpf, "CIDRS")?;
-        if t.cidrs.len() > MAX_CIDRS {
-            return ke("too many CIDRs");
-        }
-        for (slot, net) in t.cidrs.iter().enumerate() {
-            a.set(slot as u32, &PodCidr(cidr_entry(net, slot)), 0)
-                .map_err(|err| KernelError(format!("CIDRS[{slot}]: {err}")))?;
-        }
-        let _ = std::mem::size_of::<CidrEntry>();
-    }
-    {
-        let mut a = array::<PodPort>(bpf, "PORTS")?;
-        let mut idx = 0u32;
-        for (slot, set) in t.port_sets.iter().enumerate() {
-            for &(lo, hi) in set {
-                if idx as usize >= MAX_PORT_SETS {
-                    return ke("too many port ranges");
-                }
-                a.set(
-                    idx,
-                    &PodPort(PortRange {
-                        lo,
-                        hi,
-                        slot: slot as u8,
-                        used: 1,
-                        _pad: [0; 2],
-                    }),
-                    0,
-                )
-                .map_err(|e| KernelError(format!("PORTS[{idx}]: {e}")))?;
-                idx += 1;
-            }
-        }
-    }
-    {
-        let mut a = array::<u32>(bpf, "UID_LITERALS")?;
-        for i in 0..MAX_UID_LITERALS {
-            // u32::MAX marks an unused slot: an unwritten slot reads 0, which
-            // would match root (§17.7).
-            let v = t.uid_lits.get(i).copied().unwrap_or(u32::MAX);
-            a.set(i as u32, &v, 0)
-                .map_err(|e| KernelError(format!("UID_LITERALS[{i}]: {e}")))?;
-        }
-    }
-    set_array(bpf, "RULE_COUNT", 0, t.rules.len() as u32)
+    apply_tables(&mut BpfSink(bpf), t, resolve_mount)
 }
 
-/// One `CIDRS` entry for a compiled network.
-fn cidr_entry(net: &ipnet::IpNet, slot: usize) -> sentinel_common::wire::CidrEntry {
-    let mut e = sentinel_common::wire::CidrEntry {
-        addr: [0; 16],
-        prefix: net.prefix_len(),
-        family: 0,
-        slot: slot as u8,
-        used: 1,
-    };
-    match net.network() {
-        std::net::IpAddr::V4(v) => {
-            e.addr[..4].copy_from_slice(&v.octets());
-            e.family = 2;
-        }
-        std::net::IpAddr::V6(v) => {
-            e.addr = v.octets();
-            e.family = 10;
-        }
-    }
-    e
-}
-
-/// `write_tables` against the pinned maps, for a restart that reused the pins:
-/// the loaded object's own maps are not the ones the attached programs read.
 fn write_tables_pinned(t: &sentinel_rules::compile::Tables) -> Result<(), KernelError> {
-    use sentinel_common::facts::slot_bit;
-    use sentinel_common::rule::{MAX_CIDRS, MAX_PORT_SETS, MAX_UID_LITERALS};
-    use sentinel_common::wire::PortRange;
-
-    {
-        let mut a = pinned_array::<PodRule>("RULES")?;
-        for (i, kr) in t.rules.iter().enumerate() {
-            a.set(i as u32, &PodRule(*kr), 0)
-                .map_err(|e| KernelError(format!("RULES[{i}]: {e}")))?;
-        }
-    }
-    {
-        let mut m = pinned_hash::<u64, u32>("MOUNTS")?;
-        for (slot, path) in t.mounts.iter().enumerate() {
-            if let Some(id) = mount_id_for(path) {
-                let cur = m.get(&id, 0).unwrap_or(0);
-                let _ = m.insert(&id, &(cur | slot_bit(slot)), 0);
-            }
-        }
-    }
-    {
-        let mut a = pinned_array::<PodCidr>("CIDRS")?;
-        if t.cidrs.len() > MAX_CIDRS {
-            return ke("too many CIDRs");
-        }
-        for (slot, net) in t.cidrs.iter().enumerate() {
-            a.set(slot as u32, &PodCidr(cidr_entry(net, slot)), 0)
-                .map_err(|err| KernelError(format!("CIDRS[{slot}]: {err}")))?;
-        }
-    }
-    {
-        let mut a = pinned_array::<PodPort>("PORTS")?;
-        let mut idx = 0u32;
-        for (slot, set) in t.port_sets.iter().enumerate() {
-            for &(lo, hi) in set {
-                if idx as usize >= MAX_PORT_SETS {
-                    return ke("too many port ranges");
-                }
-                a.set(
-                    idx,
-                    &PodPort(PortRange {
-                        lo,
-                        hi,
-                        slot: slot as u8,
-                        used: 1,
-                        _pad: [0; 2],
-                    }),
-                    0,
-                )
-                .map_err(|e| KernelError(format!("PORTS[{idx}]: {e}")))?;
-                idx += 1;
-            }
-        }
-    }
-    {
-        let mut a = pinned_array::<u32>("UID_LITERALS")?;
-        for i in 0..MAX_UID_LITERALS {
-            let v = t.uid_lits.get(i).copied().unwrap_or(u32::MAX);
-            a.set(i as u32, &v, 0)
-                .map_err(|e| KernelError(format!("UID_LITERALS[{i}]: {e}")))?;
-        }
-    }
-    let mut a = pinned_array::<u32>("RULE_COUNT")?;
-    a.set(0, &(t.rules.len() as u32), 0)
-        .map_err(|e| KernelError(format!("RULE_COUNT: {e}")))
+    apply_tables(&mut PinnedSink::open()?, t, resolve_mount)
 }
 
 /// mnt_id of the mount whose mount point is exactly `path` (`exe_on` needs an

@@ -11,6 +11,7 @@ pub mod engine;
 pub mod kernel;
 pub mod loader;
 pub mod lockdown;
+pub mod plan;
 pub mod proc;
 pub mod report;
 pub mod resolve;

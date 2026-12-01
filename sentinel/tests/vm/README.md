@@ -42,6 +42,7 @@ the first failure, prints PASS/FAIL/SKIP per scenario and exits non-zero on fail
 | `connect` | Non-loopback `connect()` attempts emit Connect events; loopback does not. |
 | `deny` | In enforce mode, memfd exec and exec from `/tmp` are denied. |
 | `apply_generation` | `LoadGeneration` with the rule files, as `aios apply` sends them, swaps a valid set and raises a critical alert; an invalid set is refused and the running rules stay loaded. |
+| `rule_swap_mounts` | A swap that shifts the `exe_on` mount slots replaces `MOUNTS` exactly: /tmp is not denied by the DENY rule that now owns another slot, /dev/shm still is. |
 | `daemon` | `sentineld` starts, pins its maps and links, serves varlink; the CLI reads status, alerts and the chain. |
 | `exe_on` | `exe_on` rules: exec from `/dev/shm` is denied, from `/tmp` only audited. |
 | `exec` | Exec events carry `flags_memfd` true for memfd exec and false for a normal one. |

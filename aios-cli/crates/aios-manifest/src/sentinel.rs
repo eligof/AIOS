@@ -4,6 +4,9 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+/// The rule directory a manifest repo gets from the default pack.
+const DEFAULT_RULES_DIR: &str = "sentinel/rules";
+
 /// The `[sentinel]` section. Absent from a manifest means
 /// [`Sentinel::default`] — Sentinel enabled with the §11.1 defaults.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -37,8 +40,14 @@ impl Sentinel {
     ) -> Result<Vec<sentinel_rules::model::Rule>, Vec<String>> {
         let dir = self.rules_dir(repo_root);
         if !dir.is_dir() {
+            let hint = if self.config.rules == DEFAULT_RULES_DIR {
+                "; copy the default rule pack from \
+                 /usr/share/aios/defaults/manifest/sentinel/rules"
+            } else {
+                ""
+            };
             return Err(vec![format!(
-                "[sentinel] rules: {} is not a directory",
+                "[sentinel] rules: {} is not a directory{hint}",
                 self.config.rules
             )]);
         }

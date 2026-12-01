@@ -23,6 +23,13 @@ pub const CORE_PACKAGES: &[&str] = &[
     "polkit",
 ];
 
+/// Units AIOS always enables (spec §4.3 step 7, §11.4). `systemd-bless-boot.service` comes in
+/// through `boot-complete.target`. `aios-sentinel.service` is enabled even when a generation
+/// sets `enable = false`: the daemon then reports ready and exits 3, which the unit treats as
+/// success without a restart, and the setting is re-read at every boot. `[services]` may not
+/// disable or mask them.
+pub const CORE_UNITS: &[&str] = &["aios-health.service", "aios-sentinel.service"];
+
 /// Kernel packages the manifest may name in `[kernel]`.
 pub const KNOWN_KERNELS: &[&str] = &["linux-cachyos", "linux-cachyos-lts", "linux", "linux-lts"];
 

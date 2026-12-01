@@ -9,3 +9,5 @@ publish.workspace = true
 [dependencies]
 aios-manifest = { path = "../aios-manifest" }
 aios-gen = { path = "../aios-gen" }
+sentinel-rules = { path = "../../../sentinel/crates/sentinel-rules" }
+toml.workspace = true

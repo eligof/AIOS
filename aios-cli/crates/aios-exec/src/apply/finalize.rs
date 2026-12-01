@@ -73,6 +73,9 @@ impl Run<'_> {
             }
             Ok(()) => {}
         }
+        // Spec §11.3. After the commit point, because every outcome is only a warning; the
+        // call carries the rendered files, so it needs no mount.
+        warnings.extend(self.load_sentinel());
         if let Err(e) = btrfs::delete_recursive(runner, &l.subvol(ROOT_CAND)) {
             warnings.push(format!("{e}; the next boot deletes {ROOT_CAND}"));
         }

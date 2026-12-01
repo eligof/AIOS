@@ -2,7 +2,7 @@ mod common;
 
 use aios_plan::{desired_etc, EtcEntry, PlanError, MANAGED_FILES, PKGDIRS_CONF};
 use aios_render::{cmdline, fstab, managed_list, UserDbError};
-use common::{fixture, fixture_with, text_file, write, FakeProbe, ELI_HASH, MANIFEST};
+use common::{fixture, fixture_with, text_file, write, FakeProbe, ELI_HASH, MANIFEST, RULE};
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
@@ -21,6 +21,9 @@ fn desired_has_every_managed_path() {
             "/etc/aios/home/eli/.local/bin/lib/util.sh",
             "/etc/aios/home/eli/.zshrc",
             "/etc/aios/managed-files",
+            "/etc/aios/sentinel/home-binds",
+            "/etc/aios/sentinel/rules.d/default.toml",
+            "/etc/aios/sentinel/sentinel.toml",
             "/etc/fstab",
             "/etc/group",
             "/etc/gshadow",
@@ -390,4 +393,73 @@ fn spaces_in_a_home_source_file_name_are_allowed() {
     fs::write(fx.repo.path().join("home/eli/bin/a b"), "x").unwrap();
     let d = desired_etc(&fx.inputs(), &FakeProbe::base()).unwrap();
     assert!(d.contains_key("/etc/aios/home/eli/.local/bin/a b"));
+}
+
+#[test]
+fn the_sentinel_config_and_rules_are_managed_files() {
+    let fx = fixture();
+    let d = desired_etc(&fx.inputs(), &FakeProbe::base()).unwrap();
+    assert!(
+        d.contains_key("/etc/aios/sentinel/sentinel.toml"),
+        "the config is rendered"
+    );
+    assert!(
+        d.contains_key("/etc/aios/sentinel/home-binds"),
+        "the home targets are rendered, even header-only"
+    );
+    assert_eq!(
+        d["/etc/aios/sentinel/rules.d/default.toml"],
+        text_file(RULE, 0o644),
+        "each rule file is copied"
+    );
+    let EtcEntry::File { content, .. } = &d[MANAGED_FILES] else {
+        panic!("managed-files is a file")
+    };
+    let managed = String::from_utf8(content.clone()).unwrap();
+    assert!(
+        managed.contains("/etc/aios/sentinel/sentinel.toml"),
+        "{managed}"
+    );
+    assert!(
+        managed.contains("/etc/aios/sentinel/home-binds"),
+        "{managed}"
+    );
+    assert!(
+        managed.contains("/etc/aios/sentinel/rules.d/default.toml"),
+        "{managed}"
+    );
+}
+
+#[test]
+fn a_rule_file_is_copied_byte_for_byte() {
+    let fx = fixture();
+    let body = RULE.replace("\"x\"", "\"keep\"");
+    write(fx.repo.path(), "sentinel/rules/keep.toml", &body, 0o644);
+    let d = desired_etc(&fx.inputs(), &FakeProbe::base()).unwrap();
+    assert_eq!(
+        d["/etc/aios/sentinel/rules.d/keep.toml"],
+        text_file(&body, 0o644)
+    );
+}
+
+#[test]
+fn a_disabled_sentinel_still_renders_its_files() {
+    // enable = false only takes effect at the next boot (spec 11.3), and the
+    // daemon in this generation still reads both paths.
+    let fx = fixture_with(&format!("{MANIFEST}\n[sentinel]\nenable = false\n"));
+    let d = desired_etc(&fx.inputs(), &FakeProbe::base()).unwrap();
+    assert!(d.contains_key("/etc/aios/sentinel/sentinel.toml"));
+    assert!(d.contains_key("/etc/aios/sentinel/rules.d/default.toml"));
+}
+
+#[test]
+fn a_rules_dir_outside_the_repo_is_an_error() {
+    let fx = fixture_with(&format!(
+        "{MANIFEST}\n[sentinel]\nrules = \"../elsewhere\"\n"
+    ));
+    let err = desired_etc(&fx.inputs(), &FakeProbe::base()).unwrap_err();
+    assert!(
+        matches!(err, PlanError::OutsideRepo { .. } | PlanError::Io { .. }),
+        "{err:?}"
+    );
 }

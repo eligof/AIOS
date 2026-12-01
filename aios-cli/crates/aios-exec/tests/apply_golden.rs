@@ -32,7 +32,7 @@ arch-chroot {cand} pacman -Qq
 arch-chroot {cand} pacman -Qlq
 arch-chroot {cand} locale-gen
 arch-chroot {cand} chown -h -- root:wheel /etc/usbguard/usbguard-daemon.conf
-systemctl --root={cand} enable -- NetworkManager.service aios-health.service fwupd-refresh.timer
+systemctl --root={cand} enable -- NetworkManager.service aios-health.service aios-sentinel.service fwupd-refresh.timer
 systemctl --root={cand} disable -- bluetooth.service
 systemctl --root={cand} mask -- sshd.socket
 arch-chroot {cand} mkinitcpio -k 7.3.0-4-cachyos -g /var/tmp/aios/initramfs-cachyos.img
@@ -76,7 +76,7 @@ arch-chroot {cand} pacman -Qlq
 arch-chroot {cand} locale-gen
 arch-chroot {cand} chown -h -- root:wheel /etc/usbguard/usbguard-daemon.conf
 chown -- 1000:1000 {home}/eli
-systemctl --root={cand} enable -- NetworkManager.service aios-health.service fwupd-refresh.timer
+systemctl --root={cand} enable -- NetworkManager.service aios-health.service aios-sentinel.service fwupd-refresh.timer
 systemctl --root={cand} disable -- bluetooth.service
 systemctl --root={cand} mask -- sshd.socket
 arch-chroot {cand} mkinitcpio -k 7.3.0-4-cachyos -g /var/tmp/aios/initramfs-cachyos.img
@@ -397,6 +397,7 @@ fn a_full_esp_in_bootstrap_runs_gc_without_a_booted_generation() {
 #[test]
 fn a_clean_apply_has_no_warnings() {
     let fx = Fixture::booted();
+    let _daemon = fx.sentinel_daemon(common::SENTINEL_OK);
     assert_eq!(fx.run().unwrap().warnings, Vec::<String>::new());
 }
 
@@ -408,6 +409,7 @@ fn failures_after_the_main_uki_is_installed_are_warnings() {
         .fail_on(&["bootctl"])
         .fail_on(&["btrfs", "subvolume", "delete"])
         .fail_on(&["umount", &top]);
+    let _daemon = fx.sentinel_daemon(common::SENTINEL_OK);
     let outcome = fx.run().unwrap();
     let root_cand = fx.layout.subvol("@root-cand");
     assert_eq!(
@@ -444,6 +446,7 @@ fn failures_after_the_main_uki_is_installed_are_warnings() {
 fn a_failed_esp_fsync_leaves_the_boot_default_alone() {
     let mut fx = Fixture::booted();
     fx.runner.fail_on(&["fsync"]);
+    let _daemon = fx.sentinel_daemon(common::SENTINEL_OK);
     let outcome = fx.run().unwrap();
     assert_eq!(
         outcome.warnings,
@@ -472,6 +475,7 @@ fn a_fallback_uki_that_cannot_be_installed_is_a_warning() {
     let mut fx = Fixture::booted();
     fx.runner
         .on_success(&["btrfs", "filesystem", "sync"], block_the_fallback_uki);
+    let _daemon = fx.sentinel_daemon(common::SENTINEL_OK);
     let outcome = fx.run().unwrap();
     assert_eq!(outcome.warnings.len(), 1, "{:?}", outcome.warnings);
     assert!(

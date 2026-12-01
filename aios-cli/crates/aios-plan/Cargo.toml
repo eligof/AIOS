@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 aios-manifest = { path = "../aios-manifest" }
 aios-render = { path = "../aios-render" }
+sentinel-rules = { path = "../../../sentinel/crates/sentinel-rules" }
 
 [dev-dependencies]
 aios-gen = { path = "../aios-gen" }

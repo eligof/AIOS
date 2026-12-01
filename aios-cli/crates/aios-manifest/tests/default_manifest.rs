@@ -39,7 +39,7 @@ fn copy_tree(src: &Path, dst: &Path) {
     }
 }
 
-/// Tempdir laid out like a fresh install: repo/{files, home/tester}, secrets/passwd/tester,
+/// Tempdir laid out like a fresh install: repo/{files, home/tester, sentinel}, secrets/passwd/tester,
 /// zoneinfo/UTC.
 fn installed_env() -> (TempDir, ValidationEnv) {
     let src = default_manifest_dir();
@@ -48,6 +48,8 @@ fn installed_env() -> (TempDir, ValidationEnv) {
     let repo = root.join("repo");
     copy_tree(&src.join("files"), &repo.join("files"));
     copy_tree(&src.join("home/@USERNAME@"), &repo.join("home/tester"));
+    // The shipped rule pack, so the default manifest is checked against it.
+    copy_tree(&src.join("sentinel"), &repo.join("sentinel"));
     fs::create_dir_all(root.join("secrets/passwd")).unwrap();
     fs::write(root.join("secrets/passwd/tester"), "$y$j9T$hash\n").unwrap();
     fs::create_dir_all(root.join("zoneinfo")).unwrap();
@@ -111,6 +113,7 @@ fn default_package_set_has_cachyos_keyring_and_aios_base() {
         "cachyos-keyring",
         "aios-base",
         "aios-cli",
+        "aios-sentinel",
         "linux-cachyos",
         "linux-cachyos-lts",
     ] {

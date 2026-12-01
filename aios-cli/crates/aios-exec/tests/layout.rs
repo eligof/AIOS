@@ -20,6 +20,7 @@ fn defaults_follow_the_spec() {
         (&l.efivars, "/sys/firmware/efi/efivars"),
         (&l.lock, "/run/aios.lock"),
         (&l.device, "/dev/mapper/aios"),
+        (&l.sentinel_socket, "/run/aios-sentinel/io.aios.Sentinel"),
     ];
     for (field, path) in expected {
         assert_eq!(field, Path::new(path));
@@ -42,6 +43,7 @@ fn every_path_has_an_env_override() {
         "AIOS_EFIVARS",
         "AIOS_LOCK",
         "AIOS_DEVICE",
+        "AIOS_SENTINEL_SOCKET",
     ];
     let vars: BTreeMap<&str, OsString> = names
         .iter()
@@ -62,6 +64,7 @@ fn every_path_has_an_env_override() {
         &l.efivars,
         &l.lock,
         &l.device,
+        &l.sentinel_socket,
     ];
     for (name, field) in names.iter().zip(fields) {
         assert_eq!(field, &PathBuf::from(format!("/t/{name}")));

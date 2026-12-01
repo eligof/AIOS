@@ -5,7 +5,7 @@
 
 [Unit]
 Description=AIOS: generation health check
-After=local-fs.target
+After=local-fs.target aios-sentinel.service
 Before=boot-complete.target
 
 [Service]

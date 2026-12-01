@@ -1,4 +1,6 @@
-use crate::{locate_key, locate_section, locate_value, Manifest, ManifestError, KNOWN_KERNELS};
+use crate::{
+    locate_key, locate_section, locate_value, Manifest, ManifestError, CORE_UNITS, KNOWN_KERNELS,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
@@ -84,6 +86,7 @@ pub fn validate(m: &Manifest, raw: &str, env: &ValidationEnv) -> Vec<ManifestErr
     v.files(m, env);
     v.persist(m);
     v.users(m, env);
+    v.sentinel(m, env);
     v.errors
 }
 
@@ -186,6 +189,59 @@ impl Validator<'_> {
                 self.err(pos, format!("invalid unit name {u:?}"));
             }
         }
+        // AIOS enables its core units on every build, so listing one here would
+        // make the plan fight itself forever.
+        for u in s.disable.iter().chain(&s.mask) {
+            let full = if u.contains('.') {
+                u.clone()
+            } else {
+                format!("{u}.service")
+            };
+            if CORE_UNITS.contains(&full.as_str()) {
+                let pos = locate_value(self.raw, "services", &format!("\"{u}\""));
+                let hint = if full == "aios-sentinel.service" {
+                    "; to turn Sentinel off set [sentinel] enable = false"
+                } else {
+                    ""
+                };
+                self.err(
+                    pos,
+                    format!(
+                        "core unit {u:?} is always enabled and cannot be disabled or masked{hint}"
+                    ),
+                );
+            }
+        }
+    }
+
+    /// The `[sentinel]` section and its rule files (spec 11.1, 11.2). An
+    /// absent section means the defaults, which still name a rule directory,
+    /// so the rules are validated either way.
+    fn sentinel(&mut self, m: &Manifest, env: &ValidationEnv) {
+        let s = m.sentinel.clone().unwrap_or_default();
+        let pos = locate_section(self.raw, &["sentinel"]);
+
+        for problem in s.problems() {
+            self.err(pos, problem);
+        }
+        // Same containment `[files]` sources get; a rules dir outside the repo
+        // would otherwise pass here and fail later at render time.
+        let rules = &s.config.rules;
+        let dir = env.repo_root.join(rules);
+        if !is_safe_relative(rules) || (dir.exists() && escapes_repo(&env.repo_root, rules)) {
+            self.err(
+                pos,
+                format!("[sentinel] rules: {rules:?} must stay inside the manifest repo"),
+            );
+            return;
+        }
+        if let Err(problems) = s.load_rules(&env.repo_root) {
+            // One error per problem, so `aios plan` lists them all rather than
+            // making the user fix them one build at a time.
+            for problem in problems {
+                self.err(pos, problem);
+            }
+        }
     }
 
     fn files(&mut self, m: &Manifest, env: &ValidationEnv) {
@@ -201,6 +257,15 @@ impl Validator<'_> {
                 self.err(
                     pos,
                     format!("file {path:?}: only paths under /etc are allowed"),
+                );
+            }
+            if is_under(path, "/etc/aios") {
+                self.err(
+                    pos,
+                    format!(
+                        "file {path:?}: /etc/aios is managed by aios; configure Sentinel with \
+                         [sentinel] and sentinel/rules instead"
+                    ),
                 );
             }
             match (&entry.source, &entry.symlink) {

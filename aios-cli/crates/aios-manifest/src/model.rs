@@ -1,3 +1,4 @@
+use crate::sentinel::Sentinel;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -6,6 +7,7 @@ pub const CORE_PACKAGES: &[&str] = &[
     "base",
     "aios-cli",
     "aios-base",
+    "aios-sentinel",
     "btrfs-progs",
     "cryptsetup",
     "dosfstools",
@@ -20,6 +22,13 @@ pub const CORE_PACKAGES: &[&str] = &[
     "fwupd",
     "polkit",
 ];
+
+/// Units AIOS always enables (spec §4.3 step 7, §11.4). `systemd-bless-boot.service` comes in
+/// through `boot-complete.target`. `aios-sentinel.service` is enabled even when a generation
+/// sets `enable = false`: the daemon then reports ready and exits 3, which the unit treats as
+/// success without a restart, and the setting is re-read at every boot. `[services]` may not
+/// disable or mask them.
+pub const CORE_UNITS: &[&str] = &["aios-health.service", "aios-sentinel.service"];
 
 /// Kernel packages the manifest may name in `[kernel]`.
 pub const KNOWN_KERNELS: &[&str] = &["linux-cachyos", "linux-cachyos-lts", "linux", "linux-lts"];
@@ -39,6 +48,11 @@ pub struct Manifest {
     pub persist: Persist,
     #[serde(default)]
     pub users: BTreeMap<String, User>,
+    /// `Option`, not a defaulted value: §11.2 warns when Sentinel is disabled,
+    /// and the planner has to tell "the manifest said nothing" from "the
+    /// manifest asked for the defaults explicitly".
+    #[serde(default)]
+    pub sentinel: Option<Sentinel>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]

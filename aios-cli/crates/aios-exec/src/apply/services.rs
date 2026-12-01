@@ -1,12 +1,9 @@
 use super::Run;
 use crate::{run_ok, unit_file_name, Cmd, ExecError};
+use aios_manifest::CORE_UNITS;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-
-/// Units AIOS always enables (spec §4.3 step 7). `systemd-bless-boot.service` comes in
-/// through `boot-complete.target`.
-const CORE_UNITS: &[&str] = &["aios-health.service"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Want {

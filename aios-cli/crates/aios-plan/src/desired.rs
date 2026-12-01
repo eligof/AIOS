@@ -2,7 +2,8 @@ use crate::{EtcEntry, ProbeError, SystemProbe};
 use aios_manifest::Manifest;
 use aios_render::{
     cmdline, fstab, home_binds, home_tmpfiles, hostname, locale_conf, locale_gen, localtime_target,
-    managed_list, merge_users, persist_tmpfiles, vconsole_conf, RenderCtx, UserDb, UserDbError,
+    managed_list, merge_users, persist_tmpfiles, sentinel_toml, vconsole_conf, RenderCtx, UserDb,
+    UserDbError, RULES_DIR, SENTINEL_TOML,
 };
 use std::collections::BTreeMap;
 use std::fmt;
@@ -151,6 +152,7 @@ pub fn desired_etc(
         ("/etc/kernel/cmdline", cmdline(m, ctx)),
         ("/etc/tmpfiles.d/aios-persist.conf", persist_tmpfiles(m)),
         ("/etc/tmpfiles.d/aios-home.conf", home_tmpfiles(m)),
+        (SENTINEL_TOML, sentinel_toml(m)),
     ];
     for (path, text) in generated {
         // Only locale.gen can be empty (C.UTF-8); an empty render means "don't write it".
@@ -188,6 +190,15 @@ pub fn desired_etc(
         } else {
             out.insert(bind.bind_source.clone(), repo_file(&source)?);
         }
+    }
+
+    // The rule files, copied from the manifest repo (spec 11.3). Validation
+    // already ran in aios-manifest, so a file that fails to read here is a
+    // repo that changed under us, which is a plan error like any other.
+    let sentinel = m.sentinel.clone().unwrap_or_default();
+    let rules_src = in_repo(inputs.repo_root, &sentinel.config.rules)?;
+    for (rel, entry) in walk(&rules_src)? {
+        out.insert(format!("{RULES_DIR}/{rel}"), entry);
     }
 
     out.remove(PKGDIRS_CONF);

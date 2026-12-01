@@ -173,6 +173,12 @@ impl Fixture {
             0o644,
         );
         write(&l.config.join("home/eli/zshrc"), "# zshrc\n", 0o644);
+        write(
+            &l.config.join("sentinel/rules/default.toml"),
+            "[[rule]]\nid = \"x\"\non = \"exec\"\nseverity = \"low\"\n\
+             action = \"alert\"\nmatch = { exe_memfd = true }\n",
+            0o644,
+        );
         write(&l.config.join("home/eli/authorized_keys"), "", 0o644);
         write(
             &l.config.join("home/eli/autostart/hello.desktop"),

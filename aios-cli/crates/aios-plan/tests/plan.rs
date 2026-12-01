@@ -28,7 +28,7 @@ fn probe_with_only_root_adds_everything_else() {
     let plan = build_plan(&fx.inputs(), &FakeProbe::root_only()).unwrap();
     assert_eq!(plan.packages_add, fx.manifest.package_set());
     assert!(plan.packages_remove.is_empty());
-    assert_eq!(plan.etc_changes.len(), 19);
+    assert_eq!(plan.etc_changes.len(), 21);
     for c in &plan.etc_changes {
         let want = if c.path == "/etc/passwd" {
             ChangeKind::Modify

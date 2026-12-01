@@ -99,7 +99,7 @@ id=$(sed -n 's/^id[[:space:]]*=[[:space:]]*\([0-9][0-9]*\)[[:space:]]*$/\1/p' "$
 # Sentinel (spec §11.5), after every check above so a Sentinel problem never masks a
 # subvolume or generation mismatch. Only when this generation enabled it: one that never
 # rendered the file, or set enable = false, has nothing to check. "degraded" fails on
-# purpose: the LSB programs did not attach, so the generation enforces nothing (§12), and
+# purpose: the LSM programs did not attach, so the generation enforces nothing (§12), and
 # §11.5 counts that as a failed health check so the three-boot fallback returns to the
 # previous generation.
 if [ -f "$SENTINEL_CONF" ] && grep -qE '^[[:space:]]*enable[[:space:]]*=[[:space:]]*true' "$SENTINEL_CONF"; then

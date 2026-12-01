@@ -1,0 +1,59 @@
+# aios-sentinel: the Sentinel daemon and its CLI (spec §6-§10, §11.4). Built from this
+# repository's sentinel workspace by `make repo`.
+
+pkgname=aios-sentinel
+pkgver=0.1.0.r54.g99f3fda
+pkgrel=1
+pkgdesc="AIOS Sentinel: eBPF runtime security daemon and its CLI"
+arch=(x86_64)
+license=(GPL-3.0-or-later)
+depends=(systemd)
+# rustup, not cargo: the workspace pins a nightly (sentinel/rust-toolchain.toml) and
+# sentineld's build script compiles the kernel object with it, through bpf-linker. Neither
+# is a package here: `make tools` installs the pinned nightly (with rust-src) and
+# bpf-linker for the build user.
+makedepends=(rustup clang llvm libbpf)
+# !lto and !debug: see aios-cli.
+options=(!lto !debug)
+
+# make repo builds in a copy under build/pkgbuild/ and passes the repository in AIOS_SRC_ROOT;
+# run in place, packaging/<pkg> is two levels below it. Only the PKGBUILD is copied, so
+# files next to it are read from the repository, not from $startdir.
+_root="${AIOS_SRC_ROOT:-$(realpath "$startdir/../..")}"
+
+# The version tracks the repo, so every rebuild is an upgrade for pacman. The static
+# pkgver above is only the makepkg fallback.
+pkgver() {
+  printf '0.1.0.r%s.g%s' \
+    "$(git -C "$_root" rev-list --count HEAD)" \
+    "$(git -C "$_root" rev-parse --short HEAD)"
+}
+
+prepare() {
+  [[ -d $_root/sentinel ]] || { error "run from packaging/<pkg> inside the AIOS repo"; return 1; }
+  # Fetch crates now so build() can run offline (--frozen).
+  cd "$_root/sentinel"
+  cargo fetch --locked
+  # sentinel-ebpf is outside the workspace with a lock of its own; sentineld's build script
+  # builds it with a plain `cargo build` that --frozen above does not reach.
+  cargo fetch --locked --manifest-path crates/sentinel-ebpf/Cargo.toml
+}
+
+build() {
+  cd "$_root/sentinel"
+  # Same replacement as aios-cli (generic x86_64, no build paths in the binary).
+  export RUSTFLAGS="-C target-cpu=x86-64 -C opt-level=3 \
+--remap-path-prefix=$HOME=/home/builder \
+--remap-path-prefix=$_root=/build/aios"
+  export CFLAGS="${CFLAGS//-march=native/-march=x86-64}"
+  export CXXFLAGS="${CXXFLAGS//-march=native/-march=x86-64}"
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo build --release --frozen -p sentineld -p sentinel
+}
+
+package() {
+  install -Dm755 "$srcdir/target/release/sentineld" "$pkgdir/usr/bin/sentineld"
+  install -Dm755 "$srcdir/target/release/sentinel" "$pkgdir/usr/bin/sentinel"
+  install -Dm644 "$_root/packaging/aios-sentinel/aios-sentinel.service" \
+    "$pkgdir/usr/lib/systemd/system/aios-sentinel.service"
+}

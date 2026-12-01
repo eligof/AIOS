@@ -195,7 +195,7 @@ EOF
 
 # makepkg rewrites pkgver= in the PKGBUILD it runs on, so make repo runs it on copies.
 @test "make repo builds from copies of the PKGBUILDs and leaves the tracked ones alone" {
-    for p in aios-base aios-cli; do
+    for p in aios-base aios-cli aios-sentinel; do
         mkdir -p "$W/packaging/$p"
         printf 'pkgname=%s\npkgver=0.1.0\n' "$p" >"$W/packaging/$p/PKGBUILD"
     done
@@ -212,14 +212,15 @@ MKPKG
     run mk repo
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
     [ "$(cat "$W"/packaging/*/PKGBUILD)" = "$before" ]
-    [ "$(grep -c '^makepkg in' "$LOG")" -eq 2 ]
+    [ "$(grep -c '^makepkg in' "$LOG")" -eq 3 ]
     grep -q "makepkg in $W/build/pkgbuild/aios-base root=$W dest=$W/build/repo" "$LOG"
+    grep -q "makepkg in $W/build/pkgbuild/aios-sentinel root=$W dest=$W/build/repo" "$LOG"
     grep -q "makepkg in $W/build/pkgbuild/aios-cli root=$W dest=$W/build/repo" "$LOG"
     grep -q 'pkgver=0.1.0.r99.gabc' "$W/build/pkgbuild/aios-cli/PKGBUILD"
 }
 
 @test "the PKGBUILDs take the source root from AIOS_SRC_ROOT" {
-    for p in aios-base aios-cli; do
+    for p in aios-base aios-cli aios-sentinel; do
         grep -Fq '_root="${AIOS_SRC_ROOT:-$(realpath "$startdir/../..")}"' "$ROOT/packaging/$p/PKGBUILD"
     done
 }

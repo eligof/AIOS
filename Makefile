@@ -115,7 +115,14 @@ e2e-unit: tools
 # ~/.cargo/bin (on PATH above) and is a quick no-op when this version is already installed.
 BPF_LINKER_VERSION ?= 0.9.13
 
-tools: $(SHELLCHECK) $(BATS) $(filter build/venv/bin/pytest,$(PYTEST)) build/tools/.bpf-linker-$(BPF_LINKER_VERSION)
+# The pinned nightly (with rust-src, which -Z build-std needs for the bpfel target) is
+# what sentinel/rust-toolchain.toml names; rustup installs it into ~/.rustup, no root. The
+# stamp is keyed on that file, so bumping the channel installs the new one.
+tools: $(SHELLCHECK) $(BATS) $(filter build/venv/bin/pytest,$(PYTEST)) build/tools/.bpf-linker-$(BPF_LINKER_VERSION) build/tools/.sentinel-toolchain
+
+build/tools/.sentinel-toolchain: sentinel/rust-toolchain.toml
+	cd sentinel && rustup toolchain install --profile minimal
+	mkdir -p build/tools && touch $@
 
 build/tools/.bpf-linker-$(BPF_LINKER_VERSION):
 	command -v clang >/dev/null || { echo "clang required for the C CO-RE shim" >&2; exit 1; }
@@ -153,11 +160,11 @@ build/venv/bin/pytest: build/venv.python tests/e2e/requirements.txt
 
 FORCE:
 
-# Local pacman repo with aios-base and aios-cli (spec §4.6). No root: makepkg -d skips
+# Local pacman repo with aios-base, aios-cli and aios-sentinel (spec §4.6). No root: makepkg -d skips
 # the dependency check, so the build host needs cargo but not the runtime depends.
 # makepkg rewrites pkgver= in the PKGBUILD it runs on (they have pkgver()), so it runs on
 # copies in build/pkgbuild/; AIOS_SRC_ROOT points the copies back at this checkout.
-PACKAGES := aios-base aios-cli
+PACKAGES := aios-base aios-cli aios-sentinel
 repo:
 	rm -rf build/repo build/makepkg build/pkgbuild
 	mkdir -p build/repo build/makepkg

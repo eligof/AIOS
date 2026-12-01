@@ -28,6 +28,13 @@ pub trait ProcSource: Send {
     /// relayed over a local AF_UNIX socket is out of scope: this fact is
     /// about a shell wired straight to the network.
     fn has_stdio_socket(&self, pid: u32) -> bool;
+    /// The canonical form of an absolute path (symlinks and `..` resolved),
+    /// or `None` if it cannot be resolved (gone, unreadable). Exec rules
+    /// match on this, so `/bin/sh` and `/usr/bin/../bin/bash` cannot dodge a
+    /// rule written for `/usr/bin/bash`.
+    fn canonical_path(&self, _path: &str) -> Option<String> {
+        None
+    }
 }
 
 /// The cgroup v2 (unified-hierarchy) line out of the full contents of
@@ -197,6 +204,12 @@ impl ProcSource for RealProc {
         }
     }
 
+    fn canonical_path(&self, path: &str) -> Option<String> {
+        std::fs::canonicalize(path)
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned())
+    }
+
     fn has_stdio_socket(&self, pid: u32) -> bool {
         let inodes: HashSet<u64> = (0..3)
             .filter_map(|fd| std::fs::read_link(format!("/proc/{pid}/fd/{fd}")).ok())
@@ -242,6 +255,8 @@ pub struct FakeProc {
     pub procs: HashMap<u32, Proc>,
     pub env_ld: HashSet<u32>,
     pub stdio_socket: HashSet<u32>,
+    /// Spelling -> canonical path, for `canonical_path`.
+    pub canonical: HashMap<String, String>,
 }
 
 impl FakeProc {
@@ -264,6 +279,9 @@ impl ProcSource for FakeProc {
     }
     fn has_stdio_socket(&self, pid: u32) -> bool {
         self.stdio_socket.contains(&pid)
+    }
+    fn canonical_path(&self, path: &str) -> Option<String> {
+        self.canonical.get(path).cloned()
     }
 }
 
@@ -448,6 +466,23 @@ mod tests {
         assert!(!inet_inodes(TCP6).contains(&unix_inode));
         let tcp_inode = socket_inode("socket:[59712]").unwrap();
         assert!(inet_inodes(TCP).contains(&tcp_inode));
+    }
+
+    #[test]
+    fn real_proc_canonicalizes_symlinked_and_dotdot_spellings() {
+        let dir = std::env::temp_dir().join(format!("sentineld-canon-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("usr/bin")).unwrap();
+        std::fs::write(dir.join("usr/bin/bash"), b"").unwrap();
+        std::os::unix::fs::symlink("bash", dir.join("usr/bin/sh")).unwrap();
+        std::os::unix::fs::symlink("usr/bin", dir.join("bin")).unwrap();
+        let real = std::fs::canonicalize(&dir).unwrap();
+        let want = real.join("usr/bin/bash").to_string_lossy().into_owned();
+        for spelling in ["bin/sh", "bin/bash", "usr/bin/../bin/bash", "usr/bin/sh"] {
+            let got = RealProc.canonical_path(&dir.join(spelling).to_string_lossy());
+            assert_eq!(got.as_deref(), Some(want.as_str()), "{spelling}");
+        }
+        assert_eq!(RealProc.canonical_path("/nonexistent/sentineld/x"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

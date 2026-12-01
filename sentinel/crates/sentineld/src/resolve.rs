@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use sentinel_common::event::EventKind;
-use sentinel_common::facts::{Facts, F_ENV_LD, F_STDIO_SOCKET, G_FLAGS};
+use sentinel_common::facts::{Facts, F_DELETED, F_ENV_LD, F_MEMFD, F_STDIO_SOCKET, G_FLAGS};
 use sentinel_common::wire::{EventHeader, KVerdict, RawEvent};
 use sentinel_rules::matcher::ResolvedEvent;
 
@@ -178,9 +178,22 @@ impl Resolved {
                 // image, and resolving from it matched every exec against the
                 // forking shell. A relative path is no use to an absolute
                 // glob, so that case falls back to the table.
+                //
+                // `bprm->filename` is also the spelling the caller used:
+                // `/bin/sh` (a symlink to usr/bin, then to bash on Arch) or
+                // `/usr/bin/../bin/bash` would sail past an `exe` glob for
+                // `/usr/bin/bash`. So an absolute path is canonicalised. A
+                // memfd or deleted image has no path worth resolving
+                // (`/proc/self/fd/N` would be read against the daemon), and
+                // an unresolvable one keeps the raw string.
                 let from_kernel = field_str(&x.exe, x.exe_len as usize);
                 if from_kernel.starts_with('/') {
-                    exe = from_kernel;
+                    let no_path = facts.has(G_FLAGS, F_MEMFD) || facts.has(G_FLAGS, F_DELETED);
+                    exe = if no_path {
+                        from_kernel
+                    } else {
+                        src.canonical_path(&from_kernel).unwrap_or(from_kernel)
+                    };
                 }
                 if src.has_env_ld(h.pid) {
                     facts.set(G_FLAGS, F_ENV_LD);
@@ -309,7 +322,6 @@ mod tests {
     use super::*;
     use crate::proc::{FakeProc, Proc};
     use crate::table::Table;
-    use sentinel_common::facts::F_MEMFD;
     use sentinel_common::wire::{EventPayload, ExecPayload, NetPayload, OpenPayload, RawEvent};
 
     fn hdr(kind: EventKind, pid: u32) -> EventHeader {
@@ -430,6 +442,52 @@ mod tests {
             vec!["/usr/bin/sshd", "/usr/lib/systemd/systemd"],
             "the chain still comes from the table"
         );
+    }
+
+    #[test]
+    fn an_exec_spelling_resolves_to_the_canonical_path() {
+        let (t, mut src) = fixture();
+        src.canonical
+            .insert("/bin/sh".to_string(), "/usr/bin/bash".to_string());
+        src.canonical.insert(
+            "/usr/bin/../bin/bash".to_string(),
+            "/usr/bin/bash".to_string(),
+        );
+        for spelling in ["/bin/sh", "/usr/bin/../bin/bash"] {
+            let ev = RawEvent {
+                hdr: hdr(EventKind::Exec, 200),
+                payload: exec_payload_with_path(spelling.as_bytes()),
+            };
+            let r = Resolved::from_raw(&ev, &t, &src, &HomeBinds::default()).expect("a known kind");
+            assert_eq!(r.exe, "/usr/bin/bash", "{spelling}");
+        }
+    }
+
+    #[test]
+    fn an_unresolvable_exec_path_keeps_the_raw_spelling() {
+        let (t, src) = fixture();
+        let ev = RawEvent {
+            hdr: hdr(EventKind::Exec, 200),
+            payload: exec_payload_with_path(b"/tmp/gone"),
+        };
+        let r = Resolved::from_raw(&ev, &t, &src, &HomeBinds::default()).expect("a known kind");
+        assert_eq!(r.exe, "/tmp/gone");
+    }
+
+    #[test]
+    fn memfd_and_deleted_execs_are_not_canonicalised() {
+        let (t, mut src) = fixture();
+        src.canonical
+            .insert("/proc/self/fd/3".to_string(), "/usr/bin/bash".to_string());
+        for flag in [F_MEMFD, F_DELETED] {
+            let mut ev = RawEvent {
+                hdr: hdr(EventKind::Exec, 200),
+                payload: exec_payload_with_path(b"/proc/self/fd/3"),
+            };
+            ev.hdr.facts[G_FLAGS] = flag;
+            let r = Resolved::from_raw(&ev, &t, &src, &HomeBinds::default()).expect("a known kind");
+            assert_eq!(r.exe, "/proc/self/fd/3");
+        }
     }
 
     #[test]

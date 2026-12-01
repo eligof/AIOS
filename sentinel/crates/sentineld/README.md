@@ -91,7 +91,9 @@ An exec event's executable comes from the kernel's read of `bprm->filename`
 (`ExecPayload::exe`), not from `/proc/<pid>/exe`: the hook runs at
 `bprm_check_security`, before the new image is installed, so a user-space read
 returns the caller's old image. `resolve` prefers the kernel's path whenever it
-is absolute and falls back to the process table otherwise. argv, `env_ld` and
+is absolute (canonicalised first, so `/bin/sh` and `/usr/bin/../bin/bash` match a
+rule for `/usr/bin/bash`; memfd and deleted images keep the raw string) and falls
+back to the process table otherwise. argv, `env_ld` and
 `stdio_socket` still come from `/proc`, so they are only available while the
 process lives. Spec amendment 13 records it; the `freeze` scenario is keyed on
 `exe` and is the regression test.

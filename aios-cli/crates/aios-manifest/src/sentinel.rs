@@ -1,5 +1,7 @@
 //! The manifest's `[sentinel]` section (spec §11.1, amendment §17.9).
 
+use std::path::{Path, PathBuf};
+
 use serde::Deserialize;
 
 /// The `[sentinel]` section. Absent from a manifest means
@@ -18,6 +20,33 @@ impl Sentinel {
             .into_iter()
             .map(|p| format!("[sentinel]: {p}"))
             .collect()
+    }
+
+    /// The rule directory inside the manifest repo, as configured.
+    pub fn rules_dir(&self, repo_root: &Path) -> PathBuf {
+        repo_root.join(&self.config.rules)
+    }
+
+    /// Load and validate the rule files. `Err` holds one message per problem,
+    /// in the shape `aios plan` prints; the strings come from `sentinel-rules`,
+    /// so they match what `sentineld` would report for the same files
+    /// (§17.9 decision 1).
+    pub fn load_rules(
+        &self,
+        repo_root: &Path,
+    ) -> Result<Vec<sentinel_rules::model::Rule>, Vec<String>> {
+        let dir = self.rules_dir(repo_root);
+        if !dir.is_dir() {
+            return Err(vec![format!(
+                "[sentinel] rules: {} is not a directory",
+                self.config.rules
+            )]);
+        }
+        sentinel_rules::load_dir(&dir).map_err(|errs| {
+            errs.iter()
+                .map(|e| format!("[sentinel] rules: {e}"))
+                .collect()
+        })
     }
 }
 
@@ -77,5 +106,69 @@ unique_per_min = 30
         assert_eq!(p.len(), 1, "{p:?}");
         assert!(p[0].starts_with("[sentinel]: "), "{p:?}");
         assert!(p[0].contains("lockdown_after"), "{p:?}");
+    }
+
+    #[test]
+    fn a_valid_rule_directory_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let rules = dir.path().join("sentinel/rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(
+            rules.join("pack.toml"),
+            "[[rule]]\nid = \"x\"\non = \"exec\"\nseverity = \"low\"\n\
+             action = \"alert\"\nmatch = { exe_memfd = true }\n",
+        )
+        .unwrap();
+
+        let s = Sentinel::default();
+        let loaded = s.load_rules(dir.path()).expect("valid rules load");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "x");
+    }
+
+    #[test]
+    fn an_invalid_rule_fails_with_the_validators_own_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let rules = dir.path().join("sentinel/rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(
+            rules.join("pack.toml"),
+            "[[rule]]\nid = \"x\"\non = \"exec\"\nseverity = \"low\"\n\
+             action = \"alert\"\nmatch = { nope = true }\n",
+        )
+        .unwrap();
+
+        let errs = Sentinel::default()
+            .load_rules(dir.path())
+            .expect_err("rejected");
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(errs[0].contains("pack.toml"), "names the file: {errs:?}");
+        assert!(errs[0].contains("nope"), "names the predicate: {errs:?}");
+    }
+
+    #[test]
+    fn a_missing_rule_directory_is_an_error_naming_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let errs = Sentinel::default()
+            .load_rules(dir.path())
+            .expect_err("rejected");
+        assert!(
+            errs.iter().any(|e| e.contains("sentinel/rules")),
+            "names the configured directory: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn a_disabled_sentinel_still_validates_its_rules() {
+        // enable = false takes effect at the next boot (§11.3); shipping a
+        // generation whose rules do not compile would arm a trap for whoever
+        // re-enables it.
+        let dir = tempfile::tempdir().unwrap();
+        let rules = dir.path().join("sentinel/rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(rules.join("pack.toml"), "[[rule]]\nid = \"x\"\n").unwrap();
+        let mut s = Sentinel::default();
+        s.config.enable = false;
+        assert!(s.load_rules(dir.path()).is_err());
     }
 }

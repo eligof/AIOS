@@ -6,7 +6,11 @@ use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
 
-/// Temp layout: repo/{files/nftables.conf, home/eli/zshrc, home/eli/autostart/},
+/// One rule that passes `sentinel-rules` validation.
+const GOOD_RULE: &str = "[[rule]]\nid = \"x\"\non = \"exec\"\nseverity = \"low\"\n\
+                         action = \"alert\"\nmatch = { exe_memfd = true }\n";
+
+/// Temp layout: repo/sentinel/rules/pack.toml (the default rule directory), repo/{files/nftables.conf, home/eli/zshrc, home/eli/autostart/},
 /// secrets/passwd/eli, zoneinfo/Asia/Jerusalem.
 fn env() -> (TempDir, ValidationEnv) {
     let tmp = TempDir::new().unwrap();
@@ -16,6 +20,8 @@ fn env() -> (TempDir, ValidationEnv) {
     fs::write(repo.join("files/nftables.conf"), "flush ruleset\n").unwrap();
     fs::create_dir_all(repo.join("home/eli/autostart")).unwrap();
     fs::write(repo.join("home/eli/zshrc"), "# zshrc\n").unwrap();
+    fs::create_dir_all(repo.join("sentinel/rules")).unwrap();
+    fs::write(repo.join("sentinel/rules/pack.toml"), GOOD_RULE).unwrap();
     fs::create_dir_all(root.join("secrets/passwd")).unwrap();
     fs::write(root.join("secrets/passwd/eli"), "$y$j9T$hash\n").unwrap();
     fs::create_dir_all(root.join("zoneinfo/Asia")).unwrap();
@@ -780,4 +786,59 @@ fn file_owner_and_group_validated() {
         let raw = VALID.replace("mode = \"0600\" }", &format!("group = {bad:?} }}"));
         assert_error(&raw, &format!("invalid group {bad:?}"));
     }
+}
+
+/// `VALID` with a `[sentinel]` section appended.
+fn with_sentinel(section: &str) -> String {
+    format!("{VALID}\n{section}")
+}
+
+#[test]
+fn a_bad_sentinel_field_is_a_manifest_error() {
+    let raw = with_sentinel("[sentinel]\nlockdown_after = \"5 fortnights\"\n");
+    let (_tmp, env) = env();
+    let m = parse(&raw).expect("parses");
+    let errs = validate(&m, &raw, &env);
+    let hit = errs
+        .iter()
+        .find(|e| e.message.contains("lockdown_after"))
+        .unwrap_or_else(|| panic!("no sentinel error in {errs:?}"));
+    assert!(hit.line > 1, "the error points at the section: {hit:?}");
+}
+
+#[test]
+fn a_rule_file_that_does_not_validate_is_a_manifest_error() {
+    let raw = with_sentinel("[sentinel]\n");
+    let (_tmp, env) = env();
+    fs::write(
+        env.repo_root.join("sentinel/rules/pack.toml"),
+        GOOD_RULE.replace("exe_memfd", "nope"),
+    )
+    .unwrap();
+    let m = parse(&raw).expect("parses");
+    let errs = validate(&m, &raw, &env);
+    assert!(
+        errs.iter().any(|e| e.message.contains("nope")),
+        "the validator's own message reaches the plan: {errs:?}"
+    );
+}
+
+#[test]
+fn a_manifest_without_a_sentinel_section_validates_its_default_rules() {
+    // Absent section means enabled with defaults (spec 11.1), so the default
+    // rules directory must exist in the repo.
+    let (_tmp, env) = env();
+    fs::remove_dir_all(env.repo_root.join("sentinel")).unwrap();
+    let m = parse(VALID).expect("parses");
+    let errs = validate(&m, VALID, &env);
+    assert!(
+        errs.iter().any(|e| e.message.contains("sentinel/rules")),
+        "a missing default rule directory is reported: {errs:?}"
+    );
+}
+
+#[test]
+fn a_valid_section_and_rule_set_adds_no_errors() {
+    let raw = with_sentinel("[sentinel]\nstorm_brake = 3\n");
+    assert_eq!(errors(&raw), Vec::<String>::new());
 }

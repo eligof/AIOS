@@ -84,6 +84,7 @@ pub fn validate(m: &Manifest, raw: &str, env: &ValidationEnv) -> Vec<ManifestErr
     v.files(m, env);
     v.persist(m);
     v.users(m, env);
+    v.sentinel(m, env);
     v.errors
 }
 
@@ -184,6 +185,25 @@ impl Validator<'_> {
             if !valid_unit_name(u) {
                 let pos = locate_value(self.raw, "services", &format!("\"{u}\""));
                 self.err(pos, format!("invalid unit name {u:?}"));
+            }
+        }
+    }
+
+    /// The `[sentinel]` section and its rule files (spec 11.1, 11.2). An
+    /// absent section means the defaults, which still name a rule directory,
+    /// so the rules are validated either way.
+    fn sentinel(&mut self, m: &Manifest, env: &ValidationEnv) {
+        let s = m.sentinel.clone().unwrap_or_default();
+        let pos = locate_section(self.raw, &["sentinel"]);
+
+        for problem in s.problems() {
+            self.err(pos, problem);
+        }
+        if let Err(problems) = s.load_rules(&env.repo_root) {
+            // One error per problem, so `aios plan` lists them all rather than
+            // making the user fix them one build at a time.
+            for problem in problems {
+                self.err(pos, problem);
             }
         }
     }

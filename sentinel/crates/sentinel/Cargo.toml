@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 sentinel-common.workspace = true
 sentinel-rules.workspace = true
+sentinel-client.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 libc.workspace = true

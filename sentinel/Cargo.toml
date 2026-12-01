@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/sentinel-common",
     "crates/sentinel-rules",
+    "crates/sentinel-client",
     "crates/sentinel-detect",
     "crates/sentineld",
     "crates/sentinel",
@@ -36,3 +37,4 @@ sha2 = "0.10"
 ulid = "3"
 sentinel-rules = { path = "crates/sentinel-rules" }
 sentinel-detect = { path = "crates/sentinel-detect" }
+sentinel-client = { path = "crates/sentinel-client" }

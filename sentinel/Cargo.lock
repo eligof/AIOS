@@ -652,9 +652,19 @@ dependencies = [
  "anyhow",
  "clap",
  "libc",
+ "sentinel-client",
  "sentinel-common",
  "sentinel-rules",
  "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "sentinel-client"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
  "serde_json",
  "tempfile",
 ]

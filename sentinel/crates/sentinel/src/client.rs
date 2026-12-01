@@ -1,31 +1,14 @@
-//! A varlink client for `io.aios.Sentinel` (spec §10.2).
-
-use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
+//! CLI-side wrapper over `sentinel-client` (spec §10.2): the protocol is
+//! shared, the wording is the CLI's, because a person is reading it.
 
 use anyhow::{bail, Result};
 
-pub const INTERFACE: &str = "io.aios.Sentinel";
-pub const SOCKET_PATH: &str = "/run/aios-sentinel/io.aios.Sentinel";
-
-/// One call, NUL-terminated.
-pub fn encode_call(method: &str, parameters: serde_json::Value, more: bool) -> Vec<u8> {
-    let mut v = serde_json::json!({
-        "method": format!("{INTERFACE}.{method}"),
-        "parameters": parameters,
-    });
-    if more {
-        v["more"] = true.into();
-    }
-    let mut out = serde_json::to_vec(&v).unwrap_or_default();
-    out.push(0);
-    out
-}
+pub use sentinel_client::SOCKET_PATH;
 
 /// A readable message for an error reply, or `None` if it is not an error.
 pub fn reply_error(v: &serde_json::Value) -> Option<String> {
-    let name = v.get("error")?.as_str()?;
-    let short = name.rsplit('.').next().unwrap_or(name);
+    let short = sentinel_client::reply_error_name(v)?;
+    let short = short.as_str();
     let params = v.get("parameters").cloned().unwrap_or_default();
     let detail = match short {
         "PermissionDenied" => {
@@ -138,23 +121,16 @@ pub fn alert_line(a: &serde_json::Value) -> String {
 }
 
 /// A connected client.
-pub struct Client {
-    sock: UnixStream,
-    pending: Vec<u8>,
-}
+pub struct Client(sentinel_client::Client);
 
 impl Client {
     pub fn connect(path: &str) -> Result<Client> {
-        let sock = UnixStream::connect(path).map_err(|e| {
+        let c = sentinel_client::Client::connect(path).map_err(|e| {
             anyhow::anyhow!(
-                "cannot reach sentineld at {path}: {e}\n\
-                 Is aios-sentinel.service running, and are you root or in the wheel group?"
+                "{e}\nIs aios-sentinel.service running, and are you root or in the wheel group?"
             )
         })?;
-        Ok(Client {
-            sock,
-            pending: Vec::new(),
-        })
+        Ok(Client(c))
     }
 
     /// One call, one reply.
@@ -163,9 +139,7 @@ impl Client {
         method: &str,
         parameters: serde_json::Value,
     ) -> Result<serde_json::Value> {
-        self.sock
-            .write_all(&encode_call(method, parameters, false))?;
-        let v = self.read_frame()?;
+        let v = self.0.call_raw(method, parameters)?;
         if let Some(e) = reply_error(&v) {
             bail!("{e}");
         }
@@ -179,57 +153,21 @@ impl Client {
         parameters: serde_json::Value,
         mut f: impl FnMut(&serde_json::Value),
     ) -> Result<()> {
-        self.sock
-            .write_all(&encode_call(method, parameters, true))?;
-        loop {
-            let v = match self.read_frame() {
-                Ok(v) => v,
-                Err(_) => return Ok(()),
-            };
-            if let Some(e) = reply_error(&v) {
+        self.0.call_more_raw(method, parameters, |v| {
+            if let Some(e) = reply_error(v) {
                 bail!("{e}");
             }
             if let Some(p) = v.get("parameters") {
                 f(p);
             }
-            if v.get("continues").and_then(|c| c.as_bool()) != Some(true) {
-                return Ok(());
-            }
-        }
-    }
-
-    fn read_frame(&mut self) -> Result<serde_json::Value> {
-        let mut buf = [0u8; 8192];
-        loop {
-            if let Some(i) = self.pending.iter().position(|b| *b == 0) {
-                let frame: Vec<u8> = self.pending.drain(..=i).collect();
-                return Ok(serde_json::from_slice(&frame[..frame.len() - 1])?);
-            }
-            let n = self.sock.read(&mut buf)?;
-            if n == 0 {
-                bail!("sentineld closed the connection");
-            }
-            self.pending.extend_from_slice(&buf[..n]);
-        }
+            Ok(())
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_call_is_nul_terminated_and_names_the_interface() {
-        let out = encode_call("Status", serde_json::json!({}), false);
-        assert_eq!(out.last(), Some(&0u8));
-        let v: serde_json::Value = serde_json::from_slice(&out[..out.len() - 1]).unwrap();
-        assert_eq!(v["method"], "io.aios.Sentinel.Status");
-        assert!(v.get("more").is_none());
-
-        let out = encode_call("WatchAlerts", serde_json::json!({}), true);
-        let v: serde_json::Value = serde_json::from_slice(&out[..out.len() - 1]).unwrap();
-        assert_eq!(v["more"], true);
-    }
 
     #[test]
     fn an_error_reply_becomes_a_readable_message() {

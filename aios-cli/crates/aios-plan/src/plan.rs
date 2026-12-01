@@ -188,12 +188,13 @@ pub fn build_plan(inputs: &Inputs, probe: &dyn SystemProbe) -> Result<Plan, Plan
     })
 }
 
-/// A `*.toml` directly in `rules.d`: the daemon's `load_dir` does not descend, so a nested
-/// file is copied but never loaded, and the summary must not report it.
+/// A rule file directly in `rules.d`, by the daemon's own predicate: its `load_dir` does not
+/// descend and skips hidden files, so those are copied but never loaded, and the summary must
+/// not report them.
 fn is_rule_file(path: &str) -> bool {
     path.strip_prefix(RULES_DIR)
         .and_then(|rest| rest.strip_prefix('/'))
-        .is_some_and(|name| !name.contains('/') && name.ends_with(".toml"))
+        .is_some_and(sentinel_rules::is_rule_file_name)
 }
 
 /// Parse `(path, content)` rule files, setting each rule's `source` to the file name the way
@@ -222,12 +223,13 @@ pub fn sentinel_summary(old: &[Rule], new: &[Rule]) -> Vec<String> {
     sentinel_rules::diff::diff_rules(old, new).summary()
 }
 
-/// Changed `[sentinel]` fields, one line each, prefixed so they read apart from rule ids.
-/// Reuses the daemon's `diff_config`, so `aios plan` and the daemon word changes identically.
+/// Changed `[sentinel]` fields, one line each, worded exactly as the daemon's `LoadGeneration`
+/// reply words them: `[sentinel] <diff_config line> (after reboot)`, since config only takes
+/// effect at the next boot.
 pub fn sentinel_config_summary(old: &SentinelConfig, new: &SentinelConfig) -> Vec<String> {
     sentinel_rules::diff::diff_config(old, new)
         .into_iter()
-        .map(|l| format!("[sentinel] {l}"))
+        .map(|l| format!("[sentinel] {l} (after reboot)"))
         .collect()
 }
 

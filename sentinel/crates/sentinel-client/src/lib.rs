@@ -48,18 +48,26 @@ pub fn is_timeout(e: &anyhow::Error) -> bool {
     })
 }
 
-/// The `*.toml` files directly in `dir` (not recursive), name -> contents: the
-/// `files` parameter of `LoadGeneration`. The same filter `load_dir` applies.
+/// The rule files directly in `dir` (not recursive), name -> contents: the `files` parameter
+/// of `LoadGeneration`. The same predicate `load_dir` applies
+/// ([`sentinel_rules::is_rule_file_name`]).
 pub fn read_rule_files(dir: &std::path::Path) -> Result<BTreeMap<String, String>> {
     let mut files = BTreeMap::new();
     let rd = std::fs::read_dir(dir)
         .map_err(|e| anyhow::anyhow!("cannot read rules directory {}: {e}", dir.display()))?;
     for entry in rd {
         let path = entry?.path();
-        if !path.extension().is_some_and(|x| x == "toml") || !path.is_file() {
+        let Some(name) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| sentinel_rules::is_rule_file_name(n))
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        if !path.is_file() {
             continue;
         }
-        let name = path.file_name().unwrap().to_string_lossy().into_owned();
         let text = std::fs::read_to_string(&path)
             .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", path.display()))?;
         files.insert(name, text);
@@ -163,6 +171,8 @@ mod tests {
         std::fs::write(dir.path().join("a.toml"), "A").unwrap();
         std::fs::write(dir.path().join("b.toml"), "B").unwrap();
         std::fs::write(dir.path().join("notes.txt"), "no").unwrap();
+        std::fs::write(dir.path().join(".hidden.toml"), "no").unwrap();
+        std::fs::write(dir.path().join(".toml"), "no").unwrap();
         std::fs::create_dir(dir.path().join("sub.toml")).unwrap();
         std::fs::create_dir(dir.path().join("sub")).unwrap();
         std::fs::write(dir.path().join("sub/c.toml"), "C").unwrap();

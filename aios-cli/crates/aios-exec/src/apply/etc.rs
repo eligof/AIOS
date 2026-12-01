@@ -13,8 +13,8 @@ use std::path::Path;
 /// The setuid and setgid bits.
 const SETID: u32 = 0o6000;
 
-/// The `*.toml` files directly in the rules directory, as the daemon's loader sees them
-/// (it does not descend): file name -> text. These are the bytes written into the new
+/// The rule files directly in the rules directory, as the daemon's loader sees them
+/// (`sentinel_rules::is_rule_file_name`; it does not descend and skips hidden files): file name -> text. These are the bytes written into the new
 /// generation, so sending them is "the files as read from the new generation" (spec §11.3).
 fn rule_files(desired: &BTreeMap<String, EtcEntry>) -> Result<BTreeMap<String, String>, ExecError> {
     let mut files = BTreeMap::new();
@@ -25,7 +25,7 @@ fn rule_files(desired: &BTreeMap<String, EtcEntry>) -> Result<BTreeMap<String, S
         let Some(name) = path
             .strip_prefix(RULES_DIR)
             .and_then(|rest| rest.strip_prefix('/'))
-            .filter(|name| !name.contains('/') && name.ends_with(".toml"))
+            .filter(|name| sentinel_rules::is_rule_file_name(name))
         else {
             continue;
         };
@@ -178,5 +178,33 @@ impl Run<'_> {
             )?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(text: &str) -> EtcEntry {
+        EtcEntry::File {
+            content: text.as_bytes().to_vec(),
+            mode: 0o644,
+        }
+    }
+
+    #[test]
+    fn only_the_loaders_rule_files_are_captured() {
+        let desired: BTreeMap<String, EtcEntry> = [
+            "default.toml",
+            ".hidden.toml",
+            ".toml",
+            "notes.txt",
+            "nested/deep.toml",
+        ]
+        .into_iter()
+        .map(|n| (format!("{RULES_DIR}/{n}"), file("x")))
+        .collect();
+        let got = rule_files(&desired).unwrap();
+        assert_eq!(got.keys().collect::<Vec<_>>(), ["default.toml"]);
     }
 }

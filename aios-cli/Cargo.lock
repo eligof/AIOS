@@ -35,6 +35,7 @@ dependencies = [
  "aios-render",
  "rustix 0.38.44",
  "sentinel-client",
+ "sentinel-rules",
  "serde",
  "serde_json",
  "sha2",
@@ -483,6 +484,7 @@ name = "sentinel-client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "sentinel-rules",
  "serde_json",
 ]
 

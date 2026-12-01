@@ -374,6 +374,11 @@ fn a_changed_section_field_is_reported() {
     let lines = sentinel_config_summary(&old, &new);
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(lines[0].contains("storm_brake"), "{lines:?}");
+    // Exactly the daemon's wording (spec 11.3): its diff line, then the reboot note.
+    assert!(
+        lines[0].starts_with("[sentinel] ") && lines[0].ends_with(" (after reboot)"),
+        "{lines:?}"
+    );
     assert!(
         lines[0].contains('5') && lines[0].contains('9'),
         "{lines:?}"
@@ -461,7 +466,10 @@ fn a_changed_sentinel_section_shows_in_the_plan() {
     let probe = FakeProbe::synced(&old);
     let fx = fixture_with(&format!("{MANIFEST}\n[sentinel]\nstorm_brake = 9\n"));
     let plan = build_plan(&fx.inputs(), &probe).unwrap();
-    assert_eq!(plan.sentinel_changes, ["[sentinel] storm_brake 5 → 9"]);
+    assert_eq!(
+        plan.sentinel_changes,
+        ["[sentinel] storm_brake 5 → 9 (after reboot)"]
+    );
 }
 
 #[test]
@@ -493,6 +501,29 @@ fn an_unparseable_booted_rule_file_does_not_fail_planning() {
     let plan = build_plan(&fx.inputs(), &probe).expect("tolerant of old files");
     assert!(
         plan.sentinel_changes.iter().any(|l| l == "+ x"),
+        "{:?}",
+        plan.sentinel_changes
+    );
+}
+
+#[test]
+fn a_hidden_toml_file_in_rules_d_is_not_a_rule_file() {
+    // The daemon's loader skips `.hidden.toml`, so the summary must not report it.
+    let fx = fixture();
+    let plan = build_plan(&fx.inputs(), &FakeProbe::base()).unwrap();
+    assert_eq!(plan.sentinel_changes, ["+ x"]);
+    let mut probe = FakeProbe::synced(&fx);
+    probe.etc.insert(
+        "/etc/aios/sentinel/rules.d/.old.toml".to_string(),
+        text_file(
+            "[[rule]]\nid = \"ghost\"\non = \"exec\"\nseverity = \"low\"\n\
+             action = \"alert\"\nmatch = { exe_memfd = true }\n",
+            0o644,
+        ),
+    );
+    let plan = build_plan(&fx.inputs(), &probe).unwrap();
+    assert!(
+        !plan.sentinel_changes.iter().any(|l| l.contains("ghost")),
         "{:?}",
         plan.sentinel_changes
     );

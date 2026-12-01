@@ -42,11 +42,16 @@ impl Sentinel {
                 self.config.rules
             )]);
         }
-        sentinel_rules::load_dir(&dir).map_err(|errs| {
+        let fmt = |errs: Vec<sentinel_rules::RuleError>| -> Vec<String> {
             errs.iter()
                 .map(|e| format!("[sentinel] rules: {e}"))
                 .collect()
-        })
+        };
+        let rules = sentinel_rules::load_dir(&dir).map_err(fmt)?;
+        // The same compile the daemon runs, so a set that does not fit the
+        // kernel tables fails here rather than at the first boot (§11.2).
+        sentinel_rules::matcher::compile_all(&rules).map_err(fmt)?;
+        Ok(rules)
     }
 }
 
@@ -144,6 +149,41 @@ unique_per_min = 30
         assert_eq!(errs.len(), 1, "{errs:?}");
         assert!(errs[0].contains("pack.toml"), "names the file: {errs:?}");
         assert!(errs[0].contains("nope"), "names the predicate: {errs:?}");
+    }
+
+    fn write_n_kernel_rules(root: &Path, n: usize) {
+        let rules = root.join("sentinel/rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        let mut text = String::new();
+        for i in 0..n {
+            text.push_str(&format!(
+                "[[rule]]\nid = \"r{i}\"\non = \"exec\"\nseverity = \"low\"\n\
+                 action = \"alert\"\nmatch = {{ exe_memfd = true }}\n"
+            ));
+        }
+        std::fs::write(rules.join("many.toml"), text).unwrap();
+    }
+
+    #[test]
+    fn a_set_that_exceeds_the_kernel_tables_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        write_n_kernel_rules(dir.path(), 65);
+        let errs = Sentinel::default()
+            .load_rules(dir.path())
+            .expect_err("65 kernel rules do not fit");
+        assert!(
+            errs.iter()
+                .any(|e| e.starts_with("[sentinel] rules: ") && e.contains("limit of 64")),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn a_set_that_fits_the_kernel_tables_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        write_n_kernel_rules(dir.path(), 64);
+        let loaded = Sentinel::default().load_rules(dir.path()).expect("fits");
+        assert_eq!(loaded.len(), 64);
     }
 
     #[test]

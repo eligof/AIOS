@@ -21,6 +21,7 @@ fn desired_has_every_managed_path() {
             "/etc/aios/home/eli/.local/bin/lib/util.sh",
             "/etc/aios/home/eli/.zshrc",
             "/etc/aios/managed-files",
+            "/etc/aios/sentinel/home-binds",
             "/etc/aios/sentinel/rules.d/default.toml",
             "/etc/aios/sentinel/sentinel.toml",
             "/etc/fstab",
@@ -402,6 +403,10 @@ fn the_sentinel_config_and_rules_are_managed_files() {
         d.contains_key("/etc/aios/sentinel/sentinel.toml"),
         "the config is rendered"
     );
+    assert!(
+        d.contains_key("/etc/aios/sentinel/home-binds"),
+        "the home targets are rendered, even header-only"
+    );
     assert_eq!(
         d["/etc/aios/sentinel/rules.d/default.toml"],
         text_file(RULE, 0o644),
@@ -413,6 +418,10 @@ fn the_sentinel_config_and_rules_are_managed_files() {
     let managed = String::from_utf8(content.clone()).unwrap();
     assert!(
         managed.contains("/etc/aios/sentinel/sentinel.toml"),
+        "{managed}"
+    );
+    assert!(
+        managed.contains("/etc/aios/sentinel/home-binds"),
         "{managed}"
     );
     assert!(

@@ -20,7 +20,9 @@ AssertPathIsMountPoint=/sys/fs/bpf
 
 [Service]
 Type=notify
-ExecStart=/usr/bin/sentineld
+# Every generation renders this file (header-only when the manifest has no
+# home entries), so it always exists.
+ExecStart=/usr/bin/sentineld --home-binds /etc/aios/sentinel/home-binds
 Restart=always
 RestartSec=1
 # A generation with `enable = false` makes sentineld send READY=1 and exit 3.

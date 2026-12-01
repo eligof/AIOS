@@ -1,6 +1,6 @@
 mod common;
 
-use aios_render::sentinel_toml;
+use aios_render::{sentinel_home_binds, sentinel_toml};
 use common::{manifest_from, MANIFEST};
 
 fn with_sentinel(sentinel: &str) -> aios_manifest::Manifest {
@@ -47,4 +47,20 @@ fn the_detector_tables_survive_the_round_trip() {
     let parsed = sentinel_rules::config::parse(&out).unwrap();
     assert_eq!(parsed.beacon.min_connects, 9);
     assert_eq!(parsed.dns_tunnel.label_len, 30);
+}
+
+#[test]
+fn home_binds_list_files_bare_and_directories_with_a_trailing_slash() {
+    let out = sentinel_home_binds(&manifest_from(MANIFEST));
+    assert_eq!(
+        out,
+        "# Written by aios. Do not edit.\n/home/eli/.config/autostart/\n/home/eli/.zshrc\n"
+    );
+}
+
+#[test]
+fn no_home_entries_render_just_the_header() {
+    let raw = MANIFEST.split("[users.eli.home]").next().unwrap();
+    let out = sentinel_home_binds(&manifest_from(raw));
+    assert_eq!(out, "# Written by aios. Do not edit.\n");
 }

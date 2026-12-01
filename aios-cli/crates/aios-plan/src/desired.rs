@@ -2,8 +2,8 @@ use crate::{EtcEntry, ProbeError, SystemProbe};
 use aios_manifest::Manifest;
 use aios_render::{
     cmdline, fstab, home_binds, home_tmpfiles, hostname, locale_conf, locale_gen, localtime_target,
-    managed_list, merge_users, persist_tmpfiles, sentinel_toml, vconsole_conf, RenderCtx, UserDb,
-    UserDbError, RULES_DIR, SENTINEL_TOML,
+    managed_list, merge_users, persist_tmpfiles, sentinel_home_binds, sentinel_toml, vconsole_conf,
+    RenderCtx, UserDb, UserDbError, HOME_BINDS, RULES_DIR, SENTINEL_TOML,
 };
 use std::collections::BTreeMap;
 use std::fmt;
@@ -153,6 +153,7 @@ pub fn desired_etc(
         ("/etc/tmpfiles.d/aios-persist.conf", persist_tmpfiles(m)),
         ("/etc/tmpfiles.d/aios-home.conf", home_tmpfiles(m)),
         (SENTINEL_TOML, sentinel_toml(m)),
+        (HOME_BINDS, sentinel_home_binds(m)),
     ];
     for (path, text) in generated {
         // Only locale.gen can be empty (C.UTF-8); an empty render means "don't write it".

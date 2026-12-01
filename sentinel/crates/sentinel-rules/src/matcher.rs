@@ -220,6 +220,7 @@ pub fn compile_all(rules: &[Rule]) -> Result<(Tables, Vec<UserRule>), Vec<RuleEr
         }
     }
 
+    errors.extend(crate::compile::check_limits(&t));
     if errors.is_empty() {
         Ok((t, user))
     } else {

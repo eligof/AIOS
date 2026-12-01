@@ -84,3 +84,69 @@ fn too_many_rules_is_an_error() {
     }
     assert!(compile_kernel(&rules(&raw)).is_err());
 }
+
+fn kernel_rules(n: usize) -> Vec<sentinel_rules::model::Rule> {
+    let mut raw = String::new();
+    for i in 0..n {
+        raw.push_str(&format!(
+            "[[rule]]\nid = \"k{i}\"\ndesc = \"d\"\non = \"exec\"\nseverity = \"low\"\nmatch = {{ exe_memfd = true }}\n"
+        ));
+    }
+    rules(&raw)
+}
+
+#[test]
+fn compile_all_accepts_exactly_the_kernel_rule_limit() {
+    use sentinel_rules::matcher::compile_all;
+    let (t, _) = compile_all(&kernel_rules(64)).unwrap();
+    assert_eq!(t.rules.len(), 64);
+    let errs = compile_all(&kernel_rules(65)).err().expect("must fail");
+    assert!(
+        errs.iter().any(|e| e.message.contains("kernel rules")
+            && e.message.contains("65")
+            && e.message.contains("64")),
+        "{errs:?}"
+    );
+}
+
+#[test]
+fn compile_all_rejects_more_port_ranges_than_the_kernel_table_holds() {
+    use sentinel_rules::matcher::compile_all;
+    // Three distinct port sets of 11 ranges each: 33 > 32 entries in PORTS,
+    // although only 3 sets.
+    let mut raw = String::new();
+    for s in 0..3 {
+        let ports: Vec<String> = (0..11)
+            .map(|i| {
+                format!(
+                    "\"{}-{}\"",
+                    1000 * (s + 1) + 10 * i,
+                    1000 * (s + 1) + 10 * i + 5
+                )
+            })
+            .collect();
+        raw.push_str(&format!(
+            "[[rule]]\nid = \"p{s}\"\ndesc = \"d\"\non = \"connect\"\nseverity = \"low\"\nmatch = {{ port = [{}] }}\n",
+            ports.join(", ")
+        ));
+    }
+    let errs = compile_all(&rules(&raw)).err().expect("must fail");
+    assert!(
+        errs.iter().any(|e| e.message.contains("port ranges")
+            && e.message.contains("33")
+            && e.message.contains("32")),
+        "{errs:?}"
+    );
+}
+
+#[test]
+fn compile_all_rejects_too_many_cidrs() {
+    use sentinel_rules::matcher::compile_all;
+    let nets: Vec<String> = (0..33).map(|i| format!("\"10.{i}.0.0/16\"")).collect();
+    let raw = format!(
+        "[[rule]]\nid = \"c\"\ndesc = \"d\"\non = \"connect\"\nseverity = \"low\"\nmatch = {{ dest = [{}] }}\n",
+        nets.join(", ")
+    );
+    let errs = compile_all(&rules(&raw)).err().expect("must fail");
+    assert!(errs.iter().any(|e| e.message.contains("CIDR")), "{errs:?}");
+}

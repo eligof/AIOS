@@ -274,7 +274,7 @@ fn print_status(s: &serde_json::Value) {
     }
 }
 
-/// Offline validation, the same `sentinel-rules` path `aios plan` uses.
+/// Offline validation: the same load + validate + `compile_all` that sentineld runs.
 fn rules_check(dir: &std::path::Path) -> Result<()> {
     match sentinel_rules::load_dir(dir) {
         Ok(rules) => match sentinel_rules::matcher::compile_all(&rules) {

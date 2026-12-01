@@ -217,6 +217,31 @@ fn ptrace_bit(s: &str) -> u32 {
     }
 }
 
+/// Every capacity the kernel maps impose on the whole set, as errors. The
+/// per-table interning already caps mounts, CIDRs, port *sets* and uid
+/// literals one entry at a time; what only shows up in total is the rule count
+/// and the port *ranges* (`PORTS` holds one entry per range, not per set).
+/// Anything `compile_all` accepts therefore fits the maps.
+pub fn check_limits(t: &Tables) -> Vec<RuleError> {
+    let ranges: usize = t.port_sets.iter().map(Vec::len).sum();
+    let counts = [
+        ("kernel rules", t.rules.len(), MAX_RULES),
+        ("exe_on mount points", t.mounts.len(), MAX_MOUNTS),
+        ("dest CIDRs", t.cidrs.len(), MAX_CIDRS),
+        ("port ranges", ranges, MAX_PORT_SETS),
+        ("literal uids", t.uid_lits.len(), MAX_UID_LITERALS),
+    ];
+    counts
+        .into_iter()
+        .filter(|&(_, n, max)| n > max)
+        .map(|(what, n, max)| RuleError {
+            file: String::new(),
+            rule: None,
+            message: format!("{n} {what} exceed the limit of {max}"),
+        })
+        .collect()
+}
+
 /// Compile only the kernel rules, returning the populated tables.
 pub fn compile_kernel(rules: &[Rule]) -> Result<Tables, Vec<RuleError>> {
     let mut t = Tables::default();
@@ -255,16 +280,7 @@ pub fn compile_kernel(rules: &[Rule]) -> Result<Tables, Vec<RuleError>> {
         }
     }
 
-    if t.rules.len() > MAX_RULES {
-        errors.push(RuleError {
-            file: String::new(),
-            rule: None,
-            message: format!(
-                "{} kernel rules exceed the limit of {MAX_RULES}",
-                t.rules.len()
-            ),
-        });
-    }
+    errors.extend(check_limits(&t));
     if errors.is_empty() {
         Ok(t)
     } else {

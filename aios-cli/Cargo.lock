@@ -66,6 +66,7 @@ dependencies = [
  "aios-gen",
  "aios-manifest",
  "aios-render",
+ "sentinel-rules",
  "tempfile",
 ]
 

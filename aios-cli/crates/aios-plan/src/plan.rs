@@ -112,15 +112,15 @@ pub fn build_plan(inputs: &Inputs, probe: &dyn SystemProbe) -> Result<Plan, Plan
             path: MANAGED_FILES.to_string(),
             message: e.to_string(),
         })?;
-        booted_listed = listed.clone();
-        for path in listed {
-            if !desired.contains_key(&path) && path != PKGDIRS_CONF {
+        for path in &listed {
+            if !desired.contains_key(path) && path != PKGDIRS_CONF {
                 etc_changes.push(EtcChange {
-                    path,
+                    path: path.clone(),
                     kind: ChangeKind::Remove,
                 });
             }
         }
+        booted_listed = listed;
     }
     etc_changes.sort_by(|a, b| a.path.cmp(&b.path));
 
@@ -188,10 +188,12 @@ pub fn build_plan(inputs: &Inputs, probe: &dyn SystemProbe) -> Result<Plan, Plan
     })
 }
 
+/// A `*.toml` directly in `rules.d`: the daemon's `load_dir` does not descend, so a nested
+/// file is copied but never loaded, and the summary must not report it.
 fn is_rule_file(path: &str) -> bool {
     path.strip_prefix(RULES_DIR)
-        .is_some_and(|rest| rest.starts_with('/'))
-        && path.ends_with(".toml")
+        .and_then(|rest| rest.strip_prefix('/'))
+        .is_some_and(|name| !name.contains('/') && name.ends_with(".toml"))
 }
 
 /// Parse `(path, content)` rule files, setting each rule's `source` to the file name the way

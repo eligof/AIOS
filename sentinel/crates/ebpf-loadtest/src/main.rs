@@ -13,7 +13,7 @@ const MAP_NAMES: [&str; 13] = [
     "PORTS",
     "UID_LITERALS",
     "QUARANTINE",
-    "GUARDED_INODES",
+    "GUARDED_DIRS",
     "CONFIG",
 ];
 
@@ -41,7 +41,7 @@ enum Cmd {
         /// Set CFG_SELFGUARD: refuse user signals aimed at the daemon.
         #[arg(long)]
         selfguard: bool,
-        /// Seed GUARDED_INODES from this dir and the files directly inside it.
+        /// Seed GUARDED_DIRS with this directory as `(mnt_id, ino)`.
         #[arg(long)]
         guard_dir: Option<std::path::PathBuf>,
     },
@@ -90,6 +90,37 @@ fn main() -> Result<()> {
 struct PodConfig(sentinel_common::wire::KConfig);
 // SAFETY: KConfig is repr(C), Copy, and fully initialised plain data.
 unsafe impl aya::Pod for PodConfig {}
+
+/// Orphan-rule workaround for the guarded-directory map key.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+struct PodGuardKey(sentinel_common::wire::GuardKey);
+// SAFETY: GuardKey is repr(C), Copy, with an explicit (zeroed) pad.
+unsafe impl aya::Pod for PodGuardKey {}
+
+/// `(mnt_id, ino)` of a directory, from `statx`.
+fn guard_key(dir: &std::path::Path) -> Result<sentinel_common::wire::GuardKey> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
+    let mut sx: libc::statx = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::statx(
+            libc::AT_FDCWD,
+            c.as_ptr(),
+            0,
+            libc::STATX_INO | libc::STATX_MNT_ID,
+            &mut sx,
+        )
+    };
+    anyhow::ensure!(
+        rc == 0,
+        "statx {}: {}",
+        dir.display(),
+        std::io::Error::last_os_error()
+    );
+    sentinel_common::wire::GuardKey::from_statx(sx.stx_mask, sx.stx_mnt_id, sx.stx_ino)
+        .ok_or_else(|| anyhow::anyhow!("statx {}: no mount id", dir.display()))
+}
 
 /// Same orphan-rule workaround for the compiled kernel rule.
 #[derive(Clone, Copy)]
@@ -637,15 +668,18 @@ fn load(enforce: bool, selfguard: bool, guard_dir: Option<std::path::PathBuf>) -
     hb_map.set(0, &monotonic_ns(), 0)?;
     populate_rules(&mut bpf)?;
     if let Some(dir) = guard_dir {
-        use std::os::unix::fs::MetadataExt;
-        let mut inodes = aya::maps::HashMap::<_, u64, u8>::try_from(
-            bpf.map_mut("GUARDED_INODES")
-                .ok_or_else(|| anyhow::anyhow!("GUARDED_INODES missing"))?,
+        let key = guard_key(&dir)?;
+        eprintln!(
+            "load: guarding {} as mnt_id {} ino {}",
+            dir.display(),
+            key.mnt_id,
+            key.ino
+        );
+        let mut dirs = aya::maps::HashMap::<_, PodGuardKey, u8>::try_from(
+            bpf.map_mut("GUARDED_DIRS")
+                .ok_or_else(|| anyhow::anyhow!("GUARDED_DIRS missing"))?,
         )?;
-        inodes.insert(&std::fs::metadata(&dir)?.ino(), &1u8, 0)?;
-        for ent in std::fs::read_dir(&dir)? {
-            inodes.insert(&std::fs::metadata(ent?.path())?.ino(), &1u8, 0)?;
-        }
+        dirs.insert(&PodGuardKey(key), &1u8, 0)?;
     }
     attach_lsm(&mut bpf, &btf, "exec", "bprm_check_security")?;
     attach_lsm(&mut bpf, &btf, "connect", "socket_connect")?;
@@ -656,9 +690,18 @@ fn load(enforce: bool, selfguard: bool, guard_dir: Option<std::path::PathBuf>) -
     attach_lsm(&mut bpf, &btf, "module_read", "kernel_read_file")?;
     attach_lsm(&mut bpf, &btf, "module_data", "kernel_load_data")?;
     attach_lsm(&mut bpf, &btf, "signal", "task_kill")?;
-    attach_lsm(&mut bpf, &btf, "guard_unlink", "inode_unlink")?;
-    attach_lsm(&mut bpf, &btf, "guard_rename", "inode_rename")?;
-    attach_lsm(&mut bpf, &btf, "guard_truncate", "path_truncate")?;
+    for (prog, hook) in [
+        ("guard_unlink", "path_unlink"),
+        ("guard_rmdir", "path_rmdir"),
+        ("guard_rename", "path_rename"),
+        ("guard_truncate", "path_truncate"),
+        ("guard_link", "path_link"),
+        ("guard_mkdir", "path_mkdir"),
+        ("guard_mknod", "path_mknod"),
+        ("guard_symlink", "path_symlink"),
+    ] {
+        attach_lsm(&mut bpf, &btf, prog, hook)?;
+    }
     attach_btf_tp(&mut bpf, &btf, "fork", "sched_process_fork")?;
     attach_btf_tp(&mut bpf, &btf, "exit", "sched_process_exit")?;
 

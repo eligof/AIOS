@@ -49,6 +49,7 @@ the first failure, prints PASS/FAIL/SKIP per scenario and exits non-zero on fail
 | `freeze` | A freeze rule quarantines a listener: the cgroup exists, is frozen, holds the pid; `release` restores it. |
 | `guard_bpf` | With `--selfguard`, a kprobe `BPF_PROG_LOAD` gets EPERM; a socket filter is allowed. |
 | `guard_files` | With `--selfguard`, writing or removing a guarded file gets EPERM and the file survives. |
+| `guard_collision` | The self-guard keys directories by `(mnt_id, ino)`: every write, create, rename, link, truncate and unlink under (or nested in) a guarded directory is refused, a sibling is not, and files and directories on other mounts with the guarded directory's inode number are untouched. |
 | `guard_kill` | With `--selfguard`, a signal to the daemon from another process is denied and the daemon lives. |
 | `guard_ptrace` | With `--selfguard`, `PTRACE_ATTACH` on the daemon is denied and the daemon lives. |
 | `heartbeat` | Heartbeat lockdown self-test passes (`heartbeat-lockdown: PASS`). |

@@ -5,7 +5,7 @@ use aya_ebpf::{
 use sentinel_common::rule::{
     KRule, MAX_CIDRS, MAX_MOUNTS, MAX_PORT_SETS, MAX_RULES, MAX_UID_LITERALS,
 };
-use sentinel_common::wire::{CidrEntry, KConfig, PortRange};
+use sentinel_common::wire::{CidrEntry, GuardKey, KConfig, PortRange};
 
 pub const RING_BYTES: u32 = 8 * 1024 * 1024;
 pub const NHOOKS: u32 = 8;
@@ -33,6 +33,6 @@ pub static UID_LITERALS: Array<u32> = Array::with_max_entries(MAX_UID_LITERALS a
 #[map]
 pub static QUARANTINE: HashMap<u64, u8> = HashMap::with_max_entries(1024, 0);
 #[map]
-pub static GUARDED_INODES: HashMap<u64, u8> = HashMap::with_max_entries(64, 0);
+pub static GUARDED_DIRS: HashMap<GuardKey, u8> = HashMap::with_max_entries(16, 0);
 #[map]
 pub static CONFIG: Array<KConfig> = Array::with_max_entries(1, 0);

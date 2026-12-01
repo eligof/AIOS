@@ -41,9 +41,19 @@ unsafe extern "C" {
     fn shim_current_core(task: *const c_void, out: *mut TaskCore) -> i32;
     fn shim_exec_info(bprm: *const c_void, out: *mut ExecInfo) -> i32;
     fn shim_file_dev(file: *const c_void, out: *mut FileDev) -> i32;
-    fn shim_file_ino(file: *const c_void, ino: *mut u64, fmode: *mut u32) -> i32;
-    fn shim_dentry_ino(dentry: *const c_void, ino: *mut u64) -> i32;
-    fn shim_path_ino(path: *const c_void, ino: *mut u64) -> i32;
+    fn shim_mount_id(vfsmnt: *const c_void, mnt_id: *mut u32) -> i32;
+    fn shim_path_parts(
+        path: *const c_void,
+        mnt: *mut *const c_void,
+        dentry: *mut *const c_void,
+    ) -> i32;
+    fn shim_file_path(
+        file: *const c_void,
+        mnt: *mut *const c_void,
+        dentry: *mut *const c_void,
+        fmode: *mut u32,
+    ) -> i32;
+    fn shim_dentry_step(dentry: *const c_void, ino: *mut u64, parent: *mut *const c_void) -> i32;
     fn shim_file_name(file: *const c_void, out: *mut u8, cap: i32) -> i32;
     fn shim_filename(filename: *const c_void, out: *mut u8, cap: i32) -> i32;
     fn shim_exec_path(bprm: *const c_void, out: *mut u8, cap: i32) -> i32;
@@ -128,31 +138,49 @@ pub unsafe fn file_dev(file: *const c_void) -> Option<FileDev> {
     }
 }
 
-/// `(i_ino, f_mode)` of a `struct file*`.
-pub unsafe fn file_ino(file: *const c_void) -> Option<(u64, u32)> {
-    let (mut ino, mut mode) = (0u64, 0u32);
-    if shim_file_ino(file, &mut ino, &mut mode) == 0 {
-        Some((ino, mode))
+/// Id of the mount behind a `struct vfsmount*` (the id `statx` reports).
+pub unsafe fn mount_id(vfsmnt: *const c_void) -> Option<u32> {
+    let mut id = 0u32;
+    if shim_mount_id(vfsmnt, &mut id) == 0 {
+        Some(id)
     } else {
         None
     }
 }
 
-/// Inode number behind a `struct dentry*`.
-pub unsafe fn dentry_ino(dentry: *const c_void) -> Option<u64> {
-    let mut ino = 0u64;
-    if shim_dentry_ino(dentry, &mut ino) == 0 {
-        Some(ino)
+/// `(mnt, dentry)` of a `struct path*`.
+pub unsafe fn path_parts(path: *const c_void) -> Option<(*const c_void, *const c_void)> {
+    let (mut mnt, mut dentry): (*const c_void, *const c_void) =
+        (core::ptr::null(), core::ptr::null());
+    if shim_path_parts(path, &mut mnt, &mut dentry) == 0 && !mnt.is_null() && !dentry.is_null() {
+        Some((mnt, dentry))
     } else {
         None
     }
 }
 
-/// Inode number behind a `struct path*`.
-pub unsafe fn path_ino(path: *const c_void) -> Option<u64> {
+/// `(f_path.mnt, f_path.dentry, f_mode)` of a `struct file*`.
+pub unsafe fn file_path(file: *const c_void) -> Option<(*const c_void, *const c_void, u32)> {
+    let (mut mnt, mut dentry): (*const c_void, *const c_void) =
+        (core::ptr::null(), core::ptr::null());
+    let mut mode = 0u32;
+    if shim_file_path(file, &mut mnt, &mut dentry, &mut mode) == 0
+        && !mnt.is_null()
+        && !dentry.is_null()
+    {
+        Some((mnt, dentry, mode))
+    } else {
+        None
+    }
+}
+
+/// `(i_ino, d_parent)` of a `struct dentry*`; the parent is null at the root
+/// of the mount.
+pub unsafe fn dentry_step(dentry: *const c_void) -> Option<(u64, *const c_void)> {
     let mut ino = 0u64;
-    if shim_path_ino(path, &mut ino) == 0 {
-        Some(ino)
+    let mut parent: *const c_void = core::ptr::null();
+    if shim_dentry_step(dentry, &mut ino, &mut parent) == 0 {
+        Some((ino, parent))
     } else {
         None
     }

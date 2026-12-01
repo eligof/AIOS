@@ -168,6 +168,41 @@ pub struct KConfig {
     pub _pad: u32,
 }
 
+/// Identity of a self-guarded directory: the id of the mount that holds it and
+/// its inode number there. An inode number alone names a different object on
+/// every filesystem (and every btrfs subvolume), so it cannot be the key.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuardKey {
+    pub mnt_id: u32,
+    pub _pad: u32,
+    pub ino: u64,
+}
+
+/// `statx` mask bits `GuardKey::from_statx` needs (stable kernel ABI values).
+pub const STATX_INO: u32 = 0x0000_0100;
+pub const STATX_MNT_ID: u32 = 0x0000_1000;
+
+impl GuardKey {
+    pub const fn new(mnt_id: u32, ino: u64) -> GuardKey {
+        GuardKey {
+            mnt_id,
+            _pad: 0,
+            ino,
+        }
+    }
+
+    /// Build the key from the fields of a `statx` result. `None` when the
+    /// kernel did not report both the inode number and the mount id (an old
+    /// kernel clears the bit instead of failing).
+    pub const fn from_statx(stx_mask: u32, stx_mnt_id: u64, stx_ino: u64) -> Option<GuardKey> {
+        if stx_mask & (STATX_INO | STATX_MNT_ID) != (STATX_INO | STATX_MNT_ID) {
+            return None;
+        }
+        Some(GuardKey::new(stx_mnt_id as u32, stx_ino))
+    }
+}
+
 pub const CFG_ENFORCE: u32 = 1 << 0;
 pub const CFG_SELFGUARD: u32 = 1 << 1;
 
@@ -189,11 +224,14 @@ const _: () = {
     assert_copy::<CidrEntry>();
     assert_copy::<PortRange>();
     assert_copy::<KConfig>();
+    assert_copy::<GuardKey>();
 
     use core::mem::size_of;
     assert!(size_of::<EventHeader>() == 80);
     assert!(size_of::<RawEvent>() % 8 == 0);
     assert!(size_of::<KConfig>() == 24);
+    assert!(size_of::<GuardKey>() == 16);
+    assert!(core::mem::align_of::<GuardKey>() == 8);
     let m = size_of::<ExecPayload>();
     assert!(size_of::<NetPayload>() <= m);
     assert!(size_of::<OpenPayload>() <= m);
@@ -223,6 +261,28 @@ mod tests {
         assert!(size_of::<NetPayload>() <= m);
         assert!(size_of::<OpenPayload>() <= m);
         assert!(size_of::<EventPayload>() <= m);
+    }
+    #[test]
+    fn guard_key_is_16_bytes_8_aligned_and_unpadded() {
+        assert_eq!(size_of::<GuardKey>(), 16);
+        assert_eq!(align_of::<GuardKey>(), 8);
+        // The map key is compared byte for byte, so the pad must be zero.
+        assert_eq!(GuardKey::new(7, 9)._pad, 0);
+    }
+    #[test]
+    fn guard_key_from_statx_needs_both_fields() {
+        let both = STATX_INO | STATX_MNT_ID | 0x7ff;
+        assert_eq!(
+            GuardKey::from_statx(both, 42, 267),
+            Some(GuardKey::new(42, 267))
+        );
+        assert_eq!(GuardKey::from_statx(STATX_INO, 42, 267), None);
+        assert_eq!(GuardKey::from_statx(STATX_MNT_ID, 42, 267), None);
+        assert_eq!(GuardKey::from_statx(0, 0, 0), None);
+    }
+    #[test]
+    fn guard_keys_on_different_mounts_differ() {
+        assert_ne!(GuardKey::new(1, 267), GuardKey::new(2, 267));
     }
     #[test]
     fn kverdict_discriminants_are_stable() {

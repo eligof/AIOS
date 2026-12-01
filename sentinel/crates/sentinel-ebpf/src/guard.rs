@@ -16,6 +16,7 @@ use crate::{emit, facts_kern, shim};
 use aya_ebpf::{macros::lsm, programs::LsmContext};
 use core::ffi::c_void;
 use sentinel_common::event::EventKind;
+use sentinel_common::wire::GuardKey;
 
 /// Emit an Open event with kverdict=Denied and return `Some(-EPERM)` unless the
 /// caller is the daemon (or PID 1). Used by every guarded-file hook.
@@ -41,44 +42,131 @@ pub unsafe fn deny_guarded() -> Option<i32> {
     Some(-1) // -EPERM
 }
 
-unsafe fn guarded(ino: Option<u64>) -> bool {
-    match ino {
-        Some(i) => crate::maps::GUARDED_INODES.get(&i).is_some(),
+/// How many directory levels above a target are checked. Bounded for the
+/// verifier; nothing is nested deeper than this under a guarded directory.
+const MAX_WALK: usize = 8;
+
+/// True when `dentry` itself, or one of its ancestors on the same mount (up to
+/// `MAX_WALK` levels), is a guarded directory. `mnt` is the `vfsmount*` the
+/// dentry was reached through. The identity is `(mount id, inode number)`:
+/// an inode number alone also names files on every other filesystem and every
+/// other btrfs subvolume.
+unsafe fn under_guard(mnt: *const c_void, dentry: *const c_void) -> bool {
+    let Some(mnt_id) = shim::mount_id(mnt) else {
+        return false;
+    };
+    let mut d = dentry;
+    for _ in 0..MAX_WALK {
+        if d.is_null() {
+            return false;
+        }
+        let Some((ino, parent)) = shim::dentry_step(d) else {
+            return false;
+        };
+        let key = GuardKey::new(mnt_id, ino);
+        if crate::maps::GUARDED_DIRS.get(&key).is_some() {
+            return true;
+        }
+        d = parent;
+    }
+    false
+}
+
+/// True when `dentry` (reached through `mnt`) is itself a guarded directory.
+unsafe fn is_guarded_dir(mnt: *const c_void, dentry: *const c_void) -> bool {
+    let (Some(mnt_id), Some((ino, _))) = (shim::mount_id(mnt), shim::dentry_step(dentry)) else {
+        return false;
+    };
+    crate::maps::GUARDED_DIRS
+        .get(&GuardKey::new(mnt_id, ino))
+        .is_some()
+}
+
+/// True when `dentry`'s parent directory is, or is under, a guarded directory:
+/// i.e. `dentry` is something "under" the guarded tree.
+pub unsafe fn parent_under_guard(mnt: *const c_void, dentry: *const c_void) -> bool {
+    match shim::dentry_step(dentry) {
+        Some((_, parent)) => under_guard(mnt, parent),
         None => false,
     }
 }
 
-/// inode_unlink(struct inode *dir, struct dentry *dentry, ret@2).
-#[lsm(hook = "inode_unlink")]
+/// `struct path *` whose directory (or one of its ancestors) is guarded.
+unsafe fn path_in_guard(path: *const c_void) -> bool {
+    match shim::path_parts(path) {
+        Some((mnt, dentry)) => under_guard(mnt, dentry),
+        None => false,
+    }
+}
+
+unsafe fn finish(deny: bool) -> i32 {
+    if deny {
+        deny_guarded().unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+/// path_unlink(const struct path *dir, struct dentry *dentry, ret@2).
+#[lsm(hook = "path_unlink")]
 pub fn guard_unlink(ctx: LsmContext) -> i32 {
     unsafe {
         let ret: i64 = ctx.arg(2);
         if ret != 0 {
             return ret as i32;
         }
-        if !selfguard_on() || !guarded(shim::dentry_ino(ctx.arg::<*const c_void>(1))) {
-            return 0;
-        }
-        deny_guarded().unwrap_or(0)
+        finish(selfguard_on() && path_in_guard(ctx.arg::<*const c_void>(0)))
     }
 }
 
-/// inode_rename(old_dir, old_dentry, new_dir, new_dentry, ret@4).
-#[lsm(hook = "inode_rename")]
-pub fn guard_rename(ctx: LsmContext) -> i32 {
+/// path_rmdir(dir, dentry, ret@2): also refuses removing a guarded directory.
+#[lsm(hook = "path_rmdir")]
+pub fn guard_rmdir(ctx: LsmContext) -> i32 {
     unsafe {
-        let ret: i64 = ctx.arg(4);
+        let ret: i64 = ctx.arg(2);
         if ret != 0 {
             return ret as i32;
         }
-        if !selfguard_on() || !guarded(shim::dentry_ino(ctx.arg::<*const c_void>(1))) {
+        if !selfguard_on() {
             return 0;
         }
-        deny_guarded().unwrap_or(0)
+        let dir: *const c_void = ctx.arg(0);
+        let hit = match shim::path_parts(dir) {
+            Some((mnt, d)) => {
+                under_guard(mnt, d) || is_guarded_dir(mnt, ctx.arg::<*const c_void>(1))
+            }
+            None => false,
+        };
+        finish(hit)
     }
 }
 
-/// path_truncate(const struct path *path, ret@1).
+/// path_rename(old_dir, old_dentry, new_dir, new_dentry, flags, ret@5): either
+/// side under guard, or a guarded directory itself being moved or replaced.
+#[lsm(hook = "path_rename")]
+pub fn guard_rename(ctx: LsmContext) -> i32 {
+    unsafe {
+        let ret: i64 = ctx.arg(5);
+        if ret != 0 {
+            return ret as i32;
+        }
+        if !selfguard_on() {
+            return 0;
+        }
+        let mut hit = false;
+        if let Some((mnt, d)) = shim::path_parts(ctx.arg::<*const c_void>(0)) {
+            hit = under_guard(mnt, d) || is_guarded_dir(mnt, ctx.arg::<*const c_void>(1));
+        }
+        if !hit {
+            if let Some((mnt, d)) = shim::path_parts(ctx.arg::<*const c_void>(2)) {
+                hit = under_guard(mnt, d) || is_guarded_dir(mnt, ctx.arg::<*const c_void>(3));
+            }
+        }
+        finish(hit)
+    }
+}
+
+/// path_truncate(const struct path *path, ret@1): the file lives under guard.
 #[lsm(hook = "path_truncate")]
 pub fn guard_truncate(ctx: LsmContext) -> i32 {
     unsafe {
@@ -86,10 +174,63 @@ pub fn guard_truncate(ctx: LsmContext) -> i32 {
         if ret != 0 {
             return ret as i32;
         }
-        if !selfguard_on() || !guarded(shim::path_ino(ctx.arg::<*const c_void>(0))) {
+        if !selfguard_on() {
             return 0;
         }
-        deny_guarded().unwrap_or(0)
+        let hit = match shim::path_parts(ctx.arg::<*const c_void>(0)) {
+            Some((mnt, d)) => parent_under_guard(mnt, d),
+            None => false,
+        };
+        finish(hit)
+    }
+}
+
+/// path_link(old_dentry, const struct path *new_dir, new_dentry, ret@3):
+/// no new name may appear in a guarded directory.
+#[lsm(hook = "path_link")]
+pub fn guard_link(ctx: LsmContext) -> i32 {
+    unsafe {
+        let ret: i64 = ctx.arg(3);
+        if ret != 0 {
+            return ret as i32;
+        }
+        finish(selfguard_on() && path_in_guard(ctx.arg::<*const c_void>(1)))
+    }
+}
+
+/// path_mkdir(dir, dentry, mode, ret@3).
+#[lsm(hook = "path_mkdir")]
+pub fn guard_mkdir(ctx: LsmContext) -> i32 {
+    unsafe {
+        let ret: i64 = ctx.arg(3);
+        if ret != 0 {
+            return ret as i32;
+        }
+        finish(selfguard_on() && path_in_guard(ctx.arg::<*const c_void>(0)))
+    }
+}
+
+/// path_mknod(dir, dentry, mode, dev, ret@4): also what `open(O_CREAT)` hits.
+#[lsm(hook = "path_mknod")]
+pub fn guard_mknod(ctx: LsmContext) -> i32 {
+    unsafe {
+        let ret: i64 = ctx.arg(4);
+        if ret != 0 {
+            return ret as i32;
+        }
+        finish(selfguard_on() && path_in_guard(ctx.arg::<*const c_void>(0)))
+    }
+}
+
+/// path_symlink(dir, dentry, old_name, ret@3).
+#[lsm(hook = "path_symlink")]
+pub fn guard_symlink(ctx: LsmContext) -> i32 {
+    unsafe {
+        let ret: i64 = ctx.arg(3);
+        if ret != 0 {
+            return ret as i32;
+        }
+        finish(selfguard_on() && path_in_guard(ctx.arg::<*const c_void>(0)))
     }
 }
 

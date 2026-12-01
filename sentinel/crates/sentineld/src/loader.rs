@@ -24,14 +24,14 @@ pub const MAP_NAMES: [&str; 13] = [
     "PORTS",
     "UID_LITERALS",
     "QUARANTINE",
-    "GUARDED_INODES",
+    "GUARDED_DIRS",
     "CONFIG",
 ];
 
 /// LSM programs as `(program name, kernel hook name)`. `Lsm::load` takes the
 /// **hook** name (§17.7). `bpf` is last on purpose: attaching it earlier would
 /// make the loader observe its own setup `bpf()` calls.
-pub const LSM_PROGRAMS: [(&str, &str); 13] = [
+pub const LSM_PROGRAMS: [(&str, &str); 18] = [
     ("exec", "bprm_check_security"),
     ("connect", "socket_connect"),
     ("sendmsg", "socket_sendmsg"),
@@ -41,9 +41,14 @@ pub const LSM_PROGRAMS: [(&str, &str); 13] = [
     ("module_read", "kernel_read_file"),
     ("module_data", "kernel_load_data"),
     ("signal", "task_kill"),
-    ("guard_unlink", "inode_unlink"),
-    ("guard_rename", "inode_rename"),
+    ("guard_unlink", "path_unlink"),
+    ("guard_rmdir", "path_rmdir"),
+    ("guard_rename", "path_rename"),
     ("guard_truncate", "path_truncate"),
+    ("guard_link", "path_link"),
+    ("guard_mkdir", "path_mkdir"),
+    ("guard_mknod", "path_mknod"),
+    ("guard_symlink", "path_symlink"),
     ("bpf", "bpf"),
 ];
 
@@ -56,7 +61,7 @@ pub const OTHER_PROGRAMS: [&str; 4] = ["fork", "exit", "write_refused", "memfd"]
 /// gives no `FdLink` for a `TracePointLink`, so there is nothing to pin. A
 /// restart that reuses the pins therefore re-attaches that one program —
 /// cheap, and the alternative is losing memfd events after every restart.
-pub const PINNED_LINKS: [&str; 16] = [
+pub const PINNED_LINKS: [&str; 21] = [
     "exec",
     "connect",
     "sendmsg",
@@ -67,8 +72,13 @@ pub const PINNED_LINKS: [&str; 16] = [
     "module_data",
     "signal",
     "guard_unlink",
+    "guard_rmdir",
     "guard_rename",
     "guard_truncate",
+    "guard_link",
+    "guard_mkdir",
+    "guard_mknod",
+    "guard_symlink",
     "bpf",
     "fork",
     "exit",
@@ -116,6 +126,12 @@ unsafe impl aya::Pod for PodConfig {}
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
+struct PodGuardKey(sentinel_common::wire::GuardKey);
+// SAFETY: GuardKey is repr(C), Copy, and has no padding (`_pad` is explicit).
+unsafe impl aya::Pod for PodGuardKey {}
+
+#[derive(Clone, Copy)]
+#[repr(transparent)]
 struct PodRule(sentinel_common::rule::KRule);
 // SAFETY: KRule is repr(C), Copy, fully initialised plain data.
 unsafe impl aya::Pod for PodRule {}
@@ -155,7 +171,7 @@ pub struct RealKernel {
 
 impl RealKernel {
     /// Load, configure, attach and pin. `enforce` and `selfguard` set the
-    /// `CONFIG` flags; `guarded` seeds `GUARDED_INODES` (spec §8.2).
+    /// `CONFIG` flags; `guarded` seeds `GUARDED_DIRS` (spec §8.2).
     pub fn load(
         lockdown_after_ns: u64,
         enforce: bool,
@@ -234,8 +250,8 @@ impl RealKernel {
         // 2. Rules and lookup tables.
         write_tables(&mut bpf, tables)?;
 
-        // 3. Guarded inodes (the alert store and the pin directory).
-        seed_guarded_inodes(&mut bpf, guarded)?;
+        // 3. Guarded directories (the alert store and the pin directory).
+        seed_guarded_dirs(&mut bpf, guarded)?;
 
         // 4. Pin every map, before EVENTS is taken for the drain thread: a
         //    `RingBuf` has no pin of its own, only the `Map` it came from.
@@ -351,19 +367,12 @@ impl RealKernel {
 
     fn seed_guarded(&mut self, guarded: &[PathBuf]) -> Result<(), KernelError> {
         if !self.reused_pins {
-            return seed_guarded_inodes(&mut self.bpf, guarded);
+            return seed_guarded_dirs(&mut self.bpf, guarded);
         }
-        use std::os::unix::fs::MetadataExt;
-        if guarded.is_empty() {
-            return Ok(());
-        }
-        let mut m = pinned_hash::<u64, u8>("GUARDED_INODES")?;
-        for p in guarded {
-            if let Ok(meta) = std::fs::metadata(p) {
-                let _ = m.insert(&meta.ino(), &1u8, 0);
-            }
-        }
-        Ok(())
+        // The pinned map outlives the previous daemon: drop its entries so
+        // a directory that moved or was recreated does not stay guarded.
+        let mut m = pinned_hash::<PodGuardKey, u8>("GUARDED_DIRS")?;
+        reseed_guarded(&mut m, guarded)
     }
 
     /// Take the ring buffer for the drain thread.
@@ -470,15 +479,69 @@ fn set_array<T: aya::Pod>(
         .map_err(|e| KernelError(format!("{name}[{index}]: {e}")))
 }
 
-fn seed_guarded_inodes(bpf: &mut aya::Ebpf, guarded: &[PathBuf]) -> Result<(), KernelError> {
-    use std::os::unix::fs::MetadataExt;
-    if guarded.is_empty() {
-        return Ok(());
+fn seed_guarded_dirs(bpf: &mut aya::Ebpf, guarded: &[PathBuf]) -> Result<(), KernelError> {
+    let mut m = hash_map::<PodGuardKey, u8>(bpf, "GUARDED_DIRS")?;
+    reseed_guarded(&mut m, guarded)
+}
+
+/// `GuardKey` of a directory as `statx` reports it: the id of the mount that
+/// holds it (the `mnt_id` of `/proc/self/mountinfo`, which is also what the
+/// kernel programs read) and its inode number on that mount.
+pub fn guard_key_of(path: &Path) -> Result<sentinel_common::wire::GuardKey, KernelError> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| KernelError(format!("{}: path contains NUL", path.display())))?;
+    // SAFETY: statx writes into `sx`, which is a plain zeroed C struct.
+    let mut sx: libc::statx = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::statx(
+            libc::AT_FDCWD,
+            c.as_ptr(),
+            0,
+            libc::STATX_INO | libc::STATX_MNT_ID,
+            &mut sx,
+        )
+    };
+    if rc != 0 {
+        return ke(format!(
+            "statx {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ));
     }
-    let mut m = hash_map::<u64, u8>(bpf, "GUARDED_INODES")?;
+    sentinel_common::wire::GuardKey::from_statx(sx.stx_mask, sx.stx_mnt_id, sx.stx_ino).ok_or_else(
+        || {
+            KernelError(format!(
+                "statx {}: no mount id (kernel too old?)",
+                path.display()
+            ))
+        },
+    )
+}
+
+/// Replace the contents of `GUARDED_DIRS` with the keys of `guarded`. Each
+/// directory is created if missing: an unguarded alert store on the first boot
+/// (the store opens it only after the kernel side is loaded) is exactly the gap
+/// the self-guard exists to close.
+fn reseed_guarded<T: std::borrow::BorrowMut<aya::maps::MapData>>(
+    m: &mut aya::maps::HashMap<T, PodGuardKey, u8>,
+    guarded: &[PathBuf],
+) -> Result<(), KernelError> {
+    let stale: Vec<PodGuardKey> = m.keys().filter_map(Result::ok).collect();
+    for k in stale {
+        m.remove(&k)
+            .map_err(|e| KernelError(format!("GUARDED_DIRS: clear: {e}")))?;
+    }
     for p in guarded {
-        if let Ok(meta) = std::fs::metadata(p) {
-            let _ = m.insert(&meta.ino(), &1u8, 0);
+        if let Err(e) = std::fs::create_dir_all(p) {
+            eprintln!("sentineld: cannot create guarded dir {}: {e}", p.display());
+            continue;
+        }
+        match guard_key_of(p) {
+            Ok(k) => m
+                .insert(&PodGuardKey(k), &1u8, 0)
+                .map_err(|e| KernelError(format!("GUARDED_DIRS: {}: {e}", p.display())))?,
+            Err(e) => eprintln!("sentineld: not guarding {}: {e}", p.display()),
         }
     }
     Ok(())
@@ -852,6 +915,29 @@ mod tests {
     }
 
     #[test]
+    fn guard_key_uses_the_statx_inode_and_a_mount_id() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let k = guard_key_of(dir.path()).unwrap();
+        assert_eq!(k.ino, std::fs::metadata(dir.path()).unwrap().ino());
+        assert_eq!(k._pad, 0);
+        // The mount id is the one /proc/self/mountinfo lists for the mount
+        // that holds the directory: a different mount, a different key.
+        let proc = guard_key_of(Path::new("/proc")).unwrap();
+        let root = guard_key_of(Path::new("/")).unwrap();
+        assert_ne!(proc.mnt_id, root.mnt_id);
+        let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        assert!(info
+            .lines()
+            .any(|l| l.split_whitespace().next() == Some(&proc.mnt_id.to_string())));
+    }
+
+    #[test]
+    fn guard_key_of_a_missing_path_is_an_error() {
+        assert!(guard_key_of(Path::new("/nonexistent/sentinel-guard")).is_err());
+    }
+
+    #[test]
     fn every_lsm_program_names_its_kernel_hook() {
         // The hook name, not the program name, is what Lsm::load takes (§17.7).
         let by_prog: std::collections::HashMap<&str, &str> = LSM_PROGRAMS.iter().copied().collect();
@@ -859,8 +945,10 @@ mod tests {
         assert_eq!(by_prog["connect"], "socket_connect");
         assert_eq!(by_prog["signal"], "task_kill");
         assert_eq!(by_prog["guard_truncate"], "path_truncate");
+        assert_eq!(by_prog["guard_unlink"], "path_unlink");
+        assert_eq!(by_prog["guard_rename"], "path_rename");
         assert_eq!(by_prog["bpf"], "bpf");
-        assert_eq!(LSM_PROGRAMS.len(), 13);
+        assert_eq!(LSM_PROGRAMS.len(), 18);
     }
 
     #[test]

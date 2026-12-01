@@ -138,28 +138,44 @@ int shim_file_dev(const void *file, struct sentinel_file_dev *o) {
     return e;
 }
 
-/* i_ino and f_mode of a struct file*. */
-int shim_file_ino(const void *file, unsigned long long *ino, unsigned int *fmode) {
+/* mnt/dentry of a struct path*. */
+int shim_path_parts(const void *path, const void **mnt, const void **dentry) {
+    const struct path *p = path;
+    int e = 0;
+    *mnt = 0;
+    *dentry = 0;
+    e |= BPF_CORE_READ_INTO(mnt, p, mnt);
+    e |= BPF_CORE_READ_INTO(dentry, p, dentry);
+    return e;
+}
+
+/* f_path.mnt, f_path.dentry and f_mode of a struct file*. */
+int shim_file_path(const void *file, const void **mnt, const void **dentry, unsigned int *fmode) {
     const struct file *f = file;
     int e = 0;
-    *ino = 0;
-    e |= BPF_CORE_READ_INTO(ino, f, f_inode, i_ino);
+    *mnt = 0;
+    *dentry = 0;
+    *fmode = 0;
+    e |= BPF_CORE_READ_INTO(mnt, f, f_path.mnt);
+    e |= BPF_CORE_READ_INTO(dentry, f, f_path.dentry);
     e |= BPF_CORE_READ_INTO(fmode, f, f_mode);
     return e;
 }
 
-/* i_ino of dentry->d_inode. */
-int shim_dentry_ino(const void *dentry, unsigned long long *ino) {
+/* One step of a bounded walk towards the root: the inode number of `dentry`
+ * (0 for a negative dentry) and its parent, or NULL at the root of the mount
+ * (where d_parent == dentry). */
+int shim_dentry_step(const void *dentry, unsigned long long *ino, const void **parent) {
     const struct dentry *d = dentry;
+    const struct dentry *p = 0;
     *ino = 0;
-    return BPF_CORE_READ_INTO(ino, d, d_inode, i_ino);
-}
-
-/* i_ino of path->dentry->d_inode. */
-int shim_path_ino(const void *path, unsigned long long *ino) {
-    const struct path *p = path;
-    *ino = 0;
-    return BPF_CORE_READ_INTO(ino, p, dentry, d_inode, i_ino);
+    *parent = 0;
+    if (BPF_CORE_READ_INTO(&p, d, d_parent)) return -1;
+    /* a negative dentry has no inode: the read fails and leaves ino at 0 */
+    BPF_CORE_READ_INTO(ino, d, d_inode, i_ino);
+    if (p == d) p = 0;
+    *parent = p;
+    return 0;
 }
 
 /* dentry name of a struct file*, NUL-terminated into out (cap <= 64). */

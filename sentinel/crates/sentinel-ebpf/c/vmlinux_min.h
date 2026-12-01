@@ -23,7 +23,7 @@ struct cred { kuid_t uid; kuid_t euid; };
 /* exec-file info. mount.mnt_id confirmed in host BTF. */
 struct qstr { const unsigned char *name; };
 struct inode;
-struct dentry { struct qstr d_name; struct inode *d_inode; };
+struct dentry { struct qstr d_name; struct inode *d_inode; struct dentry *d_parent; };
 struct inode { unsigned short i_mode; unsigned int i_nlink; unsigned int i_rdev; unsigned long i_ino; };
 struct vfsmount {};
 struct path { struct vfsmount *mnt; struct dentry *dentry; };

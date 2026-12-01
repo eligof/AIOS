@@ -127,14 +127,9 @@ fn main() -> Result<()> {
 
     // 5. Build the daemon.
     let binds = match &cli.home_binds {
-        Some(p) => HomeBinds::new(
-            std::fs::read_to_string(p)
-                .with_context(|| p.display().to_string())?
-                .lines()
-                .map(|l| l.trim().to_string())
-                .filter(|l| !l.is_empty())
-                .collect(),
-        ),
+        Some(p) => {
+            HomeBinds::parse(&std::fs::read_to_string(p).with_context(|| p.display().to_string())?)
+        }
         None => HomeBinds::default(),
     };
     let procs = RealProc;

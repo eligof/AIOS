@@ -13,15 +13,44 @@ use crate::table::Table;
 /// The manifest-managed home targets (Base ISO §4.4), which `sentineld` fills
 /// from the rendered home binds. `managed_home = true` holds for these paths
 /// (spec amendment 5).
+///
+/// A file entry matches exactly. A directory entry (written with a trailing
+/// `/`) matches the directory itself and everything beneath it: persistence is
+/// the creation of a new file inside a bound directory, which fails with
+/// EROFS on a path the list never names exactly.
 #[derive(Debug, Clone, Default)]
-pub struct HomeBinds(HashSet<String>);
+pub struct HomeBinds {
+    files: HashSet<String>,
+    /// Directory entries without their trailing slash.
+    dirs: Vec<String>,
+}
 
 impl HomeBinds {
-    pub fn new(paths: Vec<String>) -> HomeBinds {
-        HomeBinds(paths.into_iter().collect())
+    /// Parse the rendered list: one absolute path per line, blank lines and
+    /// `#` comments skipped, a trailing `/` marking a directory.
+    pub fn parse(text: &str) -> HomeBinds {
+        let mut b = HomeBinds::default();
+        for line in text.lines().map(str::trim) {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            match line.strip_suffix('/') {
+                Some(dir) if !dir.is_empty() => b.dirs.push(dir.to_string()),
+                Some(_) => {} // a bare "/" would match every path
+                None => {
+                    b.files.insert(line.to_string());
+                }
+            }
+        }
+        b
     }
+
     pub fn contains(&self, path: &str) -> bool {
-        self.0.contains(path)
+        self.files.contains(path)
+            || self.dirs.iter().any(|d| {
+                path.strip_prefix(d.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
     }
 }
 
@@ -499,7 +528,7 @@ mod tests {
     #[test]
     fn write_refused_sets_managed_home_for_a_bind_target() {
         let (t, src) = fixture();
-        let binds = HomeBinds::new(vec!["/home/user/.bashrc".to_string()]);
+        let binds = HomeBinds::parse("/home/user/.bashrc\n");
         let ev = RawEvent {
             hdr: hdr(EventKind::WriteRefused, 200),
             payload: open_payload(b"/home/user/.bashrc", 0),
@@ -513,6 +542,72 @@ mod tests {
         };
         let r2 = Resolved::from_raw(&other, &t, &src, &binds).expect("a known kind");
         assert!(!r2.managed_home);
+    }
+
+    #[test]
+    fn write_refused_under_a_bound_directory_is_managed_home() {
+        let (t, src) = fixture();
+        let binds = HomeBinds::parse("/home/user/.config/autostart/\n");
+        let ev = RawEvent {
+            hdr: hdr(EventKind::WriteRefused, 200),
+            payload: open_payload(b"/home/user/.config/autostart/evil.desktop", 0),
+        };
+        let r = Resolved::from_raw(&ev, &t, &src, &binds).expect("a known kind");
+        assert!(r.managed_home);
+    }
+
+    #[test]
+    fn a_refused_create_in_a_bound_directory_reaches_persistence_write() {
+        let rules_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../manifest/sentinel/rules");
+        let rules = sentinel_rules::load_dir(&rules_dir).expect("default pack");
+        let (_tables, user) = sentinel_rules::matcher::compile_all(&rules).expect("compiles");
+        let rule = user
+            .iter()
+            .find(|u| rules[u.index as usize].id == "persistence-write")
+            .expect("persistence-write is a user rule");
+
+        let (t, src) = fixture();
+        let binds =
+            HomeBinds::parse("# Written by aios. Do not edit.\n/home/user/.config/autostart/\n");
+        let hit = RawEvent {
+            hdr: hdr(EventKind::WriteRefused, 200),
+            payload: open_payload(b"/home/user/.config/autostart/evil.desktop", 0),
+        };
+        let r = Resolved::from_raw(&hit, &t, &src, &binds).expect("a known kind");
+        assert!(rule.matches(&r.as_event()));
+
+        let miss = RawEvent {
+            hdr: hdr(EventKind::WriteRefused, 200),
+            payload: open_payload(b"/home/user/Documents/x.txt", 0),
+        };
+        let r = Resolved::from_raw(&miss, &t, &src, &binds).expect("a known kind");
+        assert!(!rule.matches(&r.as_event()));
+    }
+
+    #[test]
+    fn home_binds_parse_skips_comments_and_blanks() {
+        let b =
+            HomeBinds::parse("# Written by aios. Do not edit.\n\n  /home/u/.bashrc  \n   # x\n");
+        assert!(b.contains("/home/u/.bashrc"));
+        assert!(!b.contains("# Written by aios. Do not edit."));
+        assert!(!b.contains(""));
+    }
+
+    #[test]
+    fn home_binds_directory_entries_match_by_prefix() {
+        let b = HomeBinds::parse("/home/u/.local/bin/\n/home/u/.bashrc\n");
+        assert!(b.contains("/home/u/.local/bin"), "the directory itself");
+        assert!(b.contains("/home/u/.local/bin/evil"));
+        assert!(b.contains("/home/u/.local/bin/a/b/c"), "any depth");
+        assert!(!b.contains("/home/u/.local/binx"), "sibling prefix");
+        assert!(!b.contains("/home/u/.local"));
+        assert!(b.contains("/home/u/.bashrc"), "exact file");
+        assert!(
+            !b.contains("/home/u/.bashrc/x"),
+            "a file entry is not a prefix"
+        );
+        assert!(!b.contains("/home/u/.bashrcx"));
     }
 
     #[test]

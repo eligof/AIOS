@@ -32,7 +32,7 @@ arch-chroot {cand} pacman -Qq
 arch-chroot {cand} pacman -Qlq
 arch-chroot {cand} locale-gen
 arch-chroot {cand} chown -h -- root:wheel /etc/usbguard/usbguard-daemon.conf
-systemctl --root={cand} enable -- NetworkManager.service aios-health.service fwupd-refresh.timer
+systemctl --root={cand} enable -- NetworkManager.service aios-health.service aios-sentinel.service fwupd-refresh.timer
 systemctl --root={cand} disable -- bluetooth.service
 systemctl --root={cand} mask -- sshd.socket
 arch-chroot {cand} mkinitcpio -k 7.3.0-4-cachyos -g /var/tmp/aios/initramfs-cachyos.img
@@ -76,7 +76,7 @@ arch-chroot {cand} pacman -Qlq
 arch-chroot {cand} locale-gen
 arch-chroot {cand} chown -h -- root:wheel /etc/usbguard/usbguard-daemon.conf
 chown -- 1000:1000 {home}/eli
-systemctl --root={cand} enable -- NetworkManager.service aios-health.service fwupd-refresh.timer
+systemctl --root={cand} enable -- NetworkManager.service aios-health.service aios-sentinel.service fwupd-refresh.timer
 systemctl --root={cand} disable -- bluetooth.service
 systemctl --root={cand} mask -- sshd.socket
 arch-chroot {cand} mkinitcpio -k 7.3.0-4-cachyos -g /var/tmp/aios/initramfs-cachyos.img

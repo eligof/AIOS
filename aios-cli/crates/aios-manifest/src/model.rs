@@ -7,6 +7,7 @@ pub const CORE_PACKAGES: &[&str] = &[
     "base",
     "aios-cli",
     "aios-base",
+    "aios-sentinel",
     "btrfs-progs",
     "cryptsetup",
     "dosfstools",

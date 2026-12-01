@@ -4,9 +4,11 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-/// Units AIOS always enables (spec §4.3 step 7). `systemd-bless-boot.service` comes in
-/// through `boot-complete.target`.
-const CORE_UNITS: &[&str] = &["aios-health.service"];
+/// Units AIOS always enables (spec §4.3 step 7, §11.4). `systemd-bless-boot.service` comes in
+/// through `boot-complete.target`. `aios-sentinel.service` is enabled even when a generation
+/// sets `enable = false`: the daemon then reports ready and exits 3, which the unit treats as
+/// success without a restart, and the setting is re-read at every boot.
+const CORE_UNITS: &[&str] = &["aios-health.service", "aios-sentinel.service"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Want {

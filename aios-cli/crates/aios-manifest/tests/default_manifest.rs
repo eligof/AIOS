@@ -113,6 +113,7 @@ fn default_package_set_has_cachyos_keyring_and_aios_base() {
         "cachyos-keyring",
         "aios-base",
         "aios-cli",
+        "aios-sentinel",
         "linux-cachyos",
         "linux-cachyos-lts",
     ] {

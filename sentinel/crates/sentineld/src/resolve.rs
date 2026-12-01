@@ -54,6 +54,37 @@ impl HomeBinds {
     }
 }
 
+/// `path` as an absolute, lexically normalised path: a relative one is
+/// joined onto `cwd`, then `//` collapses, `.` drops and `..` pops a
+/// component (never above `/`). The filesystem is not touched: the file a
+/// write was refused on may not exist. `None` for a relative path with no
+/// known cwd (it cannot be placed, so it must not match anything) and for
+/// an empty one.
+pub fn normalize_path(path: &str, cwd: Option<&str>) -> Option<String> {
+    if path.is_empty() {
+        return None;
+    }
+    let joined;
+    let full = if path.starts_with('/') {
+        path
+    } else {
+        let cwd = cwd.filter(|c| c.starts_with('/'))?;
+        joined = format!("{cwd}/{path}");
+        &joined
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for c in full.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            c => parts.push(c),
+        }
+    }
+    Some(format!("/{}", parts.join("/")))
+}
+
 /// An event with every string resolved and every fact filled.
 #[derive(Debug, Clone)]
 pub struct Resolved {
@@ -271,8 +302,13 @@ impl Resolved {
             EventKind::Dns => {}
         }
 
-        let managed_home =
-            matches!(kind, EventKind::WriteRefused | EventKind::Open) && binds.contains(&path);
+        // The bind list is absolute and canonical, but a process says
+        // `open("evil.desktop")` from inside the bound directory, or
+        // `//home/u/./x`, so the path is placed (cwd) and normalised first.
+        // The recorded `path` stays as the process spelled it.
+        let managed_home = matches!(kind, EventKind::WriteRefused | EventKind::Open)
+            && normalize_path(&path, src.cwd(h.pid).as_deref())
+                .is_some_and(|abs| binds.contains(&abs));
 
         Some(Resolved {
             kind,
@@ -641,6 +677,71 @@ mod tests {
         };
         let r = Resolved::from_raw(&miss, &t, &src, &binds).expect("a known kind");
         assert!(!rule.matches(&r.as_event()));
+    }
+
+    fn managed(path: &[u8], cwd: Option<&str>) -> bool {
+        let (t, mut src) = fixture();
+        if let Some(c) = cwd {
+            src.cwds.insert(200, c.to_string());
+        }
+        let binds = HomeBinds::parse("/home/user/.config/autostart/\n/home/user/.bashrc\n");
+        let ev = RawEvent {
+            hdr: hdr(EventKind::WriteRefused, 200),
+            payload: open_payload(path, 0),
+        };
+        Resolved::from_raw(&ev, &t, &src, &binds)
+            .expect("a known kind")
+            .managed_home
+    }
+
+    #[test]
+    fn a_relative_path_is_joined_onto_the_actors_cwd() {
+        let cwd = Some("/home/user/.config/autostart");
+        assert!(managed(b"evil.desktop", cwd));
+        assert!(managed(b"./evil.desktop", cwd));
+        assert!(managed(b"../autostart/evil.desktop", cwd));
+        assert!(!managed(b"../other/x", cwd));
+        assert!(managed(b".bashrc", Some("/home/user")));
+        assert!(!managed(b"notes.txt", Some("/home/user")));
+    }
+
+    #[test]
+    fn slashes_dots_and_dotdots_are_normalised() {
+        let p: &[u8] = b"//home/user//.config/./autostart/x/../evil.desktop";
+        assert!(managed(p, None));
+        assert!(managed(b"/home/user/Documents/../.bashrc", None));
+        assert!(managed(b"/home/user/.config/autostart/./", None));
+        assert!(!managed(b"/home/user/.config/autostart/../x", None));
+        assert!(!managed(b"/../home/user/Documents", None));
+    }
+
+    #[test]
+    fn a_relative_path_with_no_known_cwd_matches_nothing() {
+        assert!(!managed(b"evil.desktop", None));
+        assert!(!managed(b"../autostart/evil.desktop", None));
+        assert!(!managed(b"", None));
+    }
+
+    #[test]
+    fn the_recorded_path_stays_as_spelled() {
+        let (t, mut src) = fixture();
+        src.cwds
+            .insert(200, "/home/user/.config/autostart".to_string());
+        let binds = HomeBinds::parse("/home/user/.config/autostart/\n");
+        let ev = RawEvent {
+            hdr: hdr(EventKind::WriteRefused, 200),
+            payload: open_payload(b"evil.desktop", 0),
+        };
+        let r = Resolved::from_raw(&ev, &t, &src, &binds).expect("a known kind");
+        assert_eq!(r.path, "evil.desktop");
+        assert!(r.managed_home);
+    }
+
+    #[test]
+    fn normalize_path_never_climbs_above_root() {
+        assert_eq!(normalize_path("/a/../../b", None).as_deref(), Some("/b"));
+        assert_eq!(normalize_path("/", None).as_deref(), Some("/"));
+        assert_eq!(normalize_path("x", Some("relative")), None);
     }
 
     #[test]

@@ -350,6 +350,25 @@ unsafe fn try_ptrace(ctx: &LsmContext) -> Result<i32, i32> {
         e.discard(0); // self-ptrace
         return Ok(0);
     }
+    // procfs makes PTRACE_MODE_READ checks whenever anything reads
+    // /proc/<pid>/{environ,fd,exe,...} (sentineld itself does, to enrich
+    // every event; so does ps/htop/lsof). Those are not ptrace: attach
+    // (ptrace(2), /proc/<pid>/mem, process_vm_*) is. So a non-attach check
+    // emits nothing and the chained verdict passes through, unless it is
+    // the daemon's own self-guard target, which keeps its exact behaviour
+    // below (attach from anyone, read from anyone but PID 1, denied and
+    // reported).
+    let is_attach = (mode & PTRACE_MODE_ATTACH) != 0;
+    let guard_target = if crate::guard::selfguard_on() {
+        let d = crate::guard::daemon_tgid();
+        tgid == d && d != 0 && (is_attach || core.pid != 1)
+    } else {
+        false
+    };
+    if !is_attach && !guard_target {
+        e.discard(0);
+        return Ok(0);
+    }
     facts_kern::set_uid_facts(p, core.uid);
     let mut bits = P_ANY;
     if uid != core.uid {
@@ -365,16 +384,10 @@ unsafe fn try_ptrace(ctx: &LsmContext) -> Result<i32, i32> {
     (*p).payload.ptrace._pad = 0;
     let v = crate::engine::evaluate((*p).hdr.kind, &Facts((*p).hdr.facts));
     let deny = crate::engine::apply_verdict(p, &v);
-    if crate::guard::selfguard_on() {
-        let d = crate::guard::daemon_tgid();
-        if tgid == d && d != 0 {
-            let is_attach = (mode & PTRACE_MODE_ATTACH) != 0;
-            if is_attach || core.pid != 1 {
-                (*p).hdr.kverdict = sentinel_common::wire::KVerdict::Denied as u8;
-                e.submit(0);
-                return Err(-1); // -EPERM
-            }
-        }
+    if guard_target {
+        (*p).hdr.kverdict = sentinel_common::wire::KVerdict::Denied as u8;
+        e.submit(0);
+        return Err(-1); // -EPERM
     }
     e.submit(0);
     match deny {

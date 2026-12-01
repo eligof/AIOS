@@ -43,8 +43,16 @@ assert_contains /tmp/sd/status "health         ok"
 # outlive the daemon's resolution of its exec event: env_ld is a user-space
 # predicate read from /proc/<pid>/environ, so a process that has already
 # exited carries no environment to read. `/bin/true` is gone too soon.
-LD_PRELOAD=/nonexistent.so sleep 5 2>/dev/null &
-PRELOADED=$!
+#
+# The daemon reads /proc/<pid>/environ when it handles the exec event, which
+# can land before, inside or after the exec's mm swap (empty read inside it).
+# `env` execs sleep from an image whose environment already holds LD_PRELOAD,
+# and a handful of them make a miss on all of them negligible.
+PRELOADED=""
+for _ in 1 2 3 4 5 6 7 8; do
+    LD_PRELOAD=/nonexistent.so env sleep 5 2>/dev/null &
+    PRELOADED="$PRELOADED $!"
+done
 sleep 2
 ./target/debug/sentinel --socket /tmp/sd/sock alerts --json >/tmp/sd/alerts.json 2>&1 || {
     echo "ASSERT FAIL: alerts failed"; cat /tmp/sd/alerts.json; exit 1; }
@@ -55,6 +63,7 @@ assert_contains /tmp/sd/alerts.json "ld-preload"
     echo "ASSERT FAIL: verify failed"; cat /tmp/sd/verify; exit 1; }
 assert_contains /tmp/sd/verify "alert chain is intact"
 
-kill -9 "$PRELOADED" 2>/dev/null || true
+# shellcheck disable=SC2086
+kill -9 $PRELOADED 2>/dev/null || true
 kill -TERM "$DAEMON" 2>/dev/null || true
 echo "daemon: PASS"

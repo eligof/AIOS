@@ -18,10 +18,22 @@ sleep 1
 grep '"kind":8' /tmp/ev.jsonl >/tmp/ev_pid.jsonl || true
 timeout 10 /tmp/ptrace_probe child || true
 sleep 1
+# procfs reads are PTRACE_MODE_READ checks, not ptrace: they must emit nothing.
+before=$(grep -c '"kind":8' /tmp/ev.jsonl || true)
+cat /proc/1/environ >/dev/null
+ls -l /proc/1/fd >/dev/null
+ls -l /proc/1/exe >/dev/null
+sleep 1
+after=$(grep -c '"kind":8' /tmp/ev.jsonl || true)
 kill "$VICTIM" 2>/dev/null || true
 kill -INT "$LOADER" 2>/dev/null || true
 wait "$LOADER" || { echo "loader failed"; cat /tmp/ev.err; exit 1; }
 cat /tmp/ev.jsonl
 grep '"kind":8' /tmp/ev.jsonl >/tmp/ev_ptrace.jsonl || true
+if grep '"kind":8' /tmp/ev.jsonl | grep -q '"target_pid":1,'; then
+    echo "procfs read of pid 1 produced a ptrace event" >&2
+    exit 1
+fi
+[ "$before" = "$after" ] || { echo "ptrace events grew on procfs reads ($before -> $after)" >&2; exit 1; }
 assert_contains /tmp/ev_pid.jsonl '"p_non_descendant":true'
 assert_contains /tmp/ev_ptrace.jsonl '"p_any":true,"p_other_uid":false,"p_non_descendant":false'

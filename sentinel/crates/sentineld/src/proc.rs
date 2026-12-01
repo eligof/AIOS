@@ -22,7 +22,11 @@ pub trait ProcSource: Send {
     fn pids(&self) -> Vec<u32>;
     /// `LD_PRELOAD` or `LD_LIBRARY_PATH` in the environment (`F_ENV_LD`).
     fn has_env_ld(&self, pid: u32) -> bool;
-    /// fd 0, 1 or 2 is a socket (`F_STDIO_SOCKET`).
+    /// fd 0, 1 or 2 is a NETWORK (inet/inet6, TCP or UDP) socket
+    /// (`F_STDIO_SOCKET`). AF_UNIX (journald's stream, which systemd hands
+    /// to every service), netlink and the like are not. A reverse shell
+    /// relayed over a local AF_UNIX socket is out of scope: this fact is
+    /// about a shell wired straight to the network.
     fn has_stdio_socket(&self, pid: u32) -> bool;
 }
 
@@ -194,12 +198,42 @@ impl ProcSource for RealProc {
     }
 
     fn has_stdio_socket(&self, pid: u32) -> bool {
-        (0..3).any(|fd| {
-            std::fs::read_link(format!("/proc/{pid}/fd/{fd}"))
-                .map(|t| t.to_string_lossy().starts_with("socket:["))
+        let inodes: HashSet<u64> = (0..3)
+            .filter_map(|fd| std::fs::read_link(format!("/proc/{pid}/fd/{fd}")).ok())
+            .filter_map(|t| socket_inode(&t.to_string_lossy()))
+            .collect();
+        if inodes.is_empty() {
+            return false;
+        }
+        // The pid's own network namespace tables, not ours.
+        ["tcp", "tcp6", "udp", "udp6"].iter().any(|t| {
+            std::fs::read_to_string(format!("/proc/{pid}/net/{t}"))
+                .map(|text| inet_inodes(&text).iter().any(|i| inodes.contains(i)))
                 .unwrap_or(false)
         })
     }
+}
+
+/// The inode out of an fd symlink target such as `socket:[21577]`.
+/// Anything else (`/dev/null`, `pipe:[..]`, `anon_inode:..`) is `None`.
+pub fn socket_inode(target: &str) -> Option<u64> {
+    target
+        .strip_prefix("socket:[")?
+        .strip_suffix(']')?
+        .parse()
+        .ok()
+}
+
+/// The socket inodes listed in a `/proc/net/{tcp,tcp6,udp,udp6}` table.
+/// The first line is a header; `inode` is the 10th whitespace-separated
+/// column (`sl local rem st tx:rx tr:when retrnsmt uid timeout inode ..`).
+/// Malformed lines are skipped.
+pub fn inet_inodes(table_text: &str) -> HashSet<u64> {
+    table_text
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.split_whitespace().nth(9)?.parse().ok())
+        .collect()
 }
 
 /// A `ProcSource` built from literals, for tests.
@@ -374,5 +408,51 @@ mod tests {
             ""
         );
         assert_eq!(unit_from_cgroup("12:pids:/user.slice\n"), "");
+    }
+
+    const TCP: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 010B4D0A:0035 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 21577 1 0000000000000000 100 0 0 10 5
+   1: 0100007F:8427 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 59712 1 0000000000000000 100 0 0 10 0
+";
+    const TCP6: &str = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 01C7062A003197724B0294DBB3E31BBC:E732 D04C0120002A00BC00000000DA010000:01BB 01 00000000:00000000 02:00000FAD 00000000  1000        0 2636916 2 0000000000000000 21 4 0 10 -1
+";
+
+    #[test]
+    fn inet_inodes_reads_the_inode_column_of_tcp_and_tcp6() {
+        assert_eq!(inet_inodes(TCP), HashSet::from([21577, 59712]));
+        assert_eq!(inet_inodes(TCP6), HashSet::from([2636916]));
+    }
+
+    #[test]
+    fn inet_inodes_skips_the_header_and_junk() {
+        assert!(inet_inodes("").is_empty());
+        assert!(inet_inodes("  sl  local_address rem_address st\n").is_empty());
+        assert!(inet_inodes("hdr\n   0: short line\n").is_empty());
+    }
+
+    #[test]
+    fn socket_inode_parses_only_socket_targets() {
+        assert_eq!(socket_inode("socket:[21577]"), Some(21577));
+        assert_eq!(socket_inode("pipe:[21577]"), None);
+        assert_eq!(socket_inode("/dev/null"), None);
+        assert_eq!(socket_inode("socket:[x]"), None);
+        assert_eq!(socket_inode("socket:[12"), None);
+    }
+
+    #[test]
+    fn an_af_unix_stdio_socket_is_not_in_the_inet_tables() {
+        // journald's stream: a socket inode that no tcp/udp table lists.
+        let unix_inode = socket_inode("socket:[88888]").unwrap();
+        assert!(!inet_inodes(TCP).contains(&unix_inode));
+        assert!(!inet_inodes(TCP6).contains(&unix_inode));
+        let tcp_inode = socket_inode("socket:[59712]").unwrap();
+        assert!(inet_inodes(TCP).contains(&tcp_inode));
+    }
+
+    #[test]
+    fn real_proc_stdio_socket_is_false_for_a_plain_process() {
+        // The test harness's own stdio is a pipe or a tty, never an inet socket.
+        assert!(!RealProc.has_stdio_socket(std::process::id()));
     }
 }

@@ -321,6 +321,23 @@ pub fn load_source(
     }
 }
 
+/// The optional `config` (rendered `sentinel.toml` text) and `commit`
+/// (manifest commit) of a `LoadGeneration` call. A value that is not a string
+/// is an `InvalidParameter` reply.
+pub fn load_extras(
+    params: &serde_json::Value,
+) -> Result<(Option<String>, Option<String>), Vec<u8>> {
+    let get = |name: &str| -> Result<Option<String>, Vec<u8>> {
+        match params.get(name).filter(|v| !v.is_null()) {
+            None => Ok(None),
+            Some(v) => v.as_str().map(|s| Some(s.to_string())).ok_or_else(|| {
+                encode_error("InvalidParameter", serde_json::json!({ "parameter": name }))
+            }),
+        }
+    };
+    Ok((get("config")?, get("commit")?))
+}
+
 /// The reply for `Release` and `Kill`.
 pub fn quarantine_result(r: Result<(), String>, id: &str) -> Vec<u8> {
     match r {
@@ -523,7 +540,17 @@ fn handle(method: &str, params: &serde_json::Value, svc: &Arc<Service>) -> Vec<u
                 Ok(s) => s,
                 Err(reply) => return reply,
             };
-            load_generation_result(d.load_generation(&generation, &source, svc.kernel.clone()))
+            let (config, commit) = match load_extras(params) {
+                Ok(x) => x,
+                Err(reply) => return reply,
+            };
+            load_generation_result(d.load_generation(
+                &generation,
+                &source,
+                config.as_deref(),
+                commit.as_deref(),
+                svc.kernel.clone(),
+            ))
         }
         other => {
             let view = d.read_view();
@@ -815,6 +842,23 @@ mod tests {
             assert_eq!(v["error"], "io.aios.Sentinel.InvalidParameter");
             assert_eq!(v["parameters"]["parameter"], "files");
         }
+    }
+
+    #[test]
+    fn load_extras_reads_config_and_commit() {
+        let (c, m) = load_extras(&serde_json::json!({"config": "x = 1", "commit": "abc"})).unwrap();
+        assert_eq!((c.as_deref(), m.as_deref()), (Some("x = 1"), Some("abc")));
+        let (c, m) = load_extras(&serde_json::json!({"config": null})).unwrap();
+        assert_eq!((c, m), (None, None));
+        for bad in [
+            serde_json::json!({"config": 3}),
+            serde_json::json!({"commit": ["a"]}),
+        ] {
+            let v = decode(&load_extras(&bad).unwrap_err());
+            assert_eq!(v["error"], "io.aios.Sentinel.InvalidParameter");
+        }
+        let v = decode(&load_extras(&serde_json::json!({"config": {"a": 1}})).unwrap_err());
+        assert_eq!(v["parameters"]["parameter"], "config");
     }
 
     #[test]

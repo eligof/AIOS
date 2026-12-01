@@ -18,6 +18,13 @@ use crate::table::Table;
 pub struct Daemon {
     pub rules: RuleSet,
     pub config: SentinelConfig,
+    /// The `[sentinel]` config of the latest loaded generation. Config changes
+    /// are NOT applied live in this version: `config` (what the daemon
+    /// enforces) is what it booted with, and a changed `enable` or
+    /// `lockdown_after` takes effect after a reboot into that generation. This
+    /// is what the next `LoadGeneration` diffs against, so a repeated load
+    /// reports nothing.
+    pub config_latest: SentinelConfig,
     pub table: Table,
     pub procs: Box<dyn ProcSource>,
     pub sink: Box<dyn Sink>,
@@ -39,6 +46,22 @@ pub struct Daemon {
     pub status: Option<crate::status::Status>,
     /// The last wall clock the hot path saw, for alerts raised off it.
     pub last_wall_ms: u64,
+}
+
+/// Parse and validate a rendered `sentinel.toml`; every problem is prefixed so
+/// the caller can tell it from a rule error.
+fn parse_config(raw: &str) -> Result<SentinelConfig, Vec<String>> {
+    let cfg =
+        sentinel_rules::config::parse(raw).map_err(|e| vec![format!("sentinel.toml: {e}")])?;
+    let problems = sentinel_rules::config::validate(&cfg);
+    if problems.is_empty() {
+        Ok(cfg)
+    } else {
+        Err(problems
+            .into_iter()
+            .map(|m| format!("sentinel.toml: {m}"))
+            .collect())
+    }
 }
 
 /// Where a `LoadGeneration` gets its rules from.
@@ -69,6 +92,7 @@ impl Daemon {
         let detectors = Detectors::new(&config.beacon, &config.dns_tunnel);
         Daemon {
             rules,
+            config_latest: config.clone(),
             config,
             table: Table::default(),
             procs,
@@ -111,25 +135,57 @@ impl Daemon {
         }
     }
 
-    /// Validate and swap a generation's rules (spec §11.3). On success the
-    /// change summary is returned and a critical alert records it; on failure
-    /// the current rules stay and the errors come back.
+    /// Validate and swap a generation's rules (spec §11.3). `config` is the
+    /// rendered `sentinel.toml` text and `commit` the manifest commit, both
+    /// optional. On success the change summary (rule diff, then `[sentinel]`
+    /// config lines marked "after reboot") is returned, the generation is
+    /// recorded, and a critical alert is raised only if something changed. On
+    /// failure the errors come back: a validation failure leaves everything as
+    /// it was; a kernel write failure says the kernel rules are off.
     pub fn load_generation(
         &mut self,
         generation: &str,
         source: &RuleSource,
+        config: Option<&str>,
+        commit: Option<&str>,
         kernel: std::sync::Arc<std::sync::Mutex<Box<dyn Kernel>>>,
     ) -> Result<Vec<String>, Vec<String>> {
+        let mut errors = Vec::new();
+        let new_config = match config.map(parse_config).transpose() {
+            Ok(c) => c,
+            Err(mut e) => {
+                errors.append(&mut e);
+                None
+            }
+        };
         let loaded = match source {
             RuleSource::Files(files) => sentinel_rules::load_files(files),
             RuleSource::Dir(dir) => sentinel_rules::load_dir(dir),
         }
-        .map_err(|errs| errs.iter().map(|e| e.to_string()).collect::<Vec<_>>())?;
-        let next = crate::engine::RuleSet::compile(loaded)
-            .map_err(|errs| errs.iter().map(|e| e.to_string()).collect::<Vec<_>>())?;
+        .map_err(|errs| errs.iter().map(|e| e.to_string()).collect::<Vec<_>>());
+        let next = match loaded.and_then(|rules| {
+            crate::engine::RuleSet::compile(rules)
+                .map_err(|errs| errs.iter().map(|e| e.to_string()).collect::<Vec<_>>())
+        }) {
+            Ok(n) => Some(n),
+            Err(mut e) => {
+                errors.append(&mut e);
+                None
+            }
+        };
+        let Some(next) = next.filter(|_| errors.is_empty()) else {
+            return Err(errors);
+        };
 
-        let diff = sentinel_rules::diff::diff_rules(&self.rules.rules, &next.rules);
-        let changes = diff.summary();
+        let mut changes =
+            sentinel_rules::diff::diff_rules(&self.rules.rules, &next.rules).summary();
+        if let Some(new) = &new_config {
+            changes.extend(
+                sentinel_rules::diff::diff_config(&self.config_latest, new)
+                    .into_iter()
+                    .map(|l| format!("[sentinel] {l} (after reboot)")),
+            );
+        }
 
         {
             let mut k = kernel.lock().map_err(|_| vec!["kernel busy".to_string()])?;
@@ -137,18 +193,30 @@ impl Daemon {
                 .map_err(|e| vec![e.to_string()])?;
         }
         self.rules = next;
+        if let Some(new) = new_config {
+            self.config_latest = new;
+        }
         self.generation = generation.to_string();
 
-        let now = self.last_wall_ms;
-        let mut a = self.blank_alert("config-changed", "critical", "alerted");
-        a.ts = Self::format_ts(now);
-        a.message = format!("Sentinel configuration changed by {generation}");
-        a.event = serde_json::json!({
-            "on": "config",
-            "generation": generation,
-            "changes": changes,
-        });
-        self.raise(a);
+        if !changes.is_empty() {
+            let commit = commit.filter(|c| !c.is_empty());
+            let now = self.last_wall_ms;
+            let mut a = self.blank_alert("config-changed", "critical", "alerted");
+            a.ts = Self::format_ts(now);
+            a.message = match commit {
+                Some(c) => {
+                    format!("Sentinel configuration changed by {generation} (manifest commit {c})")
+                }
+                None => format!("Sentinel configuration changed by {generation}"),
+            };
+            a.event = serde_json::json!({
+                "on": "config",
+                "generation": generation,
+                "commit": commit,
+                "changes": changes,
+            });
+            self.raise(a);
+        }
         Ok(changes)
     }
 
@@ -712,7 +780,13 @@ match = { env_ld = true }
         let (mut d, _k) = daemon(tmp.path());
         assert_eq!(d.rules.rules.len(), 2);
         let changes = d
-            .load_generation("gen-0002", &files("p.toml", NEW_PACK), kernel_arc())
+            .load_generation(
+                "gen-0002",
+                &files("p.toml", NEW_PACK),
+                None,
+                None,
+                kernel_arc(),
+            )
             .unwrap();
         assert!(!changes.is_empty(), "the removed rule shows in the diff");
         assert_eq!(d.rules.rules.len(), 1);
@@ -721,12 +795,186 @@ match = { env_ld = true }
         assert!(alerts.iter().any(|a| a.rule == "config-changed"));
     }
 
+    fn config_alerts(d: &Daemon) -> Vec<Alert> {
+        d.read_view()
+            .alerts
+            .into_iter()
+            .filter(|a| a.rule == "config-changed")
+            .collect()
+    }
+
+    /// The pack the daemon booted with, as a source: no rule changes.
+    fn same_pack() -> RuleSource {
+        files("p.toml", PACK)
+    }
+
+    #[test]
+    fn a_load_with_no_change_raises_no_alert_but_records_the_generation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        let changes = d
+            .load_generation("gen-0005", &same_pack(), None, None, kernel_arc())
+            .unwrap();
+        assert!(changes.is_empty(), "{changes:?}");
+        assert!(config_alerts(&d).is_empty());
+        assert_eq!(d.generation, "gen-0005");
+
+        // The same config again is no change either.
+        let cfg = "storm_brake = 5\n";
+        let changes = d
+            .load_generation(
+                "gen-0006",
+                &same_pack(),
+                Some(cfg),
+                Some("abc"),
+                kernel_arc(),
+            )
+            .unwrap();
+        assert!(changes.is_empty(), "{changes:?}");
+        assert!(config_alerts(&d).is_empty());
+        assert_eq!(d.generation, "gen-0006");
+    }
+
+    #[test]
+    fn a_config_only_change_alerts_with_the_config_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        let changes = d
+            .load_generation(
+                "gen-0007",
+                &same_pack(),
+                Some("storm_brake = 9\n"),
+                None,
+                kernel_arc(),
+            )
+            .unwrap();
+        assert_eq!(changes, vec!["[sentinel] storm_brake 5 → 9 (after reboot)"]);
+        let alerts = config_alerts(&d);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].severity, "critical");
+        assert_eq!(
+            alerts[0].message,
+            "Sentinel configuration changed by gen-0007"
+        );
+        assert_eq!(alerts[0].event["changes"][0], changes[0]);
+        // Not applied live: the running config is what the daemon booted with.
+        assert_eq!(d.config.storm_brake, 5);
+        assert_eq!(d.config_latest.storm_brake, 9);
+
+        // Loading the same config again: nothing to report, no second alert.
+        let again = d
+            .load_generation(
+                "gen-0008",
+                &same_pack(),
+                Some("storm_brake = 9\n"),
+                None,
+                kernel_arc(),
+            )
+            .unwrap();
+        assert!(again.is_empty());
+        assert_eq!(config_alerts(&d).len(), 1);
+    }
+
+    #[test]
+    fn disabling_sentinel_shows_as_a_change_that_applies_after_reboot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        let changes = d
+            .load_generation(
+                "gen-0009",
+                &same_pack(),
+                Some("enable = false\n"),
+                None,
+                kernel_arc(),
+            )
+            .unwrap();
+        assert!(
+            changes.contains(&"[sentinel] enable true → false (after reboot)".to_string()),
+            "{changes:?}"
+        );
+        assert_eq!(config_alerts(&d).len(), 1);
+    }
+
+    #[test]
+    fn an_invalid_config_rejects_the_whole_load() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        for bad in ["storm_brake = 0\n", "nonsense = 1\n", "= = ="] {
+            let errs = d
+                .load_generation(
+                    "gen-0010",
+                    &files("p.toml", NEW_PACK),
+                    Some(bad),
+                    None,
+                    kernel_arc(),
+                )
+                .unwrap_err();
+            assert!(
+                errs.iter().all(|e| e.starts_with("sentinel.toml:")),
+                "{errs:?}"
+            );
+            assert_eq!(d.rules.rules.len(), 2, "rules unchanged");
+            assert_ne!(d.generation, "gen-0010");
+            assert_eq!(d.config_latest.storm_brake, 5);
+        }
+        assert!(config_alerts(&d).is_empty());
+    }
+
+    #[test]
+    fn the_manifest_commit_appears_in_the_alert() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        d.load_generation(
+            "gen-0011",
+            &files("p.toml", NEW_PACK),
+            None,
+            Some("deadbeef"),
+            kernel_arc(),
+        )
+        .unwrap();
+        let alerts = config_alerts(&d);
+        assert_eq!(
+            alerts[0].message,
+            "Sentinel configuration changed by gen-0011 (manifest commit deadbeef)"
+        );
+        assert_eq!(alerts[0].event["commit"], "deadbeef");
+    }
+
+    #[test]
+    fn a_failed_kernel_swap_keeps_the_recorded_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        let mut fake = FakeKernel::default();
+        fake.fail_all_prefixed = Some("swap_rules".to_string());
+        let kernel: std::sync::Arc<std::sync::Mutex<Box<dyn Kernel>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Box::new(fake)));
+        let errs = d
+            .load_generation(
+                "gen-0012",
+                &files("p.toml", NEW_PACK),
+                Some("storm_brake = 9\n"),
+                None,
+                kernel,
+            )
+            .unwrap_err();
+        assert!(!errs.is_empty());
+        assert_eq!(d.config_latest.storm_brake, 5);
+        assert_ne!(d.generation, "gen-0012");
+        assert!(config_alerts(&d).is_empty());
+    }
+
     #[test]
     fn load_generation_from_invalid_files_keeps_the_old_rules() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut d, _k) = daemon(tmp.path());
         let errs = d
-            .load_generation("gen-0002", &files("p.toml", "= broken"), kernel_arc())
+            .load_generation(
+                "gen-0002",
+                &files("p.toml", "= broken"),
+                None,
+                None,
+                kernel_arc(),
+            )
             .unwrap_err();
         assert!(errs[0].starts_with("p.toml:"), "{errs:?}");
         assert_eq!(d.rules.rules.len(), 2);
@@ -740,13 +988,21 @@ match = { env_ld = true }
         let other = tmp.path().join("other");
         std::fs::create_dir_all(&other).unwrap();
         std::fs::write(other.join("n.toml"), NEW_PACK).unwrap();
-        d.load_generation("gen-0003", &RuleSource::Dir(other), kernel_arc())
-            .unwrap();
+        d.load_generation(
+            "gen-0003",
+            &RuleSource::Dir(other),
+            None,
+            None,
+            kernel_arc(),
+        )
+        .unwrap();
         assert_eq!(d.rules.rules.len(), 1);
         let errs = d
             .load_generation(
                 "gen-0004",
                 &RuleSource::Dir(tmp.path().join("missing")),
+                None,
+                None,
                 kernel_arc(),
             )
             .unwrap_err();

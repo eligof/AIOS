@@ -140,5 +140,42 @@ timeout 20 $CLI load-generation gen-9 $D/rules >$D/out3 2>&1 || {
 cat $D/out3
 assert_contains $D/out3 "no rule changes"
 
+# The config rides along: same rules, a changed storm_brake -> a config-changed
+# alert naming the [sentinel] line and the manifest commit. Config changes
+# apply after a reboot, so the line says so.
+count_cc() {
+    timeout 20 $CLI alerts --json >$D/alerts2.json 2>&1 || {
+        echo "ASSERT FAIL: alerts failed"; cat $D/alerts2.json; exit 1; }
+    grep -c '"rule": "config-changed"' $D/alerts2.json || true
+}
+printf 'storm_brake = 7\n' >$D/sentinel.toml
+before=$(count_cc)
+timeout 20 $CLI load-generation gen-10 $D/rules --config $D/sentinel.toml --commit cafe123 >$D/out4 2>&1 || {
+    echo "ASSERT FAIL: config load-generation failed"; cat $D/out4; exit 1; }
+cat $D/out4
+assert_contains $D/out4 "[sentinel] storm_brake 5 → 7 (after reboot)"
+after=$(count_cc)
+[ "$after" -eq $((before + 1)) ] || { echo "ASSERT FAIL: config change raised no alert ($before -> $after)"; exit 1; }
+assert_contains $D/alerts2.json "[sentinel] storm_brake"
+assert_contains $D/alerts2.json "manifest commit cafe123"
+
+# The identical load again: nothing changed, so no new alert (the generation
+# is still recorded).
+timeout 20 $CLI load-generation gen-11 $D/rules --config $D/sentinel.toml --commit cafe123 >$D/out5 2>&1 || {
+    echo "ASSERT FAIL: repeat config load-generation failed"; cat $D/out5; exit 1; }
+cat $D/out5
+assert_contains $D/out5 "no rule changes"
+again=$(count_cc)
+[ "$again" -eq "$after" ] || { echo "ASSERT FAIL: an unchanged load raised an alert ($after -> $again)"; exit 1; }
+status_until $D/status3 gen-11
+assert_contains $D/status3 "generation     gen-11"
+
+# An invalid config is refused whole.
+printf 'storm_brake = 0\n' >$D/bad.toml
+if timeout 20 $CLI load-generation gen-12 $D/rules --config $D/bad.toml >$D/out6 2>&1; then
+    echo "ASSERT FAIL: invalid config accepted"; cat $D/out6; exit 1
+fi
+assert_contains $D/out6 "sentinel.toml"
+
 kill -TERM "$DAEMON" 2>/dev/null || true
 echo "apply_generation: PASS"

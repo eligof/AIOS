@@ -3,7 +3,7 @@
 
 mod client;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 
 use client::{alert_line, since_to_ts, Client, SOCKET_PATH};
@@ -55,6 +55,13 @@ enum Cmd {
         gen: String,
         /// A directory of rule files; they are read here and sent, not named.
         dir: std::path::PathBuf,
+        /// The rendered sentinel.toml for this generation. Its changes are
+        /// reported and take effect after a reboot into it.
+        #[arg(long)]
+        config: Option<std::path::PathBuf>,
+        /// The manifest commit, named in the config-changed alert.
+        #[arg(long)]
+        commit: Option<String>,
     },
 }
 
@@ -199,12 +206,23 @@ fn main() -> Result<()> {
             );
         }
         Cmd::Rules(RulesCmd::Check { .. }) => unreachable!("handled above"),
-        Cmd::LoadGeneration { gen, dir } => {
+        Cmd::LoadGeneration {
+            gen,
+            dir,
+            config,
+            commit,
+        } => {
             let files = sentinel_client::read_rule_files(&dir)?;
-            let p = c.call(
-                "LoadGeneration",
-                serde_json::json!({ "gen": gen, "files": files }),
-            )?;
+            let mut params = serde_json::json!({ "gen": gen, "files": files });
+            if let Some(path) = config {
+                let text = std::fs::read_to_string(&path)
+                    .with_context(|| format!("cannot read {}", path.display()))?;
+                params["config"] = text.into();
+            }
+            if let Some(commit) = commit {
+                params["commit"] = commit.into();
+            }
+            let p = c.call("LoadGeneration", params)?;
             let changes = p
                 .get("changes")
                 .and_then(|c| c.as_array())

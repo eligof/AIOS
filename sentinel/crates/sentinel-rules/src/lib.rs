@@ -1,7 +1,7 @@
 //! Sentinel rules: parse TOML, validate, classify kernel vs user space,
 //! compile to kernel tables and user-space matchers, diff rule sets.
 //!
-//! Pure: no I/O except `load_dir`, no clock. Builds on stable so `aios-cli`
+//! Pure: no I/O except `load_dir` (`load_files` takes the text), no clock. Builds on stable so `aios-cli`
 //! can path-depend on it (S4).
 
 pub mod classify;
@@ -12,6 +12,7 @@ pub mod matcher;
 pub mod model;
 pub mod window;
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 
@@ -36,10 +37,10 @@ impl fmt::Display for RuleError {
 
 impl std::error::Error for RuleError {}
 
-/// Read every `*.toml` under `dir` (sorted), parse and validate them together.
+/// Read every `*.toml` directly under `dir` and load them as [`load_files`].
 /// Returns the rules in load order, or every problem found.
 pub fn load_dir(dir: &Path) -> Result<Vec<Rule>, Vec<RuleError>> {
-    let mut paths: Vec<_> = match std::fs::read_dir(dir) {
+    let paths: Vec<_> = match std::fs::read_dir(dir) {
         Ok(rd) => rd
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.extension().is_some_and(|x| x == "toml"))
@@ -52,24 +53,52 @@ pub fn load_dir(dir: &Path) -> Result<Vec<Rule>, Vec<RuleError>> {
             }])
         }
     };
-    paths.sort();
 
-    let mut rules = Vec::new();
+    let mut files = BTreeMap::new();
     let mut errors = Vec::new();
     for p in &paths {
         let name = p.file_name().unwrap().to_string_lossy().into_owned();
-        let raw = match std::fs::read_to_string(p) {
-            Ok(s) => s,
-            Err(e) => {
-                errors.push(RuleError {
-                    file: name,
-                    rule: None,
-                    message: format!("cannot read: {e}"),
-                });
-                continue;
+        match std::fs::read_to_string(p) {
+            Ok(raw) => {
+                files.insert(name, raw);
             }
-        };
-        match model::parse(&raw) {
+            Err(e) => errors.push(RuleError {
+                file: name,
+                rule: None,
+                message: format!("cannot read: {e}"),
+            }),
+        }
+    }
+    match load_files(&files) {
+        Ok(rules) if errors.is_empty() => Ok(rules),
+        Ok(_) => Err(errors),
+        Err(mut more) => {
+            errors.append(&mut more);
+            Err(errors)
+        }
+    }
+}
+
+/// Parse and validate rule files given as name -> TOML text, in name order.
+/// Names not ending in `.toml` are ignored, as `load_dir` ignores them. A name
+/// is a bare file name: one with a `/`, or an empty, `.` or `..` name, is an
+/// error, because it may arrive over a socket.
+pub fn load_files(files: &BTreeMap<String, String>) -> Result<Vec<Rule>, Vec<RuleError>> {
+    let mut rules = Vec::new();
+    let mut errors = Vec::new();
+    for (name, raw) in files {
+        if !name.ends_with(".toml") {
+            continue;
+        }
+        if name.contains('/') || name == ".toml" || name == "." || name == ".." {
+            errors.push(RuleError {
+                file: name.clone(),
+                rule: None,
+                message: "invalid rule file name".to_string(),
+            });
+            continue;
+        }
+        match model::parse(raw) {
             Ok(rf) => {
                 for mut r in rf.rules {
                     r.source = name.clone();
@@ -77,7 +106,7 @@ pub fn load_dir(dir: &Path) -> Result<Vec<Rule>, Vec<RuleError>> {
                 }
             }
             Err(msg) => errors.push(RuleError {
-                file: name,
+                file: name.clone(),
                 rule: None,
                 message: msg,
             }),

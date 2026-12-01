@@ -48,6 +48,14 @@ enum Cmd {
     Rules(RulesCmd),
     /// Check the whole alert chain.
     Verify,
+    /// Send the daemon the `*.toml` files in DIR as generation GEN (root).
+    /// What `aios apply` does after a commit; use it to reload by hand.
+    LoadGeneration {
+        /// The generation name, e.g. gen-0007.
+        gen: String,
+        /// A directory of rule files; they are read here and sent, not named.
+        dir: std::path::PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -191,6 +199,24 @@ fn main() -> Result<()> {
             );
         }
         Cmd::Rules(RulesCmd::Check { .. }) => unreachable!("handled above"),
+        Cmd::LoadGeneration { gen, dir } => {
+            let files = sentinel_client::read_rule_files(&dir)?;
+            let p = c.call(
+                "LoadGeneration",
+                serde_json::json!({ "gen": gen, "files": files }),
+            )?;
+            let changes = p
+                .get("changes")
+                .and_then(|c| c.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if changes.is_empty() {
+                println!("no rule changes");
+            }
+            for ch in changes.iter().filter_map(|c| c.as_str()) {
+                println!("{ch}");
+            }
+        }
         Cmd::Verify => {
             let p = c.call("VerifyChain", serde_json::json!({}))?;
             if p.get("ok").and_then(|o| o.as_bool()) == Some(true) {

@@ -6,6 +6,7 @@
 //! Error replies are returned, not interpreted: each caller words them for
 //! its own reader.
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 
@@ -45,6 +46,25 @@ pub fn is_timeout(e: &anyhow::Error) -> bool {
             std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
         )
     })
+}
+
+/// The `*.toml` files directly in `dir` (not recursive), name -> contents: the
+/// `files` parameter of `LoadGeneration`. The same filter `load_dir` applies.
+pub fn read_rule_files(dir: &std::path::Path) -> Result<BTreeMap<String, String>> {
+    let mut files = BTreeMap::new();
+    let rd = std::fs::read_dir(dir)
+        .map_err(|e| anyhow::anyhow!("cannot read rules directory {}: {e}", dir.display()))?;
+    for entry in rd {
+        let path = entry?.path();
+        if !path.extension().is_some_and(|x| x == "toml") || !path.is_file() {
+            continue;
+        }
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", path.display()))?;
+        files.insert(name, text);
+    }
+    Ok(files)
 }
 
 /// A connected client.
@@ -135,6 +155,24 @@ mod tests {
             }
         });
         path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn read_rule_files_takes_the_toml_files_directly_in_the_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.toml"), "A").unwrap();
+        std::fs::write(dir.path().join("b.toml"), "B").unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "no").unwrap();
+        std::fs::create_dir(dir.path().join("sub.toml")).unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/c.toml"), "C").unwrap();
+        let got = read_rule_files(dir.path()).unwrap();
+        let want: BTreeMap<String, String> = [("a.toml", "A"), ("b.toml", "B")]
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        assert_eq!(got, want);
+        assert!(read_rule_files(&dir.path().join("missing")).is_err());
     }
 
     #[test]

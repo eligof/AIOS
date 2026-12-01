@@ -40,6 +40,16 @@ pub struct Daemon {
     pub last_wall_ms: u64,
 }
 
+/// Where a `LoadGeneration` gets its rules from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuleSource {
+    /// File name -> TOML text, sent by the caller. The normal case: the caller
+    /// may live in another mount namespace, so a path would mean nothing here.
+    Files(std::collections::BTreeMap<String, String>),
+    /// A directory the daemon reads itself (manual use, and the `--rules` dir).
+    Dir(std::path::PathBuf),
+}
+
 /// How many alerts stay in memory for watchers.
 const RECENT_CAP: usize = 256;
 
@@ -106,11 +116,14 @@ impl Daemon {
     pub fn load_generation(
         &mut self,
         generation: &str,
-        dir: &std::path::Path,
+        source: &RuleSource,
         kernel: std::sync::Arc<std::sync::Mutex<Box<dyn Kernel>>>,
     ) -> Result<Vec<String>, Vec<String>> {
-        let loaded = sentinel_rules::load_dir(dir)
-            .map_err(|errs| errs.iter().map(|e| e.to_string()).collect::<Vec<_>>())?;
+        let loaded = match source {
+            RuleSource::Files(files) => sentinel_rules::load_files(files),
+            RuleSource::Dir(dir) => sentinel_rules::load_dir(dir),
+        }
+        .map_err(|errs| errs.iter().map(|e| e.to_string()).collect::<Vec<_>>())?;
         let next = crate::engine::RuleSet::compile(loaded)
             .map_err(|errs| errs.iter().map(|e| e.to_string()).collect::<Vec<_>>())?;
 
@@ -624,6 +637,70 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
                 },
             },
         }
+    }
+
+    fn kernel_arc() -> std::sync::Arc<std::sync::Mutex<Box<dyn Kernel>>> {
+        std::sync::Arc::new(std::sync::Mutex::new(Box::new(FakeKernel::default())))
+    }
+
+    const NEW_PACK: &str = r#"
+[[rule]]
+id = "ld-preload"
+on = "exec"
+severity = "medium"
+action = "alert"
+match = { env_ld = true }
+"#;
+
+    fn files(name: &str, text: &str) -> RuleSource {
+        RuleSource::Files([(name.to_string(), text.to_string())].into())
+    }
+
+    #[test]
+    fn load_generation_from_files_swaps_and_alerts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        assert_eq!(d.rules.rules.len(), 2);
+        let changes = d
+            .load_generation("gen-0002", &files("p.toml", NEW_PACK), kernel_arc())
+            .unwrap();
+        assert!(!changes.is_empty(), "the removed rule shows in the diff");
+        assert_eq!(d.rules.rules.len(), 1);
+        assert_eq!(d.generation, "gen-0002");
+        let alerts = d.read_view().alerts;
+        assert!(alerts.iter().any(|a| a.rule == "config-changed"));
+    }
+
+    #[test]
+    fn load_generation_from_invalid_files_keeps_the_old_rules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        let errs = d
+            .load_generation("gen-0002", &files("p.toml", "= broken"), kernel_arc())
+            .unwrap_err();
+        assert!(errs[0].starts_with("p.toml:"), "{errs:?}");
+        assert_eq!(d.rules.rules.len(), 2);
+        assert_ne!(d.generation, "gen-0002");
+    }
+
+    #[test]
+    fn load_generation_dir_fallback_still_works() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        let other = tmp.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("n.toml"), NEW_PACK).unwrap();
+        d.load_generation("gen-0003", &RuleSource::Dir(other), kernel_arc())
+            .unwrap();
+        assert_eq!(d.rules.rules.len(), 1);
+        let errs = d
+            .load_generation(
+                "gen-0004",
+                &RuleSource::Dir(tmp.path().join("missing")),
+                kernel_arc(),
+            )
+            .unwrap_err();
+        assert!(errs[0].contains("cannot read rules directory"));
     }
 
     #[test]

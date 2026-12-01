@@ -294,6 +294,33 @@ pub fn load_generation_result(r: Result<Vec<String>, Vec<String>>) -> Vec<u8> {
     }
 }
 
+/// Where a `LoadGeneration` call's rules come from: `files` (an object of file
+/// name -> TOML text) when present, else `dir`, else the daemon's own rules
+/// directory. A malformed `files` or `dir` is an `InvalidParameter` reply.
+pub fn load_source(
+    params: &serde_json::Value,
+    default_dir: &std::path::Path,
+) -> Result<crate::daemon::RuleSource, Vec<u8>> {
+    use crate::daemon::RuleSource;
+    let bad =
+        |name: &str| encode_error("InvalidParameter", serde_json::json!({ "parameter": name }));
+    if let Some(files) = params.get("files").filter(|f| !f.is_null()) {
+        let obj = files.as_object().ok_or_else(|| bad("files"))?;
+        let mut map = std::collections::BTreeMap::new();
+        for (name, text) in obj {
+            let text = text.as_str().ok_or_else(|| bad("files"))?;
+            map.insert(name.clone(), text.to_string());
+        }
+        return Ok(RuleSource::Files(map));
+    }
+    match params.get("dir").filter(|d| !d.is_null()) {
+        Some(d) => Ok(RuleSource::Dir(
+            d.as_str().ok_or_else(|| bad("dir"))?.into(),
+        )),
+        None => Ok(RuleSource::Dir(default_dir.to_path_buf())),
+    }
+}
+
 /// The reply for `Release` and `Kill`.
 pub fn quarantine_result(r: Result<(), String>, id: &str) -> Vec<u8> {
     match r {
@@ -325,7 +352,8 @@ pub struct Service {
     pub watchers: Arc<Mutex<Vec<Sender<Alert>>>>,
     /// The kernel handle, for `Release` and `Kill`.
     pub kernel: Arc<Mutex<Box<dyn crate::kernel::Kernel>>>,
-    /// Where the rendered rule files live, for `LoadGeneration`.
+    /// The daemon's own rules directory: what `LoadGeneration` reads when the
+    /// call names neither `files` nor `dir`.
     pub rules_dir: std::path::PathBuf,
 }
 
@@ -491,12 +519,11 @@ fn handle(method: &str, params: &serde_json::Value, svc: &Arc<Service>) -> Vec<u
                 .and_then(|g| g.as_str())
                 .unwrap_or("")
                 .to_string();
-            let dir = params
-                .get("dir")
-                .and_then(|p| p.as_str())
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| svc.rules_dir.clone());
-            load_generation_result(d.load_generation(&generation, &dir, svc.kernel.clone()))
+            let source = match load_source(params, &svc.rules_dir) {
+                Ok(s) => s,
+                Err(reply) => return reply,
+            };
+            load_generation_result(d.load_generation(&generation, &source, svc.kernel.clone()))
         }
         other => {
             let view = d.read_view();
@@ -752,6 +779,42 @@ mod tests {
                 .contains("unknown predicate"),
             "the validation error is returned verbatim: {v}"
         );
+    }
+
+    #[test]
+    fn load_source_prefers_files_over_dir() {
+        use crate::daemon::RuleSource;
+        let d = std::path::Path::new("/own");
+        let p = serde_json::json!({"gen":"g","dir":"/x","files":{"a.toml":"t"}});
+        match load_source(&p, d).unwrap() {
+            RuleSource::Files(m) => assert_eq!(m["a.toml"], "t"),
+            other => panic!("{other:?}"),
+        }
+        let p = serde_json::json!({"dir":"/x"});
+        assert_eq!(
+            load_source(&p, d).unwrap(),
+            RuleSource::Dir("/x".into()),
+            "dir is still a fallback"
+        );
+        assert_eq!(
+            load_source(&serde_json::json!({}), d).unwrap(),
+            RuleSource::Dir(d.to_path_buf())
+        );
+    }
+
+    #[test]
+    fn load_source_rejects_malformed_files() {
+        let d = std::path::Path::new("/own");
+        for files in [
+            serde_json::json!(["a.toml"]),
+            serde_json::json!("a.toml"),
+            serde_json::json!({"a.toml": 3}),
+        ] {
+            let out = load_source(&serde_json::json!({ "files": files }), d).unwrap_err();
+            let v = decode(&out);
+            assert_eq!(v["error"], "io.aios.Sentinel.InvalidParameter");
+            assert_eq!(v["parameters"]["parameter"], "files");
+        }
     }
 
     #[test]

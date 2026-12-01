@@ -4,7 +4,6 @@ mod common;
 
 use common::{Fixture, SENTINEL_OK};
 use std::fs;
-use std::path::Path;
 
 fn sentinel_warnings(warnings: &[String]) -> Vec<&String> {
     warnings
@@ -13,40 +12,31 @@ fn sentinel_warnings(warnings: &[String]) -> Vec<&String> {
         .collect()
 }
 
-/// At `umount TOP`, record whether sentineld had already been called: the marker is
-/// written by the fake daemon before it answers.
-fn note_the_call_before_umount(argv: &[&str]) {
-    let top = Path::new(argv[1]);
-    let seen = top.with_file_name("sentinel.called").exists();
-    fs::write(top.with_file_name("seen-at-umount"), seen.to_string()).unwrap();
-}
-
 #[test]
-fn apply_loads_the_new_generations_rules_before_the_top_level_goes_away() {
-    let mut fx = Fixture::booted();
-    let top = fx.layout.top.display().to_string();
-    fx.runner
-        .on_success(&["umount", &top], note_the_call_before_umount);
+fn apply_sends_the_rendered_rule_files_not_a_path() {
+    let fx = Fixture::booted();
     let rx = fx.sentinel_daemon(SENTINEL_OK);
     let outcome = fx.run().unwrap();
     let req = rx.try_recv().expect("the daemon was called");
     assert_eq!(req["method"], "io.aios.Sentinel.LoadGeneration");
     assert_eq!(req["parameters"]["gen"], "gen-0008");
-    // The new generation's etc subvolume, not the booted /etc.
+    // The private mount namespace hides every path apply computes from sentineld, so the
+    // call carries the files: exactly the fixture repo's rule files, name -> content.
+    let want = fs::read_to_string(fx.layout.config.join("sentinel/rules/default.toml")).unwrap();
     assert_eq!(
-        req["parameters"]["dir"],
+        req["parameters"]["files"],
+        serde_json::json!({ "default.toml": want })
+    );
+    assert!(req["parameters"].get("dir").is_none(), "{req}");
+    // And they are the bytes that landed in the new generation.
+    let written = fs::read_to_string(
         fx.layout
-            .subvol("@etc-gen-0008")
-            .join("aios/sentinel/rules.d")
-            .to_string_lossy()
-            .as_ref()
-    );
+            .cand
+            .join("etc/aios/sentinel/rules.d/default.toml"),
+    )
+    .unwrap();
+    assert_eq!(written, want);
     assert!(sentinel_warnings(&outcome.warnings).is_empty());
-    assert_eq!(
-        fs::read_to_string(fx.dir.path().join("seen-at-umount")).unwrap(),
-        "true",
-        "the call comes before the top level is unmounted"
-    );
 }
 
 #[test]

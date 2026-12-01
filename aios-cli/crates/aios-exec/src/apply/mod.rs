@@ -15,6 +15,7 @@ use crate::{btrfs, run_ok, Cmd, CommandRunner, ExecError, Layout, MachineFacts, 
 use crate::{Step, StepError};
 use aios_gen::{GenId, UkiName};
 use aios_manifest::Manifest;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -75,6 +76,7 @@ pub fn apply(ctx: &ApplyCtx) -> Result<ApplyOutcome, StepError> {
         candidates: false,
         ukis: Vec::new(),
         esp_tmp: Vec::new(),
+        sentinel_rules: BTreeMap::new(),
         notices: Vec::new(),
         warnings: Vec::new(),
         done: false,
@@ -109,6 +111,9 @@ struct Run<'a> {
     ukis: Vec<UkiName>,
     /// UKI copies on the ESP not yet renamed into place.
     esp_tmp: Vec<PathBuf>,
+    /// The rule files `render_etc` wrote (file name -> TOML text), kept to send to the
+    /// daemon: sentineld lives in another mount namespace and cannot read a path of ours.
+    sentinel_rules: BTreeMap<String, String>,
     /// See `ApplyOutcome::notices`.
     notices: Vec<String>,
     /// See `ApplyOutcome::warnings`.

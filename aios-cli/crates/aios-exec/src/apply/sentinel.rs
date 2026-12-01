@@ -1,7 +1,7 @@
 //! Telling the running daemon about a new generation (spec §11.3).
 
 use super::{Mode, Run};
-use aios_render::RULES_DIR;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -57,16 +57,22 @@ fn strings(v: &serde_json::Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Call `LoadGeneration` on `socket` for generation `generation` and rule directory `dir`,
-/// waiting at most `LOAD_TIMEOUT` for the answer.
-pub fn load_generation(socket: &Path, generation: &str, dir: &Path) -> Loaded {
-    load_generation_within(socket, generation, dir, LOAD_TIMEOUT)
+/// Call `LoadGeneration` on `socket` for generation `generation` with the rule `files`
+/// (name -> TOML text), waiting at most `LOAD_TIMEOUT` for the answer. The files travel in
+/// the call: `aios apply` has a private mount namespace, so a path of ours means nothing to
+/// sentineld.
+pub fn load_generation(
+    socket: &Path,
+    generation: &str,
+    files: &BTreeMap<String, String>,
+) -> Loaded {
+    load_generation_within(socket, generation, files, LOAD_TIMEOUT)
 }
 
 fn load_generation_within(
     socket: &Path,
     generation: &str,
-    dir: &Path,
+    files: &BTreeMap<String, String>,
     timeout: Duration,
 ) -> Loaded {
     let mut c = match sentinel_client::Client::connect(&socket.to_string_lossy()) {
@@ -76,7 +82,7 @@ fn load_generation_within(
     if let Err(e) = c.set_timeout(Some(timeout)) {
         return Loaded::NotRunning(e.to_string());
     }
-    let params = serde_json::json!({ "gen": generation, "dir": dir.to_string_lossy() });
+    let params = serde_json::json!({ "gen": generation, "files": files });
     match c.call_raw("LoadGeneration", params) {
         Ok(v) => match sentinel_client::reply_error_name(&v) {
             Some(name) => {
@@ -97,8 +103,9 @@ fn load_generation_within(
 
 impl Run<'_> {
     /// Spec §11.3: after the generation is built, load its rules into the running
-    /// sentineld. The rules are read from the NEW generation's etc subvolume: `/etc` is
-    /// the booted generation's, so `/etc/aios/sentinel/rules.d` would reload the old set.
+    /// sentineld. The rules are the files `render_etc` wrote into the new generation, sent
+    /// in the call (see `load_generation`); `/etc` is the booted generation's, so reading it
+    /// would reload the old set.
     /// Every outcome is a warning, never an error: the generation is installed, so the
     /// caller adds the returned warnings to its own list, in order.
     /// Nothing happens in bootstrap (the target has no daemon yet) or when the manifest
@@ -118,10 +125,11 @@ impl Run<'_> {
             return Vec::new();
         }
         let l = self.ctx.layout;
-        // The subvolume's root is `/etc` (`@etc-cand` is mounted at `cand/etc`).
-        let rel = RULES_DIR.strip_prefix("/etc/").unwrap_or(RULES_DIR);
-        let dir = l.subvol(&self.gen.etc_subvol()).join(rel);
-        let loaded = load_generation(&l.sentinel_socket, &format!("gen-{}", self.gen), &dir);
+        let loaded = load_generation(
+            &l.sentinel_socket,
+            &format!("gen-{}", self.gen),
+            &self.sentinel_rules,
+        );
         if let Loaded::Swapped(changes) = &loaded {
             for line in changes {
                 eprintln!("aios: sentinel: {line}");
@@ -162,11 +170,15 @@ mod tests {
         rx
     }
 
+    fn one_file() -> BTreeMap<String, String> {
+        BTreeMap::from([("a.toml".to_string(), "[[rule]]\nid = \"x\"\n".to_string())])
+    }
+
     fn load(reply: &'static str) -> (Loaded, serde_json::Value) {
         let d = tempfile::tempdir().unwrap();
         let sock = d.path().join("s");
         let rx = daemon(&sock, reply);
-        let loaded = load_generation(&sock, "gen-0008", Path::new("/top/@etc-gen-0008/r"));
+        let loaded = load_generation(&sock, "gen-0008", &one_file());
         (loaded, rx.recv().unwrap())
     }
 
@@ -185,7 +197,8 @@ mod tests {
         assert!(loaded.warnings().is_empty());
         assert_eq!(req["method"], "io.aios.Sentinel.LoadGeneration");
         assert_eq!(req["parameters"]["gen"], "gen-0008");
-        assert_eq!(req["parameters"]["dir"], "/top/@etc-gen-0008/r");
+        assert_eq!(req["parameters"]["files"], serde_json::json!(one_file()));
+        assert!(req["parameters"].get("dir").is_none());
     }
 
     #[test]
@@ -201,7 +214,7 @@ mod tests {
     #[test]
     fn an_absent_socket_means_the_next_boot() {
         let d = tempfile::tempdir().unwrap();
-        let loaded = load_generation(&d.path().join("none"), "gen-0008", Path::new("/x"));
+        let loaded = load_generation(&d.path().join("none"), "gen-0008", &one_file());
         assert!(matches!(loaded, Loaded::NotRunning(_)));
         let w = loaded.warnings();
         assert_eq!(w.len(), 1);
@@ -234,7 +247,7 @@ mod tests {
         let sock = d.path().join("s");
         let l = UnixListener::bind(&sock).unwrap();
         std::thread::spawn(move || drop(l.accept()));
-        let loaded = load_generation(&sock, "gen-0008", Path::new("/x"));
+        let loaded = load_generation(&sock, "gen-0008", &one_file());
         assert!(matches!(loaded, Loaded::NotRunning(_)), "{loaded:?}");
     }
 
@@ -248,12 +261,8 @@ mod tests {
             std::thread::sleep(Duration::from_secs(10));
         });
         let t = std::time::Instant::now();
-        let loaded = load_generation_within(
-            &sock,
-            "gen-0008",
-            Path::new("/x"),
-            Duration::from_millis(100),
-        );
+        let loaded =
+            load_generation_within(&sock, "gen-0008", &one_file(), Duration::from_millis(100));
         assert!(t.elapsed() < Duration::from_secs(5));
         assert!(matches!(loaded, Loaded::NoAnswer(_)), "{loaded:?}");
         let w = loaded.warnings();

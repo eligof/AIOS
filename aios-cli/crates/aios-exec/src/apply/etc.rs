@@ -3,7 +3,7 @@ use crate::{days_since_epoch, etcfs, read_etc_entry, read_hashes, rfc3339_utc, r
 use crate::{sha256_hex, Cmd, DirProbe, ExecError};
 use aios_gen::GenerationMeta;
 use aios_plan::{desired_etc, EtcEntry, Inputs, GENERATION_TOML, MANAGED_FILES};
-use aios_render::{home_binds, parse_managed_list, persist_dirs};
+use aios_render::{home_binds, parse_managed_list, persist_dirs, RULES_DIR};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
@@ -12,6 +12,29 @@ use std::path::Path;
 
 /// The setuid and setgid bits.
 const SETID: u32 = 0o6000;
+
+/// The `*.toml` files directly in the rules directory, as the daemon's loader sees them
+/// (it does not descend): file name -> text. These are the bytes written into the new
+/// generation, so sending them is "the files as read from the new generation" (spec §11.3).
+fn rule_files(desired: &BTreeMap<String, EtcEntry>) -> Result<BTreeMap<String, String>, ExecError> {
+    let mut files = BTreeMap::new();
+    for (path, entry) in desired {
+        let EtcEntry::File { content, .. } = entry else {
+            continue;
+        };
+        let Some(name) = path
+            .strip_prefix(RULES_DIR)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .filter(|name| !name.contains('/') && name.ends_with(".toml"))
+        else {
+            continue;
+        };
+        let text = String::from_utf8(content.clone())
+            .map_err(|_| ExecError(format!("{path} is not valid UTF-8")))?;
+        files.insert(name.to_string(), text);
+    }
+    Ok(files)
+}
 
 impl Run<'_> {
     /// Spec §4.3 steps 5–6: write the desired `/etc` (files, generated config, merged
@@ -36,6 +59,8 @@ impl Run<'_> {
         };
         let probe = DirProbe::new(&etc, runner, Some(l.cand.clone()));
         let desired = desired_etc(&inputs, &probe).map_err(|e| ExecError(e.to_string()))?;
+
+        self.sentinel_rules = rule_files(&desired)?;
 
         let previous = read_etc_entry(&etc, MANAGED_FILES).map_err(|e| ExecError(e.0))?;
         if let Some(EtcEntry::File { content, .. }) = previous {

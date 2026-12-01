@@ -13,6 +13,7 @@ grep -q " /sys/fs/bpf " /proc/mounts || mount -t bpf bpffs /sys/fs/bpf
 
 mkdir -p /tmp/sd/rules /tmp/sd/alerts
 cp ../manifest/sentinel/rules/*.toml /tmp/sd/rules/
+printf 'id = 7\nparent = 6\ncreated = "2026-11-03T21:14:05Z"\n' >/tmp/sd/generation.toml
 
 ./target/debug/sentineld \
     --config /nonexistent/sentinel.toml \
@@ -20,6 +21,7 @@ cp ../manifest/sentinel/rules/*.toml /tmp/sd/rules/
     --alerts /tmp/sd/alerts \
     --socket /tmp/sd/sock \
     --state /tmp/sd/state \
+    --generation-file /tmp/sd/generation.toml \
     >/tmp/sd/out 2>/tmp/sd/err &
 DAEMON=$!
 sleep 3
@@ -38,6 +40,8 @@ done
     echo "ASSERT FAIL: status failed"; cat /tmp/sd/status; exit 1; }
 cat /tmp/sd/status
 assert_contains /tmp/sd/status "health         ok"
+# The booted generation is reported before any LoadGeneration.
+assert_contains /tmp/sd/status "generation     gen-0007"
 
 # An exec that trips a rule must show up as an alert. The process has to
 # outlive the daemon's resolution of its exec event: env_ld is a user-space

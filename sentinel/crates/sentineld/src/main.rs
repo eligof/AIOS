@@ -42,6 +42,10 @@ struct Cli {
     /// The manifest-managed home targets, one per line (S4 fills this in).
     #[arg(long)]
     home_binds: Option<PathBuf>,
+    /// The booted generation's metadata, for `Status` until the first
+    /// `LoadGeneration`. Missing or unreadable is not fatal.
+    #[arg(long, default_value = sentineld::daemon::GENERATION_FILE)]
+    generation_file: PathBuf,
     /// Clear `CFG_ENFORCE`: the hooks observe and report but never deny.
     #[arg(long)]
     no_enforce: bool,
@@ -159,6 +163,16 @@ fn main() -> Result<()> {
         binds,
     );
     daemon.seed_table();
+    match std::fs::read_to_string(&cli.generation_file)
+        .map_err(|e| e.to_string())
+        .and_then(|t| sentineld::daemon::parse_generation(&t))
+    {
+        Ok(g) => daemon.generation = g,
+        Err(e) => eprintln!(
+            "sentineld: no booted generation from {}: {e}",
+            cli.generation_file.display()
+        ),
+    }
 
     if let Some(g) = gap {
         let now = kernel.lock().map(|k| k.wall_ms()).unwrap_or(0);

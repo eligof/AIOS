@@ -541,6 +541,25 @@ impl Daemon {
 }
 
 /// `Daemon::format_ts`, for callers outside the type.
+/// Where `aios apply` writes the booted generation's metadata.
+pub const GENERATION_FILE: &str = "/etc/aios/generation.toml";
+
+/// The generation name out of the text of `generation.toml`, in the form
+/// `aios apply` sends with `LoadGeneration` (`gen-0007`: the `id` field,
+/// zero-padded to four digits like the CLI's `GenId`). Only `id` is read;
+/// the file is the CLI's and the rest of it is none of the daemon's business.
+pub fn parse_generation(text: &str) -> Result<String, String> {
+    #[derive(serde::Deserialize)]
+    struct Meta {
+        id: u32,
+    }
+    let m: Meta = toml::from_str(text).map_err(|e| e.to_string())?;
+    if m.id == 0 || m.id > 9999 {
+        return Err(format!("generation id {} out of range", m.id));
+    }
+    Ok(format!("gen-{:04}", m.id))
+}
+
 pub fn format_ts_pub(ms: u64) -> String {
     Daemon::format_ts(ms)
 }
@@ -953,6 +972,26 @@ match = { env_ld = true }
             .filter(|a| a.rule == "sensor-overflow")
             .count();
         assert_eq!(overflows, 2);
+    }
+
+    #[test]
+    fn parse_generation_reads_the_id_in_the_form_apply_sends() {
+        let text = "id = 7\nparent = 6\ncreated = \"2026-11-03T21:14:05Z\"\n\
+                    manifest_commit = \"3f9c2a1\"\n\
+                    kernels = [\"linux-cachyos 7.3.0-4\"]\n\
+                    package_set_sha256 = \"ab\"\n";
+        assert_eq!(parse_generation(text).unwrap(), "gen-0007");
+        assert_eq!(parse_generation("id = 1234\n").unwrap(), "gen-1234");
+    }
+
+    #[test]
+    fn parse_generation_refuses_what_it_cannot_name() {
+        assert!(parse_generation("").is_err());
+        assert!(parse_generation("id = \"7\"\n").is_err());
+        assert!(parse_generation("id = 0\n").is_err());
+        assert!(parse_generation("id = 10000\n").is_err());
+        assert!(parse_generation("= broken").is_err());
+        assert!(parse_generation("parent = 3\n").is_err());
     }
 
     #[test]

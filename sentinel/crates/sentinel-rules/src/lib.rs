@@ -37,14 +37,30 @@ impl fmt::Display for RuleError {
 
 impl std::error::Error for RuleError {}
 
-/// Read every `*.toml` directly under `dir` and load them as [`load_files`].
-/// Returns the rules in load order, or every problem found.
+/// The size above which a rule file is refused (a rule pack is a few KiB).
+pub const MAX_RULE_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Whether `name` is the name of a rule file: `<non-empty stem>.toml`, a bare
+/// name (no `/`, no NUL) that does not start with `.`. Hidden files are not
+/// rules: editors drop `.foo.toml.swp`-style and `.#foo.toml` droppings next
+/// to the real file, and a lone `.toml` has no stem. The one predicate behind
+/// `load_dir`, `load_files` and `aios`'s file listing.
+pub fn is_rule_file_name(name: &str) -> bool {
+    !name.starts_with('.')
+        && !name.contains(['/', '\0'])
+        && name
+            .strip_suffix(".toml")
+            .is_some_and(|stem| !stem.is_empty())
+}
+
+/// Read every rule file ([`is_rule_file_name`]) directly under `dir` and load
+/// them as [`load_files`]. A matching entry must be a regular file of at most
+/// 1 MiB: a symlink (to `/dev/zero`, say), fifo, device or directory is an
+/// error, not something to open and read. Returns the rules in load order, or
+/// every problem found.
 pub fn load_dir(dir: &Path) -> Result<Vec<Rule>, Vec<RuleError>> {
-    let paths: Vec<_> = match std::fs::read_dir(dir) {
-        Ok(rd) => rd
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().is_some_and(|x| x == "toml"))
-            .collect(),
+    let entries: Vec<_> = match std::fs::read_dir(dir) {
+        Ok(rd) => rd.filter_map(|e| e.ok().map(|e| e.path())).collect(),
         Err(e) => {
             return Err(vec![RuleError {
                 file: dir.display().to_string(),
@@ -56,17 +72,38 @@ pub fn load_dir(dir: &Path) -> Result<Vec<Rule>, Vec<RuleError>> {
 
     let mut files = BTreeMap::new();
     let mut errors = Vec::new();
-    for p in &paths {
+    for p in &entries {
         let name = p.file_name().unwrap().to_string_lossy().into_owned();
-        match std::fs::read_to_string(p) {
+        if !is_rule_file_name(&name) {
+            continue;
+        }
+        let fail = |message: String| RuleError {
+            file: name.clone(),
+            rule: None,
+            message,
+        };
+        // `symlink_metadata`, before opening: opening a fifo blocks and a
+        // symlink to a device never ends.
+        match std::fs::symlink_metadata(p) {
+            Ok(m) if !m.file_type().is_file() => {
+                errors.push(fail("not a regular file".to_string()));
+                continue;
+            }
+            Ok(m) if m.len() > MAX_RULE_FILE_BYTES => {
+                errors.push(fail("larger than 1 MiB".to_string()));
+                continue;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                errors.push(fail(format!("cannot read: {e}")));
+                continue;
+            }
+        }
+        match read_bounded(p) {
             Ok(raw) => {
                 files.insert(name, raw);
             }
-            Err(e) => errors.push(RuleError {
-                file: name,
-                rule: None,
-                message: format!("cannot read: {e}"),
-            }),
+            Err(e) => errors.push(fail(e)),
         }
     }
     match load_files(&files) {
@@ -79,23 +116,40 @@ pub fn load_dir(dir: &Path) -> Result<Vec<Rule>, Vec<RuleError>> {
     }
 }
 
+/// Read a file as UTF-8, never more than the size limit (it may have grown
+/// since the metadata check).
+fn read_bounded(p: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let f = std::fs::File::open(p).map_err(|e| format!("cannot read: {e}"))?;
+    let mut raw = String::new();
+    f.take(MAX_RULE_FILE_BYTES + 1)
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("cannot read: {e}"))?;
+    if raw.len() as u64 > MAX_RULE_FILE_BYTES {
+        return Err("larger than 1 MiB".to_string());
+    }
+    Ok(raw)
+}
+
 /// Parse and validate rule files given as name -> TOML text, in name order.
-/// Names not ending in `.toml` are ignored, as `load_dir` ignores them. A name
-/// is a bare file name: one with a `/`, or an empty, `.` or `..` name, is an
-/// error, because it may arrive over a socket.
+/// Names that are not rule files ([`is_rule_file_name`]) are ignored, as
+/// `load_dir` ignores them. A `.toml` name with a `/` or NUL in it, or a
+/// lone `.toml`, `.` or `..`, is an error instead, because the names may
+/// arrive over a socket.
 pub fn load_files(files: &BTreeMap<String, String>) -> Result<Vec<Rule>, Vec<RuleError>> {
     let mut rules = Vec::new();
     let mut errors = Vec::new();
     for (name, raw) in files {
-        if !name.ends_with(".toml") {
-            continue;
-        }
-        if name.contains('/') || name == ".toml" || name == "." || name == ".." {
+        let path_like = name.ends_with(".toml") && name.contains(['/', '\0']);
+        if path_like || matches!(name.as_str(), ".toml" | "." | "..") {
             errors.push(RuleError {
                 file: name.clone(),
                 rule: None,
                 message: "invalid rule file name".to_string(),
             });
+            continue;
+        }
+        if !is_rule_file_name(name) {
             continue;
         }
         match model::parse(raw) {

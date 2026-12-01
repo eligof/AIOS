@@ -36,6 +36,17 @@ pub fn reply_error_name(v: &Value) -> Option<String> {
     Some(name.rsplit('.').next().unwrap_or(name).to_string())
 }
 
+/// Whether `e` is a socket read/write timeout set by [`Client::set_timeout`]
+/// (`WouldBlock` on Linux, `TimedOut` elsewhere).
+pub fn is_timeout(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<std::io::Error>().is_some_and(|io| {
+        matches!(
+            io.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        )
+    })
+}
+
 /// A connected client.
 pub struct Client {
     sock: UnixStream,
@@ -50,6 +61,13 @@ impl Client {
             sock,
             pending: Vec::new(),
         })
+    }
+
+    /// Bound every read and write on this connection (`None` = block forever, the default).
+    pub fn set_timeout(&self, t: Option<std::time::Duration>) -> Result<()> {
+        self.sock.set_read_timeout(t)?;
+        self.sock.set_write_timeout(t)?;
+        Ok(())
     }
 
     /// One call, one reply: the whole reply frame as received. An error
@@ -164,6 +182,23 @@ mod tests {
         let p = serve(d.path(), vec![]);
         let mut c = Client::connect(&p).unwrap();
         assert!(c.call_raw("Status", serde_json::json!({})).is_err());
+    }
+
+    #[test]
+    fn a_timeout_bounds_a_call_to_a_peer_that_never_replies() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("s.sock");
+        let l = UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || {
+            let (_s, _) = l.accept().unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(10));
+        });
+        let mut c = Client::connect(&path.to_string_lossy()).unwrap();
+        c.set_timeout(Some(std::time::Duration::from_millis(100)))
+            .unwrap();
+        let t = std::time::Instant::now();
+        assert!(c.call_raw("Status", serde_json::json!({})).is_err());
+        assert!(t.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]

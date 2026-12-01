@@ -3,6 +3,11 @@
 use super::{Mode, Run};
 use aios_render::RULES_DIR;
 use std::path::Path;
+use std::time::Duration;
+
+/// Rule compilation and the map swap take milliseconds; 30 s only bounds a wedged daemon,
+/// so `aios apply` cannot hang after its commit point.
+const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What `LoadGeneration` did, for the apply report.
 #[derive(Debug, Clone, PartialEq)]
@@ -13,6 +18,9 @@ pub enum Loaded {
     Rejected(Vec<String>),
     /// No daemon answered: the rules take effect at the next boot.
     NotRunning(String),
+    /// The daemon accepted the call and then did not answer in time. It may still apply the
+    /// rules later, so this is not "not running": the text is the timeout, not a cause.
+    NoAnswer(String),
 }
 
 impl Loaded {
@@ -27,6 +35,10 @@ impl Loaded {
             )],
             Loaded::NotRunning(why) => vec![format!(
                 "sentineld is not reachable ({why}); the new rules take effect at the next boot"
+            )],
+            Loaded::NoAnswer(after) => vec![format!(
+                "sentineld did not answer within {after}; it may still load the new rules, \
+                 otherwise they take effect at the next boot"
             )],
         }
     }
@@ -45,12 +57,25 @@ fn strings(v: &serde_json::Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Call `LoadGeneration` on `socket` for generation `generation` and rule directory `dir`.
+/// Call `LoadGeneration` on `socket` for generation `generation` and rule directory `dir`,
+/// waiting at most `LOAD_TIMEOUT` for the answer.
 pub fn load_generation(socket: &Path, generation: &str, dir: &Path) -> Loaded {
+    load_generation_within(socket, generation, dir, LOAD_TIMEOUT)
+}
+
+fn load_generation_within(
+    socket: &Path,
+    generation: &str,
+    dir: &Path,
+    timeout: Duration,
+) -> Loaded {
     let mut c = match sentinel_client::Client::connect(&socket.to_string_lossy()) {
         Ok(c) => c,
         Err(e) => return Loaded::NotRunning(e.to_string()),
     };
+    if let Err(e) = c.set_timeout(Some(timeout)) {
+        return Loaded::NotRunning(e.to_string());
+    }
     let params = serde_json::json!({ "gen": generation, "dir": dir.to_string_lossy() });
     match c.call_raw("LoadGeneration", params) {
         Ok(v) => match sentinel_client::reply_error_name(&v) {
@@ -63,6 +88,9 @@ pub fn load_generation(socket: &Path, generation: &str, dir: &Path) -> Loaded {
             }
             None => Loaded::Swapped(strings(&v, "changes")),
         },
+        Err(e) if sentinel_client::is_timeout(&e) => {
+            Loaded::NoAnswer(format!("{}s", timeout.as_secs_f32()))
+        }
         Err(e) => Loaded::NotRunning(e.to_string()),
     }
 }
@@ -208,5 +236,30 @@ mod tests {
         std::thread::spawn(move || drop(l.accept()));
         let loaded = load_generation(&sock, "gen-0008", Path::new("/x"));
         assert!(matches!(loaded, Loaded::NotRunning(_)), "{loaded:?}");
+    }
+
+    #[test]
+    fn a_daemon_that_never_answers_is_a_timeout_not_an_absence() {
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("s");
+        let l = UnixListener::bind(&sock).unwrap();
+        std::thread::spawn(move || {
+            let (_s, _) = l.accept().unwrap();
+            std::thread::sleep(Duration::from_secs(10));
+        });
+        let t = std::time::Instant::now();
+        let loaded = load_generation_within(
+            &sock,
+            "gen-0008",
+            Path::new("/x"),
+            Duration::from_millis(100),
+        );
+        assert!(t.elapsed() < Duration::from_secs(5));
+        assert!(matches!(loaded, Loaded::NoAnswer(_)), "{loaded:?}");
+        let w = loaded.warnings();
+        assert!(
+            w[0].contains("did not answer") && w[0].contains("may still load"),
+            "{w:?}"
+        );
     }
 }

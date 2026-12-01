@@ -28,6 +28,16 @@ fn apply_sends_the_rendered_rule_files_not_a_path() {
         serde_json::json!({ "default.toml": want })
     );
     assert!(req["parameters"].get("dir").is_none(), "{req}");
+    // The rendered sentinel.toml and the manifest commit travel too (spec 11.3), so the
+    // daemon can report config changes and attribute the alert.
+    let config =
+        fs::read_to_string(fx.layout.cand.join("etc/aios/sentinel/sentinel.toml")).unwrap();
+    assert_eq!(req["parameters"]["config"], serde_json::json!(config));
+    assert!(!outcome.manifest_commit.is_empty());
+    assert_eq!(
+        req["parameters"]["commit"],
+        serde_json::json!(outcome.manifest_commit)
+    );
     // And they are the bytes that landed in the new generation.
     let written = fs::read_to_string(
         fx.layout
@@ -71,12 +81,46 @@ fn bootstrap_never_contacts_a_daemon() {
 }
 
 #[test]
-fn a_manifest_that_disables_sentinel_makes_no_call_and_no_warning() {
+fn a_manifest_that_disables_sentinel_still_calls_the_daemon() {
+    // The running daemon raises the "enable true -> false" alert (spec 11.3).
     let mut fx = Fixture::booted();
     let raw = format!("{}\n[sentinel]\nenable = false\n", common::MANIFEST);
     fx.set_manifest(&raw);
     let rx = fx.sentinel_daemon(SENTINEL_OK);
     let outcome = fx.run().unwrap();
+    let req = rx.try_recv().expect("the daemon was told");
+    assert!(
+        req["parameters"]["config"]
+            .as_str()
+            .unwrap()
+            .contains("enable = false"),
+        "{req}"
+    );
     assert!(sentinel_warnings(&outcome.warnings).is_empty());
-    assert!(rx.try_recv().is_err(), "no call was made");
+}
+
+#[test]
+fn a_disabling_manifest_with_no_daemon_adds_no_warning() {
+    // Nothing is running to tell (the booted generation already had it off).
+    let mut fx = Fixture::booted();
+    let raw = format!("{}\n[sentinel]\nenable = false\n", common::MANIFEST);
+    fx.set_manifest(&raw);
+    let outcome = fx.run().unwrap();
+    assert!(
+        sentinel_warnings(&outcome.warnings).is_empty(),
+        "{:?}",
+        outcome.warnings
+    );
+}
+
+#[test]
+fn a_disabling_manifest_still_warns_when_the_daemon_rejects() {
+    let mut fx = Fixture::booted();
+    let raw = format!("{}\n[sentinel]\nenable = false\n", common::MANIFEST);
+    fx.set_manifest(&raw);
+    let _daemon = fx.sentinel_daemon(
+        r#"{"error":"io.aios.Sentinel.InvalidRules","parameters":{"errors":["x.toml: bad"]}}"#,
+    );
+    let outcome = fx.run().unwrap();
+    assert_eq!(sentinel_warnings(&outcome.warnings).len(), 1);
 }

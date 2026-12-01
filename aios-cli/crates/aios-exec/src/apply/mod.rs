@@ -77,6 +77,7 @@ pub fn apply(ctx: &ApplyCtx) -> Result<ApplyOutcome, StepError> {
         ukis: Vec::new(),
         esp_tmp: Vec::new(),
         sentinel_rules: BTreeMap::new(),
+        sentinel_config: None,
         notices: Vec::new(),
         warnings: Vec::new(),
         done: false,
@@ -114,6 +115,9 @@ struct Run<'a> {
     /// The rule files `render_etc` wrote (file name -> TOML text), kept to send to the
     /// daemon: sentineld lives in another mount namespace and cannot read a path of ours.
     sentinel_rules: BTreeMap<String, String>,
+    /// The rendered `sentinel.toml` text, sent with the rules so the daemon can report
+    /// config changes.
+    sentinel_config: Option<String>,
     /// See `ApplyOutcome::notices`.
     notices: Vec<String>,
     /// See `ApplyOutcome::warnings`.

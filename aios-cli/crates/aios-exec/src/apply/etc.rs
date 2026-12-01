@@ -3,7 +3,7 @@ use crate::{days_since_epoch, etcfs, read_etc_entry, read_hashes, rfc3339_utc, r
 use crate::{sha256_hex, Cmd, DirProbe, ExecError};
 use aios_gen::GenerationMeta;
 use aios_plan::{desired_etc, EtcEntry, Inputs, GENERATION_TOML, MANAGED_FILES};
-use aios_render::{home_binds, parse_managed_list, persist_dirs, RULES_DIR};
+use aios_render::{home_binds, parse_managed_list, persist_dirs, RULES_DIR, SENTINEL_TOML};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
@@ -61,6 +61,13 @@ impl Run<'_> {
         let desired = desired_etc(&inputs, &probe).map_err(|e| ExecError(e.to_string()))?;
 
         self.sentinel_rules = rule_files(&desired)?;
+        self.sentinel_config = match desired.get(SENTINEL_TOML) {
+            Some(EtcEntry::File { content, .. }) => Some(
+                String::from_utf8(content.clone())
+                    .map_err(|_| ExecError(format!("{SENTINEL_TOML} is not valid UTF-8")))?,
+            ),
+            _ => None,
+        };
 
         let previous = read_etc_entry(&etc, MANAGED_FILES).map_err(|e| ExecError(e.0))?;
         if let Some(EtcEntry::File { content, .. }) = previous {

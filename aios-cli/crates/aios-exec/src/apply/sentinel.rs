@@ -44,6 +44,17 @@ impl Loaded {
     }
 }
 
+impl Loaded {
+    /// [`warnings`](Self::warnings), except that a daemon nobody can reach is no news when the
+    /// generation being applied turns Sentinel off: there is nothing running to tell.
+    pub fn warnings_for(&self, sentinel_enabled: bool) -> Vec<String> {
+        if !sentinel_enabled && matches!(self, Loaded::NotRunning(_)) {
+            return Vec::new();
+        }
+        self.warnings()
+    }
+}
+
 /// The strings of `v[parameters][key]`, when it is an array.
 fn strings(v: &serde_json::Value, key: &str) -> Vec<String> {
     v.get("parameters")
@@ -58,21 +69,26 @@ fn strings(v: &serde_json::Value, key: &str) -> Vec<String> {
 }
 
 /// Call `LoadGeneration` on `socket` for generation `generation` with the rule `files`
-/// (name -> TOML text), waiting at most `LOAD_TIMEOUT` for the answer. The files travel in
+/// (name -> TOML text), the rendered `sentinel.toml` text `config` and the manifest `commit`,
+/// waiting at most `LOAD_TIMEOUT` for the answer. The files travel in
 /// the call: `aios apply` has a private mount namespace, so a path of ours means nothing to
 /// sentineld.
 pub fn load_generation(
     socket: &Path,
     generation: &str,
     files: &BTreeMap<String, String>,
+    config: &str,
+    commit: &str,
 ) -> Loaded {
-    load_generation_within(socket, generation, files, LOAD_TIMEOUT)
+    load_generation_within(socket, generation, files, config, commit, LOAD_TIMEOUT)
 }
 
 fn load_generation_within(
     socket: &Path,
     generation: &str,
     files: &BTreeMap<String, String>,
+    config: &str,
+    commit: &str,
     timeout: Duration,
 ) -> Loaded {
     let mut c = match sentinel_client::Client::connect(&socket.to_string_lossy()) {
@@ -82,7 +98,12 @@ fn load_generation_within(
     if let Err(e) = c.set_timeout(Some(timeout)) {
         return Loaded::NotRunning(e.to_string());
     }
-    let params = serde_json::json!({ "gen": generation, "files": files });
+    let params = serde_json::json!({
+        "gen": generation,
+        "files": files,
+        "config": config,
+        "commit": commit,
+    });
     match c.call_raw("LoadGeneration", params) {
         Ok(v) => match sentinel_client::reply_error_name(&v) {
             Some(name) => {
@@ -108,8 +129,9 @@ impl Run<'_> {
     /// would reload the old set.
     /// Every outcome is a warning, never an error: the generation is installed, so the
     /// caller adds the returned warnings to its own list, in order.
-    /// Nothing happens in bootstrap (the target has no daemon yet) or when the manifest
-    /// being applied disables Sentinel (the daemon is not wanted at the next boot).
+    /// Nothing happens in bootstrap (the target has no daemon yet). A manifest that
+    /// disables Sentinel still calls the daemon, so it can raise its alert about the change;
+    /// if none answers there is nothing to warn about.
     pub(super) fn load_sentinel(&self) -> Vec<String> {
         if !matches!(self.ctx.mode, Mode::Apply { .. }) {
             return Vec::new();
@@ -121,21 +143,20 @@ impl Run<'_> {
             .clone()
             .unwrap_or_default()
             .config;
-        if !config.enable {
-            return Vec::new();
-        }
         let l = self.ctx.layout;
         let loaded = load_generation(
             &l.sentinel_socket,
             &format!("gen-{}", self.gen),
             &self.sentinel_rules,
+            self.sentinel_config.as_deref().unwrap_or_default(),
+            &self.manifest_commit,
         );
         if let Loaded::Swapped(changes) = &loaded {
             for line in changes {
                 eprintln!("aios: sentinel: {line}");
             }
         }
-        loaded.warnings()
+        loaded.warnings_for(config.enable)
     }
 }
 
@@ -178,7 +199,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let sock = d.path().join("s");
         let rx = daemon(&sock, reply);
-        let loaded = load_generation(&sock, "gen-0008", &one_file());
+        let loaded = load_generation(&sock, "gen-0008", &one_file(), "enable = true\n", "abc123");
         (loaded, rx.recv().unwrap())
     }
 
@@ -199,6 +220,19 @@ mod tests {
         assert_eq!(req["parameters"]["gen"], "gen-0008");
         assert_eq!(req["parameters"]["files"], serde_json::json!(one_file()));
         assert!(req["parameters"].get("dir").is_none());
+        assert_eq!(req["parameters"]["config"], "enable = true\n");
+        assert_eq!(req["parameters"]["commit"], "abc123");
+    }
+
+    #[test]
+    fn nothing_running_and_sentinel_off_is_not_worth_a_warning() {
+        let gone = Loaded::NotRunning("no socket".into());
+        assert!(gone.warnings_for(false).is_empty());
+        assert_eq!(gone.warnings_for(true).len(), 1);
+        let rejected = Loaded::Rejected(vec!["bad".into()]);
+        assert_eq!(rejected.warnings_for(false).len(), 1);
+        let silent = Loaded::NoAnswer("30s".into());
+        assert_eq!(silent.warnings_for(false).len(), 1);
     }
 
     #[test]
@@ -214,7 +248,7 @@ mod tests {
     #[test]
     fn an_absent_socket_means_the_next_boot() {
         let d = tempfile::tempdir().unwrap();
-        let loaded = load_generation(&d.path().join("none"), "gen-0008", &one_file());
+        let loaded = load_generation(&d.path().join("none"), "gen-0008", &one_file(), "", "");
         assert!(matches!(loaded, Loaded::NotRunning(_)));
         let w = loaded.warnings();
         assert_eq!(w.len(), 1);
@@ -247,7 +281,7 @@ mod tests {
         let sock = d.path().join("s");
         let l = UnixListener::bind(&sock).unwrap();
         std::thread::spawn(move || drop(l.accept()));
-        let loaded = load_generation(&sock, "gen-0008", &one_file());
+        let loaded = load_generation(&sock, "gen-0008", &one_file(), "", "");
         assert!(matches!(loaded, Loaded::NotRunning(_)), "{loaded:?}");
     }
 
@@ -261,8 +295,14 @@ mod tests {
             std::thread::sleep(Duration::from_secs(10));
         });
         let t = std::time::Instant::now();
-        let loaded =
-            load_generation_within(&sock, "gen-0008", &one_file(), Duration::from_millis(100));
+        let loaded = load_generation_within(
+            &sock,
+            "gen-0008",
+            &one_file(),
+            "",
+            "",
+            Duration::from_millis(100),
+        );
         assert!(t.elapsed() < Duration::from_secs(5));
         assert!(matches!(loaded, Loaded::NoAnswer(_)), "{loaded:?}");
         let w = loaded.warnings();

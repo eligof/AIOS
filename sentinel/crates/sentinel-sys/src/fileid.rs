@@ -9,6 +9,12 @@ use std::path::Path;
 
 pub use sentinel_common::wire::FileId;
 
+const _: () = {
+    assert!(sentinel_common::wire::STATX_INO == libc::STATX_INO);
+    assert!(sentinel_common::wire::STATX_SUBVOL == libc::STATX_SUBVOL);
+    assert!(sentinel_common::wire::BTRFS_SUPER_MAGIC == libc::BTRFS_SUPER_MAGIC as u64);
+};
+
 // used by kernel_dev_of (Task 7)
 #[allow(dead_code)]
 pub(crate) fn cpath(p: &Path) -> io::Result<CString> {
@@ -28,6 +34,7 @@ pub(crate) fn statx_at(
 ) -> io::Result<libc::statx> {
     // SAFETY: statx writes only into `sx`, a zeroed plain C struct.
     let mut sx: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: `path` is NUL-terminated and outlives the call; `sx` is a valid out-pointer.
     let rc = unsafe { libc::statx(dirfd, path.as_ptr(), flags, mask, &mut sx) };
     if rc != 0 {
         return Err(io::Error::last_os_error());
@@ -38,6 +45,7 @@ pub(crate) fn statx_at(
 fn fs_magic(fd: BorrowedFd<'_>) -> io::Result<u64> {
     // SAFETY: fstatfs writes only into `sf`, a zeroed plain C struct.
     let mut sf: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is a live fd and `sf` a valid out-pointer.
     if unsafe { libc::fstatfs(fd.as_raw_fd(), &mut sf) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -56,6 +64,10 @@ pub fn open_path(path: &Path) -> io::Result<OwnedFd> {
 
 /// The `FileId` of what `fd` refers to: what the kernel's `shim_file_id`
 /// computes from the same inode.
+///
+/// Caveat: on overlayfs regular files the user-space `FileId` does NOT match
+/// the kernel's (S5 §1 spike row f), so identities of files that must match
+/// the kernel's must live on btrfs, tmpfs or another non-overlay fs.
 pub fn of_fd(fd: BorrowedFd<'_>) -> io::Result<FileId> {
     let magic = fs_magic(fd)?;
     let sx = statx_at(
@@ -128,6 +140,22 @@ mod tests {
                 FileId::kernel_dev(libc::major(m.dev()), libc::minor(m.dev()))
             );
         }
+    }
+
+    #[test]
+    fn two_files_in_one_btrfs_directory_share_the_subvolume() {
+        let d = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let (a, b) = (d.path().join("a"), d.path().join("b"));
+        std::fs::write(&a, b"x").unwrap();
+        std::fs::write(&b, b"y").unwrap();
+        if !on_btrfs(&a) {
+            eprintln!("skipped: the target directory is not on btrfs");
+            return;
+        }
+        let (ia, ib) = (of_path(&a).unwrap(), of_path(&b).unwrap());
+        assert_eq!(ia.kind, FILE_ID_BTRFS);
+        assert_eq!(ia.id, ib.id);
+        assert_ne!(ia.ino, ib.ino);
     }
 
     #[test]

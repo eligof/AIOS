@@ -17,9 +17,15 @@ pub struct ElemAttr {
     pub flags: u64,
 }
 
-pub(crate) fn sys_bpf<T>(cmd: libc::c_long, attr: &mut T) -> io::Result<libc::c_long> {
-    // SAFETY: `attr` is a live, fully initialised `repr(C)` value of the size
-    // passed, which is all bpf(2) reads or writes.
+/// Issue `bpf(cmd, attr, size_of::<T>())`.
+///
+/// # Safety
+/// `T` must be a fully initialised `repr(C)` prefix of `union bpf_attr` for
+/// `cmd`; every pointer inside it must be valid for what the command does
+/// with it (read or write) for the whole call.
+pub(crate) unsafe fn sys_bpf<T>(cmd: libc::c_long, attr: &mut T) -> io::Result<libc::c_long> {
+    // SAFETY: the caller guarantees `attr` is a valid attr of `cmd`; its size
+    // is passed, which is all bpf(2) reads or writes of it.
     let rc = unsafe {
         libc::syscall(
             libc::SYS_bpf,
@@ -46,37 +52,105 @@ pub fn pidfd_open(pid: u32) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
 }
 
-/// Set `pid`'s value in a task-storage map. The kernel keys task storage by
-/// a pidfd; the value lands on the task the pid names (a process's main
-/// thread), so call this before spawning threads.
-pub fn task_storage_set(map: BorrowedFd<'_>, pid: u32, value: u32) -> io::Result<()> {
-    let pidfd = pidfd_open(pid)?;
-    let key: i32 = pidfd.as_raw_fd();
-    let mut attr = ElemAttr {
-        map_fd: map.as_raw_fd() as u32,
-        key: &key as *const i32 as u64,
-        value: &value as *const u32 as u64,
-        ..ElemAttr::default()
-    };
-    sys_bpf(BPF_MAP_UPDATE_ELEM, &mut attr).map(|_| ())
+const BPF_OBJ_GET_INFO_BY_FD: libc::c_long = 15;
+const BPF_MAP_TYPE_TASK_STORAGE: u32 = 29;
+
+/// `union bpf_attr` as `BPF_OBJ_GET_INFO_BY_FD` reads it.
+#[repr(C)]
+#[derive(Debug, Default)]
+struct InfoAttr {
+    bpf_fd: u32,
+    info_len: u32,
+    info: u64,
 }
 
-/// `pid`'s value in a task-storage map; `None` when it has none.
-pub fn task_storage_get(map: BorrowedFd<'_>, pid: u32) -> io::Result<Option<u32>> {
-    let pidfd = pidfd_open(pid)?;
-    let key: i32 = pidfd.as_raw_fd();
-    let mut value = 0u32;
-    let mut attr = ElemAttr {
-        map_fd: map.as_raw_fd() as u32,
-        key: &key as *const i32 as u64,
-        value: &mut value as *mut u32 as u64,
-        ..ElemAttr::default()
-    };
-    match sys_bpf(BPF_MAP_LOOKUP_ELEM, &mut attr) {
-        Ok(_) => Ok(Some(value)),
-        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(None),
-        Err(e) => Err(e),
+/// The head of `struct bpf_map_info` (type, id, key_size, value_size).
+#[repr(C)]
+#[derive(Debug, Default)]
+struct MapInfoHead {
+    map_type: u32,
+    id: u32,
+    key_size: u32,
+    value_size: u32,
+}
+
+/// An fd verified to be a task-storage map with 4-byte keys (pidfds) and
+/// 4-byte values, so the raw lookups below never read or write past the
+/// buffers they pass.
+#[derive(Debug, Clone, Copy)]
+pub struct TaskStorageMap<'a>(BorrowedFd<'a>);
+
+impl<'a> TaskStorageMap<'a> {
+    /// `InvalidInput` unless `fd` is a `BPF_MAP_TYPE_TASK_STORAGE` map with
+    /// `key_size == 4` and `value_size == 4`.
+    pub fn check(fd: BorrowedFd<'a>) -> io::Result<Self> {
+        let mut info = MapInfoHead::default();
+        let mut attr = InfoAttr {
+            bpf_fd: fd.as_raw_fd() as u32,
+            info_len: std::mem::size_of::<MapInfoHead>() as u32,
+            info: &mut info as *mut MapInfoHead as u64,
+        };
+        // SAFETY: `InfoAttr` is the initialised attr of GET_INFO_BY_FD and
+        // `info` is a live buffer of `info_len` bytes the kernel fills.
+        unsafe { sys_bpf(BPF_OBJ_GET_INFO_BY_FD, &mut attr) }?;
+        if info.map_type != BPF_MAP_TYPE_TASK_STORAGE || info.key_size != 4 || info.value_size != 4
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "not a 4-byte-key, 4-byte-value task-storage map (type {}, key {}, value {})",
+                    info.map_type, info.key_size, info.value_size
+                ),
+            ));
+        }
+        Ok(TaskStorageMap(fd))
     }
+
+    /// Set `pid`'s value. The kernel keys task storage by a pidfd; the value
+    /// lands on the task the pid names (a process's main thread), so call
+    /// this before spawning threads.
+    pub fn set(&self, pid: u32, value: u32) -> io::Result<()> {
+        let pidfd = pidfd_open(pid)?;
+        let key: i32 = pidfd.as_raw_fd();
+        let mut attr = ElemAttr {
+            map_fd: self.0.as_raw_fd() as u32,
+            key: &key as *const i32 as u64,
+            value: &value as *const u32 as u64,
+            ..ElemAttr::default()
+        };
+        // SAFETY: ElemAttr is the UPDATE_ELEM attr; key and value are live
+        // 4-byte buffers, matching the sizes `check` verified.
+        unsafe { sys_bpf(BPF_MAP_UPDATE_ELEM, &mut attr) }.map(|_| ())
+    }
+
+    /// `pid`'s value; `None` when it has none.
+    pub fn get(&self, pid: u32) -> io::Result<Option<u32>> {
+        let pidfd = pidfd_open(pid)?;
+        let key: i32 = pidfd.as_raw_fd();
+        let mut value = 0u32;
+        let mut attr = ElemAttr {
+            map_fd: self.0.as_raw_fd() as u32,
+            key: &key as *const i32 as u64,
+            value: &mut value as *mut u32 as u64,
+            ..ElemAttr::default()
+        };
+        // SAFETY: as in `set`; the kernel writes `value_size` == 4 bytes.
+        match unsafe { sys_bpf(BPF_MAP_LOOKUP_ELEM, &mut attr) } {
+            Ok(_) => Ok(Some(value)),
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// [`TaskStorageMap::check`] then [`TaskStorageMap::set`].
+pub fn task_storage_set(map: BorrowedFd<'_>, pid: u32, value: u32) -> io::Result<()> {
+    TaskStorageMap::check(map)?.set(pid, value)
+}
+
+/// [`TaskStorageMap::check`] then [`TaskStorageMap::get`].
+pub fn task_storage_get(map: BorrowedFd<'_>, pid: u32) -> io::Result<Option<u32>> {
+    TaskStorageMap::check(map)?.get(pid)
 }
 
 #[cfg(test)]
@@ -104,10 +178,24 @@ mod tests {
         assert!(pidfd_open(u32::MAX >> 1).is_err());
     }
 
+    // The pid-to-pidfd key encoding and the 4-byte value are proven against a
+    // real task-storage map by Task 5's VM scenario (restart_trusted): the
+    // host sets kernel.unprivileged_bpf_disabled=2, so here bpf() answers
+    // EPERM before it looks at the fd.
     #[test]
     fn a_task_storage_update_through_something_that_is_no_map_fails() {
         let f = std::fs::File::open("/dev/null").unwrap();
-        assert!(task_storage_set(f.as_fd(), std::process::id(), 1).is_err());
-        assert!(task_storage_get(f.as_fd(), std::process::id()).is_err());
+        for e in [
+            task_storage_set(f.as_fd(), std::process::id(), 1).unwrap_err(),
+            task_storage_get(f.as_fd(), std::process::id()).unwrap_err(),
+            TaskStorageMap::check(f.as_fd()).unwrap_err(),
+        ] {
+            let errno = e.raw_os_error();
+            assert!(
+                matches!(errno, Some(libc::EPERM | libc::EINVAL | libc::EBADF))
+                    || e.kind() == io::ErrorKind::InvalidInput,
+                "unexpected error {e}"
+            );
+        }
     }
 }

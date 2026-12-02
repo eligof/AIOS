@@ -483,7 +483,19 @@ unsafe fn try_bpf(ctx: &LsmContext) -> Result<i32, i32> {
     } else {
         0
     };
-    let refusal = crate::guard::bpf_refusal(cmd, prog_type);
+    let id = if matches!(
+        cmd,
+        crate::guard::BPF_PROG_GET_FD_BY_ID
+            | crate::guard::BPF_MAP_GET_FD_BY_ID
+            | crate::guard::BPF_LINK_GET_FD_BY_ID
+    ) {
+        // start_id/prog_id/map_id/link_id share offset 0 of the kernel's own
+        // copy of bpf_attr (UAPI): no user-memory race.
+        aya_ebpf::helpers::bpf_probe_read_kernel(attr as *const u32).unwrap_or(0)
+    } else {
+        0
+    };
+    let refusal = crate::guard::bpf_refusal(cmd, prog_type, id);
     let mut deny = None;
     if let Some(mut e) = emit::reserve() {
         let p = e.as_mut_ptr();
@@ -491,6 +503,8 @@ unsafe fn try_bpf(ctx: &LsmContext) -> Result<i32, i32> {
             facts_kern::set_uid_facts(p, core.uid);
             (*p).payload.bpf.cmd = cmd;
             (*p).payload.bpf.prog_type = prog_type;
+            (*p).payload.bpf.id = id;
+            (*p).payload.bpf._pad = 0;
             let v = crate::engine::evaluate((*p).hdr.kind, &Facts((*p).hdr.facts));
             deny = crate::engine::apply_verdict(p, &v);
             if let Some(r) = refusal {

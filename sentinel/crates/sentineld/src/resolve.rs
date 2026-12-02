@@ -289,6 +289,17 @@ impl Resolved {
                 let b = unsafe { ev.payload.bpf };
                 detail["cmd"] = b.cmd.into();
                 detail["prog_type"] = b.prog_type.into();
+                // S5 §1.2: the object a *_GET_FD_BY_ID (13, 14, 30) or a
+                // backstop hook asked for.
+                if matches!(
+                    b.cmd,
+                    13 | 14
+                        | 30
+                        | sentinel_common::wire::BPF_CMD_MAP_FD_HOOK
+                        | sentinel_common::wire::BPF_CMD_PROG_FD_HOOK
+                ) {
+                    detail["id"] = b.id.into();
+                }
             }
             EventKind::Signal => {
                 // SAFETY: the kernel wrote the signal variant for this kind.
@@ -825,5 +836,32 @@ mod tests {
         assert!(r.detail.get("mnt_id").is_none(), "no payload was decoded");
         assert_eq!(r.path, "");
         assert_eq!(r.net, None);
+    }
+
+    #[test]
+    fn a_refused_fd_by_id_names_the_object() {
+        use sentinel_common::wire::{BpfPayload, BPF_CMD_MAP_FD_HOOK, BPF_CMD_PROG_FD_HOOK};
+        let bpf = |cmd: u32, id: u32| RawEvent {
+            hdr: hdr(EventKind::Bpf, 200),
+            payload: EventPayload {
+                bpf: BpfPayload {
+                    cmd,
+                    prog_type: 0,
+                    id,
+                    _pad: 0,
+                },
+            },
+        };
+        let (t, src) = fixture();
+        let b = HomeBinds::default();
+        for cmd in [13, 14, 30, BPF_CMD_MAP_FD_HOOK, BPF_CMD_PROG_FD_HOOK] {
+            let r = Resolved::from_raw(&bpf(cmd, 42), &t, &src, &b).unwrap();
+            assert_eq!(r.detail["id"], 42, "cmd {cmd}");
+        }
+        let r = Resolved::from_raw(&bpf(5, 0), &t, &src, &b).unwrap();
+        assert!(
+            r.detail.get("id").is_none(),
+            "a program load names no object"
+        );
     }
 }

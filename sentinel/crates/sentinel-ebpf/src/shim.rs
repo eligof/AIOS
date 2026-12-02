@@ -69,6 +69,8 @@ unsafe extern "C" {
     fn shim_file_id(file: *const c_void, out: *mut FileId) -> i32;
     fn shim_inode_file_id(inode: *const c_void, out: *mut FileId) -> i32;
     fn shim_exec_untrusted(bprm: *const c_void) -> i32;
+    fn shim_bpf_map_id(map: *const c_void, id: *mut u32) -> i32;
+    fn shim_bpf_prog_id(prog: *const c_void, id: *mut u32) -> i32;
 }
 
 /// Core ids of the current task (pid/tid/ppid/uid/euid + cgroup id).
@@ -291,6 +293,26 @@ pub unsafe fn inode_file_id(inode: *const c_void) -> Option<FileId> {
     let mut o = FileId::NONE;
     if shim_inode_file_id(inode, &mut o) == 0 && o.is_set() {
         Some(o)
+    } else {
+        None
+    }
+}
+
+/// `map->id` of a `struct bpf_map*`.
+pub unsafe fn bpf_map_id(map: *const c_void) -> Option<u32> {
+    let mut v = 0u32;
+    if shim_bpf_map_id(map, &mut v) == 0 {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+/// `prog->aux->id` of a `struct bpf_prog*`.
+pub unsafe fn bpf_prog_id(prog: *const c_void) -> Option<u32> {
+    let mut v = 0u32;
+    if shim_bpf_prog_id(prog, &mut v) == 0 {
+        Some(v)
     } else {
         None
     }

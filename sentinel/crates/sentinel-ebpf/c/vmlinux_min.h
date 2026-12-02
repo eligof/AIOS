@@ -36,6 +36,10 @@ struct btrfs_key { __u64 objectid; __u8 type; __u64 offset; } __attribute__((pac
 struct btrfs_root { struct btrfs_key root_key; unsigned int anon_dev; };
 struct btrfs_inode { struct btrfs_root *root; struct inode vfs_inode; };
 struct vfsmount {};
+/* S5 §1.2: object ids, for the bpf_map / bpf_prog backstop hooks. */
+struct bpf_map { __u32 id; };
+struct bpf_prog_aux { __u32 id; };
+struct bpf_prog { struct bpf_prog_aux *aux; };
 struct path { struct vfsmount *mnt; struct dentry *dentry; };
 struct file { struct inode *f_inode; struct path f_path; unsigned int f_mode; };
 struct mount { struct vfsmount mnt; int mnt_id; };

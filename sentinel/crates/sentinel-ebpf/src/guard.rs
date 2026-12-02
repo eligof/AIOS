@@ -6,7 +6,7 @@
 //! image is the recorded `SENTINEL_EXE` and copied to every child (S5 §1.1).
 //! A tgid is never trusted: it outlives the process that owned it.
 
-use crate::maps::{CONFIG, SENTINEL_EXE, TRUST};
+use crate::maps::{CONFIG, GUARDED_BPF, SENTINEL_EXE, TRUST};
 use crate::{emit, facts_kern, shim};
 use aya_ebpf::bindings::task_struct;
 use aya_ebpf::helpers::bpf_get_current_pid_tgid;
@@ -15,7 +15,9 @@ use aya_ebpf::{macros::lsm, programs::LsmContext};
 use core::ffi::c_void;
 use sentinel_common::event::EventKind;
 use sentinel_common::wire::{
-    FileId, GuardKey, GuardReason, KVerdict, RawEvent, CFG_SELFGUARD, MARK_DAEMON,
+    bpf_guard_key, FileId, GuardKey, GuardReason, KVerdict, RawEvent, BPF_CMD_MAP_FD_HOOK,
+    BPF_CMD_PROG_FD_HOOK, BPF_KIND_LINK, BPF_KIND_MAP, BPF_KIND_MOUNT, BPF_KIND_PROG,
+    CFG_SELFGUARD, MARK_DAEMON,
 };
 
 pub fn selfguard_on() -> bool {
@@ -453,8 +455,12 @@ pub fn sendmsg(ctx: LsmContext) -> i32 {
 
 // ---- the BPF self-guard ----
 
-/// `enum bpf_cmd`: BPF_PROG_LOAD.
+/// `enum bpf_cmd` values the self-guard reads.
 pub const BPF_PROG_LOAD: u32 = 5;
+pub const BPF_OBJ_GET: u32 = 7;
+pub const BPF_PROG_GET_FD_BY_ID: u32 = 13;
+pub const BPF_MAP_GET_FD_BY_ID: u32 = 14;
+pub const BPF_LINK_GET_FD_BY_ID: u32 = 30;
 
 /// Program types able to observe or blind the system: kprobe, tracepoint,
 /// perf event, raw tracepoint (+writable), tracing (fentry/fexit/iter),
@@ -463,14 +469,111 @@ pub fn is_hostile_prog_type(t: u32) -> bool {
     matches!(t, 2 | 5 | 7 | 17 | 24 | 26 | 28 | 29)
 }
 
-/// Whether the self-guard refuses this `bpf()` command, and why. Decided
-/// before any event is built, so a full ring cannot turn it into an allow.
-pub fn bpf_refusal(cmd: u32, prog_type: u32) -> Option<GuardReason> {
+/// Is this one of Sentinel's objects, or a mount its pins hang on (S5 §1.2)?
+#[inline(always)]
+pub fn bpf_guarded(kind: u32, id: u32) -> bool {
+    unsafe { GUARDED_BPF.get(&bpf_guard_key(kind, id)).is_some() }
+}
+
+/// Whether the self-guard refuses this `bpf()` command, and why. `id` is the
+/// object a `*_GET_FD_BY_ID` asks for. Decided before any event is built, so
+/// a full ring cannot turn it into an allow.
+pub fn bpf_refusal(cmd: u32, prog_type: u32, id: u32) -> Option<GuardReason> {
     if !selfguard_on() || exempt() {
         return None;
     }
-    if cmd == BPF_PROG_LOAD && is_hostile_prog_type(prog_type) {
-        return Some(GuardReason::BpfLoad);
+    match cmd {
+        BPF_PROG_LOAD if is_hostile_prog_type(prog_type) => Some(GuardReason::BpfLoad),
+        // Nothing but PID 1 and the daemon needs to open a pin, and a pinned
+        // link reaches no LSM hook of its own: refuse every BPF_OBJ_GET.
+        BPF_OBJ_GET => Some(GuardReason::BpfFd),
+        BPF_MAP_GET_FD_BY_ID if bpf_guarded(BPF_KIND_MAP, id) => Some(GuardReason::BpfFd),
+        BPF_PROG_GET_FD_BY_ID if bpf_guarded(BPF_KIND_PROG, id) => Some(GuardReason::BpfFd),
+        BPF_LINK_GET_FD_BY_ID if bpf_guarded(BPF_KIND_LINK, id) => Some(GuardReason::BpfFd),
+        _ => None,
     }
-    None
+}
+
+/// Refuse an fd to one of Sentinel's objects from a backstop hook, reported
+/// as a Bpf event naming the object. The verdict is already made: a full
+/// ring loses the report, never the refusal.
+pub unsafe fn refuse_bpf(cmd: u32, id: u32) -> i32 {
+    if let Some(mut e) = emit::reserve() {
+        let p = e.as_mut_ptr();
+        match facts_kern::fill_header(p, EventKind::Bpf as u8) {
+            Some(core) => {
+                facts_kern::set_uid_facts(p, core.uid);
+                (*p).payload.bpf.cmd = cmd;
+                (*p).payload.bpf.prog_type = 0;
+                (*p).payload.bpf.id = id;
+                (*p).payload.bpf._pad = 0;
+                mark_refused(p, GuardReason::BpfFd);
+                e.submit(0);
+            }
+            None => e.discard(0),
+        }
+    }
+    -1 // -EPERM
+}
+
+/// bpf_map(map, fmode, ret@2): every new fd to a map passes here, whatever
+/// made it -- a backstop behind security_bpf's refusals (S5 §1.2).
+#[lsm(hook = "bpf_map")]
+pub fn guard_bpf_map(ctx: LsmContext) -> i32 {
+    unsafe {
+        let ret: i64 = ctx.arg(2);
+        if ret != 0 {
+            return ret as i32;
+        }
+        if !selfguard_on() || exempt() {
+            return 0;
+        }
+        match shim::bpf_map_id(ctx.arg(0)) {
+            Some(id) if bpf_guarded(BPF_KIND_MAP, id) => refuse_bpf(BPF_CMD_MAP_FD_HOOK, id),
+            _ => 0,
+        }
+    }
+}
+
+/// bpf_prog(prog, ret@1): the same for every new fd to a program.
+#[lsm(hook = "bpf_prog")]
+pub fn guard_bpf_prog(ctx: LsmContext) -> i32 {
+    unsafe {
+        let ret: i64 = ctx.arg(1);
+        if ret != 0 {
+            return ret as i32;
+        }
+        if !selfguard_on() || exempt() {
+            return 0;
+        }
+        match shim::bpf_prog_id(ctx.arg(0)) {
+            Some(id) if bpf_guarded(BPF_KIND_PROG, id) => refuse_bpf(BPF_CMD_PROG_FD_HOOK, id),
+            _ => 0,
+        }
+    }
+}
+
+/// sb_umount(mnt, flags, ret@2): the bpffs mount holding Sentinel's pins, and
+/// every mount it hangs under, stay mounted for everyone but PID 1
+/// (shutdown). Unmounting the bpffs drops every pin, and with them every link
+/// the daemon does not hold; a lazy unmount of `/sys` detaches the bpffs
+/// without this hook ever seeing it, so its ancestors are guarded too (S5
+/// §1.2). Matched by mount id -- the mounts of the daemon's namespace: a copy
+/// in another namespace (systemd's PrivateNetwork= unmounts /sys and all
+/// under it in every such service) keeps no pin alive and stays the owner's.
+#[lsm(hook = "sb_umount")]
+pub fn guard_umount(ctx: LsmContext) -> i32 {
+    unsafe {
+        let ret: i64 = ctx.arg(2);
+        if ret != 0 {
+            return ret as i32;
+        }
+        if !selfguard_on() || current_tgid() == 1 {
+            return 0;
+        }
+        match shim::mount_id(ctx.arg(0)) {
+            Some(id) if bpf_guarded(BPF_KIND_MOUNT, id) => refuse(GuardReason::Umount),
+            _ => 0,
+        }
+    }
 }

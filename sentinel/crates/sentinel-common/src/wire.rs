@@ -99,6 +99,10 @@ pub struct ModulePayload {
 pub struct BpfPayload {
     pub cmd: u32,
     pub prog_type: u32,
+    /// The object a `*_GET_FD_BY_ID` command, or a backstop hook, asked for
+    /// (S5 §1.2); 0 otherwise.
+    pub id: u32,
+    pub _pad: u32,
 }
 
 #[repr(C)]
@@ -164,8 +168,8 @@ pub struct PortRange {
 #[derive(Clone, Copy)]
 pub struct KConfig {
     pub lockdown_after_ns: u64,
-    /// Was `sentineld_tgid`: trust is the TRUST mark now (S5 §1.1). Task 7
-    /// reuses the slot for `bpffs_dev`.
+    /// Was `sentineld_tgid`: trust is the TRUST mark now (S5 §1.1). Unused:
+    /// the bpffs umount guard keys on mount ids in `GUARDED_BPF` (S5 §1.2).
     pub _reserved: u32,
     pub flags: u32,
     /// mnt_id of the read-only /usr mount (lockdown allows exec only from it).
@@ -303,6 +307,26 @@ impl FileId {
 pub const MARK_DAEMON: u32 = 1 << 0;
 pub const MARK_LOADER: u32 = 1 << 1;
 
+/// `GUARDED_BPF` key kinds (S5 §1.2): map, program, link and mount ids are
+/// four separate id spaces.
+pub const BPF_KIND_MAP: u32 = 1;
+pub const BPF_KIND_PROG: u32 = 2;
+pub const BPF_KIND_LINK: u32 = 3;
+/// A mount in the daemon's namespace that unmounting would take the pins'
+/// bpffs with: that bpffs mount and every mount it hangs under.
+pub const BPF_KIND_MOUNT: u32 = 4;
+/// Capacity of `GUARDED_BPF`.
+pub const MAX_GUARDED_BPF: usize = 256;
+/// `BpfPayload.cmd` of a refusal by the `bpf_map` / `bpf_prog` backstop
+/// hooks, which see an fd being made rather than a command.
+pub const BPF_CMD_MAP_FD_HOOK: u32 = 1000;
+pub const BPF_CMD_PROG_FD_HOOK: u32 = 1001;
+
+/// The `GUARDED_BPF` key of one of Sentinel's objects.
+pub const fn bpf_guard_key(kind: u32, id: u32) -> u64 {
+    ((kind as u64) << 32) | id as u64
+}
+
 /// Why the self-guard refused something — or, for `Mount`, reported it
 /// without refusing. Carried in `EventHeader.guard`; 0 is "not a guard event".
 #[repr(u8)]
@@ -318,7 +342,7 @@ pub enum GuardReason {
     BpfLoad = 4,
     /// An fd to one of Sentinel's BPF objects, or any `BPF_OBJ_GET`.
     BpfFd = 5,
-    /// Unmounting the bpffs that holds Sentinel's pins.
+    /// Unmounting the bpffs that holds Sentinel's pins, or a mount it hangs under.
     Umount = 6,
     /// A write to the daemon's cgroup, or `cgroup.kill`/`cgroup.freeze` of an ancestor.
     Cgroup = 7,
@@ -555,6 +579,32 @@ mod tests {
     fn the_guard_byte_keeps_the_header_at_80_bytes() {
         assert_eq!(size_of::<EventHeader>(), 80);
         assert_eq!(core::mem::offset_of!(EventHeader, guard), 2);
+    }
+
+    #[test]
+    fn guarded_bpf_keys_keep_the_id_spaces_apart() {
+        assert_ne!(
+            bpf_guard_key(BPF_KIND_MAP, 7),
+            bpf_guard_key(BPF_KIND_PROG, 7)
+        );
+        assert_ne!(
+            bpf_guard_key(BPF_KIND_PROG, 7),
+            bpf_guard_key(BPF_KIND_LINK, 7)
+        );
+        assert_ne!(
+            bpf_guard_key(BPF_KIND_LINK, 7),
+            bpf_guard_key(BPF_KIND_MOUNT, 7)
+        );
+        assert_eq!(bpf_guard_key(BPF_KIND_LINK, 7) & 0xffff_ffff, 7);
+        assert_eq!(bpf_guard_key(BPF_KIND_LINK, 7) >> 32, BPF_KIND_LINK as u64);
+    }
+
+    #[test]
+    fn the_bpf_payload_carries_an_id_and_still_fits() {
+        assert_eq!(size_of::<BpfPayload>(), 16);
+        assert!(size_of::<BpfPayload>() <= size_of::<ExecPayload>());
+        assert_eq!(core::mem::offset_of!(BpfPayload, id), 8);
+        assert_eq!(size_of::<KConfig>(), 24);
     }
 
     #[test]

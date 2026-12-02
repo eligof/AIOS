@@ -17,6 +17,11 @@
 #      code runs in a clean, marked exec of the binary before its own: it is
 #      linked statically, so LD_PRELOAD, /etc/ld.so.preload and a program
 #      interpreter bind-mounted in a private mount namespace load nothing;
+#  (e) nothing reaches the kernel side but through the guard (S5 §1.2): an
+#      impostor (the same bytes at another inode) is refused the pins; a
+#      trusted exec whose bpffs does not hold them -- a fresh bpffs in a
+#      private mount namespace, empty or with a forged pin set -- loads no
+#      second kernel side and drives no forgery;
 #  (c) the refusals, the one in (a) made while no daemon ran included, reach
 #      the new daemon's store as critical self-guard alerts.
 set -eu
@@ -47,6 +52,7 @@ TOML
 printf 'lockdown_after = "30s"\n' >$D/sentinel.toml
 "$CC" -o $D/traced_exec tests/vm/payloads/traced_exec.c
 "$CC" -o $D/seccomp_exec tests/vm/payloads/seccomp_exec.c
+"$CC" -o $D/bpf_ops tests/vm/payloads/bpf_ops.c
 
 # The trusted binary lives on btrfs, as /usr/bin/sentineld does in
 # production: the VM's /tmp, the shared build tree and /usr are overlayfs,
@@ -293,6 +299,53 @@ for route in LD_PRELOAD /etc/ld.so.preload interpreter; do
     echo "(d) $route ran its payload in /usr/bin/true (its kill refused) and nothing in sentineld"
 done
 
+# (e) An impostor -- the same bytes at another inode -- is not the recorded
+# FileId, so it is not marked, and the guard keeps it off every pin.
+cp ./target/debug/sentineld $D/impostor
+rc=0
+timeout 20 $D/impostor --config $D/sentinel.toml --rules $D/rules --alerts $D/alerts-imp \
+    --socket $D/sock-imp --state $D/state-imp >$D/out-imp 2>$D/err-imp || rc=$?
+cat $D/err-imp
+[ "$rc" -ne 0 ] || { echo "ASSERT FAIL: an impostor sentineld started on the pins"; exit 1; }
+grep -q "Operation not permitted" $D/err-imp || { echo "ASSERT FAIL: the impostor was not refused the pins"; exit 1; }
+echo "(e) an impostor sentineld was refused the pins"
+
+# (e) The trusted binary, exec'd where /sys/fs/bpf is a fresh bpffs: it is
+# marked (its FileId is the same in every mount namespace) but must not load
+# a second kernel side next to the live one...
+ns_start() { # tag [forge]: run the trusted binary in a private mount namespace
+    rc=0
+    timeout 30 unshare -m sh $D/ns.sh "$2" $BIN --no-selfguard --config $D/sentinel.toml \
+        --rules $D/rules --alerts "$D/alerts-$1" --socket "$D/sock-$1" --state "$D/state-$1" \
+        >"$D/out-$1" 2>"$D/err-$1" || rc=$?
+    cat "$D/err-$1"
+    [ "$rc" -ne 0 ] || { echo "ASSERT FAIL: the $1 start of sentineld ran"; exit 1; }
+    ! grep -qF "sentineld: ready" "$D/err-$1" || { echo "ASSERT FAIL: the $1 start became ready"; exit 1; }
+}
+MAPS=$(ls /sys/fs/bpf/aios-sentinel/maps)
+LINKS=$(ls /sys/fs/bpf/aios-sentinel/links)
+P=/sys/fs/bpf/aios-sentinel
+cat >$D/ns.sh <<EOF
+set -eu
+mount -t bpf none /sys/fs/bpf
+if [ "\$1" = forge ]; then
+    mkdir -p $P/maps $P/links
+    $D/bpf_ops pin-maps $(for m in $MAPS; do printf '%s/maps/%s ' $P "$m"; done) \\
+        $(for l in $LINKS; do printf '%s/links/%s ' $P "$l"; done)
+fi
+shift
+exec "\$@"
+EOF
+ns_start fresh none
+assert_contains $D/err-fresh "is already loaded"
+echo "(e) a trusted exec on a fresh bpffs did not load a second kernel side"
+# ... nor drive a forged pin set as if it were the kernel side.
+ns_start forged forge
+assert_contains $D/err-forged "reusing the pinned kernel side"
+assert_contains $D/err-forged "is not the live kernel side"
+echo "(e) a trusted exec on a forged pin set did not take it for the kernel side"
+alive "$D2" || { echo "ASSERT FAIL: the daemon is gone"; exit 1; }
+
 # (c) the refusals, the one made in the gap included, are in the new
 # daemon's store, each a critical self-guard alert
 sleep 1
@@ -309,7 +362,7 @@ for a in alerts:
     ev = a.get("event") or {}
     if a.get("severity") == "critical" and a.get("outcome") == "denied":
         seen.add(ev.get("guard"))
-missing = {"file", "signal", "rlimit"} - seen
+missing = {"file", "signal", "rlimit", "bpf-fd"} - seen
 if missing:
     print("ASSERT FAIL: no critical, denied self-guard alert for", sorted(missing))
     sys.exit(1)

@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
-const MAP_NAMES: [&str; 15] = [
+const MAP_NAMES: [&str; 16] = [
     "EVENTS",
     "DROPS",
     "HEARTBEAT",
@@ -17,6 +17,7 @@ const MAP_NAMES: [&str; 15] = [
     "CONFIG",
     "TRUST",
     "SENTINEL_EXE",
+    "GUARDED_BPF",
 ];
 
 #[derive(Parser)]
@@ -620,7 +621,10 @@ fn event_json(ev: &sentinel_common::wire::RawEvent) -> String {
     } else if h.kind == EventKind::Bpf as u8 {
         // SAFETY: for Bpf events the kernel side wrote the bpf variant.
         let b = unsafe { ev.payload.bpf };
-        format!(",\"bpf_cmd\":{},\"prog_type\":{}", b.cmd, b.prog_type)
+        format!(
+            ",\"bpf_cmd\":{},\"prog_type\":{},\"bpf_id\":{}",
+            b.cmd, b.prog_type, b.id
+        )
     } else if h.kind == EventKind::Signal as u8 {
         // SAFETY: for Signal events the kernel side wrote the signal variant.
         let s = unsafe { ev.payload.signal };

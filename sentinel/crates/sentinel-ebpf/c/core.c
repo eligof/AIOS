@@ -341,3 +341,19 @@ int shim_exec_untrusted(const void *bprm)
 		return 1;
 	return mode != 0;
 }
+
+/* ---- BPF object identities (S5 §1.2) ---- */
+
+int shim_bpf_map_id(const void *map, unsigned int *id)
+{
+	const struct bpf_map *m = map;
+
+	return BPF_CORE_READ_INTO(id, m, id);
+}
+
+int shim_bpf_prog_id(const void *prog, unsigned int *id)
+{
+	const struct bpf_prog *p = prog;
+
+	return BPF_CORE_READ_INTO(id, p, aux, id);
+}

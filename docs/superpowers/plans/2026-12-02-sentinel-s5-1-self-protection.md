@@ -12,6 +12,14 @@
 
 **Controller amendment (2026-12-02, binding):** executable identities — `SENTINEL_EXE` (1.1) and `bpf_loaders` (1.3) — are a filesystem identity `FileId { kind, id, ino }`, never `(mnt_id, ino)`: mount ids change in every mount-namespace copy (`unshare -m`, systemd `ProtectSystem=`/`PrivateTmp=`, bwrap). `kind = 1` (btrfs): `id` = subvolume root objectid, read in the kernel via CO-RE from `BTRFS_I(inode)->root->root_key.objectid` and in user space from `statx(STATX_SUBVOL).stx_subvol`; `kind = 2` (any other fs): `id` = the superblock's `s_dev` (kernel encoding `major << 20 | minor`, from `stx_dev_major/minor`). `FileId` lives in `sentinel-common`; the C shim exports `shim_file_id(file, out)` and `shim_inode_file_id(inode, out)` for S5 §3 to reuse.
 
+**Spike amendments (2026-12-02, binding — from `2026-12-02-sentinel-s5-1-spike-notes.md`, commit 5811307; they override the task text below where they conflict):**
+
+1. **Row c FAILED** — on 7.3 the verifier treats `file->f_path.dentry` as untrusted, so `shim_file_marks`' inode-storage walk cannot load in `file_open`. **Task 10 takes its `GUARD_IDS` fallback** (a hash keyed by `FileId`), which passed every c-* check (hardlink, bind mount, mount namespace, btrfs, cgroupfs, a second cgroup2 mount, `drop_caches`). **Task 11's cgroup marks ride on the same `FileId`-keyed `GUARD_IDS` mechanism** — not inode storage (Task 11's sentence saying row c confirmed inode-storage marks on cgroupfs is wrong).
+2. **aya refuses the task-storage map by default.** Load the object with `EbpfLoader::new().allow_unsupported_maps()…load(…)` in `sentinel/crates/sentineld/src/loader.rs` (~L203) and in **every** `Ebpf::load` call in `sentinel/crates/ebpf-loadtest/src/main.rs` (Task 5).
+3. **C-defined maps** (`GUARD_IDS`, and Task 5's C fallback for `TRUST` if ever used) must be declared `const` (else they land in a second `.maps` section and aya cannot find the symbol), **and** `sentinel-ebpf/build.rs` must pass `--export=<NAME>` to bpf-linker for each C map (else aya binds the wrong map — a debug-build panic, a silent mis-binding in release).
+4. **Row f FAILED on overlayfs only** (tmpfs, btrfs, bind mount and `unshare -m` pass). Production `/usr` is btrfs, so the primary design holds; in VM scenarios the VM's `/tmp`, the shared repo and `/usr` are all overlayfs, so any scenario that needs a trusted or loader-marked binary copies it onto a **freshly mounted tmpfs** (`mount -t tmpfs none "$D/fs"`), never `/tmp` (Tasks 5 and 8).
+5. VM scenarios must require every expected result line, not only the exit code (the spike's toolchain run once exited 0 after a crash).
+
 ---
 
 ## Shared contract reference

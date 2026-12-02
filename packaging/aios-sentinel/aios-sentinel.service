@@ -47,6 +47,16 @@ LogsDirectoryMode=0700
 # ProtectClock=, ProtectHostname=. NoNewPrivileges= installs none itself; it
 # stays out with them as the flag an unprivileged filter needs.
 # tests/bats/sentinel-pkgbuild.bats refuses every one of them here.
+#
+# No mount namespace of its own either (S5 §1.2). The daemon guards the mounts
+# its pins hang on in the system's mount table, and refuses to start outside
+# PID 1's mount namespace: PrivateTmp=, PrivateMounts=, PrivateNetwork=,
+# PrivateIPC=, PrivateUsers=, PrivatePIDs=, PrivateBPF=, ProtectSystem=,
+# ProtectHome=, ProtectControlGroups=, ProtectProc=, ProcSubset=, MountAPIVFS=,
+# BindLogSockets=, ReadWritePaths=, ReadOnlyPaths=, InaccessiblePaths=,
+# ExecPaths=, NoExecPaths=, TemporaryFileSystem=, BindPaths=,
+# BindReadOnlyPaths=, RootDirectory=, RootImage= and the rest the same test
+# lists would each give it one.
 
 [Install]
 WantedBy=sysinit.target

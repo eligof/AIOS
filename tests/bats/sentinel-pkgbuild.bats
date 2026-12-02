@@ -2,7 +2,8 @@
 # packaging/aios-sentinel: sentineld is linked statically (S5 §1.1: nothing can
 # preload code into it) and the PKGBUILD's check() refuses a dynamic one; the
 # unit it installs puts the daemon under no seccomp filter (an exec under one
-# earns no trust mark, so a restart would be refused).
+# earns no trust mark, so a restart would be refused) and in no mount
+# namespace of its own (S5 §1.2: sentineld refuses to start outside PID 1's).
 # shellcheck disable=SC2016,SC1090
 
 # The unit directives that make systemd install a seccomp filter in the
@@ -12,6 +13,16 @@ SECCOMP_KEYS+='|MemoryDenyWriteExecute|RestrictNamespaces|LockPersonality|Restri
 SECCOMP_KEYS+='|RestrictSUIDSGID|RestrictAddressFamilies|PrivateDevices|DynamicUser'
 SECCOMP_KEYS+='|ProtectKernelTunables|ProtectKernelModules|ProtectKernelLogs|ProtectClock'
 SECCOMP_KEYS+='|ProtectHostname|NoNewPrivileges'
+
+# The unit directives that make systemd run the service in a mount namespace
+# of its own (man 5 systemd.exec; PrivateNetwork= mounts a private sysfs since
+# systemd 258).
+NAMESPACE_KEYS='PrivateTmp|PrivateMounts|PrivateNetwork|NetworkNamespacePath|PrivateIPC'
+NAMESPACE_KEYS+='|IPCNamespacePath|PrivateUsers|PrivatePIDs|PrivateBPF|ProtectSystem|ProtectHome'
+NAMESPACE_KEYS+='|ProtectControlGroups|ProtectProc|ProcSubset|MountAPIVFS|BindLogSockets'
+NAMESPACE_KEYS+='|ReadWritePaths|ReadOnlyPaths|InaccessiblePaths|ExecPaths|NoExecPaths'
+NAMESPACE_KEYS+='|TemporaryFileSystem|BindPaths|BindReadOnlyPaths|RootDirectory|RootImage'
+NAMESPACE_KEYS+='|RootEphemeral|MountImages|ExtensionImages|ExtensionDirectories'
 
 setup() {
     ROOT=$(readlink -f "$BATS_TEST_DIRNAME/../..")
@@ -35,6 +46,11 @@ run_check() {
 # one is not a directive). grep: 0 found, 1 none, 2 unreadable.
 seccomp_lines() {
     grep -En "^[[:space:]]*($SECCOMP_KEYS)[[:space:]]*=" "$1"
+}
+
+# namespace_lines UNIT: the same for NAMESPACE_KEYS.
+namespace_lines() {
+    grep -En "^[[:space:]]*($NAMESPACE_KEYS)[[:space:]]*=" "$1"
 }
 
 @test "build() links statically, for an explicit target" {
@@ -76,4 +92,20 @@ seccomp_lines() {
     run seccomp_lines "$BATS_TEST_TMPDIR/unit"
     [ "$status" -eq 0 ]
     [[ "$output" == *"MemoryDenyWriteExecute = yes"* ]]
+}
+
+@test "aios-sentinel.service runs the daemon in no mount namespace of its own" {
+    run namespace_lines "$UNIT"
+    [ "$status" -eq 1 ] || { echo "status $status: $output"; return 1; }
+}
+
+@test "the namespace check finds a directive, not a comment that names one" {
+    cp "$UNIT" "$BATS_TEST_TMPDIR/unit"
+    printf '# ProtectSystem=strict\n' >>"$BATS_TEST_TMPDIR/unit"
+    run namespace_lines "$BATS_TEST_TMPDIR/unit"
+    [ "$status" -eq 1 ]
+    printf '[Service]\n  PrivateTmp = yes\n' >>"$BATS_TEST_TMPDIR/unit"
+    run namespace_lines "$BATS_TEST_TMPDIR/unit"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"PrivateTmp = yes"* ]]
 }

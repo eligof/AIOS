@@ -19,6 +19,10 @@
 3. **C-defined maps** (`GUARD_IDS`, and Task 5's C fallback for `TRUST` if ever used) must be declared `const` (else they land in a second `.maps` section and aya cannot find the symbol), **and** `sentinel-ebpf/build.rs` must pass `--export=<NAME>` to bpf-linker for each C map (else aya binds the wrong map — a debug-build panic, a silent mis-binding in release).
 4. **Row f FAILED on overlayfs only** (tmpfs, btrfs, bind mount and `unshare -m` pass). Production `/usr` is btrfs, so the primary design holds; in VM scenarios the VM's `/tmp`, the shared repo and `/usr` are all overlayfs, so any scenario that needs a trusted or loader-marked binary copies it onto a **freshly mounted tmpfs** (`mount -t tmpfs none "$D/fs"`), never `/tmp` (Tasks 5 and 8).
 5. VM scenarios must require every expected result line, not only the exit code (the spike's toolchain run once exited 0 after a crash).
+6. **`FileId` has a `dev` field (Task 5 review, commit ea35f7c).** `_pad` became `dev: u32`: on btrfs the per-subvolume `anon_dev`, elsewhere `s_dev`; equality compares `(kind, dev, id, ino)`. The btrfs `(subvol id, ino)` pair alone collides across filesystems. Every later task that builds, compares or keys on a `FileId` (Task 8 loader identities, Task 10 `GUARD_IDS`, Task 11 cgroup marks) uses all four fields.
+7. **No trust for a driven exec (ea35f7c).** `exec_commit` grants no mark when `bprm->unsafe` has `LSM_UNSAFE_PTRACE`/`LSM_UNSAFE_SHARE` or the task has a seccomp filter; a restart carries the exec mark and self-marks only from overlayfs (`restart_needs_self_mark`). Task 8's loader mark must apply the same exec-safety condition.
+8. **Kill paths beyond `task_kill` (ea35f7c):** `file_send_sigiotask` and `task_setrlimit` are guarded (`GuardReason::Rlimit = 9`); `LSM_PROGRAMS` is 22 and `PINNED_LINKS` 25 after Task 5 — later tasks add to those counts, not the plan's originals. OOM via `oom_score_adj` is a documented known limit for §1.8.
+9. **Task 10 hardening (review):** add `SENTINEL_EXE`'s own `FileId` to `GUARD_IDS` as a guarded *file*, so root cannot remount `/usr` read-write and rewrite the binary in place while keeping its identity.
 
 ---
 

@@ -22,7 +22,10 @@ pub enum KVerdict {
 pub struct EventHeader {
     pub kind: u8,     // EventKind discriminant
     pub kverdict: u8, // KVerdict
-    pub _pad0: [u8; 2],
+    /// `GuardReason` when the self-guard refused this (or, for `Mount`,
+    /// reported it); 0 for every other event (S5 §1).
+    pub guard: u8,
+    pub _pad0: u8,
     pub matched_rule: i32, // index of the matched kernel rule, -1 if none
     pub pid: u32,          // tgid (userspace pid)
     pub tid: u32,          // kernel pid (thread id)
@@ -203,6 +206,148 @@ impl GuardKey {
     }
 }
 
+/// Filesystem identity of a file (S5 §1.1): stable across mount namespaces
+/// and bind mounts, which a mount id is not. On btrfs `id` is the subvolume
+/// (every subvolume restarts inode numbers); elsewhere it is the superblock's
+/// device in the kernel's `s_dev` encoding. `_pad` is always 0: the kernel
+/// compares and hashes it byte for byte.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FileId {
+    pub kind: u32,
+    pub _pad: u32,
+    pub id: u64,
+    pub ino: u64,
+}
+
+/// `FileId.kind`: `id` is a btrfs subvolume id (`BTRFS_I(inode)->root->root_key.objectid`,
+/// `statx` `stx_subvol`).
+pub const FILE_ID_BTRFS: u32 = 1;
+/// `FileId.kind`: `id` is `inode->i_sb->s_dev` (`statx` `MKDEV(stx_dev_major, stx_dev_minor)`).
+pub const FILE_ID_DEV: u32 = 2;
+/// `super_block.s_magic` / `statfs.f_type` of btrfs.
+pub const BTRFS_SUPER_MAGIC: u64 = 0x9123_683E;
+/// `statx` mask bit for `stx_subvol` (kernel 6.10 and later).
+pub const STATX_SUBVOL: u32 = 0x0000_8000;
+
+impl FileId {
+    /// No identity: `kind == 0` never equals a real file's.
+    pub const NONE: FileId = FileId {
+        kind: 0,
+        _pad: 0,
+        id: 0,
+        ino: 0,
+    };
+
+    pub const fn btrfs(subvol: u64, ino: u64) -> FileId {
+        FileId {
+            kind: FILE_ID_BTRFS,
+            _pad: 0,
+            id: subvol,
+            ino,
+        }
+    }
+
+    pub const fn dev(major: u32, minor: u32, ino: u64) -> FileId {
+        FileId {
+            kind: FILE_ID_DEV,
+            _pad: 0,
+            id: FileId::kernel_dev(major, minor),
+            ino,
+        }
+    }
+
+    /// The kernel's `MKDEV(major, minor)`: `major << 20 | minor`.
+    pub const fn kernel_dev(major: u32, minor: u32) -> u64 {
+        ((major as u64) << 20) | minor as u64
+    }
+
+    /// The identity `statfs` and `statx` describe. `None` when `statx` did
+    /// not report what the kind needs (an inode number always; on btrfs the
+    /// subvolume id, which kernels before 6.10 do not return).
+    pub const fn from_statx(
+        fs_magic: u64,
+        stx_mask: u32,
+        stx_subvol: u64,
+        dev_major: u32,
+        dev_minor: u32,
+        stx_ino: u64,
+    ) -> Option<FileId> {
+        if stx_mask & STATX_INO == 0 {
+            return None;
+        }
+        if fs_magic == BTRFS_SUPER_MAGIC {
+            if stx_mask & STATX_SUBVOL == 0 {
+                return None;
+            }
+            return Some(FileId::btrfs(stx_subvol, stx_ino));
+        }
+        Some(FileId::dev(dev_major, dev_minor, stx_ino))
+    }
+
+    pub const fn is_set(&self) -> bool {
+        self.kind != 0
+    }
+}
+
+/// `TRUST` task-storage value bits (S5 §1.1, §1.3): set at exec commit for
+/// the image that earns them, copied to children, cleared by any other exec.
+pub const MARK_DAEMON: u32 = 1 << 0;
+pub const MARK_LOADER: u32 = 1 << 1;
+
+/// Why the self-guard refused something — or, for `Mount`, reported it
+/// without refusing. Carried in `EventHeader.guard`; 0 is "not a guard event".
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardReason {
+    /// A write, create, rename, link, truncate or unlink of Sentinel's files.
+    File = 1,
+    /// A signal aimed at the daemon.
+    Signal = 2,
+    /// A ptrace attach of the daemon, or a read by anyone but PID 1.
+    Ptrace = 3,
+    /// A BPF program load able to observe or blind the system.
+    BpfLoad = 4,
+    /// An fd to one of Sentinel's BPF objects, or any `BPF_OBJ_GET`.
+    BpfFd = 5,
+    /// Unmounting the bpffs that holds Sentinel's pins.
+    Umount = 6,
+    /// A write to the daemon's cgroup, or `cgroup.kill`/`cgroup.freeze` of an ancestor.
+    Cgroup = 7,
+    /// A mount over a guarded directory or one of its ancestors (reported, not refused).
+    Mount = 8,
+}
+
+impl GuardReason {
+    pub const fn from_u8(v: u8) -> Option<GuardReason> {
+        match v {
+            1 => Some(GuardReason::File),
+            2 => Some(GuardReason::Signal),
+            3 => Some(GuardReason::Ptrace),
+            4 => Some(GuardReason::BpfLoad),
+            5 => Some(GuardReason::BpfFd),
+            6 => Some(GuardReason::Umount),
+            7 => Some(GuardReason::Cgroup),
+            8 => Some(GuardReason::Mount),
+            _ => None,
+        }
+    }
+
+    /// The name an alert's `event.guard` carries.
+    pub const fn name(self) -> &'static str {
+        match self {
+            GuardReason::File => "file",
+            GuardReason::Signal => "signal",
+            GuardReason::Ptrace => "ptrace",
+            GuardReason::BpfLoad => "bpf-load",
+            GuardReason::BpfFd => "bpf-fd",
+            GuardReason::Umount => "umount",
+            GuardReason::Cgroup => "cgroup",
+            GuardReason::Mount => "mount",
+        }
+    }
+}
+
 pub const CFG_ENFORCE: u32 = 1 << 0;
 pub const CFG_SELFGUARD: u32 = 1 << 1;
 
@@ -225,6 +370,7 @@ const _: () = {
     assert_copy::<PortRange>();
     assert_copy::<KConfig>();
     assert_copy::<GuardKey>();
+    assert_copy::<FileId>();
 
     use core::mem::size_of;
     assert!(size_of::<EventHeader>() == 80);
@@ -232,6 +378,8 @@ const _: () = {
     assert!(size_of::<KConfig>() == 24);
     assert!(size_of::<GuardKey>() == 16);
     assert!(core::mem::align_of::<GuardKey>() == 8);
+    assert!(size_of::<FileId>() == 24);
+    assert!(core::mem::align_of::<FileId>() == 8);
     let m = size_of::<ExecPayload>();
     assert!(size_of::<NetPayload>() <= m);
     assert!(size_of::<OpenPayload>() <= m);
@@ -294,5 +442,96 @@ mod tests {
     fn raw_event_is_pod_copy() {
         fn is_copy<T: Copy>() {}
         is_copy::<RawEvent>();
+    }
+
+    #[test]
+    fn file_id_is_24_bytes_8_aligned_and_unpadded() {
+        assert_eq!(size_of::<FileId>(), 24);
+        assert_eq!(align_of::<FileId>(), 8);
+        assert_eq!(FileId::btrfs(256, 9)._pad, 0);
+        assert_eq!(FileId::dev(8, 1, 9)._pad, 0);
+    }
+
+    #[test]
+    fn on_btrfs_the_identity_is_the_subvolume_and_the_inode() {
+        assert_eq!(
+            FileId::from_statx(
+                BTRFS_SUPER_MAGIC,
+                STATX_INO | STATX_SUBVOL,
+                256,
+                0,
+                41,
+                1234
+            ),
+            Some(FileId {
+                kind: FILE_ID_BTRFS,
+                _pad: 0,
+                id: 256,
+                ino: 1234
+            })
+        );
+        // Every subvolume restarts inode numbers.
+        assert_ne!(FileId::btrfs(256, 5), FileId::btrfs(257, 5));
+    }
+
+    #[test]
+    fn on_btrfs_the_subvolume_id_is_required() {
+        assert_eq!(
+            FileId::from_statx(BTRFS_SUPER_MAGIC, STATX_INO, 0, 0, 41, 1234),
+            None
+        );
+    }
+
+    #[test]
+    fn elsewhere_the_identity_is_the_kernel_device_and_the_inode() {
+        const TMPFS_MAGIC: u64 = 0x0102_1994;
+        assert_eq!(
+            FileId::from_statx(TMPFS_MAGIC, STATX_INO, 0, 8, 1, 77),
+            Some(FileId {
+                kind: FILE_ID_DEV,
+                _pad: 0,
+                id: (8 << 20) | 1,
+                ino: 77
+            })
+        );
+        assert_eq!(FileId::kernel_dev(0, 45), 45);
+        assert_eq!(FileId::kernel_dev(259, 3), (259 << 20) | 3);
+    }
+
+    #[test]
+    fn the_inode_number_is_always_required() {
+        assert_eq!(FileId::from_statx(0x0102_1994, 0, 0, 8, 1, 77), None);
+    }
+
+    #[test]
+    fn an_unset_identity_matches_nothing_real() {
+        assert!(!FileId::NONE.is_set());
+        assert!(FileId::dev(0, 1, 2).is_set());
+    }
+
+    #[test]
+    fn guard_reasons_round_trip_and_are_named() {
+        for v in 1..=8u8 {
+            let r = GuardReason::from_u8(v).expect("a reason");
+            assert_eq!(r as u8, v);
+            assert!(!r.name().is_empty());
+        }
+        assert_eq!(GuardReason::from_u8(0), None);
+        assert_eq!(GuardReason::from_u8(9), None);
+        assert_eq!(GuardReason::BpfFd.name(), "bpf-fd");
+        assert_eq!(GuardReason::Mount.name(), "mount");
+    }
+
+    #[test]
+    fn the_guard_byte_keeps_the_header_at_80_bytes() {
+        assert_eq!(size_of::<EventHeader>(), 80);
+        assert_eq!(core::mem::offset_of!(EventHeader, guard), 2);
+    }
+
+    #[test]
+    fn the_trust_marks_are_distinct_bits() {
+        assert_eq!(MARK_DAEMON & MARK_LOADER, 0);
+        assert_ne!(MARK_DAEMON, 0);
+        assert_ne!(MARK_LOADER, 0);
     }
 }

@@ -11,7 +11,8 @@ pub fn fill_header(ev: *mut RawEvent, kind: u8) -> Option<TaskCore> {
     unsafe {
         (*ev).hdr.kind = kind;
         (*ev).hdr.kverdict = 0;
-        (*ev).hdr._pad0 = [0; 2];
+        (*ev).hdr.guard = 0;
+        (*ev).hdr._pad0 = 0;
         (*ev).hdr.matched_rule = -1;
         (*ev).hdr.pid = c.pid;
         (*ev).hdr.tid = c.tid;

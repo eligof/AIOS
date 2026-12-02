@@ -621,9 +621,9 @@ fn event_json(ev: &sentinel_common::wire::RawEvent) -> String {
         String::new()
     };
     format!(
-        "{{\"kind\":{},\"pid\":{},\"tid\":{},\"ppid\":{},\"uid\":{},\"euid\":{},\"cgroup\":{},\"ts_ns\":{},\"matched_rule\":{},\"kverdict\":{},\"facts\":[{}],\"flags_memfd\":{},\"flags_deleted\":{}{}}}",
+        "{{\"kind\":{},\"pid\":{},\"tid\":{},\"ppid\":{},\"uid\":{},\"euid\":{},\"cgroup\":{},\"ts_ns\":{},\"matched_rule\":{},\"kverdict\":{},\"guard\":{},\"facts\":[{}],\"flags_memfd\":{},\"flags_deleted\":{}{}}}",
         h.kind, h.pid, h.tid, h.ppid, h.uid, h.euid, h.cgroup_id, h.ts_ns,
-        h.matched_rule, h.kverdict, facts,
+        h.matched_rule, h.kverdict, h.guard, facts,
         flags & F_MEMFD != 0,
         flags & F_DELETED != 0,
         proc_json,

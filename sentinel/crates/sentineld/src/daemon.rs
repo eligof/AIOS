@@ -2,7 +2,7 @@
 
 use sentinel_common::event::{Action, EventKind};
 use sentinel_common::facts::{F_DELETED, F_MEMFD, G_FLAGS};
-use sentinel_common::wire::RawEvent;
+use sentinel_common::wire::{GuardReason, KVerdict, RawEvent};
 use sentinel_rules::config::SentinelConfig;
 
 use crate::action::{self, Registry};
@@ -76,6 +76,20 @@ pub enum RuleSource {
 
 /// How many alerts stay in memory for watchers.
 const RECENT_CAP: usize = 256;
+
+/// What a self-guard event means, for its alert (S5 §1).
+pub fn guard_message(reason: GuardReason) -> &'static str {
+    match reason {
+        GuardReason::File => "refused: a write, rename, link or unlink of Sentinel's files",
+        GuardReason::Signal => "refused: a signal to sentineld",
+        GuardReason::Ptrace => "refused: ptrace of sentineld",
+        GuardReason::BpfLoad => "refused: a BPF program able to observe or blind the system",
+        GuardReason::BpfFd => "refused: an fd to one of Sentinel's BPF objects",
+        GuardReason::Umount => "refused: unmounting the bpffs that holds Sentinel's pins",
+        GuardReason::Cgroup => "refused: a write to sentineld's cgroup",
+        GuardReason::Mount => "a mount over Sentinel's files or one of their parent directories",
+    }
+}
 
 impl Daemon {
     #[allow(clippy::too_many_arguments)]
@@ -370,6 +384,49 @@ impl Daemon {
         }
     }
 
+    /// A self-guard event (S5 §1): every refusal, and a mount over a guarded
+    /// directory, is a critical alert naming the actor and its ancestry.
+    fn raise_guard(&mut self, r: &Resolved, reason: GuardReason, refused: bool, now_ms: u64) {
+        let outcome = if refused { "denied" } else { "alerted" };
+        let mut a = self.blank_alert("self-guard", "critical", outcome);
+        a.ts = Self::format_ts(now_ms);
+        a.action = if refused { "deny" } else { "alert" }.to_string();
+        a.message = guard_message(reason).to_string();
+        let mut event = r.detail.clone();
+        event["guard"] = reason.name().into();
+        a.event = event;
+        a.process = self.proc_ref(r.pid);
+        a.ancestors = self.ancestor_refs(r);
+        a.context = self.table.context_for(r.pid, now_ms);
+        self.raise(a);
+    }
+
+    /// Starting with a guard switched off is itself a critical alert (S5
+    /// §1.1): the flags exist for VM tests, and nothing else should pass them.
+    pub fn raise_unguarded(&mut self, no_enforce: bool, no_selfguard: bool, now_ms: u64) {
+        let mut off = Vec::new();
+        if no_enforce {
+            off.push("--no-enforce (kernel deny rules only report)");
+        }
+        if no_selfguard {
+            off.push(
+                "--no-selfguard (nothing refuses signals, ptrace, BPF access or writes aimed at Sentinel)",
+            );
+        }
+        if off.is_empty() {
+            return;
+        }
+        let mut a = self.blank_alert("unguarded-start", "critical", "alerted");
+        a.ts = Self::format_ts(now_ms);
+        a.message = format!("sentineld started with {}", off.join(" and "));
+        a.event = serde_json::json!({
+            "on": "start",
+            "no_enforce": no_enforce,
+            "no_selfguard": no_selfguard,
+        });
+        self.raise(a);
+    }
+
     /// Report an increase in the kernel's dropped-event counter (spec §4, §12).
     pub fn check_drops(&mut self, k: &mut dyn Kernel) {
         let Ok(now) = k.drops() else { return };
@@ -489,6 +546,14 @@ impl Daemon {
 
         // 3. Context ring.
         self.table.record_context(r.pid, r.detail.clone(), now_ms);
+
+        // 3b. Self-guard (S5 §1). The kernel marks a refusal (and a reported
+        //     mount) with a reason; that is an alert of its own, whatever the
+        //     rules say about the event.
+        if let Some(reason) = GuardReason::from_u8(ev.hdr.guard) {
+            let refused = ev.hdr.kverdict == KVerdict::Denied as u8;
+            self.raise_guard(&r, reason, refused, now_ms);
+        }
 
         // 4. Detectors.
         if r.kind == EventKind::Connect {
@@ -738,6 +803,99 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
                 },
             },
         }
+    }
+
+    /// An event the kernel marked as a self-guard event. The zeroed exec
+    /// payload reads as an empty open/signal/bpf payload.
+    fn guard_event(kind: EventKind, pid: u32, reason: GuardReason, refused: bool) -> RawEvent {
+        let mut ev = exec_event(pid);
+        ev.hdr.kind = kind as u8;
+        ev.hdr.guard = reason as u8;
+        ev.hdr.kverdict = if refused { 1 } else { 0 };
+        ev
+    }
+
+    #[test]
+    fn a_guard_refusal_is_a_critical_self_guard_alert_naming_the_actor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        d.on_event(
+            &guard_event(EventKind::Open, 200, GuardReason::File, true),
+            k.as_mut(),
+        );
+        let alerts = d.read_view().alerts;
+        let a = alerts
+            .iter()
+            .find(|a| a.rule == "self-guard")
+            .expect("a self-guard alert");
+        assert_eq!(a.severity, "critical");
+        assert_eq!(a.outcome, "denied");
+        assert_eq!(a.action, "deny");
+        assert_eq!(a.event["guard"], "file");
+        assert_eq!(a.message, guard_message(GuardReason::File));
+        assert_eq!(a.process.as_ref().unwrap().pid, 200);
+    }
+
+    #[test]
+    fn a_reported_mount_is_alerted_not_denied() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        d.on_event(
+            &guard_event(EventKind::Open, 200, GuardReason::Mount, false),
+            k.as_mut(),
+        );
+        let alerts = d.read_view().alerts;
+        let a = alerts.iter().find(|a| a.rule == "self-guard").unwrap();
+        assert_eq!(a.severity, "critical");
+        assert_eq!(a.outcome, "alerted");
+        assert_eq!(a.action, "alert");
+        assert_eq!(a.event["guard"], "mount");
+    }
+
+    #[test]
+    fn an_event_without_a_guard_reason_raises_no_self_guard_alert() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        d.on_event(&exec_event(200), k.as_mut());
+        assert!(!d.read_view().alerts.iter().any(|a| a.rule == "self-guard"));
+    }
+
+    #[test]
+    fn every_guard_reason_has_a_message() {
+        for v in 1..=8u8 {
+            assert!(!guard_message(GuardReason::from_u8(v).unwrap()).is_empty());
+        }
+    }
+
+    #[test]
+    fn starting_with_a_guard_off_is_one_critical_alert_naming_the_flags() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        d.raise_unguarded(false, false, 1000);
+        assert!(!d
+            .read_view()
+            .alerts
+            .iter()
+            .any(|a| a.rule == "unguarded-start"));
+        d.raise_unguarded(true, true, 1000);
+        let alerts = d.read_view().alerts;
+        let hits: Vec<_> = alerts
+            .iter()
+            .filter(|a| a.rule == "unguarded-start")
+            .collect();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].severity, "critical");
+        assert!(
+            hits[0].message.contains("--no-enforce"),
+            "{}",
+            hits[0].message
+        );
+        assert!(
+            hits[0].message.contains("--no-selfguard"),
+            "{}",
+            hits[0].message
+        );
+        assert_eq!(hits[0].event["no_selfguard"], true);
     }
 
     fn kernel_arc() -> std::sync::Arc<std::sync::Mutex<Box<dyn Kernel>>> {

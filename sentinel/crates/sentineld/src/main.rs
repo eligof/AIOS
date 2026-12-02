@@ -191,6 +191,10 @@ fn main() -> Result<()> {
                 .to_string();
         daemon.raise(a);
     }
+    {
+        let now = kernel.lock().map(|k| k.wall_ms()).unwrap_or(0);
+        daemon.raise_unguarded(cli.no_enforce, cli.no_selfguard, now);
+    }
 
     // 6. The Status snapshot the varlink thread serves. Its live fields are
     //    kept current by the heartbeat thread from here on.

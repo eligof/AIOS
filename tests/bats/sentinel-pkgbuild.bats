@@ -120,6 +120,10 @@ namespace_lines() {
     grep -Eqx 'OOMScoreAdjust=-1000' "$UNIT"
 }
 
+@test "aios-sentinel.service starts after the ld.so.cache rebuild it would refuse" {
+    grep -Eq '^After=.*\bldconfig\.service\b' "$UNIT"
+}
+
 @test "the daemon's slice is not stopped at shutdown" {
     grep -Eqx 'DefaultDependencies=no' "$SLICE"
     grep -Eqx 'IgnoreOnIsolate=yes' "$SLICE"

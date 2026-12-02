@@ -10,7 +10,11 @@
 [Unit]
 Description=AIOS: Sentinel runtime security
 DefaultDependencies=no
-After=local-fs.target
+# After ldconfig.service: once the self-guard is up, /etc/ld.so.cache (and
+# /etc/ld.so.preload) is written by nothing but the daemon (S5 §1.2) -- a
+# crafted cache would run code in PID 1 on its next re-exec -- so the cache
+# rebuild after a /usr update comes first.
+After=local-fs.target ldconfig.service
 Before=sysinit.target network-pre.target
 Wants=network-pre.target
 RefuseManualStop=yes

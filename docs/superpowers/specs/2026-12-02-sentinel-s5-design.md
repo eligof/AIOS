@@ -41,43 +41,121 @@ Gaps found while mapping the code (not in §17.10):
 
 ## 1. Kernel self-protection (S5a)
 
-### 1.1 Guard Sentinel's BPF objects (G-new-1)
+**Council (2026-12-02).** Architect, Skeptic, Pragmatist and Critic reviewed the first
+draft. Three of them independently found that it locked the daemon out of its own maps
+on restart (the new daemon has a new tgid while `CONFIG` still names the old one), and the
+review found four tamper paths the draft missed: unmounting bpffs detaches every program
+(links are held only by their pins), `cgroup.kill` kills the daemon without passing
+`task_kill`, a hardlink to a guarded file escapes the parent-directory check, and
+`BPF_OBJ_GET` on a pinned link has no LSM hook of its own. The section below is the
+revised design; the strongest dissent (the Pragmatist: drop the atomic swap, the window
+is milliseconds at a moment root chooses) is answered in 1.6.
 
-At startup the daemon records the ids of every map, program and link it owns in a kernel
-set `GUARDED_BPF`. Any other process trying to obtain an fd to one of those objects — by
-id or by opening a pin under `/sys/fs/bpf/aios-sentinel` — is refused, with a critical
-self-guard alert. Without an fd nothing can update a map, detach a program or update a
-link. Which hook covers opening a pinned *link* on kernel 7.3 is settled by a VM spike
-before implementation.
+### 1.1 Trust comes from an exec-time mark, not a tgid
 
-### 1.2 `bpf_loaders` (G-new-2)
+Every self-guard exemption (signals, ptrace, BPF fds, guarded files, cgroup files) keys
+on a **trust mark in BPF task storage** (`BPF_MAP_TYPE_TASK_STORAGE`), never on
+`CONFIG.sentineld_tgid`:
 
-The daemon resolves each listed executable to its `(mnt_id, ino)` identity and writes it
-to a kernel set. The exec hook marks a process allowed when it execs a listed binary; the
-mark is dropped when the process execs anything else or exits. The BPF self-guard allows
-marked processes alongside `sentineld` and PID 1.
+- On first start the daemon records the identity `(mnt_id, ino)` of its own executable
+  (`/proc/self/exe`) in `SENTINEL_EXE`, and marks itself through a pidfd-keyed task
+  storage update before it spawns any thread or attaches any guard.
+- `bprm_committed_creds` (after the exec is committed, so a failed exec leaves no mark)
+  sets the mark when the new executable is the recorded identity and clears it
+  otherwise. A restarted daemon is therefore trusted from its first instruction, and
+  can reopen its pins.
+- The mark is copied from parent to child on fork and thread creation, so the daemon's
+  threads and short-lived helpers inherit it until they exec something else. Task
+  storage dies with the task: no tgid reuse.
+- `sentineld` is linked statically, so `LD_PRELOAD` or `/etc/ld.so.preload` cannot load
+  code into a trusted process. `/usr` is the read-only generation snapshot, so the
+  binary itself changes only through `aios apply`, which alerts.
+- Starting with `--no-enforce` or `--no-selfguard` (VM-test flags) raises a critical
+  alert.
 
-### 1.3 Close the bind-mount bypass of the file guard
+### 1.2 Guard Sentinel's BPF objects
 
-Guarded directories are identified by the kernel inode object instead of
-`(mnt_id, ino)`, so every bind mount, mount namespace and detached clone of a guarded
-directory reaches the same identity. The daemon holds an open fd on each guarded
-directory, which keeps the inode alive and its identity stable; the kernel records the
-identity the first time the daemon itself opens a seeded directory. Mounting over a
-guarded directory is refused as well (`sb_mount`, `move_mount`).
+- `security_bpf` refuses untrusted callers `BPF_MAP_GET_FD_BY_ID`,
+  `BPF_PROG_GET_FD_BY_ID` and `BPF_LINK_GET_FD_BY_ID` for any id in `GUARDED_BPF` (the id
+  is read from the kernel's copy of `attr`, so there is no user-memory race), and
+  `BPF_OBJ_GET` outright, except PID 1. Nothing else on the system needs to open pins.
+- `bpf_map` and `bpf_prog` hooks refuse fds to guarded objects as a backstop.
+- `sb_umount` of the bpffs superblock is refused except for PID 1 (shutdown). The daemon
+  also keeps its link fds open instead of dropping them after pinning, so the programs
+  stay attached while it runs even if a pin is removed.
+- Every refusal raises a critical self-guard alert.
 
-### 1.4 Atomic rule swap
+### 1.3 `bpf_loaders`
 
-Each kernel rule table is double-buffered with an "active set" switch. `LoadGeneration`
-writes the inactive set and flips the switch with one 4-byte map write; each hook reads
-the switch once. The next swap waits a grace period after a flip, so no in-flight hook
-can see a half-written set. Kernel rules are never off during a swap, and a failed write
-leaves the old set active.
+Listed executables get a separate **loader mark**, set and cleared at exec commit like
+the trust mark. A loader-marked process may load `kprobe`, `tracepoint`,
+`raw_tracepoint` and `perf_event` programs only — never `tracing` (`fentry`/`fexit`/
+`fmod_ret`, which could override Sentinel's verdicts), `lsm` or `ext` — and never obtains
+fds to Sentinel's objects. The default stays empty. (`bpf_probe_write_user` is already
+refused by `lockdown=integrity`.)
 
-### 1.5 Tests
+### 1.4 File guard keyed by inode storage, hardlinks included
 
-One VM scenario per fix, each with a negative control that fails on the old code where
-possible (as `guard_collision` did in S4).
+- Guard marks live in BPF inode storage (`BPF_MAP_TYPE_INODE_STORAGE`), set by the
+  daemon through fd-keyed updates on directory and file fds it opened at start: the
+  guarded directories and the daemon's own files in them. The daemon holds those fds
+  for its lifetime, so the inodes (and the marks) stay alive; no kernel addresses are
+  stored or exposed.
+- The path hooks and write-mode `file_open` check the target inode and its ancestors (up
+  to eight) for a mark, so every bind mount, mount namespace and detached clone reaches
+  the same marks. A write-open of a marked file is refused however the file was reached
+  — through an old hardlink or `open_by_handle_at`.
+- `path_link` checks the source as well as the destination, so no new hardlink to a
+  guarded file can be made.
+- The daemon does all its file I/O through the directory fds it holds (`openat`), so a
+  mount over a guarded directory or one of its ancestors cannot redirect its writes; such
+  a mount raises a critical alert (`sb_mount`, `move_mount`) rather than being refused,
+  because mounts over `/var` or `/var/log` ancestors have legitimate uses.
+
+### 1.5 The daemon's cgroup
+
+The daemon marks its own cgroup directory (writes to any file in it are refused for
+untrusted callers except PID 1: `cgroup.kill`, `cgroup.freeze`, `memory.max`,
+`pids.max`, `cgroup.procs`) and, with a narrower flag, each ancestor cgroup, where only
+`cgroup.kill` and `cgroup.freeze` are refused. `cgroup.kill` signals from inside the
+kernel and never reaches `task_kill`.
+
+### 1.6 Atomic rule swap
+
+`RULES` and the lookup arrays (`CIDRS`, `PORTS`, `UID_LITERALS`) are doubled and `MOUNTS`
+is keyed by `(set, mnt_id)`; the active set index lives in its own map `ACTIVE_SET`. A
+hook reads `ACTIVE_SET` once and passes the set number to the `bpf_loop` callback as a
+plain integer. `LoadGeneration` writes the inactive set, flips `ACTIVE_SET` with one
+4-byte update, then waits for an RCU grace period — through a dummy update of a small
+`ARRAY_OF_MAPS`, whose syscall returns only after `synchronize_rcu` (verified on 7.3 in
+a VM spike) — before the old set may be rewritten. A fixed sleep would be racy on a
+preemptible kernel. Kernel rules are never off during a swap, and a failed write leaves
+the old set active.
+
+Answer to the dissent: the window is short, but a swap is exactly when the system is in
+flux, the cost is small (tables are at most 64 rules × 2), and "kernel rules are
+never off" is a property the gauntlet can assert.
+
+Known limit: any root process can call `LoadGeneration` with an empty rule set through
+the daemon's own varlink interface — the designed update path. It raises the critical
+`config-changed` alert naming the generation and commit.
+
+### 1.7 Tests
+
+VM scenarios, the first one being **restart with every guard on**:
+
+- `restart_trusted`: the daemon restarts and reopens its pins while the guard is on
+  (negative control: the draft design is locked out).
+- `guard_bpf_fd`: map, program and link by id, and `BPF_OBJ_GET` on a pin, are refused
+  for root; `umount /sys/fs/bpf` is refused.
+- `guard_hardlink`, `guard_bindmount`, `guard_mountns`: writes through a new hardlink,
+  an old hardlink, a bind mount and a foreign mount namespace are refused.
+- `guard_cgroup`: `cgroup.kill`, `cgroup.freeze` and `memory.max` writes on the daemon's
+  cgroup are refused for root.
+- `bpf_loaders`: a listed loader loads a kprobe program but not `fentry`/`lsm`; an
+  unlisted one loads neither.
+- `swap_atomic`: exec and connect run in a tight loop during repeated swaps; no event is
+  evaluated against an empty or half-written set.
 
 ## 2. Daemon lifecycle (S5a)
 

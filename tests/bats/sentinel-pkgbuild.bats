@@ -3,7 +3,9 @@
 # preload code into it) and the PKGBUILD's check() refuses a dynamic one; the
 # unit it installs puts the daemon under no seccomp filter (an exec under one
 # earns no trust mark, so a restart would be refused) and in no mount
-# namespace of its own (S5 §1.2: sentineld refuses to start outside PID 1's).
+# namespace of its own (S5 §1.2: sentineld refuses to start outside PID 1's),
+# in a slice of its own that shutdown.target does not stop (the daemon takes
+# no signal from the manager).
 # shellcheck disable=SC2016,SC1090
 
 # The unit directives that make systemd install a seccomp filter in the
@@ -28,6 +30,7 @@ setup() {
     ROOT=$(readlink -f "$BATS_TEST_DIRNAME/../..")
     PKGBUILD=$ROOT/packaging/aios-sentinel/PKGBUILD
     UNIT=$ROOT/packaging/aios-sentinel/aios-sentinel.service
+    SLICE=$ROOT/packaging/aios-sentinel/aios-sentinel-daemon.slice
     SRCDIR=$BATS_TEST_TMPDIR/src
     BIN=$SRCDIR/target/x86_64-unknown-linux-gnu/release
     mkdir -p "$BIN"
@@ -108,4 +111,23 @@ namespace_lines() {
     run namespace_lines "$BATS_TEST_TMPDIR/unit"
     [ "$status" -eq 0 ]
     [[ "$output" == *"PrivateTmp = yes"* ]]
+}
+
+@test "aios-sentinel.service runs in its own slice, is not isolated away and gives up a stop quickly" {
+    grep -Eqx 'Slice=aios-sentinel-daemon.slice' "$UNIT"
+    grep -Eqx 'IgnoreOnIsolate=yes' "$UNIT"
+    grep -Eqx 'TimeoutStopSec=5s' "$UNIT"
+    grep -Eqx 'OOMScoreAdjust=-1000' "$UNIT"
+}
+
+@test "the daemon's slice is not stopped at shutdown" {
+    grep -Eqx 'DefaultDependencies=no' "$SLICE"
+    grep -Eqx 'IgnoreOnIsolate=yes' "$SLICE"
+    run grep -En '^[[:space:]]*(Conflicts|Before|StopWhenUnneeded)[[:space:]]*=' "$SLICE"
+    [ "$status" -eq 1 ] || { echo "status $status: $output"; return 1; }
+}
+
+@test "package() installs the daemon's slice next to its unit" {
+    grep -Fq 'packaging/aios-sentinel/aios-sentinel-daemon.slice' "$PKGBUILD"
+    grep -Fq '/usr/lib/systemd/system/aios-sentinel-daemon.slice' "$PKGBUILD"
 }

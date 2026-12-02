@@ -32,7 +32,8 @@ BATS_FILES := tests/bats/aios-root.bats tests/bats/install-hook.bats tests/bats/
 	tests/bats/installer-dryrun.bats tests/bats/iso-profile.bats tests/bats/makefile.bats \
 	tests/bats/pacstrap-layout.bats tests/bats/sentinel-pkgbuild.bats
 UNITS := initrd/aios-root.service initrd/sysroot-etc.mount base/aios-health.service \
-	packaging/aios-sentinel/aios-sentinel.service iso/airootfs/etc/systemd/system/aios-install-auto.service
+	packaging/aios-sentinel/aios-sentinel.service packaging/aios-sentinel/aios-sentinel-daemon.slice \
+	iso/airootfs/etc/systemd/system/aios-install-auto.service
 
 # The ISO (spec §6.1): iso/ is the profile, iso-build/ the generated copy mkarchiso builds.
 ISO_BUILD := iso-build

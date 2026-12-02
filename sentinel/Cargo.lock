@@ -694,6 +694,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sentinel-sys"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "sentinel-common",
+ "tempfile",
+]
+
+[[package]]
 name = "sentineld"
 version = "0.1.0"
 dependencies = [

@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/sentinel-common",
+    "crates/sentinel-sys",
     "crates/sentinel-rules",
     "crates/sentinel-client",
     "crates/sentinel-detect",
@@ -26,6 +27,7 @@ ipnet = "2.12"
 psl = "2.1.252"
 tempfile = "3"
 sentinel-common = { path = "crates/sentinel-common" }
+sentinel-sys = { path = "crates/sentinel-sys" }
 aya = "0.16"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }

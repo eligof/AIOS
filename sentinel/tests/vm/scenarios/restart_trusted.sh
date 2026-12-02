@@ -13,7 +13,10 @@
 #  (d) nothing else earns the mark or reaches the daemon around task_kill:
 #      a copy of the binary, the same subvolume and inode on another btrfs,
 #      a traced exec (whose tracer would drive it), an exec under seccomp;
-#      SIGKILL through F_SETOWN/F_SETSIG, and a lowered RLIMIT_CPU;
+#      SIGKILL through F_SETOWN/F_SETSIG, and a lowered RLIMIT_CPU; and no
+#      code runs in a clean, marked exec of the binary before its own: it is
+#      linked statically, so LD_PRELOAD, /etc/ld.so.preload and a program
+#      interpreter bind-mounted in a private mount namespace load nothing;
 #  (c) the refusals, the one in (a) made while no daemon ran included, reach
 #      the new daemon's store as critical self-guard alerts.
 set -eu
@@ -50,8 +53,9 @@ printf 'lockdown_after = "30s"\n' >$D/sentinel.toml
 # where the kernel's FileId of a regular file is not the one statx reports
 # (S5 §1 spike row f). Two btrfs filesystems, each with the binary as its
 # first file: the same subvolume (5) and inode (257) on both, told apart
-# only by the subvolume's device. Debug info is stripped (~25 MB instead of
-# ~94 MB): the images live in RAM.
+# only by the subvolume's device. The binary is the statically linked build
+# (harness.sh), as packaged. Debug info is stripped (~25 MB instead of
+# ~95 MB): the images live in RAM.
 modprobe loop 2>/dev/null || true
 mount -t tmpfs -o size=640m none $D/img
 for fs in a b; do
@@ -59,7 +63,7 @@ for fs in a b; do
     mkfs.btrfs -q $D/img/$fs.img
     mount -o loop $D/img/$fs.img $D/$fs
 done
-strip --strip-debug -o $D/img/sentineld ./target/debug/sentineld
+strip --strip-debug -o $D/img/sentineld ./target/x86_64-unknown-linux-gnu/debug/sentineld
 cp $D/img/sentineld $D/a/sentineld
 cp $D/img/sentineld $D/b/sentineld
 cp --reflink=always $D/a/sentineld $D/a/sentineld-copy
@@ -243,6 +247,51 @@ PY
 cat $D/rlimit.out
 assert_contains $D/rlimit.out "RLIMIT: refused errno 1"
 echo "(d) root could not change the daemon's RLIMIT_CPU"
+
+# (d) The loader. A clean exec of the trusted binary is marked, and were it
+# dynamically linked, code it never chose would run marked before its own:
+# a library named in LD_PRELOAD or in /etc/ld.so.preload, or -- in a private
+# mount namespace, no environment needed -- whatever is mounted over the
+# program interpreter the dynamic build names. Each payload tries
+# kill(D2, SIGKILL) and reports to $D/injected; an untrusted, dynamically
+# linked /usr/bin/true shows first that it runs, and is refused.
+if readelf -lW "$BIN" | grep -q "program interpreter"; then
+    echo "ASSERT FAIL: $BIN names a program interpreter: it is not statically linked"; exit 1
+fi
+INTERP=$(readelf -lW ./target/debug/sentineld | sed -n 's/.*program interpreter: \(.*\)]$/\1/p')
+[ -n "$INTERP" ] || { echo "ASSERT FAIL: the dynamic build names no program interpreter"; exit 1; }
+"$CC" -shared -fPIC -DVICTIM="$D2" -DREPORT="\"$D/injected\"" \
+    -o $D/preload_kill.so tests/vm/payloads/preload_kill.c
+"$CC" -static -nostdlib -fno-pie -no-pie -fno-stack-protector -fno-builtin -O2 \
+    -DVICTIM="$D2" -DREPORT="\"$D/injected\"" -o $D/fake_ld tests/vm/payloads/fake_ld.c
+# inject ROUTE EXE: exec EXE --help with ROUTE's payload in its way.
+# shellcheck disable=SC2016 # the inner sh expands its own arguments
+inject() {
+    rm -f $D/injected
+    case $1 in
+    LD_PRELOAD)
+        timeout 10 env LD_PRELOAD=$D/preload_kill.so "$2" --help ;;
+    /etc/ld.so.preload)
+        timeout 10 unshare -m sh -c 'mount -t tmpfs none /etc &&
+            echo "$1" >/etc/ld.so.preload && exec "$2" --help' _ $D/preload_kill.so "$2" ;;
+    interpreter)
+        timeout 10 unshare -m sh -c 'mount --bind "$1" "$2" && exec "$3" --help' \
+            _ $D/fake_ld "$INTERP" "$2" ;;
+    esac >$D/inj.out 2>&1 || true
+}
+for route in LD_PRELOAD /etc/ld.so.preload interpreter; do
+    inject "$route" /usr/bin/true
+    cat $D/injected 2>/dev/null || true
+    assert_contains $D/injected "kill($D2, SIGKILL) = -1 errno 1"
+    inject "$route" "$BIN"
+    if [ -e $D/injected ]; then
+        echo "ASSERT FAIL: the $route payload ran in a marked exec of sentineld: $(cat $D/injected)"
+        exit 1
+    fi
+    assert_contains $D/inj.out "Usage: sentineld"
+    alive "$D2" || { echo "ASSERT FAIL: the daemon died of a $route payload"; exit 1; }
+    echo "(d) $route ran its payload in /usr/bin/true (its kill refused) and nothing in sentineld"
+done
 
 # (c) the refusals, the one made in the gap included, are in the new
 # daemon's store, each a critical self-guard alert

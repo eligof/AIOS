@@ -16,6 +16,8 @@ event stream (or on enforcement results).
 - The VM runs the **host kernel** (`vng --run $(uname -r)`) with `--user root`;
   the host filesystem is shared at identical absolute paths.
 - `ebpf-loadtest` is built on the host **before** boot (`cargo build -p ebpf-loadtest`).
+- `sentineld` is also built statically linked, as it is packaged
+  (`target/x86_64-unknown-linux-gnu/debug/sentineld`): the trusted daemon of `restart_trusted`.
 - Each scenario boots its own VM once and runs `scenarios/<name>.sh` inside it.
 - `lib.sh` provides the assertion helpers (`assert_contains`).
 
@@ -62,7 +64,7 @@ the first failure, prints PASS/FAIL/SKIP per scenario and exits non-zero on fail
 | `proctree` | Fork and Exit events are emitted, with an exit matching a fork's child pid. |
 | `ptrace` | `PTRACE_ATTACH` of an unrelated pid emits a Ptrace event; attaching to own child does not. |
 | `quarantine` | A process in the quarantine cgroup gets EPERM on connect; its parent does not. |
-| `restart_trusted` | With every guard on, the daemon (on btrfs, as in production) is OOM-killed, a new process takes its pid and is still refused a guarded write (trust is the exec-time mark, not a tgid), and a second daemon reuses the pins, is guarded, and stores the refusals as critical `self-guard` alerts. A third instance, held before its first read, is already guarded, and started with `--no-selfguard` it is stopped by the single-instance lock. Nothing else earns the mark: a copy of the binary, the same subvolume and inode on a second btrfs, a traced exec (its injected `kill` of the daemon is refused) and an exec under seccomp are all killable; a `SIGKILL` through `F_SETOWN`/`F_SETSIG` does not reach the daemon and its `RLIMIT_CPU` cannot be changed. |
+| `restart_trusted` | With every guard on, the daemon (statically linked and on btrfs, as in production) is OOM-killed, a new process takes its pid and is still refused a guarded write (trust is the exec-time mark, not a tgid), and a second daemon reuses the pins, is guarded, and stores the refusals as critical `self-guard` alerts. A third instance, held before its first read, is already guarded, and started with `--no-selfguard` it is stopped by the single-instance lock. Nothing else earns the mark: a copy of the binary, the same subvolume and inode on a second btrfs, a traced exec (its injected `kill` of the daemon is refused) and an exec under seccomp are all killable; a `SIGKILL` through `F_SETOWN`/`F_SETSIG` does not reach the daemon and its `RLIMIT_CPU` cannot be changed. No code runs before the binary's own in a marked exec of it: a library in `LD_PRELOAD` or `/etc/ld.so.preload`, or a program interpreter bind-mounted in a private mount namespace, each trying to kill the daemon, runs in `/usr/bin/true` (its kill refused) and not in `sentineld`. |
 | `rules` | An exec event's `matched_rule` resolves to the `exec-memfd` rule. |
 | `signal` | A signal to the daemon is reported; one to an unrelated pid is not. |
 | `write_refused` | A refused write (EROFS) on a read-only mount emits a WriteRefused event with the path. |

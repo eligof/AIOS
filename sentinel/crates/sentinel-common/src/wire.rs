@@ -174,7 +174,9 @@ pub struct KConfig {
     pub flags: u32,
     /// mnt_id of the read-only /usr mount (lockdown allows exec only from it).
     pub usr_mnt_id: u32,
-    pub _pad: u32,
+    /// nsfs inode of the daemon's mount namespace -- PID 1's (S5 §1.2): a
+    /// mount moved within it may carry the pins' bpffs away. 0 = not set.
+    pub mnt_ns_inum: u32,
 }
 
 /// Identity of a self-guarded directory: the id of the mount that holds it and
@@ -307,14 +309,21 @@ impl FileId {
 pub const MARK_DAEMON: u32 = 1 << 0;
 pub const MARK_LOADER: u32 = 1 << 1;
 
-/// `GUARDED_BPF` key kinds (S5 §1.2): map, program, link and mount ids are
-/// four separate id spaces.
+/// `GUARDED_BPF` key kinds (S5 §1.2): each kind is its own id space.
 pub const BPF_KIND_MAP: u32 = 1;
 pub const BPF_KIND_PROG: u32 = 2;
 pub const BPF_KIND_LINK: u32 = 3;
-/// A mount in the daemon's namespace that unmounting would take the pins'
-/// bpffs with: that bpffs mount and every mount it hangs under.
+/// A mount (by its unique, never reused id) whose unmount or move would take
+/// the pins' bpffs with it: the bpffs mount and every mount it hangs under,
+/// in the daemon's mount namespace.
 pub const BPF_KIND_MOUNT: u32 = 4;
+/// The shared peer group of such a mount: unmounting any peer -- in any
+/// mount namespace -- propagates to the daemon's.
+pub const BPF_KIND_PEER_GROUP: u32 = 5;
+/// The superblock device of such a mount that hangs on another of them: a
+/// mount of it whose parent is a peer of a guarded mount sits where the
+/// guarded one does, and its unmount propagates the same way.
+pub const BPF_KIND_MOUNT_DEV: u32 = 6;
 /// Capacity of `GUARDED_BPF`.
 pub const MAX_GUARDED_BPF: usize = 256;
 /// `BpfPayload.cmd` of a refusal by the `bpf_map` / `bpf_prog` backstop
@@ -322,9 +331,13 @@ pub const MAX_GUARDED_BPF: usize = 256;
 pub const BPF_CMD_MAP_FD_HOOK: u32 = 1000;
 pub const BPF_CMD_PROG_FD_HOOK: u32 = 1001;
 
-/// The `GUARDED_BPF` key of one of Sentinel's objects.
-pub const fn bpf_guard_key(kind: u32, id: u32) -> u64 {
-    ((kind as u64) << 32) | id as u64
+/// Bits of a `GUARDED_BPF` key that carry the id; the kind is above them.
+pub const BPF_GUARD_ID_BITS: u32 = 56;
+
+/// The `GUARDED_BPF` key of one of Sentinel's objects. Unique mount ids are
+/// 64-bit counters well below 2^56.
+pub const fn bpf_guard_key(kind: u32, id: u64) -> u64 {
+    ((kind as u64) << BPF_GUARD_ID_BITS) | (id & ((1 << BPF_GUARD_ID_BITS) - 1))
 }
 
 /// Why the self-guard refused something — or, for `Mount`, reported it
@@ -342,7 +355,9 @@ pub enum GuardReason {
     BpfLoad = 4,
     /// An fd to one of Sentinel's BPF objects, or any `BPF_OBJ_GET`.
     BpfFd = 5,
-    /// Unmounting the bpffs that holds Sentinel's pins, or a mount it hangs under.
+    /// Taking the bpffs that holds Sentinel's pins away: unmounting it, a
+    /// mount it hangs under, or a peer of either; moving one of them; or
+    /// changing their propagation.
     Umount = 6,
     /// A write to the daemon's cgroup, or `cgroup.kill`/`cgroup.freeze` of an ancestor.
     Cgroup = 7,
@@ -595,8 +610,18 @@ mod tests {
             bpf_guard_key(BPF_KIND_LINK, 7),
             bpf_guard_key(BPF_KIND_MOUNT, 7)
         );
+        assert_ne!(
+            bpf_guard_key(BPF_KIND_PEER_GROUP, 7),
+            bpf_guard_key(BPF_KIND_MOUNT_DEV, 7)
+        );
         assert_eq!(bpf_guard_key(BPF_KIND_LINK, 7) & 0xffff_ffff, 7);
-        assert_eq!(bpf_guard_key(BPF_KIND_LINK, 7) >> 32, BPF_KIND_LINK as u64);
+        assert_eq!(bpf_guard_key(BPF_KIND_LINK, 7) >> 56, BPF_KIND_LINK as u64);
+        // A unique mount id keeps all of its (sub-2^56) bits.
+        let unique = (1u64 << 31) + 12345;
+        assert_eq!(
+            bpf_guard_key(BPF_KIND_MOUNT, unique) & ((1 << 56) - 1),
+            unique
+        );
     }
 
     #[test]
@@ -605,6 +630,7 @@ mod tests {
         assert!(size_of::<BpfPayload>() <= size_of::<ExecPayload>());
         assert_eq!(core::mem::offset_of!(BpfPayload, id), 8);
         assert_eq!(size_of::<KConfig>(), 24);
+        assert_eq!(core::mem::offset_of!(KConfig, mnt_ns_inum), 20);
     }
 
     #[test]

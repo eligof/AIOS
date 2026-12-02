@@ -490,12 +490,14 @@ unsafe fn try_bpf(ctx: &LsmContext) -> Result<i32, i32> {
             | crate::guard::BPF_LINK_GET_FD_BY_ID
     ) {
         // start_id/prog_id/map_id/link_id share offset 0 of the kernel's own
-        // copy of bpf_attr (UAPI): no user-memory race.
-        aya_ebpf::helpers::bpf_probe_read_kernel(attr as *const u32).unwrap_or(0)
+        // copy of bpf_attr (UAPI): no user-memory race. Unreadable: None,
+        // and the guard refuses.
+        aya_ebpf::helpers::bpf_probe_read_kernel(attr as *const u32).ok()
     } else {
-        0
+        Some(0)
     };
     let refusal = crate::guard::bpf_refusal(cmd, prog_type, id);
+    let id = id.unwrap_or(0);
     let mut deny = None;
     if let Some(mut e) = emit::reserve() {
         let p = e.as_mut_ptr();

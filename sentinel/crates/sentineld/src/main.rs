@@ -122,6 +122,7 @@ fn main() -> Result<()> {
     let degraded = real.mode == Mode::Degraded;
     let attached = real.attached.clone();
     let trust_warning = real.trust_warning.clone();
+    let decoys = real.decoys.clone();
     if let Some(w) = &trust_warning {
         eprintln!("sentineld: warning: {w}");
     }
@@ -198,6 +199,7 @@ fn main() -> Result<()> {
     {
         let now = kernel.lock().map(|k| k.wall_ms()).unwrap_or(0);
         daemon.raise_unguarded(cli.no_enforce, cli.no_selfguard, now);
+        daemon.raise_decoys(&decoys, now);
     }
 
     // 6. The Status snapshot the varlink thread serves. Its live fields are
@@ -259,6 +261,14 @@ fn main() -> Result<()> {
         })
     };
 
+    // The pins' mount watch (S5 §1.2).
+    let pins = {
+        let daemon = daemon.clone();
+        let kernel = kernel.clone();
+        let stop = stop.clone();
+        std::thread::spawn(move || sentineld::pinwatch::run(daemon, kernel, stop))
+    };
+
     let drain = {
         let daemon = daemon.clone();
         let kernel = kernel.clone();
@@ -311,5 +321,6 @@ fn main() -> Result<()> {
     let _ = hb.join();
     let _ = drain.join();
     let _ = dns.join();
+    let _ = pins.join();
     Ok(())
 }

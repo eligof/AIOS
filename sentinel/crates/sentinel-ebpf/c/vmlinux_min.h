@@ -13,12 +13,17 @@ typedef __u16 __sum16; typedef __u32 __wsum;
 #pragma clang attribute push (__attribute__((preserve_access_index)), apply_to = record)
 /* seccomp.mode: 0 = SECCOMP_MODE_DISABLED. */
 struct seccomp { int mode; };
+/* S5 §1.2: the current task's mount namespace (nsfs inode number). */
+struct ns_common { unsigned int inum; };
+struct mnt_namespace { struct ns_common ns; };
+struct nsproxy { struct mnt_namespace *mnt_ns; };
 struct task_struct {
     int pid; int tgid;
     int exit_code;
     struct task_struct *real_parent;
     const struct cred *cred;
     struct seccomp seccomp;
+    struct nsproxy *nsproxy;
 };
 /* kuid_t/kgid_t are struct { uid_t val; } in-kernel; the shim reads ->val */
 typedef struct { __u32 val; } kuid_t;
@@ -35,14 +40,22 @@ struct inode { unsigned short i_mode; unsigned int i_nlink; unsigned int i_rdev;
 struct btrfs_key { __u64 objectid; __u8 type; __u64 offset; } __attribute__((packed));
 struct btrfs_root { struct btrfs_key root_key; unsigned int anon_dev; };
 struct btrfs_inode { struct btrfs_root *root; struct inode vfs_inode; };
-struct vfsmount {};
+struct vfsmount { struct dentry *mnt_root; struct super_block *mnt_sb; };
 /* S5 §1.2: object ids, for the bpf_map / bpf_prog backstop hooks. */
 struct bpf_map { __u32 id; };
 struct bpf_prog_aux { __u32 id; };
 struct bpf_prog { struct bpf_prog_aux *aux; };
 struct path { struct vfsmount *mnt; struct dentry *dentry; };
 struct file { struct inode *f_inode; struct path f_path; unsigned int f_mode; };
-struct mount { struct vfsmount mnt; int mnt_id; };
+/* S5 §1.2: mnt_id_unique is never reused (6.8); mnt_group_id is the shared
+ * peer group, 0 when the mount is not shared. */
+struct mount {
+    struct mount *mnt_parent;
+    struct vfsmount mnt;
+    int mnt_id;
+    __u64 mnt_id_unique;
+    int mnt_group_id;
+};
 /* `filename` is the path execve was given. CO-RE matches by name, so listing
  * it after `file` costs nothing and does not depend on the kernel's order. */
 struct linux_binprm { struct file *file; const char *filename; int unsafe; };

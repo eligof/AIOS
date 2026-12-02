@@ -52,6 +52,13 @@ pub trait Kernel: Send {
     /// Destroy the TCP and UDP sockets of these pids (spec §17.2). Returns how
     /// many were destroyed.
     fn destroy_sockets(&mut self, pids: &[u32]) -> Result<usize, KernelError>;
+
+    /// Check that Sentinel's pins are still in place, after the mount table
+    /// changed (S5 §1.2); pin again what was taken. `Some(what happened)`
+    /// when something was, for a critical alert.
+    fn check_pins(&mut self) -> Result<Option<String>, KernelError> {
+        Ok(None)
+    }
 }
 
 /// A `Kernel` that records calls instead of making them.

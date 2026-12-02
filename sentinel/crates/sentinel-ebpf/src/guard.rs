@@ -16,8 +16,8 @@ use core::ffi::c_void;
 use sentinel_common::event::EventKind;
 use sentinel_common::wire::{
     bpf_guard_key, FileId, GuardKey, GuardReason, KVerdict, RawEvent, BPF_CMD_MAP_FD_HOOK,
-    BPF_CMD_PROG_FD_HOOK, BPF_KIND_LINK, BPF_KIND_MAP, BPF_KIND_MOUNT, BPF_KIND_PROG,
-    CFG_SELFGUARD, MARK_DAEMON,
+    BPF_CMD_PROG_FD_HOOK, BPF_KIND_LINK, BPF_KIND_MAP, BPF_KIND_MOUNT, BPF_KIND_MOUNT_DEV,
+    BPF_KIND_PEER_GROUP, BPF_KIND_PROG, CFG_SELFGUARD, MARK_DAEMON,
 };
 
 pub fn selfguard_on() -> bool {
@@ -471,25 +471,30 @@ pub fn is_hostile_prog_type(t: u32) -> bool {
 
 /// Is this one of Sentinel's objects, or a mount its pins hang on (S5 §1.2)?
 #[inline(always)]
-pub fn bpf_guarded(kind: u32, id: u32) -> bool {
+pub fn bpf_guarded(kind: u32, id: u64) -> bool {
     unsafe { GUARDED_BPF.get(&bpf_guard_key(kind, id)).is_some() }
 }
 
 /// Whether the self-guard refuses this `bpf()` command, and why. `id` is the
-/// object a `*_GET_FD_BY_ID` asks for. Decided before any event is built, so
-/// a full ring cannot turn it into an allow.
-pub fn bpf_refusal(cmd: u32, prog_type: u32, id: u32) -> Option<GuardReason> {
+/// object a `*_GET_FD_BY_ID` asks for, `None` when it could not be read:
+/// then the command is refused (fail closed). Decided before any event is
+/// built, so a full ring cannot turn it into an allow.
+pub fn bpf_refusal(cmd: u32, prog_type: u32, id: Option<u32>) -> Option<GuardReason> {
     if !selfguard_on() || exempt() {
         return None;
     }
+    let by_id = |kind: u32| match id {
+        Some(id) if !bpf_guarded(kind, id as u64) => None,
+        _ => Some(GuardReason::BpfFd),
+    };
     match cmd {
         BPF_PROG_LOAD if is_hostile_prog_type(prog_type) => Some(GuardReason::BpfLoad),
         // Nothing but PID 1 and the daemon needs to open a pin, and a pinned
         // link reaches no LSM hook of its own: refuse every BPF_OBJ_GET.
         BPF_OBJ_GET => Some(GuardReason::BpfFd),
-        BPF_MAP_GET_FD_BY_ID if bpf_guarded(BPF_KIND_MAP, id) => Some(GuardReason::BpfFd),
-        BPF_PROG_GET_FD_BY_ID if bpf_guarded(BPF_KIND_PROG, id) => Some(GuardReason::BpfFd),
-        BPF_LINK_GET_FD_BY_ID if bpf_guarded(BPF_KIND_LINK, id) => Some(GuardReason::BpfFd),
+        BPF_MAP_GET_FD_BY_ID => by_id(BPF_KIND_MAP),
+        BPF_PROG_GET_FD_BY_ID => by_id(BPF_KIND_PROG),
+        BPF_LINK_GET_FD_BY_ID => by_id(BPF_KIND_LINK),
         _ => None,
     }
 }
@@ -517,7 +522,8 @@ pub unsafe fn refuse_bpf(cmd: u32, id: u32) -> i32 {
 }
 
 /// bpf_map(map, fmode, ret@2): every new fd to a map passes here, whatever
-/// made it -- a backstop behind security_bpf's refusals (S5 §1.2).
+/// made it -- a backstop behind security_bpf's refusals (S5 §1.2). A map
+/// whose id cannot be read is refused.
 #[lsm(hook = "bpf_map")]
 pub fn guard_bpf_map(ctx: LsmContext) -> i32 {
     unsafe {
@@ -529,8 +535,8 @@ pub fn guard_bpf_map(ctx: LsmContext) -> i32 {
             return 0;
         }
         match shim::bpf_map_id(ctx.arg(0)) {
-            Some(id) if bpf_guarded(BPF_KIND_MAP, id) => refuse_bpf(BPF_CMD_MAP_FD_HOOK, id),
-            _ => 0,
+            Some(id) if !bpf_guarded(BPF_KIND_MAP, id as u64) => 0,
+            id => refuse_bpf(BPF_CMD_MAP_FD_HOOK, id.unwrap_or(0)),
         }
     }
 }
@@ -547,20 +553,40 @@ pub fn guard_bpf_prog(ctx: LsmContext) -> i32 {
             return 0;
         }
         match shim::bpf_prog_id(ctx.arg(0)) {
-            Some(id) if bpf_guarded(BPF_KIND_PROG, id) => refuse_bpf(BPF_CMD_PROG_FD_HOOK, id),
-            _ => 0,
+            Some(id) if !bpf_guarded(BPF_KIND_PROG, id as u64) => 0,
+            id => refuse_bpf(BPF_CMD_PROG_FD_HOOK, id.unwrap_or(0)),
         }
     }
 }
 
-/// sb_umount(mnt, flags, ret@2): the bpffs mount holding Sentinel's pins, and
-/// every mount it hangs under, stay mounted for everyone but PID 1
-/// (shutdown). Unmounting the bpffs drops every pin, and with them every link
-/// the daemon does not hold; a lazy unmount of `/sys` detaches the bpffs
-/// without this hook ever seeing it, so its ancestors are guarded too (S5
-/// §1.2). Matched by mount id -- the mounts of the daemon's namespace: a copy
-/// in another namespace (systemd's PrivateNetwork= unmounts /sys and all
-/// under it in every such service) keeps no pin alive and stays the owner's.
+/// Would taking the mount behind `vfsmnt` away -- unmounting or moving it --
+/// take the bpffs holding Sentinel's pins with it (S5 §1.2)? True for the
+/// bpffs mount and every mount it hangs under in the daemon's namespace
+/// (`BPF_KIND_MOUNT`, by unique id); for a peer of one of them in any
+/// namespace, whose unmount propagates to the daemon's (`BPF_KIND_PEER_GROUP`);
+/// and for a mount of the same superblock as a guarded one whose parent is
+/// such a peer -- it sits where the guarded one does, so its unmount
+/// propagates through the parent's peer group whatever its own propagation
+/// (`BPF_KIND_MOUNT_DEV`). `None` when the mount cannot be read.
+unsafe fn holds_pins(vfsmnt: *const c_void) -> Option<bool> {
+    let f = shim::mount_facts(vfsmnt)?;
+    Some(
+        bpf_guarded(BPF_KIND_MOUNT, f.id)
+            || (f.group != 0 && bpf_guarded(BPF_KIND_PEER_GROUP, f.group as u64))
+            || (f.parent_group != 0
+                && bpf_guarded(BPF_KIND_PEER_GROUP, f.parent_group as u64)
+                && bpf_guarded(BPF_KIND_MOUNT_DEV, f.dev as u64)),
+    )
+}
+
+/// sb_umount(mnt, flags, ret@2): the pins' bpffs stays mounted for everyone
+/// but PID 1 (shutdown). Unmounting it drops every pin, and with them every
+/// link the daemon does not hold; a lazy unmount of `/sys` detaches it
+/// without this hook ever seeing the bpffs; and an unmount propagates from
+/// a peer in another mount namespace (one `unshare -m --propagation
+/// unchanged` made) to the daemon's. Mounts that are no peer of a guarded
+/// one stay their owner's: systemd's PrivateNetwork= unmounts /sys and all
+/// under it in every such service's own (slave) namespace. Fails closed.
 #[lsm(hook = "sb_umount")]
 pub fn guard_umount(ctx: LsmContext) -> i32 {
     unsafe {
@@ -571,9 +597,97 @@ pub fn guard_umount(ctx: LsmContext) -> i32 {
         if !selfguard_on() || current_tgid() == 1 {
             return 0;
         }
-        match shim::mount_id(ctx.arg(0)) {
-            Some(id) if bpf_guarded(BPF_KIND_MOUNT, id) => refuse(GuardReason::Umount),
-            _ => 0,
+        match holds_pins(ctx.arg(0)) {
+            Some(false) => 0,
+            _ => refuse(GuardReason::Umount),
         }
+    }
+}
+
+/// move_mount(from_path, to_path, ret@2): `move_mount(2)` -- the new mount
+/// API (util-linux 2.39 and later places every mount with it), `mount
+/// --move`, and `MOVE_MOUNT_SET_GROUP`. Moving a mount that holds the pins
+/// out from under its guarded parents lets an unmount of the new parent take
+/// them; making a guarded mount a peer of another (set-group), or mounting
+/// over one -- hiding the pins -- is refused as well. A mount placed on a
+/// directory inside a guarded mount is not. PID 1 and the daemon (which
+/// mounts a fresh bpffs to pin again) are exempt. Fails closed.
+#[lsm(hook = "move_mount")]
+pub fn guard_move_mount(ctx: LsmContext) -> i32 {
+    unsafe {
+        let ret: i64 = ctx.arg(2);
+        if ret != 0 {
+            return ret as i32;
+        }
+        if !selfguard_on() || exempt() {
+            return 0;
+        }
+        let from = match shim::path_mount_root(ctx.arg(0)) {
+            Some((mnt, _)) => holds_pins(mnt),
+            None => None,
+        };
+        let to = match shim::path_mount_root(ctx.arg(1)) {
+            Some((mnt, true)) => holds_pins(mnt),
+            Some((_, false)) => Some(false),
+            None => None,
+        };
+        match (from, to) {
+            (Some(false), Some(false)) => 0,
+            _ => refuse(GuardReason::Umount),
+        }
+    }
+}
+
+/// `mount(2)` flags the bpffs guard reads.
+const MS_REMOUNT: u64 = 1 << 5;
+const MS_MOVE: u64 = 1 << 13;
+const MS_PROPAGATION: u64 = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20);
+
+/// Is `path` the root of one of the daemon's guarded mounts -- the mount
+/// itself, as a propagation change or a mount over it names it? `None`
+/// when unreadable.
+unsafe fn names_guarded_mount(path: *const c_void) -> Option<bool> {
+    match shim::path_mount_root(path)? {
+        (mnt, true) => Some(bpf_guarded(BPF_KIND_MOUNT, shim::mount_facts(mnt)?.id)),
+        (_, false) => Some(false),
+    }
+}
+
+/// sb_mount(dev_name, path, type, flags, data, ret@5): `mount(2)`.
+/// `MS_MOVE` reaches no move_mount hook and names its source only as a
+/// string this hook cannot resolve: in the daemon's mount namespace (PID
+/// 1's) it is refused. A propagation change (shared, slave, private,
+/// unbindable) of one of the daemon's guarded mounts is refused -- it would
+/// let a peer elsewhere, or none, decide what unmounts it -- and so is a new
+/// mount or a bind over one, which would hide the pins. A remount is not.
+/// PID 1 and the daemon are exempt. Fails closed. (`mount_setattr(2)`
+/// reaches no LSM hook on 7.3: the daemon's mount watch answers that one.)
+#[lsm(hook = "sb_mount")]
+pub fn guard_sb_mount(ctx: LsmContext) -> i32 {
+    unsafe {
+        let ret: i64 = ctx.arg(5);
+        if ret != 0 {
+            return ret as i32;
+        }
+        if !selfguard_on() || exempt() {
+            return 0;
+        }
+        let flags: u64 = ctx.arg(3);
+        if flags & MS_MOVE != 0 {
+            // 0: no daemon namespace recorded (the loadtest stand-in).
+            let want = CONFIG.get(0).map(|c| c.mnt_ns_inum).unwrap_or(0);
+            let elsewhere = want == 0
+                || matches!(shim::current_mnt_ns_inum(), Some(n) if n != want);
+            if !elsewhere {
+                return refuse(GuardReason::Umount);
+            }
+        }
+        // A propagation change, a new mount or a bind -- not a remount or
+        // a move -- naming a guarded mount as its target.
+        let over = flags & MS_PROPAGATION != 0 || flags & (MS_REMOUNT | MS_MOVE) == 0;
+        if over && names_guarded_mount(ctx.arg(1)) != Some(false) {
+            return refuse(GuardReason::Umount);
+        }
+        0
     }
 }

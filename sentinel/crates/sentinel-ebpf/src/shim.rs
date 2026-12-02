@@ -29,6 +29,20 @@ pub struct FileDev {
     pub name: [u8; 64],
 }
 
+/// What the bpffs guard asks of a mount (S5 §1.2).
+#[repr(C)]
+pub struct MountFacts {
+    /// `mount.mnt_id_unique`.
+    pub id: u64,
+    /// `mount.mnt_group_id`: the shared peer group, 0 when not shared.
+    pub group: u32,
+    /// `mnt.mnt_sb->s_dev`.
+    pub dev: u32,
+    /// The parent mount's peer group.
+    pub parent_group: u32,
+    pub _pad: u32,
+}
+
 #[repr(C)]
 pub struct SockAddr {
     pub family: u16,
@@ -71,6 +85,9 @@ unsafe extern "C" {
     fn shim_exec_untrusted(bprm: *const c_void) -> i32;
     fn shim_bpf_map_id(map: *const c_void, id: *mut u32) -> i32;
     fn shim_bpf_prog_id(prog: *const c_void, id: *mut u32) -> i32;
+    fn shim_mount_facts(vfsmnt: *const c_void, out: *mut MountFacts) -> i32;
+    fn shim_path_mount_root(path: *const c_void, mnt: *mut *const c_void) -> i32;
+    fn shim_current_mnt_ns_inum(task: *const c_void, inum: *mut u32) -> i32;
 }
 
 /// Core ids of the current task (pid/tid/ppid/uid/euid + cgroup id).
@@ -312,6 +329,37 @@ pub unsafe fn bpf_map_id(map: *const c_void) -> Option<u32> {
 pub unsafe fn bpf_prog_id(prog: *const c_void) -> Option<u32> {
     let mut v = 0u32;
     if shim_bpf_prog_id(prog, &mut v) == 0 {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+/// Unique id, peer group, superblock device and parent's peer group of the
+/// mount behind a `struct vfsmount*`.
+pub unsafe fn mount_facts(vfsmnt: *const c_void) -> Option<MountFacts> {
+    let mut o: MountFacts = core::mem::zeroed();
+    if shim_mount_facts(vfsmnt, &mut o) == 0 {
+        Some(o)
+    } else {
+        None
+    }
+}
+
+/// `(path->mnt, whether path is that mount's root)` of a `struct path*`.
+pub unsafe fn path_mount_root(path: *const c_void) -> Option<(*const c_void, bool)> {
+    let mut mnt: *const c_void = core::ptr::null();
+    match shim_path_mount_root(path, &mut mnt) {
+        r if r >= 0 && !mnt.is_null() => Some((mnt, r == 1)),
+        _ => None,
+    }
+}
+
+/// nsfs inode number of the current task's mount namespace.
+pub unsafe fn current_mnt_ns_inum() -> Option<u32> {
+    let task = bpf_get_current_task() as *const c_void;
+    let mut v = 0u32;
+    if shim_current_mnt_ns_inum(task, &mut v) == 0 {
         Some(v)
     } else {
         None

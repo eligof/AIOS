@@ -100,35 +100,15 @@ pub fn on_overlayfs(path: &Path) -> io::Result<bool> {
     Ok(fs_magic(open_path(path)?.as_fd())? == OVERLAYFS_SUPER_MAGIC)
 }
 
+/// `statfs.f_type` of the filesystem `path` (followed) lives on.
+pub fn fs_magic_of(path: &Path) -> io::Result<u64> {
+    fs_magic(open_path(path)?.as_fd())
+}
+
 /// The `FileId` of `path`, following symlinks — so `/proc/self/exe` names
 /// the running executable.
 pub fn of_path(path: &Path) -> io::Result<FileId> {
     of_fd(open_path(path)?.as_fd())
-}
-
-/// The id of the mount `path` (followed) resolves on -- the first field of
-/// `/proc/self/mountinfo`, and what `sb_umount` sees as the mount's
-/// `mnt_id` (S5 §1.2). The id of the mount on top, when several are
-/// stacked on one mount point.
-pub fn mount_id_of(path: &Path) -> io::Result<u32> {
-    let c = cpath(path)?;
-    let sx = statx_at(libc::AT_FDCWD, &c, 0, libc::STATX_MNT_ID)?;
-    if sx.stx_mask & libc::STATX_MNT_ID == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!("statx {}: no mount id (kernel too old?)", path.display()),
-        ));
-    }
-    u32::try_from(sx.stx_mnt_id).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "statx {}: mount id {} is not a mountinfo id",
-                path.display(),
-                sx.stx_mnt_id
-            ),
-        )
-    })
 }
 
 #[cfg(test)]
@@ -214,20 +194,5 @@ mod tests {
     #[test]
     fn a_missing_path_is_an_error() {
         assert!(of_path(Path::new("/nonexistent/sentinel-fileid")).is_err());
-    }
-
-    #[test]
-    fn the_mount_id_of_a_path_is_the_one_mountinfo_lists_for_its_mount() {
-        let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
-        let listed = |id: u32| {
-            info.lines().any(|l| {
-                let f: Vec<&str> = l.split(' ').collect();
-                f.first() == Some(&id.to_string().as_str()) && f.get(4) == Some(&"/proc")
-            })
-        };
-        let proc = mount_id_of(Path::new("/proc")).unwrap();
-        assert!(listed(proc), "mount {proc} is not /proc in mountinfo");
-        assert_ne!(proc, mount_id_of(Path::new("/")).unwrap());
-        assert!(mount_id_of(Path::new("/nonexistent/sentinel-fileid")).is_err());
     }
 }

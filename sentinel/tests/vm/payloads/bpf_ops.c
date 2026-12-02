@@ -3,6 +3,8 @@
  *   bpf_ops obj-get PATH                       open a pin
  *   bpf_ops own-map                            create a map, reopen it by id
  *   bpf_ops pin-maps PATH...                   create one map, pin it at every PATH
+ *   bpf_ops decoy PATH                         a map shaped and named like Sentinel's
+ *                                              GUARDED_BPF, holding a key, pinned at PATH
  *   bpf_ops prog TYPE                          load a 2-instruction program of TYPE:
  *       kprobe tracepoint raw_tp perf_event tracing lsm ext socket_filter
  * Prints "ok" and exits 0, or "errno=N" and exits 1. A tracing, lsm or ext
@@ -103,6 +105,36 @@ static int pin_maps(int n, char **paths)
 	return done(0);
 }
 
+/* A decoy: what a start that trusted a map's name and shape would take for a
+ * live kernel side. */
+static int decoy(const char *path)
+{
+	union bpf_attr a;
+	uint64_t key = 1;
+	uint8_t one = 1;
+	long fd;
+
+	memset(&a, 0, sizeof(a));
+	a.map_type = BPF_MAP_TYPE_HASH;
+	a.key_size = 8;
+	a.value_size = 1;
+	a.max_entries = 256;
+	strncpy(a.map_name, "GUARDED_BPF", sizeof(a.map_name) - 1);
+	fd = sys_bpf(BPF_MAP_CREATE, &a);
+	if (fd < 0)
+		return done(fd);
+	memset(&a, 0, sizeof(a));
+	a.map_fd = (uint32_t)fd;
+	a.key = (uint64_t)(uintptr_t)&key;
+	a.value = (uint64_t)(uintptr_t)&one;
+	if (sys_bpf(BPF_MAP_UPDATE_ELEM, &a) < 0)
+		return done(-1);
+	memset(&a, 0, sizeof(a));
+	a.bpf_fd = (uint32_t)fd;
+	a.pathname = (uint64_t)(uintptr_t)path;
+	return done(sys_bpf(BPF_OBJ_PIN, &a));
+}
+
 static int prog(const char *type)
 {
 	static const struct { const char *name; int type; int attach; } k[] = {
@@ -155,6 +187,8 @@ int main(int argc, char **argv)
 		return by_id(BPF_LINK_GET_FD_BY_ID, argv[2]);
 	if (!strcmp(argv[1], "obj-get"))
 		return obj_get(argv[2]);
+	if (!strcmp(argv[1], "decoy"))
+		return decoy(argv[2]);
 	if (!strcmp(argv[1], "prog"))
 		return prog(argv[2]);
 	fprintf(stderr, "unknown operation %s\n", argv[1]);

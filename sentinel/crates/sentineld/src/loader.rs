@@ -37,7 +37,7 @@ pub const MAP_NAMES: [&str; 16] = [
 /// is last on purpose: attaching it earlier would make the loader observe
 /// its own setup `bpf()` calls; the BPF-object and bpffs guards come just
 /// before it (S5 §1.2).
-pub const LSM_PROGRAMS: [(&str, &str); 25] = [
+pub const LSM_PROGRAMS: [(&str, &str); 27] = [
     ("exec_commit", "bprm_committed_creds"),
     ("task_alloc", "task_alloc"),
     ("exec", "bprm_check_security"),
@@ -62,6 +62,8 @@ pub const LSM_PROGRAMS: [(&str, &str); 25] = [
     ("guard_bpf_map", "bpf_map"),
     ("guard_bpf_prog", "bpf_prog"),
     ("guard_umount", "sb_umount"),
+    ("guard_move_mount", "move_mount"),
+    ("guard_sb_mount", "sb_mount"),
     ("bpf", "bpf"),
 ];
 
@@ -74,7 +76,7 @@ pub const OTHER_PROGRAMS: [&str; 4] = ["fork", "exit", "write_refused", "memfd"]
 /// gives no `FdLink` for a `TracePointLink`, so there is nothing to pin. A
 /// restart that reuses the pins therefore re-attaches that one program —
 /// cheap, and the alternative is losing memfd events after every restart.
-pub const PINNED_LINKS: [&str; 28] = [
+pub const PINNED_LINKS: [&str; 30] = [
     "exec_commit",
     "task_alloc",
     "exec",
@@ -99,6 +101,8 @@ pub const PINNED_LINKS: [&str; 28] = [
     "guard_bpf_map",
     "guard_bpf_prog",
     "guard_umount",
+    "guard_move_mount",
+    "guard_sb_mount",
     "bpf",
     "fork",
     "exit",
@@ -267,20 +271,30 @@ pub struct RealKernel {
     /// Taken out of `bpf` so the drain thread can own it.
     pub ring: Option<aya::maps::RingBuf<aya::maps::MapData>>,
     /// True when this instance re-used a previous instance's pins and so did
-    /// not attach anything itself (spec §8.1: a restart leaves no gap). Every
-    /// map access then has to go through the pins, because the freshly loaded
-    /// object's own maps are not the ones the attached programs read.
+    /// not attach anything itself (spec §8.1: a restart leaves no gap). Its
+    /// object is loaded onto the pinned maps (S5 §1.2), so `bpf` holds the
+    /// live maps either way.
     pub reused_pins: bool,
     /// Set when this executable cannot earn its exec-time trust mark
     /// (overlayfs); shown at start and in Status.
     pub trust_warning: Option<String>,
+    /// `GUARDED_BPF`-shaped maps that hold objects but that no loaded LSM
+    /// program uses, seen at start: decoys left to block a start (S5 §1.2).
+    pub decoys: Vec<u32>,
     /// The single-instance lock on the pin directory, held for the
-    /// daemon's lifetime.
+    /// daemon's lifetime (taken again when the pins move to a new bpffs).
     _instance_lock: std::os::fd::OwnedFd,
-    /// Every pinned link, held for the daemon's lifetime: if a pin is
+    /// Every link, by program, held for the daemon's lifetime: if a pin is
     /// removed or bpffs goes away, the programs stay attached while the
-    /// daemon runs (S5 §1.2).
-    links: Vec<aya::programs::links::FdLink>,
+    /// daemon runs, and can be pinned again (S5 §1.2).
+    links: Vec<(&'static str, aya::programs::links::FdLink)>,
+    /// A second handle on EVENTS, whose first the drain thread owns: what a
+    /// re-pin pins.
+    events: aya::maps::MapData,
+    /// The directories `GUARDED_DIRS` guards (the pin directory among them).
+    guarded: Vec<PathBuf>,
+    /// The mounts the pins hang on, as last guarded: the bpffs mount first.
+    mounts: Vec<sentinel_sys::mounts::MountFacts>,
 }
 
 impl RealKernel {
@@ -293,7 +307,14 @@ impl RealKernel {
         tables: &sentinel_rules::compile::Tables,
         guarded: &[PathBuf],
     ) -> Result<RealKernel, KernelError> {
-        use aya::programs::{BtfTracePoint, FExit, Lsm};
+        // The bpffs guard keeps the mounts the pins hang on in the system's
+        // mount table; in a private mount namespace it would keep a copy,
+        // or a fresh bpffs that holds none of them (S5 §1.2).
+        let mnt_ns_inum = sentinel_sys::mounts::system_mount_ns().map_err(|e| {
+            KernelError(format!(
+                "sentineld runs only in PID 1's mount and pid namespaces: {e}"
+            ))
+        })?;
 
         // The identity the kernel side trusts (S5 §1.1): this executable's
         // filesystem FileId, the same in every mount namespace.
@@ -315,27 +336,7 @@ impl RealKernel {
                 0
             }),
             usr_mnt_id: usr_mnt_id()?,
-            _pad: 0,
-        };
-
-        let reuse = pins_complete(Path::new(PIN_ROOT));
-        // A trusted exec whose bpffs does not hold the live pins (a fresh
-        // bpffs in a private mount namespace, or the pins removed) must not
-        // load a second kernel side next to the live one (S5 §1.2).
-        if !reuse {
-            settle_kernel_sides(None)?;
-        }
-
-        let data = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/sentinel-ebpf"));
-        // aya 0.16 refuses a task-storage map (TRUST) unless asked to keep
-        // it as `Map::Unsupported` (S5 §1 spike, toolchain finding 1).
-        let mut bpf = match aya::EbpfLoader::new().allow_unsupported_maps().load(data) {
-            Ok(b) => b,
-            Err(e) => return ke(format!("cannot load the eBPF object: {e}")),
-        };
-        let btf = match aya::Btf::from_sys_fs() {
-            Ok(b) => b,
-            Err(e) => return ke(format!("BTF is unavailable: {e}")),
+            mnt_ns_inum,
         };
 
         for sub in ["maps", "links"] {
@@ -352,100 +353,171 @@ impl RealKernel {
             }
         }
 
+        let data = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/sentinel-ebpf"));
+        let start = Start {
+            cfg,
+            exe,
+            on_overlayfs,
+            tables,
+            guarded,
+        };
         // A complete pin set means the previous instance is still attached.
         // Re-open its maps rather than attaching again, so a restart leaves no
-        // window in which nothing is observing (spec §8.1). Only `memfd` is
-        // attached here, because a perf-event link cannot be pinned.
-        if reuse {
-            eprintln!("sentineld: reusing the pinned kernel side under {PIN_ROOT}");
-            // The pins must be the live kernel side, not a forged set in a
-            // bpffs of this process's own (S5 §1.2). The first BPF_OBJ_GET:
-            // an untrusted process is refused it here.
-            let pinned_guard = aya::maps::MapInfo::from_pin(map_pin_path("GUARDED_BPF"))
-                .map_err(|e| KernelError(format!("pinned GUARDED_BPF: {}", chain(&e))))?
-                .id();
-            settle_kernel_sides(Some(pinned_guard))?;
-            // Only the executable the first start recorded is trusted; a
-            // different binary is locked out of the pins, so say why plainly.
-            let pinned_exe = pinned_array::<PodFileId>("SENTINEL_EXE")?
-                .get(&0, 0)
-                .map_err(|e| KernelError(format!("pinned SENTINEL_EXE: {e}")))?
-                .0;
-            if pinned_exe != exe {
-                return ke(format!(
-                    "this sentineld ({exe:?}) is not the executable the pinned kernel side trusts \
-                     ({pinned_exe:?}); a new sentineld takes effect after a reboot"
-                ));
-            }
-            // Before anything else touches a shared map, this process's own
-            // mark included: a second instance stops here.
-            let lock = instance_lock(Path::new(PIN_ROOT))?;
-            // Exec commit marked this process, unless the exec was one
-            // someone else can drive (or overlayfs hides its identity).
-            let trust = aya::maps::MapData::from_pin(map_pin_path("TRUST"))
-                .map_err(|e| KernelError(format!("pinned TRUST: {}", chain(&e))))?;
-            let marked_at_exec = {
-                use std::os::fd::AsFd;
-                sentinel_sys::bpfsys::task_storage_get(trust.fd().as_fd(), std::process::id())
-                    .map_err(|e| KernelError(format!("pinned TRUST: {e}")))?
-                    .is_some_and(|m| m & sentinel_common::wire::MARK_DAEMON != 0)
-            };
-            if restart_needs_self_mark(marked_at_exec, on_overlayfs)? {
-                mark_self(&trust)?;
-            }
-            let mut links = Vec::with_capacity(PINNED_LINKS.len());
-            for name in PINNED_LINKS {
-                let l = aya::programs::links::PinnedLink::from_pin(link_pin_path(name))
-                    .map_err(|e| KernelError(format!("pinned link {name}: {}", chain(&e))))?;
-                links.push(aya::programs::links::FdLink::from(l));
-            }
-            let ring = aya::maps::RingBuf::try_from(pinned_map("EVENTS")?)
-                .map_err(|e| KernelError(format!("pinned EVENTS: {e}")))?;
-            let mut k = RealKernel {
-                bpf,
-                mode: Mode::Full,
-                attached: PINNED_LINKS.iter().map(|p| (*p).to_string()).collect(),
-                ring: Some(ring),
-                reused_pins: true,
-                trust_warning: trust_warning(on_overlayfs),
-                _instance_lock: lock,
-                links,
-            };
-            k.config(cfg)?;
-            k.swap_rules(tables)?;
-            k.seed_guarded(guarded)?;
-            k.attach_memfd()?;
-            k.guard_own_objects()?;
-            return Ok(k);
+        // window in which nothing is observing (spec §8.1).
+        if pins_complete(Path::new(PIN_ROOT)) {
+            Self::restart(data, start)
+        } else {
+            Self::first_start(data, start)
         }
+    }
+
+    /// The restart: drive the pinned kernel side. Only `memfd` is attached
+    /// here, because a perf-event link cannot be pinned.
+    fn restart(data: &[u8], st: Start<'_>) -> Result<RealKernel, KernelError> {
+        eprintln!("sentineld: reusing the pinned kernel side under {PIN_ROOT}");
+        // The pins must be the live kernel side, not a forged set (S5 §1.2).
+        // The first BPF_OBJ_GET: an untrusted process is refused it here.
+        let pinned_guard = aya::maps::MapInfo::from_pin(map_pin_path("GUARDED_BPF"))
+            .map_err(|e| KernelError(format!("pinned GUARDED_BPF: {}", chain(&e))))?
+            .id();
+        // A pin there that is no link (a forgery) anchors nothing.
+        let anchor = aya::programs::links::PinnedLink::from_pin(link_pin_path(ANCHOR_LINK))
+            .map(aya::programs::links::FdLink::from)
+            .and_then(|l| l.info())
+            .ok()
+            .map(|i| i.program_id());
+        let sides = settle_kernel_sides(Some(Pinned {
+            guard: pinned_guard,
+            anchor_prog: anchor,
+        }))?;
+        // Only the executable the first start recorded is trusted; a
+        // different binary is locked out of the pins, so say why plainly.
+        let pinned_exe = pinned_array::<PodFileId>("SENTINEL_EXE")?
+            .get(&0, 0)
+            .map_err(|e| KernelError(format!("pinned SENTINEL_EXE: {e}")))?
+            .0;
+        if pinned_exe != st.exe {
+            return ke(format!(
+                "this sentineld ({:?}) is not the executable the pinned kernel side trusts \
+                 ({pinned_exe:?}); a new sentineld takes effect after a reboot",
+                st.exe
+            ));
+        }
+        // Before anything else touches a shared map, this process's own
+        // mark included: a second instance stops here.
+        let lock = instance_lock(Path::new(PIN_ROOT))?;
+        // Exec commit marked this process, unless the exec was one
+        // someone else can drive (or overlayfs hides its identity).
+        let trust = aya::maps::MapData::from_pin(map_pin_path("TRUST"))
+            .map_err(|e| KernelError(format!("pinned TRUST: {}", chain(&e))))?;
+        let marked_at_exec = {
+            use std::os::fd::AsFd;
+            sentinel_sys::bpfsys::task_storage_get(trust.fd().as_fd(), std::process::id())
+                .map_err(|e| KernelError(format!("pinned TRUST: {e}")))?
+                .is_some_and(|m| m & sentinel_common::wire::MARK_DAEMON != 0)
+        };
+        if restart_needs_self_mark(marked_at_exec, st.on_overlayfs)? {
+            mark_self(&trust)?;
+        }
+        // The object is loaded onto the pinned maps: the memfd program this
+        // restart attaches writes to the live EVENTS and reads the live
+        // rules, and no unpinned copy of a map exists (S5 §1.2).
+        let paths: Vec<(&str, PathBuf)> = MAP_NAMES.iter().map(|n| (*n, map_pin_path(n))).collect();
+        let mut loader = aya::EbpfLoader::new();
+        loader.allow_unsupported_maps();
+        for (name, path) in &paths {
+            loader.map_pin_path(name, path.as_path());
+        }
+        let mut bpf = loader.load(data).map_err(|e| {
+            KernelError(format!(
+                "cannot load the eBPF object onto the pins: {}",
+                chain(&e)
+            ))
+        })?;
+        let mut links = Vec::with_capacity(PINNED_LINKS.len());
+        for name in PINNED_LINKS {
+            let l = aya::programs::links::PinnedLink::from_pin(link_pin_path(name))
+                .map_err(|e| KernelError(format!("pinned link {name}: {}", chain(&e))))?;
+            links.push((name, aya::programs::links::FdLink::from(l)));
+        }
+        let (ring, events) = take_events(&mut bpf)?;
+        let mut k = RealKernel {
+            bpf,
+            mode: Mode::Full,
+            attached: PINNED_LINKS.iter().map(|p| (*p).to_string()).collect(),
+            ring: Some(ring),
+            reused_pins: true,
+            trust_warning: trust_warning(st.on_overlayfs),
+            decoys: sides.decoys,
+            _instance_lock: lock,
+            links,
+            events,
+            guarded: st.guarded.to_vec(),
+            mounts: Vec::new(),
+        };
+        k.config(st.cfg)?;
+        k.swap_rules(st.tables)?;
+        k.seed_guarded()?;
+        k.attach_memfd()?;
+        k.guard_own_objects()?;
+        Ok(k)
+    }
+
+    /// The first start: load, configure and attach; guard every object the
+    /// moment it exists, and pin only once the guard is up (S5 §1.2).
+    fn first_start(data: &[u8], st: Start<'_>) -> Result<RealKernel, KernelError> {
+        use aya::programs::{BtfTracePoint, FExit, Lsm};
+
+        // A trusted exec whose bpffs does not hold the live pins must not
+        // load a second kernel side next to the live one (S5 §1.2).
+        let sides = settle_kernel_sides(None)?;
+        let btf = match aya::Btf::from_sys_fs() {
+            Ok(b) => b,
+            Err(e) => return ke(format!("BTF is unavailable: {e}")),
+        };
 
         // 0. Trust (S5 §1.1): take the single-instance lock, record this
-        //    executable, and mark this process — still single-threaded — so
+        //    executable, and mark this process -- still single-threaded -- so
         //    the guards attached below treat it, and every thread it spawns,
-        //    as the daemon.
+        //    as the daemon. A partial pin set is what a first start that died
+        //    left; it is replaced.
         let lock = instance_lock(Path::new(PIN_ROOT))?;
-        set_array(&mut bpf, "SENTINEL_EXE", 0, PodFileId(exe))?;
+        clear_pins(Path::new(PIN_ROOT))?;
+        // aya 0.16 refuses a task-storage map (TRUST) unless asked to keep
+        // it as `Map::Unsupported` (S5 §1 spike, toolchain finding 1).
+        let mut bpf = match aya::EbpfLoader::new().allow_unsupported_maps().load(data) {
+            Ok(b) => b,
+            Err(e) => return ke(format!("cannot load the eBPF object: {e}")),
+        };
+        set_array(&mut bpf, "SENTINEL_EXE", 0, PodFileId(st.exe))?;
         match bpf.map("TRUST") {
             Some(aya::maps::Map::Unsupported(m)) => mark_self(m)?,
             _ => return ke("TRUST is missing or not a task-storage map"),
         }
 
         // 1. CONFIG, before attaching anything.
-        set_array(&mut bpf, "CONFIG", 0, PodConfig(cfg))?;
+        set_array(&mut bpf, "CONFIG", 0, PodConfig(st.cfg))?;
 
         // 2. Rules and lookup tables.
-        write_tables(&mut bpf, tables)?;
+        write_tables(&mut bpf, st.tables)?;
 
         // 3. Guarded directories (the alert store and the pin directory).
-        seed_guarded_dirs(&mut bpf, guarded)?;
+        seed_guarded_dirs(&mut bpf, st.guarded)?;
 
-        // 4. Pin every map, before EVENTS is taken for the drain thread: a
-        //    `RingBuf` has no pin of its own, only the `Map` it came from.
-        pin_maps(&bpf)?;
+        // 4. GUARDED_BPF: this object's maps (by its own ids, not by what a
+        //    stale pin names) and the mounts the pins will hang on, before
+        //    the guard's hook attaches -- so the guard is complete the
+        //    moment it is live. Programs and links follow as they attach.
+        let mut maps = Vec::with_capacity(MAP_NAMES.len());
+        for name in MAP_NAMES {
+            maps.push(map_id(&bpf, name)?);
+        }
+        let mounts = guarded_chain()?;
+        guard_insert(&mut bpf, &guard_keys(&maps, &[], &[], &mounts)?)?;
 
         // 5. Attach. The tracing programs first: if LSM fails we still observe.
         let mut attached = Vec::new();
-        let mut links = Vec::new();
+        let mut links: Vec<(&'static str, aya::programs::links::FdLink)> = Vec::new();
         for (name, tp) in [
             ("fork", "sched_process_fork"),
             ("exit", "sched_process_exit"),
@@ -463,7 +535,9 @@ impl RealKernel {
             let link = prog
                 .take_link(id)
                 .map_err(|e| KernelError(format!("{name}: {e}")))?;
-            links.push(pin_link(link.into(), name)?);
+            let link = aya::programs::links::FdLink::from(link);
+            guard_link(&mut bpf, &link)?;
+            links.push((name, link));
             attached.push(name.to_string());
         }
         {
@@ -482,19 +556,18 @@ impl RealKernel {
             let link = prog
                 .take_link(id)
                 .map_err(|e| KernelError(format!("write_refused: {e}")))?;
-            links.push(pin_link(link.into(), "write_refused")?);
+            let link = aya::programs::links::FdLink::from(link);
+            guard_link(&mut bpf, &link)?;
+            links.push(("write_refused", link));
             attached.push("write_refused".to_string());
         }
         attach_memfd_on(&mut bpf)?;
+        guard_memfd(&mut bpf)?;
         attached.push("memfd".to_string());
 
         // The ring is taken before the bpf self-guard attaches, exactly as the
         // reference loader does.
-        let ring = aya::maps::RingBuf::try_from(
-            bpf.take_map("EVENTS")
-                .ok_or_else(|| KernelError("EVENTS missing".to_string()))?,
-        )
-        .map_err(|e| KernelError(format!("EVENTS: {e}")))?;
+        let (ring, events) = take_events(&mut bpf)?;
 
         let mut mode = Mode::Full;
         for (name, hook) in LSM_PROGRAMS {
@@ -514,7 +587,9 @@ impl RealKernel {
                     let link = prog
                         .take_link(id)
                         .map_err(|e| KernelError(format!("{name}: {e}")))?;
-                    links.push(pin_link(link.into(), name)?);
+                    let link = aya::programs::links::FdLink::from(link);
+                    guard_link(&mut bpf, &link)?;
+                    links.push((name, link));
                     attached.push(name.to_string());
                 }
                 Err(e) => {
@@ -526,16 +601,23 @@ impl RealKernel {
             }
         }
 
+        // 6. Pin, now that the guard is up: from the moment a pin exists,
+        //    BPF_OBJ_GET of it is refused to everyone but PID 1 and the daemon.
         let mut k = RealKernel {
             bpf,
             mode,
             attached,
             ring: Some(ring),
             reused_pins: false,
-            trust_warning: trust_warning(on_overlayfs),
+            trust_warning: trust_warning(st.on_overlayfs),
+            decoys: sides.decoys,
             _instance_lock: lock,
             links,
+            events,
+            guarded: st.guarded.to_vec(),
+            mounts,
         };
+        k.pin_all()?;
         k.guard_own_objects()?;
         Ok(k)
     }
@@ -548,23 +630,15 @@ impl RealKernel {
     /// Write `CONFIG`: a restart may run with other flags than the instance
     /// whose pins it reuses.
     fn config(&mut self, cfg: sentinel_common::wire::KConfig) -> Result<(), KernelError> {
-        if self.reused_pins {
-            let mut m = pinned_array::<PodConfig>("CONFIG")?;
-            return m
-                .set(0, &PodConfig(cfg), 0)
-                .map_err(|e| KernelError(format!("pinned CONFIG: {e}")));
-        }
         set_array(&mut self.bpf, "CONFIG", 0, PodConfig(cfg))
     }
 
-    fn seed_guarded(&mut self, guarded: &[PathBuf]) -> Result<(), KernelError> {
-        if !self.reused_pins {
-            return seed_guarded_dirs(&mut self.bpf, guarded);
-        }
-        // The pinned map outlives the previous daemon: drop its entries so
-        // a directory that moved or was recreated does not stay guarded.
-        let mut m = pinned_hash::<PodGuardKey, u8>("GUARDED_DIRS")?;
-        reseed_guarded(&mut m, guarded)
+    /// Reseed `GUARDED_DIRS`: the pinned map outlives the previous daemon,
+    /// so its entries go -- a directory that moved or was recreated does
+    /// not stay guarded -- and a re-pin moves the pin directory.
+    fn seed_guarded(&mut self) -> Result<(), KernelError> {
+        let guarded = self.guarded.clone();
+        seed_guarded_dirs(&mut self.bpf, &guarded)
     }
 
     /// Take the ring buffer for the drain thread.
@@ -572,23 +646,57 @@ impl RealKernel {
         self.ring.take()
     }
 
-    /// Fill `GUARDED_BPF` with this instance's maps (every pin), the links it
-    /// holds and their programs, the memfd program, and the mounts its pins
-    /// hang on (S5 §1.2). What a previous instance left is dropped, after
-    /// the new set is in. The ids are printed, so an operator (and the VM
-    /// scenarios) can see what is guarded.
+    /// Pin every map and link under `PIN_ROOT`; an existing pin is left in
+    /// place.
+    fn pin_all(&self) -> Result<(), KernelError> {
+        pin_maps(&self.bpf)?;
+        let events = map_pin_path("EVENTS");
+        if !events.exists() {
+            self.events
+                .pin(&events)
+                .map_err(|e| KernelError(format!("cannot pin map EVENTS: {}", chain(&e))))?;
+        }
+        for (name, link) in &self.links {
+            let path = link_pin_path(name);
+            if path.exists() {
+                continue;
+            }
+            let id = link
+                .info()
+                .map_err(|e| KernelError(format!("link {name}: {}", chain(&e))))?
+                .id();
+            let fd = sentinel_sys::bpfsys::link_fd_by_id(id)
+                .map_err(|e| KernelError(format!("link {name}: {e}")))?;
+            use std::os::fd::AsFd;
+            sentinel_sys::bpfsys::obj_pin(fd.as_fd(), &path)
+                .map_err(|e| KernelError(format!("cannot pin link {name}: {e}")))?;
+        }
+        Ok(())
+    }
+
+    /// Fill `GUARDED_BPF` with this instance's maps, the links it holds and
+    /// their programs, the memfd program, and the mounts its pins hang on
+    /// (S5 §1.2) -- by the ids of what this process holds, not of what a pin
+    /// names. What a previous instance left is dropped, after the new set is
+    /// in. The ids are printed, so an operator (and the VM scenarios) can
+    /// see what is guarded.
     fn guard_own_objects(&mut self) -> Result<(), KernelError> {
         let mut maps = Vec::with_capacity(MAP_NAMES.len());
         for name in MAP_NAMES {
-            let info = aya::maps::MapInfo::from_pin(map_pin_path(name))
-                .map_err(|e| KernelError(format!("map {name}: {}", chain(&e))))?;
-            maps.push(info.id());
+            maps.push(if name == "EVENTS" {
+                self.events
+                    .info()
+                    .map_err(|e| KernelError(format!("map EVENTS: {}", chain(&e))))?
+                    .id()
+            } else {
+                map_id(&self.bpf, name)?
+            });
         }
         let (mut progs, mut links) = (Vec::new(), Vec::new());
-        for l in &self.links {
+        for (name, l) in &self.links {
             let info = l
                 .info()
-                .map_err(|e| KernelError(format!("link info: {}", chain(&e))))?;
+                .map_err(|e| KernelError(format!("link {name}: {}", chain(&e))))?;
             links.push(info.id());
             progs.push(info.program_id());
         }
@@ -596,25 +704,213 @@ impl RealKernel {
         if let Some(Ok(info)) = self.bpf.program("memfd").map(|p| p.info()) {
             progs.push(info.id());
         }
-        let mounts = guarded_mounts()?;
+        let mounts = guarded_chain()?;
         let keys = guard_keys(&maps, &progs, &links, &mounts)?;
-        if self.reused_pins {
-            let mut m = pinned_hash::<u64, u8>("GUARDED_BPF")?;
-            reseed_bpf(&mut m, &keys)?;
-        } else {
-            let mut m = hash_map::<u64, u8>(&mut self.bpf, "GUARDED_BPF")?;
-            reseed_bpf(&mut m, &keys)?;
-        }
+        reseed_bpf(
+            &mut hash_map::<u64, u8>(&mut self.bpf, "GUARDED_BPF")?,
+            &keys,
+        )?;
         let list = |v: &[u32]| v.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
         eprintln!(
             "sentineld: guarding BPF objects: maps {} programs {} links {} mounts {}",
             list(&maps),
             list(&progs),
             list(&links),
-            list(&mounts)
+            describe_mounts(&mounts)
         );
+        self.mounts = mounts;
         Ok(())
     }
+
+    /// The pins' mount watch (S5 §1.2), run whenever the daemon's mount
+    /// table changes: the pins must still be this kernel side's, on the
+    /// mount guarded at start, and the mounts they hang on as guarded.
+    /// `mount_setattr(2)` reaches no LSM hook on 7.3, and the guard cannot
+    /// see every unmount that propagates; what slips past it is caught
+    /// here. Pins taken away are made again from the fds this process
+    /// holds, on a fresh bpffs when the one on /sys/fs/bpf is not usable;
+    /// mounts whose propagation changed are guarded as they are now.
+    /// `Some(what happened)` for a critical alert.
+    fn watch_pins(&mut self) -> Result<Option<String>, KernelError> {
+        let own = map_id(&self.bpf, "GUARDED_BPF")?;
+        let pinned = sentinel_sys::mounts::mount_id_of(Path::new(PIN_ROOT)).ok()
+            == self.mounts.first().map(|m| m.id)
+            && aya::maps::MapInfo::from_pin(map_pin_path("GUARDED_BPF"))
+                .map(|i| i.id())
+                .ok()
+                == Some(own)
+            && pins_complete(Path::new(PIN_ROOT));
+        if !pinned {
+            return self.repin().map(Some);
+        }
+        let now = guarded_chain()?;
+        if now == self.mounts {
+            return Ok(None);
+        }
+        let was = describe_mounts(&self.mounts);
+        self.guard_own_objects()?;
+        Ok(Some(format!(
+            "the mounts Sentinel's pins hang on changed ({was} -> {}) through a call no LSM \
+             hook sees (mount_setattr); they are guarded as they are now",
+            describe_mounts(&self.mounts)
+        )))
+    }
+
+    /// Pin every map and link again, from the fds this process holds, after
+    /// the bpffs holding them was taken from the daemon's mount namespace.
+    fn repin(&mut self) -> Result<String, KernelError> {
+        let was = self.mounts.first().map(|m| m.id).unwrap_or(0);
+        let bpffs = Path::new("/sys/fs/bpf");
+        let usable = sentinel_sys::fileid::fs_magic_of(bpffs).ok() == Some(BPF_FS_MAGIC)
+            && !Path::new(PIN_ROOT).exists();
+        if !usable {
+            mount_bpffs(bpffs)?;
+        }
+        for sub in ["maps", "links"] {
+            std::fs::create_dir_all(Path::new(PIN_ROOT).join(sub))
+                .map_err(|e| KernelError(format!("cannot create {PIN_ROOT}/{sub}: {e}")))?;
+        }
+        self._instance_lock = instance_lock(Path::new(PIN_ROOT))?;
+        self.pin_all()?;
+        self.seed_guarded()?;
+        self.guard_own_objects()?;
+        Ok(format!(
+            "the bpffs holding Sentinel's pins (mount {was}) was taken from the daemon's mount \
+             namespace; every map and link is pinned again on mount {}",
+            self.mounts.first().map(|m| m.id).unwrap_or(0)
+        ))
+    }
+}
+
+/// What both start paths need.
+struct Start<'a> {
+    cfg: sentinel_common::wire::KConfig,
+    exe: sentinel_common::wire::FileId,
+    on_overlayfs: bool,
+    tables: &'a sentinel_rules::compile::Tables,
+    guarded: &'a [PathBuf],
+}
+
+/// `statfs.f_type` of bpffs.
+const BPF_FS_MAGIC: u64 = 0xcafe_4a11;
+
+/// The pinned link a restart anchors the kernel side on: an LSM program of
+/// it uses the pinned `GUARDED_BPF`, which no forgery can arrange while the
+/// guard refuses untrusted LSM loads (S5 §1.2).
+const ANCHOR_LINK: &str = "guard_umount";
+
+/// Mount a fresh bpffs on `path`.
+fn mount_bpffs(path: &Path) -> Result<(), KernelError> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| KernelError(format!("{}: path contains NUL", path.display())))?;
+    // SAFETY: every pointer is a NUL-terminated string that outlives the call.
+    let rc = unsafe {
+        libc::mount(
+            c"bpf".as_ptr(),
+            c.as_ptr(),
+            c"bpf".as_ptr(),
+            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC | libc::MS_RELATIME,
+            c"mode=700".as_ptr().cast(),
+        )
+    };
+    if rc != 0 {
+        return ke(format!(
+            "cannot mount a bpffs on {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+/// Remove every pin under `root`'s `maps/` and `links/`: a first start
+/// replaces what an earlier, unfinished one left.
+fn clear_pins(root: &Path) -> Result<(), KernelError> {
+    for sub in ["maps", "links"] {
+        let dir = root.join(sub);
+        let entries =
+            std::fs::read_dir(&dir).map_err(|e| KernelError(format!("{}: {e}", dir.display())))?;
+        for e in entries.flatten() {
+            std::fs::remove_file(e.path())
+                .map_err(|err| KernelError(format!("stale pin {}: {err}", e.path().display())))?;
+        }
+    }
+    Ok(())
+}
+
+/// The ring for the drain thread, and a second handle on EVENTS to pin.
+fn take_events(
+    bpf: &mut aya::Ebpf,
+) -> Result<(aya::maps::RingBuf<aya::maps::MapData>, aya::maps::MapData), KernelError> {
+    use std::os::fd::AsFd;
+    let map = bpf
+        .take_map("EVENTS")
+        .ok_or_else(|| KernelError("EVENTS missing".to_string()))?;
+    let dup = match &map {
+        aya::maps::Map::RingBuf(d) => d
+            .fd()
+            .as_fd()
+            .try_clone_to_owned()
+            .map_err(|e| KernelError(format!("EVENTS: {e}")))?,
+        _ => return ke("EVENTS is not a ring buffer"),
+    };
+    let events = aya::maps::MapData::from_fd(dup)
+        .map_err(|e| KernelError(format!("EVENTS: {}", chain(&e))))?;
+    let ring =
+        aya::maps::RingBuf::try_from(map).map_err(|e| KernelError(format!("EVENTS: {e}")))?;
+    Ok((ring, events))
+}
+
+/// The kernel id of the map `name` of the loaded object.
+fn map_id(bpf: &aya::Ebpf, name: &str) -> Result<u32, KernelError> {
+    use aya::maps::Map;
+    let data = match bpf.map(name) {
+        Some(
+            Map::Array(d)
+            | Map::HashMap(d)
+            | Map::PerCpuArray(d)
+            | Map::RingBuf(d)
+            | Map::Unsupported(d),
+        ) => d,
+        Some(_) => return ke(format!("{name}: an unexpected map type")),
+        None => return ke(format!("{name} missing")),
+    };
+    data.info()
+        .map(|i| i.id())
+        .map_err(|e| KernelError(format!("map {name}: {}", chain(&e))))
+}
+
+/// Add `keys` to `GUARDED_BPF`.
+fn guard_insert(bpf: &mut aya::Ebpf, keys: &[u64]) -> Result<(), KernelError> {
+    let mut m = hash_map::<u64, u8>(bpf, "GUARDED_BPF")?;
+    for k in keys {
+        m.insert(k, &1u8, 0)
+            .map_err(|e| KernelError(format!("GUARDED_BPF: {}", chain(&e))))?;
+    }
+    Ok(())
+}
+
+/// Guard a link and its program the moment it is attached.
+fn guard_link(bpf: &mut aya::Ebpf, link: &aya::programs::links::FdLink) -> Result<(), KernelError> {
+    let info = link
+        .info()
+        .map_err(|e| KernelError(format!("link info: {}", chain(&e))))?;
+    guard_insert(
+        bpf,
+        &guard_keys(&[], &[info.program_id()], &[info.id()], &[])?,
+    )
+}
+
+/// Guard the memfd program, whose perf-event link has no id of its own.
+fn guard_memfd(bpf: &mut aya::Ebpf) -> Result<(), KernelError> {
+    let id = bpf
+        .program("memfd")
+        .ok_or_else(|| KernelError("program memfd missing".to_string()))?
+        .info()
+        .map_err(|e| KernelError(format!("memfd: {}", chain(&e))))?
+        .id();
+    guard_insert(bpf, &guard_keys(&[], &[id], &[], &[])?)
 }
 
 /// Pin every map so the kernel side outlives this process (spec §8.1).
@@ -649,21 +945,6 @@ fn attach_memfd_on(bpf: &mut aya::Ebpf) -> Result<(), KernelError> {
         .map_err(|e| KernelError(format!("memfd: {e}")))
 }
 
-/// Pin one link (an existing pin is left in place) and hand the link back,
-/// so the daemon holds it as well.
-fn pin_link(
-    link: aya::programs::links::FdLink,
-    name: &str,
-) -> Result<aya::programs::links::FdLink, KernelError> {
-    let path = link_pin_path(name);
-    if path.exists() {
-        return Ok(link);
-    }
-    link.pin(&path)
-        .map(aya::programs::links::FdLink::from)
-        .map_err(|e| KernelError(format!("cannot pin link {name}: {e}")))
-}
-
 fn array<'a, T: aya::Pod>(
     bpf: &'a mut aya::Ebpf,
     name: &'static str,
@@ -688,14 +969,6 @@ fn pinned_array<T: aya::Pod>(
     name: &'static str,
 ) -> Result<aya::maps::Array<aya::maps::MapData, T>, KernelError> {
     aya::maps::Array::try_from(pinned_map(name)?)
-        .map_err(|e| KernelError(format!("pinned {name}: {e}")))
-}
-
-/// A hash map re-opened from its pin, for the restart path.
-fn pinned_hash<K: aya::Pod, V: aya::Pod>(
-    name: &'static str,
-) -> Result<aya::maps::HashMap<aya::maps::MapData, K, V>, KernelError> {
-    aya::maps::HashMap::try_from(pinned_map(name)?)
         .map_err(|e| KernelError(format!("pinned {name}: {e}")))
 }
 
@@ -790,23 +1063,47 @@ fn reseed_guarded<T: std::borrow::BorrowMut<aya::maps::MapData>>(
 
 /// `GUARDED_BPF` keys for Sentinel's maps, programs and links and the mounts
 /// its pins hang on (S5 §1.2), sorted and without duplicates; an error when
-/// they would not fit.
+/// they would not fit. `mounts` is the pins' bpffs mount and every mount
+/// above it, bpffs first: each by its unique id, each shared one's peer
+/// group, and the superblock device of each that hangs on a shared one.
 pub fn guard_keys(
     maps: &[u32],
     progs: &[u32],
     links: &[u32],
-    mounts: &[u32],
+    mounts: &[sentinel_sys::mounts::MountFacts],
 ) -> Result<Vec<u64>, KernelError> {
     use sentinel_common::wire::{
-        bpf_guard_key, BPF_KIND_LINK, BPF_KIND_MAP, BPF_KIND_MOUNT, BPF_KIND_PROG, MAX_GUARDED_BPF,
+        bpf_guard_key, BPF_KIND_LINK, BPF_KIND_MAP, BPF_KIND_MOUNT, BPF_KIND_MOUNT_DEV,
+        BPF_KIND_PEER_GROUP, BPF_KIND_PROG, MAX_GUARDED_BPF,
     };
     let mut keys: Vec<u64> = maps
         .iter()
-        .map(|&i| bpf_guard_key(BPF_KIND_MAP, i))
-        .chain(progs.iter().map(|&i| bpf_guard_key(BPF_KIND_PROG, i)))
-        .chain(links.iter().map(|&i| bpf_guard_key(BPF_KIND_LINK, i)))
-        .chain(mounts.iter().map(|&i| bpf_guard_key(BPF_KIND_MOUNT, i)))
+        .map(|&i| bpf_guard_key(BPF_KIND_MAP, i as u64))
+        .chain(
+            progs
+                .iter()
+                .map(|&i| bpf_guard_key(BPF_KIND_PROG, i as u64)),
+        )
+        .chain(
+            links
+                .iter()
+                .map(|&i| bpf_guard_key(BPF_KIND_LINK, i as u64)),
+        )
+        .chain(mounts.iter().map(|m| bpf_guard_key(BPF_KIND_MOUNT, m.id)))
+        .chain(
+            mounts
+                .iter()
+                .filter(|m| m.peer_group != 0)
+                .map(|m| bpf_guard_key(BPF_KIND_PEER_GROUP, m.peer_group)),
+        )
         .collect();
+    // A mount whose parent is shared: a mount of its superblock under a
+    // peer of that parent sits where it does.
+    for w in mounts.windows(2) {
+        if w[0].parent == w[1].id && w[1].peer_group != 0 {
+            keys.push(bpf_guard_key(BPF_KIND_MOUNT_DEV, w[0].dev as u64));
+        }
+    }
     keys.sort_unstable();
     keys.dedup();
     if keys.len() > MAX_GUARDED_BPF {
@@ -846,78 +1143,113 @@ fn reseed_bpf<T: std::borrow::BorrowMut<aya::maps::MapData>>(
     Ok(())
 }
 
-/// `id` and the mounts above it, from a `/proc/<pid>/mountinfo` body: each
-/// line's first two fields are the mount's id and its parent's. The walk
-/// stops at a parent the body does not list (the namespace's root hangs on
-/// a mount outside it).
-pub fn mount_chain(mountinfo: &str, id: u32) -> Vec<u32> {
-    let parent: std::collections::HashMap<u32, u32> = mountinfo
-        .lines()
-        .filter_map(|l| {
-            let mut f = l.split(' ');
-            Some((f.next()?.parse().ok()?, f.next()?.parse().ok()?))
-        })
-        .collect();
-    let mut chain = vec![id];
-    let mut cur = id;
-    while let Some(&p) = parent.get(&cur) {
-        if !parent.contains_key(&p) || chain.contains(&p) {
-            break;
-        }
-        chain.push(p);
-        cur = p;
-    }
-    chain
-}
-
-/// The mounts whose unmount would take the pins with them (S5 §1.2): the
-/// bpffs mount `PIN_ROOT` is on and every mount above it, in this process's
-/// mount namespace. A lazy unmount of an ancestor detaches the bpffs without
-/// `sb_umount` ever seeing it.
-fn guarded_mounts() -> Result<Vec<u32>, KernelError> {
-    let id = sentinel_sys::fileid::mount_id_of(Path::new(PIN_ROOT))
+/// The mounts whose unmount or move would take the pins with them (S5
+/// §1.2): the bpffs mount `PIN_ROOT` is on and every mount above it, in
+/// this process's mount namespace -- PID 1's.
+fn guarded_chain() -> Result<Vec<sentinel_sys::mounts::MountFacts>, KernelError> {
+    let id = sentinel_sys::mounts::mount_id_of(Path::new(PIN_ROOT))
         .map_err(|e| KernelError(format!("statx {PIN_ROOT}: {e}")))?;
-    let info = std::fs::read_to_string("/proc/self/mountinfo")
-        .map_err(|e| KernelError(format!("mountinfo: {e}")))?;
-    Ok(mount_chain(&info, id))
+    sentinel_sys::mounts::chain(id).map_err(|e| KernelError(format!("statmount {id}: {e}")))
 }
 
-/// Whether this start may go on, given every live Sentinel kernel side on
-/// the host (`live`: the map ids of each `GUARDED_BPF` that holds objects)
-/// and, on a restart, the id of the `GUARDED_BPF` it found pinned (S5 §1.2).
-/// A first start needs none live: the trusted binary exec'd over a fresh
-/// bpffs (a private mount namespace) would otherwise load a second kernel
-/// side next to the live one. A restart needs its pins to be the live side:
-/// a forged pin set would otherwise feed a trusted process its maps.
-pub fn check_kernel_sides(live: &[u32], pinned: Option<u32>) -> Result<(), KernelError> {
+/// `id(group)` for each mount, for the log.
+fn describe_mounts(mounts: &[sentinel_sys::mounts::MountFacts]) -> String {
+    mounts
+        .iter()
+        .map(|m| format!("{}({})", m.id, m.peer_group))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// A restart's view of its pins: the pinned `GUARDED_BPF`, and the program
+/// of the pinned anchor link.
+#[derive(Debug, Clone, Copy)]
+pub struct Pinned {
+    pub guard: u32,
+    pub anchor_prog: Option<u32>,
+}
+
+/// The `GUARDED_BPF`-shaped maps on the host, split by whether a loaded LSM
+/// program uses them (S5 §1.2). Only a live kernel side has those: while
+/// the guard is up, no untrusted process loads an LSM program. A shaped map
+/// that none uses is a decoy -- any root process can make one, so it never
+/// blocks a start, but one that holds objects is worth an alert.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Sides {
+    pub live: Vec<u32>,
+    pub decoys: Vec<u32>,
+}
+
+/// Split `guard_maps` (`(id, holds objects)` of every `GUARDED_BPF`-shaped
+/// map) by `lsm_maps`, the maps loaded LSM programs use.
+pub fn split_guard_maps(
+    guard_maps: &[(u32, bool)],
+    lsm_maps: &std::collections::HashSet<u32>,
+) -> Sides {
+    let mut s = Sides::default();
+    for &(id, full) in guard_maps {
+        if lsm_maps.contains(&id) {
+            s.live.push(id);
+        } else if full {
+            s.decoys.push(id);
+        }
+    }
+    s
+}
+
+/// Whether this start may go on (S5 §1.2), given the live kernel sides and,
+/// on a restart, its pins: the pinned `GUARDED_BPF` and whether the pinned
+/// anchor link's LSM program uses it (`anchored`). A first start needs none
+/// live: the trusted binary exec'd over a fresh bpffs would otherwise load a
+/// second kernel side next to the live one. A restart needs its pins to be
+/// the live side: a forged pin set would otherwise feed a trusted process
+/// its maps.
+pub fn check_kernel_sides(live: &[u32], pinned: Option<(u32, bool)>) -> Result<(), KernelError> {
     let list = |v: &[u32]| v.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
     match pinned {
         None if live.is_empty() => Ok(()),
         None => ke(format!(
             "a Sentinel kernel side is already loaded (GUARDED_BPF map {}), and {PIN_ROOT} \
-             does not hold its pins (a bpffs of another mount namespace, or the pins were \
+             does not hold its pins (a bpffs mounted over the live one, or the pins were \
              removed): refusing to load a second one",
             list(live)
         )),
-        Some(p) if live.iter().all(|&l| l == p) => Ok(()),
-        Some(p) => {
+        Some((p, true)) if live.iter().all(|&l| l == p) => Ok(()),
+        Some((p, anchored)) => {
             let others: Vec<u32> = live.iter().copied().filter(|&l| l != p).collect();
+            let why = if anchored {
+                format!("another is live: GUARDED_BPF map {}", list(&others))
+            } else {
+                format!("the program of its {ANCHOR_LINK} link does not use it")
+            };
             ke(format!(
                 "the pin set under {PIN_ROOT} (GUARDED_BPF map {p}) is not the live kernel \
-                 side (GUARDED_BPF map {}): refusing to drive it",
-                list(&others)
+                 side ({why}): refusing to drive it"
             ))
         }
     }
 }
 
-/// The map ids of every `GUARDED_BPF` on the host that holds objects: one
-/// per live Sentinel kernel side. A map this process may not open (the
-/// guard refuses an untrusted caller) is skipped; such a process cannot
-/// load or drive a kernel side anyway.
-fn live_guard_maps() -> Vec<u32> {
+/// The maps each loaded LSM program uses, by program id.
+type LsmMaps = std::collections::HashMap<u32, Vec<u32>>;
+
+/// Every `GUARDED_BPF`-shaped map on the host, with whether it holds
+/// objects, and the maps and programs of every loaded LSM program. An
+/// object this process may not open (the guard refuses an untrusted
+/// caller) is skipped; such a process cannot load or drive a kernel side
+/// anyway.
+fn scan_kernel_sides() -> (Vec<(u32, bool)>, LsmMaps) {
     use sentinel_common::wire::MAX_GUARDED_BPF;
-    let mut live = Vec::new();
+    const BPF_PROG_TYPE_LSM: u32 = 29;
+    let mut lsm = std::collections::HashMap::new();
+    for p in aya::programs::loaded_programs().flatten() {
+        if p.program_type() as u32 == BPF_PROG_TYPE_LSM {
+            if let Ok(Some(ids)) = p.map_ids() {
+                lsm.insert(p.id(), ids);
+            }
+        }
+    }
+    let mut guard_maps = Vec::new();
     for info in aya::maps::loaded_maps().flatten() {
         if info.name_as_str() != Some("GUARDED_BPF")
             || !matches!(info.map_type(), Ok(aya::maps::MapType::Hash))
@@ -927,35 +1259,40 @@ fn live_guard_maps() -> Vec<u32> {
         {
             continue;
         }
-        let Ok(data) = aya::maps::MapData::from_id(info.id()) else {
-            continue;
-        };
-        let Ok(map) = aya::maps::Map::from_map_data(data) else {
-            continue;
-        };
-        let Ok(m) = aya::maps::HashMap::<_, u64, u8>::try_from(map) else {
-            continue;
-        };
-        if m.keys().any(|k| k.is_ok()) {
-            live.push(info.id());
-        }
+        let full = aya::maps::MapData::from_id(info.id())
+            .ok()
+            .and_then(|d| aya::maps::Map::from_map_data(d).ok())
+            .and_then(|m| aya::maps::HashMap::<_, u64, u8>::try_from(m).ok())
+            .is_some_and(|m| m.keys().any(|k| k.is_ok()));
+        guard_maps.push((info.id(), full));
     }
-    live
+    (guard_maps, lsm)
 }
 
 /// `check_kernel_sides` against the host, for up to two seconds: a kernel
 /// side whose daemon died and whose pins are gone is freed only after an RCU
-/// grace period and a workqueue pass.
-fn settle_kernel_sides(pinned: Option<u32>) -> Result<(), KernelError> {
+/// grace period and a workqueue pass. The sides last seen, for the decoys.
+fn settle_kernel_sides(pinned: Option<Pinned>) -> Result<Sides, KernelError> {
     const TRIES: u32 = 20;
-    for attempt in 1..=TRIES {
-        match check_kernel_sides(&live_guard_maps(), pinned) {
-            Ok(()) => return Ok(()),
-            Err(e) if attempt == TRIES => return Err(e),
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let (guard_maps, lsm) = scan_kernel_sides();
+        let used: std::collections::HashSet<u32> = lsm.values().flatten().copied().collect();
+        let sides = split_guard_maps(&guard_maps, &used);
+        let pinned = pinned.map(|p| {
+            let anchored = p
+                .anchor_prog
+                .and_then(|id| lsm.get(&id))
+                .is_some_and(|maps| maps.contains(&p.guard));
+            (p.guard, anchored)
+        });
+        match check_kernel_sides(&sides.live, pinned) {
+            Ok(()) => return Ok(sides),
+            Err(e) if attempt >= TRIES => return Err(e),
             Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
         }
     }
-    Ok(())
 }
 
 /// mnt_id of the mount holding `/usr/bin` (longest matching mount point).
@@ -1022,72 +1359,6 @@ impl TableSink for BpfSink<'_> {
     }
 }
 
-/// The same writes against the pinned maps, for a restart that reused the
-/// pins: the loaded object's own maps are not the ones the attached programs
-/// read. Every map is opened up front, so a missing pin fails before any write.
-struct PinnedSink {
-    count: aya::maps::Array<aya::maps::MapData, u32>,
-    rules: aya::maps::Array<aya::maps::MapData, PodRule>,
-    mounts: aya::maps::HashMap<aya::maps::MapData, u64, u32>,
-    cidrs: aya::maps::Array<aya::maps::MapData, PodCidr>,
-    ports: aya::maps::Array<aya::maps::MapData, PodPort>,
-    uids: aya::maps::Array<aya::maps::MapData, u32>,
-}
-
-impl PinnedSink {
-    fn open() -> Result<PinnedSink, KernelError> {
-        Ok(PinnedSink {
-            count: pinned_array("RULE_COUNT")?,
-            rules: pinned_array("RULES")?,
-            mounts: pinned_hash("MOUNTS")?,
-            cidrs: pinned_array("CIDRS")?,
-            ports: pinned_array("PORTS")?,
-            uids: pinned_array("UID_LITERALS")?,
-        })
-    }
-}
-
-impl TableSink for PinnedSink {
-    fn set_rule_count(&mut self, n: u32) -> Result<(), KernelError> {
-        self.count
-            .set(0, &n, 0)
-            .map_err(|e| map_err("RULE_COUNT", 0, e))
-    }
-    fn set_rule(&mut self, i: u32, r: &KRule) -> Result<(), KernelError> {
-        self.rules
-            .set(i, &PodRule(*r), 0)
-            .map_err(|e| map_err("RULES", i, e))
-    }
-    fn mount_keys(&mut self) -> Result<Vec<u64>, KernelError> {
-        Ok(self.mounts.keys().filter_map(Result::ok).collect())
-    }
-    fn mount_set(&mut self, id: u64, bits: u32) -> Result<(), KernelError> {
-        self.mounts
-            .insert(&id, &bits, 0)
-            .map_err(|e| map_err("MOUNTS", id, e))
-    }
-    fn mount_del(&mut self, id: u64) -> Result<(), KernelError> {
-        self.mounts
-            .remove(&id)
-            .map_err(|e| map_err("MOUNTS", id, e))
-    }
-    fn set_cidr(&mut self, i: u32, e: &CidrEntry) -> Result<(), KernelError> {
-        self.cidrs
-            .set(i, &PodCidr(*e), 0)
-            .map_err(|e| map_err("CIDRS", i, e))
-    }
-    fn set_port(&mut self, i: u32, p: &PortRange) -> Result<(), KernelError> {
-        self.ports
-            .set(i, &PodPort(*p), 0)
-            .map_err(|e| map_err("PORTS", i, e))
-    }
-    fn set_uid(&mut self, i: u32, v: u32) -> Result<(), KernelError> {
-        self.uids
-            .set(i, &v, 0)
-            .map_err(|e| map_err("UID_LITERALS", i, e))
-    }
-}
-
 /// `mount_id_for`, warning about an `exe_on` path that is not a mount point.
 fn resolve_mount(path: &str) -> Option<u64> {
     let id = mount_id_for(path);
@@ -1102,10 +1373,6 @@ fn write_tables(
     t: &sentinel_rules::compile::Tables,
 ) -> Result<(), KernelError> {
     apply_tables(&mut BpfSink(bpf), t, resolve_mount)
-}
-
-fn write_tables_pinned(t: &sentinel_rules::compile::Tables) -> Result<(), KernelError> {
-    apply_tables(&mut PinnedSink::open()?, t, resolve_mount)
 }
 
 /// mnt_id of the mount whose mount point is exactly `path` (`exe_on` needs an
@@ -1150,22 +1417,10 @@ impl Kernel for RealKernel {
     }
 
     fn heartbeat(&mut self, ns: u64) -> Result<(), KernelError> {
-        if self.reused_pins {
-            let mut a = pinned_array::<u64>("HEARTBEAT")?;
-            return a
-                .set(0, &ns, 0)
-                .map_err(|e| KernelError(format!("pinned HEARTBEAT: {e}")));
-        }
         set_array(&mut self.bpf, "HEARTBEAT", 0, ns)
     }
 
     fn heartbeat_value(&self) -> Result<u64, KernelError> {
-        if self.reused_pins {
-            let a = pinned_array::<u64>("HEARTBEAT")?;
-            return a
-                .get(&0, 0)
-                .map_err(|e| KernelError(format!("pinned HEARTBEAT: {e}")));
-        }
         let m = self
             .bpf
             .map("HEARTBEAT")
@@ -1177,33 +1432,20 @@ impl Kernel for RealKernel {
     }
 
     fn drops(&self) -> Result<u64, KernelError> {
-        let per_cpu = if self.reused_pins {
-            let a = aya::maps::PerCpuArray::<_, u64>::try_from(pinned_map("DROPS")?)
-                .map_err(|e| KernelError(format!("pinned DROPS: {e}")))?;
-            a.get(&0, 0)
-                .map_err(|e| KernelError(format!("DROPS: {e}")))?
-        } else {
-            let m = self
-                .bpf
-                .map("DROPS")
-                .ok_or_else(|| KernelError("DROPS missing".to_string()))?;
-            let a = aya::maps::PerCpuArray::<_, u64>::try_from(m)
-                .map_err(|e| KernelError(format!("DROPS: {e}")))?;
-            a.get(&0, 0)
-                .map_err(|e| KernelError(format!("DROPS: {e}")))?
-        };
+        let m = self
+            .bpf
+            .map("DROPS")
+            .ok_or_else(|| KernelError("DROPS missing".to_string()))?;
+        let a = aya::maps::PerCpuArray::<_, u64>::try_from(m)
+            .map_err(|e| KernelError(format!("DROPS: {e}")))?;
+        let per_cpu = a
+            .get(&0, 0)
+            .map_err(|e| KernelError(format!("DROPS: {e}")))?;
         Ok(per_cpu.iter().sum())
     }
 
     fn lockdown_counts(&self) -> Result<[u64; NHOOKS], KernelError> {
         let mut out = [0u64; NHOOKS];
-        if self.reused_pins {
-            let a = pinned_array::<u64>("LOCKDOWN_COUNTS")?;
-            for (i, slot) in out.iter_mut().enumerate() {
-                *slot = a.get(&(i as u32), 0).unwrap_or(0);
-            }
-            return Ok(out);
-        }
         let m = self
             .bpf
             .map("LOCKDOWN_COUNTS")
@@ -1217,31 +1459,16 @@ impl Kernel for RealKernel {
     }
 
     fn swap_rules(&mut self, tables: &sentinel_rules::compile::Tables) -> Result<(), KernelError> {
-        if self.reused_pins {
-            return write_tables_pinned(tables);
-        }
         write_tables(&mut self.bpf, tables)
     }
 
     fn quarantine_add(&mut self, cgroup_id: u64) -> Result<(), KernelError> {
-        if self.reused_pins {
-            let mut m = pinned_hash::<u64, u8>("QUARANTINE")?;
-            return m
-                .insert(&cgroup_id, &1u8, 0)
-                .map_err(|e| KernelError(format!("QUARANTINE insert: {e}")));
-        }
         let mut m = hash_map::<u64, u8>(&mut self.bpf, "QUARANTINE")?;
         m.insert(&cgroup_id, &1u8, 0)
             .map_err(|e| KernelError(format!("QUARANTINE insert: {e}")))
     }
 
     fn quarantine_remove(&mut self, cgroup_id: u64) -> Result<(), KernelError> {
-        if self.reused_pins {
-            let mut m = pinned_hash::<u64, u8>("QUARANTINE")?;
-            return m
-                .remove(&cgroup_id)
-                .map_err(|e| KernelError(format!("QUARANTINE remove: {e}")));
-        }
         let mut m = hash_map::<u64, u8>(&mut self.bpf, "QUARANTINE")?;
         m.remove(&cgroup_id)
             .map_err(|e| KernelError(format!("QUARANTINE remove: {e}")))
@@ -1284,6 +1511,10 @@ impl Kernel for RealKernel {
 
     fn destroy_sockets(&mut self, pids: &[u32]) -> Result<usize, KernelError> {
         crate::sockdestroy::destroy_for_pids(pids)
+    }
+
+    fn check_pins(&mut self) -> Result<Option<String>, KernelError> {
+        self.watch_pins()
     }
 }
 
@@ -1363,7 +1594,7 @@ mod tests {
         assert_eq!(by_prog["bpf"], "bpf");
         assert_eq!(by_prog["guard_sigio"], "file_send_sigiotask");
         assert_eq!(by_prog["guard_rlimit"], "task_setrlimit");
-        assert_eq!(LSM_PROGRAMS.len(), 25);
+        assert_eq!(LSM_PROGRAMS.len(), 27);
     }
 
     #[test]
@@ -1382,7 +1613,7 @@ mod tests {
         assert!(PINNED_LINKS.contains(&"guard_sigio"));
         assert!(PINNED_LINKS.contains(&"guard_rlimit"));
         assert_eq!(MAP_NAMES.len(), 16);
-        assert_eq!(PINNED_LINKS.len(), 28);
+        assert_eq!(PINNED_LINKS.len(), 30);
     }
 
     #[test]
@@ -1391,15 +1622,34 @@ mod tests {
         assert_eq!(by_prog["guard_bpf_map"], "bpf_map");
         assert_eq!(by_prog["guard_bpf_prog"], "bpf_prog");
         assert_eq!(by_prog["guard_umount"], "sb_umount");
+        assert_eq!(by_prog["guard_move_mount"], "move_mount");
+        assert_eq!(by_prog["guard_sb_mount"], "sb_mount");
         assert!(MAP_NAMES.contains(&"GUARDED_BPF"));
-        for p in ["guard_bpf_map", "guard_bpf_prog", "guard_umount"] {
+        for p in [
+            "guard_bpf_map",
+            "guard_bpf_prog",
+            "guard_umount",
+            "guard_move_mount",
+            "guard_sb_mount",
+            ANCHOR_LINK,
+        ] {
             assert!(PINNED_LINKS.contains(&p), "{p} is pinned");
+        }
+    }
+
+    fn mount(id: u64, parent: u64, peer_group: u64, dev: u32) -> sentinel_sys::mounts::MountFacts {
+        sentinel_sys::mounts::MountFacts {
+            id,
+            parent,
+            peer_group,
+            dev,
+            fs_magic: 0,
         }
     }
 
     #[test]
     fn guarded_bpf_keys_cover_every_object_once() {
-        let k = guard_keys(&[3, 4], &[10, 10], &[3], &[3]).unwrap();
+        let k = guard_keys(&[3, 4], &[10, 10], &[3], &[mount(3, 3, 0, 1)]).unwrap();
         // prog 10 once; map 3, link 3 and mount 3 are different objects.
         assert_eq!(k.len(), 5);
         assert!(k.windows(2).all(|w| w[0] < w[1]), "sorted, no duplicates");
@@ -1420,26 +1670,51 @@ mod tests {
         assert_eq!(stale_keys(&[5], &[]), vec![5]);
     }
 
-    const MOUNTINFO: &str = "\
-22 1 0:21 / / rw,relatime shared:1 - btrfs /dev/nvme0n1p2 rw
-23 22 0:22 / /sys rw,nosuid shared:2 - sysfs sysfs rw
-24 23 0:23 / /sys/fs/bpf rw,nosuid shared:3 - bpf bpf rw,mode=700
-25 23 0:24 / /sys/fs/cgroup rw,nosuid shared:4 - cgroup2 cgroup2 rw
-26 22 0:25 / /tmp rw shared:5 - tmpfs tmpfs rw
-";
-
     #[test]
-    fn the_guarded_mounts_are_the_pins_mount_and_every_mount_above_it() {
-        assert_eq!(mount_chain(MOUNTINFO, 24), vec![24, 23, 22]);
-        assert_eq!(mount_chain(MOUNTINFO, 22), vec![22]);
-        // A mount mountinfo does not list (another namespace's) is not followed.
-        assert_eq!(mount_chain(MOUNTINFO, 99), vec![99]);
+    fn the_guarded_mounts_name_their_peer_groups_and_the_devices_under_shared_parents() {
+        use sentinel_common::wire::{
+            bpf_guard_key, BPF_KIND_MOUNT, BPF_KIND_MOUNT_DEV, BPF_KIND_PEER_GROUP,
+        };
+        // bpffs (group 9) on /sys (group 3) on / (group 1) on rootfs (private).
+        let chain = [
+            mount(1 << 31 | 76, 1 << 31 | 29, 9, 63),
+            mount(1 << 31 | 29, 1 << 31 | 28, 3, 27),
+            mount(1 << 31 | 28, 1 << 31 | 1, 1, 26),
+            mount(1 << 31 | 1, 1 << 31 | 1, 0, 2),
+        ];
+        let k = guard_keys(&[], &[], &[], &chain).unwrap();
+        for m in &chain {
+            assert!(k.contains(&bpf_guard_key(BPF_KIND_MOUNT, m.id)));
+        }
+        for g in [9, 3, 1] {
+            assert!(k.contains(&bpf_guard_key(BPF_KIND_PEER_GROUP, g)));
+        }
+        assert!(!k.contains(&bpf_guard_key(BPF_KIND_PEER_GROUP, 0)));
+        // bpffs and sysfs hang on shared mounts; / hangs on a private one,
+        // so a mount of its filesystem elsewhere (/home) stays unguarded.
+        assert!(k.contains(&bpf_guard_key(BPF_KIND_MOUNT_DEV, 63)));
+        assert!(k.contains(&bpf_guard_key(BPF_KIND_MOUNT_DEV, 27)));
+        assert!(!k.contains(&bpf_guard_key(BPF_KIND_MOUNT_DEV, 26)));
+        assert_eq!(k.len(), 4 + 3 + 2);
     }
 
     #[test]
-    fn a_parent_loop_in_mountinfo_ends() {
-        let looped = "5 6 0:1 / /a rw - tmpfs t rw\n6 5 0:2 / /b rw - tmpfs t rw\n";
-        assert_eq!(mount_chain(looped, 5), vec![5, 6]);
+    fn with_private_mounts_only_the_mounts_themselves_are_guarded() {
+        let chain = [
+            mount(76, 29, 0, 63),
+            mount(29, 28, 0, 27),
+            mount(28, 28, 0, 26),
+        ];
+        assert_eq!(guard_keys(&[], &[], &[], &chain).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_shaped_map_no_lsm_program_uses_is_a_decoy_and_never_live() {
+        let used: std::collections::HashSet<u32> = [7, 40].into_iter().collect();
+        let s = split_guard_maps(&[(7, true), (8, true), (9, false)], &used);
+        assert_eq!(s.live, vec![7]);
+        // An empty, unused one is no threat worth an alert.
+        assert_eq!(s.decoys, vec![8]);
     }
 
     #[test]
@@ -1451,14 +1726,14 @@ mod tests {
 
     #[test]
     fn a_restart_drives_only_the_live_kernel_side() {
-        assert!(check_kernel_sides(&[7], Some(7)).is_ok());
-        // The previous instance died before it filled GUARDED_BPF.
-        assert!(check_kernel_sides(&[], Some(7)).is_ok());
-        // Forged pins, or the live side and a second one.
-        for live in [&[7][..], &[7, 9][..]] {
-            let err = check_kernel_sides(live, Some(9)).unwrap_err();
-            assert!(err.0.contains("is not the live kernel side"), "{}", err.0);
-        }
+        assert!(check_kernel_sides(&[7], Some((7, true))).is_ok());
+        // Forged pins: no Sentinel LSM program uses the pinned GUARDED_BPF.
+        let err = check_kernel_sides(&[7], Some((9, false))).unwrap_err();
+        assert!(err.0.contains("is not the live kernel side"), "{}", err.0);
+        assert!(err.0.contains("does not use it"), "{}", err.0);
+        // The pinned side, and a second one live next to it.
+        let err = check_kernel_sides(&[7, 9], Some((9, true))).unwrap_err();
+        assert!(err.0.contains("another is live"), "{}", err.0);
     }
 
     #[test]

@@ -357,3 +357,56 @@ int shim_bpf_prog_id(const void *prog, unsigned int *id)
 
 	return BPF_CORE_READ_INTO(id, p, aux, id);
 }
+
+/* ---- the mounts Sentinel's pins hang on (S5 §1.2) ---- */
+
+/* Facts of the mount behind a struct vfsmount*: unique id, peer group,
+ * superblock device, and its parent's peer group (a namespace root and a
+ * detached mount are their own parent). */
+int shim_mount_facts(const void *vfsmnt, struct sentinel_mount_facts *o)
+{
+	unsigned long off = bpf_core_field_offset(((struct mount *)0)->mnt);
+	const struct mount *m = (const struct mount *)((const char *)vfsmnt - off);
+	const struct mount *p = 0;
+	const struct super_block *sb = 0;
+	int group = 0, pgroup = 0;
+	int e = 0;
+
+	o->_pad = 0;
+	e |= BPF_CORE_READ_INTO(&o->id, m, mnt_id_unique);
+	e |= BPF_CORE_READ_INTO(&group, m, mnt_group_id);
+	e |= BPF_CORE_READ_INTO(&sb, m, mnt.mnt_sb);
+	e |= BPF_CORE_READ_INTO(&p, m, mnt_parent);
+	if (e || !sb || !p)
+		return -1;
+	e |= BPF_CORE_READ_INTO(&o->dev, sb, s_dev);
+	e |= BPF_CORE_READ_INTO(&pgroup, p, mnt_group_id);
+	o->group = (unsigned int)group;
+	o->parent_group = (unsigned int)pgroup;
+	return e;
+}
+
+/* The vfsmount of a struct path*, and whether the path is that mount's root
+ * (the mount itself, as a propagation change or move_mount's target names
+ * it): 1 yes, 0 no, negative when unreadable. */
+int shim_path_mount_root(const void *path, const void **mnt)
+{
+	const struct path *p = path;
+	const struct vfsmount *v = 0;
+	const struct dentry *d = 0, *root = 0;
+
+	if (BPF_CORE_READ_INTO(&v, p, mnt) || BPF_CORE_READ_INTO(&d, p, dentry) || !v)
+		return -1;
+	if (BPF_CORE_READ_INTO(&root, v, mnt_root))
+		return -1;
+	*mnt = v;
+	return root == d;
+}
+
+/* nsfs inode number of a task's mount namespace. */
+int shim_current_mnt_ns_inum(const void *task, unsigned int *inum)
+{
+	const struct task_struct *t = task;
+
+	return BPF_CORE_READ_INTO(inum, t, nsproxy, mnt_ns, ns.inum);
+}

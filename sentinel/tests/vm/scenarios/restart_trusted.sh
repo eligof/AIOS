@@ -18,10 +18,11 @@
 #      linked statically, so LD_PRELOAD, /etc/ld.so.preload and a program
 #      interpreter bind-mounted in a private mount namespace load nothing;
 #  (e) nothing reaches the kernel side but through the guard (S5 §1.2): an
-#      impostor (the same bytes at another inode) is refused the pins; a
-#      trusted exec whose bpffs does not hold them -- a fresh bpffs in a
-#      private mount namespace, empty or with a forged pin set -- loads no
-#      second kernel side and drives no forgery;
+#      impostor (the same bytes at another inode) is refused the pins; the
+#      trusted binary in a private mount namespace does not start; shown a
+#      fresh bpffs over the live one it loads no second kernel side, and
+#      shown a forged pin set it does not drive it; a decoy GUARDED_BPF
+#      stops no restart and is reported;
 #  (c) the refusals, the one in (a) made while no daemon ran included, reach
 #      the new daemon's store as critical self-guard alerts.
 set -eu
@@ -148,6 +149,51 @@ echo "pid $D1 reused; its write exited $rc: $(cat "$D/recycled.err")"
 grep -qi "not permitted" "$D/recycled.err" || { echo "ASSERT FAIL: refused without EPERM"; exit 1; }
 ! grep -q tamper "$D/alerts/alerts.jsonl" 2>/dev/null || { echo "ASSERT FAIL: the tamper line landed"; exit 1; }
 echo "(a) the recycled pid was refused the guarded write"
+
+# (e) No daemon runs, and the kernel side stays live on its pins. Nothing
+# mounts over the bpffs that holds them, with either mount API. The
+# trusted binary, shown no pins -- a fresh bpffs mounted on the pin
+# directory -- must not load a second kernel side; shown a forged pin set
+# there, must not drive it. (With a daemon running, its mount watch would
+# pin again on a fresh bpffs.)
+rc=0
+mount -t bpf none /sys/fs/bpf 2>/dev/null || rc=$?
+[ "$rc" -ne 0 ] || { echo "ASSERT FAIL: root mounted a bpffs over the pins' bpffs"; exit 1; }
+rc=0
+python3 -c 'import ctypes, sys; l = ctypes.CDLL(None, use_errno=True)
+sys.exit(0 if l.mount(b"none", b"/sys/fs/bpf", b"bpf", ctypes.c_ulong(0), None) == 0 else ctypes.get_errno())' || rc=$?
+[ "$rc" -eq 1 ] || { echo "ASSERT FAIL: mount(2) of a bpffs over the pins' bpffs: rc $rc, want EPERM"; exit 1; }
+echo "(e) nothing mounts over the pins' bpffs"
+trusted_start() { # tag: start the trusted binary, which must stop at the kernel side
+    rc=0
+    timeout 30 $BIN --no-selfguard --config $D/sentinel.toml --rules $D/rules \
+        --alerts "$D/alerts-$1" --socket "$D/sock-$1" --state "$D/state-$1" \
+        >"$D/out-$1" 2>"$D/err-$1" || rc=$?
+    cat "$D/err-$1"
+    [ "$rc" -ne 0 ] || { echo "ASSERT FAIL: the $1 start of sentineld ran"; exit 1; }
+    ! grep -qF "sentineld: ready" "$D/err-$1" || { echo "ASSERT FAIL: the $1 start became ready"; exit 1; }
+}
+P=/sys/fs/bpf/aios-sentinel
+MAPS=$(ls $P/maps)
+LINKS=$(ls $P/links)
+mount -t bpf none $P
+trusted_start fresh
+assert_contains $D/err-fresh "is already loaded"
+umount $P
+echo "(e) the trusted binary over a fresh bpffs did not load a second kernel side"
+mount -t bpf none $P
+mkdir -p $P/maps $P/links
+# shellcheck disable=SC2046 # one path per pin
+$D/bpf_ops pin-maps $(for m in $MAPS; do echo "$P/maps/$m"; done) \
+    $(for l in $LINKS; do echo "$P/links/$l"; done) >/dev/null
+trusted_start forged
+assert_contains $D/err-forged "reusing the pinned kernel side"
+assert_contains $D/err-forged "is not the live kernel side"
+umount $P
+echo "(e) the trusted binary over a forged pin set did not drive it"
+# A decoy -- a map named and shaped like GUARDED_BPF, holding a key, that no
+# Sentinel program uses -- must not stop the restart below; it is reported.
+[ "$($D/bpf_ops decoy /sys/fs/bpf/decoy)" = ok ] || { echo "ASSERT FAIL: no decoy"; exit 1; }
 
 # (b) the restart, on the pins, with the guard on
 $BIN --config $D/sentinel.toml --rules $D/rules --alerts $D/alerts \
@@ -310,41 +356,17 @@ cat $D/err-imp
 grep -q "Operation not permitted" $D/err-imp || { echo "ASSERT FAIL: the impostor was not refused the pins"; exit 1; }
 echo "(e) an impostor sentineld was refused the pins"
 
-# (e) The trusted binary, exec'd where /sys/fs/bpf is a fresh bpffs: it is
-# marked (its FileId is the same in every mount namespace) but must not load
-# a second kernel side next to the live one...
-ns_start() { # tag [forge]: run the trusted binary in a private mount namespace
-    rc=0
-    timeout 30 unshare -m sh $D/ns.sh "$2" $BIN --no-selfguard --config $D/sentinel.toml \
-        --rules $D/rules --alerts "$D/alerts-$1" --socket "$D/sock-$1" --state "$D/state-$1" \
-        >"$D/out-$1" 2>"$D/err-$1" || rc=$?
-    cat "$D/err-$1"
-    [ "$rc" -ne 0 ] || { echo "ASSERT FAIL: the $1 start of sentineld ran"; exit 1; }
-    ! grep -qF "sentineld: ready" "$D/err-$1" || { echo "ASSERT FAIL: the $1 start became ready"; exit 1; }
-}
-MAPS=$(ls /sys/fs/bpf/aios-sentinel/maps)
-LINKS=$(ls /sys/fs/bpf/aios-sentinel/links)
-P=/sys/fs/bpf/aios-sentinel
-cat >$D/ns.sh <<EOF
-set -eu
-mount -t bpf none /sys/fs/bpf
-if [ "\$1" = forge ]; then
-    mkdir -p $P/maps $P/links
-    $D/bpf_ops pin-maps $(for m in $MAPS; do printf '%s/maps/%s ' $P "$m"; done) \\
-        $(for l in $LINKS; do printf '%s/links/%s ' $P "$l"; done)
-fi
-shift
-exec "\$@"
-EOF
-ns_start fresh none
-assert_contains $D/err-fresh "is already loaded"
-echo "(e) a trusted exec on a fresh bpffs did not load a second kernel side"
-# ... nor drive a forged pin set as if it were the kernel side.
-ns_start forged forge
-assert_contains $D/err-forged "reusing the pinned kernel side"
-assert_contains $D/err-forged "is not the live kernel side"
-echo "(e) a trusted exec on a forged pin set did not take it for the kernel side"
+# (e) The trusted binary in a private mount namespace -- where /sys/fs/bpf
+# can be a bpffs of its own, empty or forged -- does not start at all.
+rc=0
+timeout 30 unshare -m sh -c 'mount -t bpf none /sys/fs/bpf && exec "$@"' _ \
+    $BIN --no-selfguard --config $D/sentinel.toml --rules $D/rules --alerts $D/alerts-ns \
+    --socket $D/sock-ns --state $D/state-ns >$D/out-ns 2>$D/err-ns || rc=$?
+cat $D/err-ns
+[ "$rc" -ne 0 ] || { echo "ASSERT FAIL: sentineld started in a private mount namespace"; exit 1; }
+assert_contains $D/err-ns "runs only in PID 1's mount and pid namespaces"
 alive "$D2" || { echo "ASSERT FAIL: the daemon is gone"; exit 1; }
+echo "(e) the trusted binary in a private mount namespace did not start"
 
 # (c) the refusals, the one made in the gap included, are in the new
 # daemon's store, each a critical self-guard alert
@@ -352,6 +374,7 @@ sleep 1
 $CLI --socket $D/sock2 alerts --json >$D/alerts.json 2>&1 || {
     echo "ASSERT FAIL: alerts failed"; cat $D/alerts.json; exit 1; }
 assert_contains $D/alerts.json '"rule": "self-guard"'
+assert_contains $D/alerts.json '"rule": "guard-decoy"'
 python3 - $D/alerts.json <<'PY'
 import json, sys
 alerts = json.load(open(sys.argv[1]))

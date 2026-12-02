@@ -153,6 +153,42 @@ pub fn task_storage_get(map: BorrowedFd<'_>, pid: u32) -> io::Result<Option<u32>
     TaskStorageMap::check(map)?.get(pid)
 }
 
+const BPF_OBJ_PIN: libc::c_long = 6;
+const BPF_LINK_GET_FD_BY_ID: libc::c_long = 30;
+
+/// `union bpf_attr` as `BPF_OBJ_PIN` reads it.
+#[repr(C)]
+#[derive(Debug, Default)]
+struct PinAttr {
+    pathname: u64,
+    bpf_fd: u32,
+    file_flags: u32,
+}
+
+/// Pin the BPF object `fd` refers to at `path` on a bpffs (S5 §1.2: the
+/// daemon re-pins what it holds when its bpffs is taken away).
+pub fn obj_pin(fd: BorrowedFd<'_>, path: &std::path::Path) -> io::Result<()> {
+    let c = crate::fileid::cpath(path)?;
+    let mut attr = PinAttr {
+        pathname: c.as_ptr() as u64,
+        bpf_fd: fd.as_raw_fd() as u32,
+        file_flags: 0,
+    };
+    // SAFETY: PinAttr is the OBJ_PIN attr; `pathname` is NUL-terminated and
+    // outlives the call.
+    unsafe { sys_bpf(BPF_OBJ_PIN, &mut attr) }.map(|_| ())
+}
+
+/// A new fd to the BPF link with id `id`.
+pub fn link_fd_by_id(id: u32) -> io::Result<OwnedFd> {
+    // The id is at offset 0 of the attr (`link_id`), the open flags follow.
+    let mut attr: [u32; 3] = [id, 0, 0];
+    // SAFETY: a 12-byte, fully initialised prefix of the GET_FD_BY_ID attr.
+    let fd = unsafe { sys_bpf(BPF_LINK_GET_FD_BY_ID, &mut attr) }?;
+    // SAFETY: the kernel just returned this fd; nothing else owns it.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,6 +202,14 @@ mod tests {
         assert_eq!(offset_of!(ElemAttr, key), 8);
         assert_eq!(offset_of!(ElemAttr, value), 16);
         assert_eq!(offset_of!(ElemAttr, flags), 24);
+    }
+
+    #[test]
+    fn the_pin_attr_matches_the_kernel_layout() {
+        assert_eq!(size_of::<PinAttr>(), 16);
+        assert_eq!(offset_of!(PinAttr, pathname), 0);
+        assert_eq!(offset_of!(PinAttr, bpf_fd), 8);
+        assert_eq!(offset_of!(PinAttr, file_flags), 12);
     }
 
     #[test]

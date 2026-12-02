@@ -85,7 +85,10 @@ pub fn guard_message(reason: GuardReason) -> &'static str {
         GuardReason::Ptrace => "refused: ptrace of sentineld",
         GuardReason::BpfLoad => "refused: a BPF program able to observe or blind the system",
         GuardReason::BpfFd => "refused: an fd to one of Sentinel's BPF objects",
-        GuardReason::Umount => "refused: unmounting the bpffs that holds Sentinel's pins",
+        GuardReason::Umount => {
+            "refused: taking away the bpffs that holds Sentinel's pins (an unmount, a move or a \
+             propagation change of it or a mount it hangs under)"
+        }
         GuardReason::Cgroup => "refused: a write to sentineld's cgroup",
         GuardReason::Mount => "a mount over Sentinel's files or one of their parent directories",
         GuardReason::Rlimit => "refused: a change to sentineld's resource limits",
@@ -425,6 +428,39 @@ impl Daemon {
             "no_enforce": no_enforce,
             "no_selfguard": no_selfguard,
         });
+        self.raise(a);
+    }
+
+    /// The pins' mount watch found Sentinel's bpffs taken, or the mounts it
+    /// hangs on changed (S5 §1.2): critical, as every self-guard event.
+    pub fn raise_bpffs(&mut self, what: &str, now_ms: u64) {
+        let mut a = self.blank_alert("bpffs-tamper", "critical", "alerted");
+        a.ts = Self::format_ts(now_ms);
+        a.message = what.to_string();
+        a.event = serde_json::json!({ "on": "mount", "guard": "umount" });
+        self.raise(a);
+    }
+
+    /// `GUARDED_BPF`-shaped maps that hold objects but that no Sentinel
+    /// program uses were seen at start (S5 §1.2): a decoy that would have
+    /// blocked a start had the daemon trusted a name. Medium: it blocked
+    /// nothing.
+    pub fn raise_decoys(&mut self, ids: &[u32], now_ms: u64) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut a = self.blank_alert("guard-decoy", "medium", "alerted");
+        a.ts = Self::format_ts(now_ms);
+        let list = ids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        a.message = format!(
+            "BPF map(s) {list} look like Sentinel's GUARDED_BPF but no Sentinel program uses \
+             them: a decoy, ignored"
+        );
+        a.event = serde_json::json!({ "on": "start", "map_ids": ids });
         self.raise(a);
     }
 
@@ -859,6 +895,26 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
         let (mut d, mut k) = daemon(tmp.path());
         d.on_event(&exec_event(200), k.as_mut());
         assert!(!d.read_view().alerts.iter().any(|a| a.rule == "self-guard"));
+    }
+
+    #[test]
+    fn a_taken_bpffs_is_a_critical_alert_and_a_decoy_a_medium_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(dir.path());
+        d.raise_bpffs("the bpffs was taken", 1000);
+        d.raise_decoys(&[], 1000);
+        d.raise_decoys(&[7, 9], 1000);
+        let all = d.read_view().alerts;
+        let t = all
+            .iter()
+            .find(|a| a.rule == "bpffs-tamper")
+            .expect("a tamper alert");
+        assert_eq!(t.severity, "critical");
+        assert_eq!(t.message, "the bpffs was taken");
+        let decoys: Vec<_> = all.iter().filter(|a| a.rule == "guard-decoy").collect();
+        assert_eq!(decoys.len(), 1, "no alert for no decoy");
+        assert_eq!(decoys[0].severity, "medium");
+        assert!(decoys[0].message.contains("7, 9"), "{}", decoys[0].message);
     }
 
     #[test]

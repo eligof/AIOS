@@ -316,12 +316,39 @@ pub const MARK_LOADER: u32 = 1 << 1;
 /// A kernel interface that kills processes outside task_kill: write-opens
 /// refused.
 pub const SYSFILE_KILL_SWITCH: u32 = 1 << 0;
-/// `/etc`: not renamed or mounted over, and no `ld.so.preload` or
-/// `ld.so.cache` made, written, linked or renamed into it.
+/// `/etc`: no `ld.so.preload`, `ld.so.cache` or `systemd` made, written,
+/// linked or renamed into it.
 pub const SYSFILE_ETC: u32 = 1 << 1;
-/// An existing `/etc/ld.so.preload` or `/etc/ld.so.cache` (through any
-/// hardlink): write-opens refused.
+/// An existing file PID 1 reads on a re-exec -- `ld.so.preload`,
+/// `ld.so.cache`, `system.conf`, a `system.conf.d` entry -- through any
+/// hardlink: write-opens refused.
 pub const SYSFILE_LOADER: u32 = 1 << 2;
+/// `/etc/systemd` or `/run/systemd`: no `system.conf` or `system.conf.d`
+/// made, written, linked or renamed into it.
+pub const SYSFILE_SYSTEMD: u32 = 1 << 3;
+/// A `system.conf.d` directory: nothing made, written, linked or renamed
+/// into it (a drop-in can set `ManagerEnvironment=LD_PRELOAD=`).
+pub const SYSFILE_CONFD: u32 = 1 << 4;
+/// `/run`: no `systemd` made in it (before PID 1 makes its own).
+pub const SYSFILE_RUN: u32 = 1 << 5;
+/// A directory above: itself not renamed, replaced or mounted over.
+pub const SYSFILE_KEEP: u32 = 1 << 6;
+/// Capacity of `GUARDED_SYSFILES`.
+pub const MAX_GUARDED_SYSFILES: usize = 128;
+/// Name classes the guard reads from a dentry: `ld.so.preload` or
+/// `ld.so.cache`; `system.conf` or `system.conf.d`; `systemd`.
+pub const NAME_LD: u32 = 1 << 0;
+pub const NAME_SYSCONF: u32 = 1 << 1;
+pub const NAME_SYSTEMD: u32 = 1 << 2;
+
+/// Is a name of class `class` (`NAME_*`) in a directory with `SYSFILE_*`
+/// bits `dir` one of PID 1's loader or manager files?
+pub const fn guarded_name(dir: u32, class: u32) -> bool {
+    dir & SYSFILE_CONFD != 0
+        || (dir & SYSFILE_ETC != 0 && class & (NAME_LD | NAME_SYSTEMD) != 0)
+        || (dir & SYSFILE_SYSTEMD != 0 && class & NAME_SYSCONF != 0)
+        || (dir & SYSFILE_RUN != 0 && class & NAME_SYSTEMD != 0)
+}
 
 /// `GUARDED_BPF` key kinds (S5 §1.2): each kind is its own id space.
 pub const BPF_KIND_MAP: u32 = 1;
@@ -631,6 +658,24 @@ mod tests {
     fn the_guard_byte_keeps_the_header_at_80_bytes() {
         assert_eq!(size_of::<EventHeader>(), 80);
         assert_eq!(core::mem::offset_of!(EventHeader, guard), 2);
+    }
+
+    #[test]
+    fn pid_1s_loader_and_manager_files_are_guarded_by_name_in_their_directory() {
+        assert!(guarded_name(SYSFILE_ETC, NAME_LD));
+        assert!(guarded_name(SYSFILE_ETC, NAME_SYSTEMD));
+        assert!(!guarded_name(SYSFILE_ETC, NAME_SYSCONF));
+        assert!(guarded_name(SYSFILE_SYSTEMD, NAME_SYSCONF));
+        assert!(!guarded_name(SYSFILE_SYSTEMD, NAME_LD));
+        assert!(guarded_name(SYSFILE_RUN, NAME_SYSTEMD));
+        assert!(!guarded_name(SYSFILE_RUN, NAME_LD));
+        // Every entry of a system.conf.d, whatever its name.
+        assert!(guarded_name(SYSFILE_CONFD, 0));
+        assert!(!guarded_name(
+            SYSFILE_KEEP,
+            NAME_LD | NAME_SYSCONF | NAME_SYSTEMD
+        ));
+        assert!(!guarded_name(0, NAME_LD));
     }
 
     #[test]

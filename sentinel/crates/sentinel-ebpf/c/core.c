@@ -572,9 +572,10 @@ int shim_dentry_file_id(const void *dentry, struct sentinel_file_id *o)
 	return file_id_of(inode, o);
 }
 
-/* 1 when a dentry is named ld.so.preload or ld.so.cache, 0 when not,
- * negative when unreadable. */
-int shim_dentry_is_loader_name(const void *dentry)
+/* The guarded name classes of a dentry's name (S5 §1.2): 1 ld.so.preload or
+ * ld.so.cache, 2 system.conf or system.conf.d, 4 systemd, 0 none; negative
+ * when unreadable. */
+int shim_dentry_name_class(const void *dentry)
 {
 	const struct dentry *d = dentry;
 	const unsigned char *name = 0;
@@ -584,13 +585,22 @@ int shim_dentry_is_loader_name(const void *dentry)
 		return -1;
 	if (bpf_probe_read_kernel_str(n, sizeof(n), name) < 0)
 		return -1;
-	if (!(n[0] == 'l' && n[1] == 'd' && n[2] == '.' && n[3] == 's' && n[4] == 'o' && n[5] == '.'))
+	if (n[0] == 'l' && n[1] == 'd' && n[2] == '.' && n[3] == 's' && n[4] == 'o' && n[5] == '.') {
+		if (n[6] == 'p' && n[7] == 'r' && n[8] == 'e' && n[9] == 'l' && n[10] == 'o' &&
+		    n[11] == 'a' && n[12] == 'd' && n[13] == 0)
+			return 1;
+		if (n[6] == 'c' && n[7] == 'a' && n[8] == 'c' && n[9] == 'h' && n[10] == 'e' &&
+		    n[11] == 0)
+			return 1;
 		return 0;
-	if (n[6] == 'p' && n[7] == 'r' && n[8] == 'e' && n[9] == 'l' && n[10] == 'o' &&
-	    n[11] == 'a' && n[12] == 'd' && n[13] == 0)
-		return 1;
-	if (n[6] == 'c' && n[7] == 'a' && n[8] == 'c' && n[9] == 'h' && n[10] == 'e' && n[11] == 0)
-		return 1;
+	}
+	if (!(n[0] == 's' && n[1] == 'y' && n[2] == 's' && n[3] == 't' && n[4] == 'e' && n[5] == 'm'))
+		return 0;
+	if (n[6] == 'd' && n[7] == 0)
+		return 4;
+	if (n[6] == '.' && n[7] == 'c' && n[8] == 'o' && n[9] == 'n' && n[10] == 'f' &&
+	    (n[11] == 0 || (n[11] == '.' && n[12] == 'd' && n[13] == 0)))
+		return 2;
 	return 0;
 }
 

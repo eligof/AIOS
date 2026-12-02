@@ -314,9 +314,10 @@ impl RealKernel {
         selfguard: bool,
         tables: &sentinel_rules::compile::Tables,
         guarded: &[PathBuf],
-        shutdown_exe: &Path,
-        etc_dir: &Path,
+        system: &SystemPaths<'_>,
     ) -> Result<RealKernel, KernelError> {
+        let (shutdown_exe, etc_dir, run_dir) =
+            (system.shutdown_exe, system.etc_dir, system.run_dir);
         // The bpffs guard keeps the mounts the pins hang on in the system's
         // mount table; in a private mount namespace it would keep a copy,
         // or a fresh bpffs that holds none of them (S5 §1.2).
@@ -375,7 +376,7 @@ impl RealKernel {
         let start = Start {
             cfg,
             shutdown: shutdown.unwrap_or(sentinel_common::wire::FileId::NONE),
-            sysfiles: guarded_sysfiles(etc_dir)?,
+            sysfiles: guarded_sysfiles(etc_dir, run_dir)?,
             exe,
             on_overlayfs,
             tables,
@@ -876,37 +877,73 @@ pub const KILL_SWITCHES: [&str; 3] = [
     "/sys/devices/system/memory/soft_offline_page",
 ];
 
-/// The loader files of PID 1 (S5 §1.2): a dynamic systemd re-exec'd loads
-/// what `ld.so.preload` names, and where `ld.so.cache` says its libraries
-/// are.
+/// The loader files of PID 1 (S5 §1.2): a dynamic systemd, started again,
+/// loads what `ld.so.preload` names, and where `ld.so.cache` says its
+/// libraries are.
 pub const LOADER_FILES: [&str; 2] = ["ld.so.preload", "ld.so.cache"];
 
-/// `GUARDED_SYSFILES` entries: every kill switch present, `etc_dir`, and
-/// the loader files present in it, each by `FileId` with its `SYSFILE_*`
-/// bits.
+/// `GUARDED_SYSFILES` entries (S5 §1.2), each `FileId` with its `SYSFILE_*`
+/// bits: every kill switch present; `etc_dir` and `run_dir`; the loader
+/// files in `etc_dir`; `systemd` in each, its `system.conf`, its
+/// `system.conf.d` and every entry there -- a drop-in can set
+/// `ManagerEnvironment=LD_PRELOAD=`, which systemd puts in its own
+/// environment and carries into its next start. What does not exist yet is
+/// guarded by its name in the directory that would hold it.
 fn guarded_sysfiles(
     etc_dir: &Path,
+    run_dir: &Path,
 ) -> Result<Vec<(sentinel_common::wire::FileId, u32)>, KernelError> {
-    use sentinel_common::wire::{SYSFILE_ETC, SYSFILE_KILL_SWITCH, SYSFILE_LOADER};
+    use sentinel_common::wire::{
+        FileId, MAX_GUARDED_SYSFILES, SYSFILE_CONFD, SYSFILE_ETC, SYSFILE_KEEP,
+        SYSFILE_KILL_SWITCH, SYSFILE_LOADER, SYSFILE_RUN, SYSFILE_SYSTEMD,
+    };
     let id = |p: &Path| match sentinel_sys::fileid::of_path(p) {
         Ok(id) => Ok(Some(id)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => ke(format!("cannot identify {}: {e}", p.display())),
     };
-    let mut out = Vec::new();
+    let mut out: Vec<(FileId, u32)> = Vec::new();
+    let mut add = |f: FileId, b: u32| match out.iter_mut().find(|(g, _)| *g == f) {
+        Some((_, bits)) => *bits |= b,
+        None => out.push((f, b)),
+    };
     for k in KILL_SWITCHES {
         if let Some(f) = id(Path::new(k))? {
-            out.push((f, SYSFILE_KILL_SWITCH));
+            add(f, SYSFILE_KILL_SWITCH);
         }
     }
-    match id(etc_dir)? {
-        Some(f) => out.push((f, SYSFILE_ETC)),
-        None => return ke(format!("{} is missing", etc_dir.display())),
+    for (dir, own) in [(etc_dir, SYSFILE_ETC), (run_dir, SYSFILE_RUN)] {
+        match id(dir)? {
+            Some(f) => add(f, own | SYSFILE_KEEP),
+            None => return ke(format!("{} is missing", dir.display())),
+        }
+        let systemd = dir.join("systemd");
+        let Some(f) = id(&systemd)? else { continue };
+        add(f, SYSFILE_SYSTEMD | SYSFILE_KEEP);
+        if let Some(f) = id(&systemd.join("system.conf"))? {
+            add(f, SYSFILE_LOADER);
+        }
+        let confd = systemd.join("system.conf.d");
+        let Some(f) = id(&confd)? else { continue };
+        add(f, SYSFILE_CONFD | SYSFILE_KEEP);
+        let entries = std::fs::read_dir(&confd)
+            .map_err(|e| KernelError(format!("{}: {e}", confd.display())))?;
+        for e in entries.flatten() {
+            if let Some(f) = id(&e.path())? {
+                add(f, SYSFILE_LOADER);
+            }
+        }
     }
     for name in LOADER_FILES {
         if let Some(f) = id(&etc_dir.join(name))? {
-            out.push((f, SYSFILE_LOADER));
+            add(f, SYSFILE_LOADER);
         }
+    }
+    if out.len() > MAX_GUARDED_SYSFILES {
+        return ke(format!(
+            "{} files to guard exceed GUARDED_SYSFILES's {MAX_GUARDED_SYSFILES}",
+            out.len()
+        ));
     }
     Ok(out)
 }
@@ -931,6 +968,17 @@ fn reseed_sysfiles(
             .map_err(|e| KernelError(format!("GUARDED_SYSFILES: clear: {}", chain(&e))))?;
     }
     Ok(())
+}
+
+/// Where PID 1's files are (S5 §1.2): the defaults, or the VM scenarios'
+/// stand-ins.
+pub struct SystemPaths<'a> {
+    /// systemd-shutdown: PID 1 running it may signal the daemon.
+    pub shutdown_exe: &'a Path,
+    /// The directory of `ld.so.preload`, `ld.so.cache` and `systemd/`.
+    pub etc_dir: &'a Path,
+    /// The directory of `systemd/system.conf.d`.
+    pub run_dir: &'a Path,
 }
 
 /// What both start paths need.
@@ -1951,18 +1999,43 @@ mod tests {
     }
 
     #[test]
-    fn the_sysfiles_are_the_kill_switches_etc_and_its_loader_files() {
-        use sentinel_common::wire::{SYSFILE_ETC, SYSFILE_LOADER};
-        let etc = tempfile::tempdir().unwrap();
-        std::fs::write(etc.path().join("ld.so.cache"), b"x").unwrap();
-        let s = guarded_sysfiles(etc.path()).unwrap();
-        let dir = sentinel_sys::fileid::of_path(etc.path()).unwrap();
-        let cache = sentinel_sys::fileid::of_path(&etc.path().join("ld.so.cache")).unwrap();
-        assert!(s.contains(&(dir, SYSFILE_ETC)));
-        assert!(s.contains(&(cache, SYSFILE_LOADER)));
-        // No ld.so.preload yet: guarded by name, under the /etc directory.
-        assert_eq!(s.iter().filter(|(_, b)| *b == SYSFILE_LOADER).count(), 1);
-        assert!(guarded_sysfiles(Path::new("/nonexistent/sentinel-etc")).is_err());
+    fn the_sysfiles_are_the_kill_switches_and_what_pid_1_reads_when_started_again() {
+        use sentinel_common::wire::{
+            SYSFILE_CONFD, SYSFILE_ETC, SYSFILE_KEEP, SYSFILE_LOADER, SYSFILE_RUN, SYSFILE_SYSTEMD,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let (etc, run) = (root.path().join("etc"), root.path().join("run"));
+        std::fs::create_dir_all(etc.join("systemd/system.conf.d")).unwrap();
+        std::fs::create_dir_all(run.join("systemd")).unwrap();
+        std::fs::write(etc.join("ld.so.cache"), b"x").unwrap();
+        std::fs::write(etc.join("systemd/system.conf"), b"[Manager]").unwrap();
+        std::fs::write(etc.join("systemd/system.conf.d/10-a.conf"), b"[Manager]").unwrap();
+        let s = guarded_sysfiles(&etc, &run).unwrap();
+        let of = |p: &Path| sentinel_sys::fileid::of_path(p).unwrap();
+        let has = |p: &Path, b: u32| s.contains(&(of(p), b));
+        assert!(has(&etc, SYSFILE_ETC | SYSFILE_KEEP));
+        assert!(has(&run, SYSFILE_RUN | SYSFILE_KEEP));
+        assert!(has(&etc.join("systemd"), SYSFILE_SYSTEMD | SYSFILE_KEEP));
+        assert!(has(&run.join("systemd"), SYSFILE_SYSTEMD | SYSFILE_KEEP));
+        assert!(has(
+            &etc.join("systemd/system.conf.d"),
+            SYSFILE_CONFD | SYSFILE_KEEP
+        ));
+        assert!(has(&etc.join("ld.so.cache"), SYSFILE_LOADER));
+        assert!(has(&etc.join("systemd/system.conf"), SYSFILE_LOADER));
+        assert!(has(
+            &etc.join("systemd/system.conf.d/10-a.conf"),
+            SYSFILE_LOADER
+        ));
+        // No ld.so.preload and no run/systemd/system.conf.d yet: guarded by
+        // name, under their directories.
+        let switches = KILL_SWITCHES
+            .iter()
+            .filter(|k| Path::new(k).exists())
+            .count();
+        assert_eq!(s.len(), 8 + switches);
+        assert!(guarded_sysfiles(Path::new("/nonexistent/sentinel-etc"), &run).is_err());
+        assert!(guarded_sysfiles(&etc, Path::new("/nonexistent/sentinel-run")).is_err());
     }
 
     #[test]

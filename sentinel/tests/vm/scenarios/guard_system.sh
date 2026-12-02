@@ -5,14 +5,19 @@
 # self-guard alert:
 #  - attach-mode access to PID 1 (here virtme's init): PTRACE_ATTACH and
 #    pidfd_getfd;
-#  - PID 1's loader files, in the directory the daemon was told is /etc (a
-#    stand-in on a tmpfs: the VM's /etc is read-only): creating, writing,
-#    renaming, hardlinking or symlinking ld.so.preload or ld.so.cache there,
-#    writing an existing ld.so.cache through a hardlink made before, moving
-#    that directory, and mounting over it or over ld.so.cache;
+#  - what PID 1 reads when it starts again, in the directories the daemon
+#    was told are /etc and /run (stand-ins on a tmpfs: the VM's /etc is
+#    read-only): creating, writing, renaming, hardlinking or symlinking
+#    ld.so.preload or ld.so.cache in etc, writing an existing ld.so.cache
+#    through a hardlink made before, moving etc, mounting over it or over
+#    ld.so.cache; a drop-in setting ManagerEnvironment=LD_PRELOAD= in
+#    etc/systemd/system.conf.d, writing system.conf or an existing drop-in,
+#    renaming a file into system.conf.d, making run/systemd/system.conf.d
+#    (as a directory or a symlink), moving either systemd directory or
+#    system.conf.d, and mounting over run;
 #  - write-opens of /proc/sysrq-trigger, hard_offline_page and
 #    soft_offline_page.
-# Writing other files in that directory is allowed, and the daemon lives.
+# Writing other files in those directories is allowed, and the daemon lives.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 SENTINEL=$(cd "$HERE/../../.." && pwd)
@@ -43,13 +48,16 @@ CC=$(command -v cc || command -v clang)
 # the daemon starts.
 mount -t tmpfs none $D/fs
 ETC=$D/fs/etc
-mkdir $ETC $D/fs/other
+RUN=$D/fs/run
+mkdir -p $ETC/systemd/system.conf.d $RUN/systemd $D/fs/other
 echo cache >$ETC/ld.so.cache
 ln $ETC/ld.so.cache $D/fs/other/cache-link
 echo conf >$ETC/other.conf
+printf '[Manager]\n' >$ETC/systemd/system.conf
+printf '[Manager]\nDefaultTimeoutStopSec=10s\n' >$ETC/systemd/system.conf.d/10-old.conf
 
 ./target/debug/sentineld --config /nonexistent/sentinel.toml --rules $D/rules --alerts $D/alerts \
-    --socket $D/sock --state $D/state --etc-dir $ETC >$D/out 2>$D/err &
+    --socket $D/sock --state $D/state --etc-dir $ETC --run-dir $RUN >$D/out 2>$D/err &
 DAEMON=$!
 i=0
 until grep -qF "sentineld: ready" $D/err 2>/dev/null; do
@@ -94,6 +102,28 @@ refused "symlink ld.so.preload" ln -s $D/fs/other/preload $ETC/ld.so.preload
 refused "move the directory away" mv $ETC $D/fs/etc.old
 refused "mount over the directory" mount -t tmpfs none $ETC
 refused "bind a file over ld.so.cache" mount --bind $D/fs/other/preload $ETC/ld.so.cache
+# systemd's manager configuration: a drop-in can put LD_PRELOAD in PID 1's
+# own environment, which its next re-execution carries.
+printf '[Manager]\nManagerEnvironment=LD_PRELOAD=/tmp/x.so\n' >$D/fs/other/99-inject.conf
+refused "create a ManagerEnvironment drop-in in etc/systemd/system.conf.d" \
+    cp $D/fs/other/99-inject.conf $ETC/systemd/system.conf.d/99-inject.conf
+refused "rename a drop-in into etc/systemd/system.conf.d" \
+    mv $D/fs/other/99-inject.conf $ETC/systemd/system.conf.d/99-inject.conf
+refused "write system.conf" sh -c "echo ManagerEnvironment=LD_PRELOAD=/tmp/x.so >>$ETC/systemd/system.conf"
+refused "write an existing drop-in" sh -c "echo ManagerEnvironment=LD_PRELOAD=/tmp/x.so >>$ETC/systemd/system.conf.d/10-old.conf"
+refused "make run/systemd/system.conf.d" mkdir $RUN/systemd/system.conf.d
+refused "symlink run/systemd/system.conf.d" ln -s $ETC/systemd/system.conf.d $RUN/systemd/system.conf.d
+refused "move etc/systemd/system.conf.d away" mv $ETC/systemd/system.conf.d $D/fs/other/confd
+refused "move etc/systemd away" mv $ETC/systemd $D/fs/other/systemd
+refused "move run/systemd away" mv $RUN/systemd $D/fs/other/run-systemd
+refused "mount over run" mount -t tmpfs none $RUN
+[ ! -e $ETC/systemd/system.conf.d/99-inject.conf ] || { echo "ASSERT FAIL: the drop-in exists"; exit 1; }
+[ ! -e $RUN/systemd/system.conf.d ] || { echo "ASSERT FAIL: run/systemd/system.conf.d exists"; exit 1; }
+! grep -q LD_PRELOAD $ETC/systemd/system.conf $ETC/systemd/system.conf.d/10-old.conf || {
+    echo "ASSERT FAIL: LD_PRELOAD reached the manager configuration"; exit 1; }
+echo journal >$ETC/systemd/journald.conf || { echo "ASSERT FAIL: etc/systemd/journald.conf could not be made"; exit 1; }
+echo x >$RUN/systemd/other || { echo "ASSERT FAIL: run/systemd/other could not be made"; exit 1; }
+
 [ ! -e $ETC/ld.so.preload ] || { echo "ASSERT FAIL: ld.so.preload exists"; exit 1; }
 [ "$(cat $ETC/ld.so.cache)" = cache ] || { echo "ASSERT FAIL: ld.so.cache changed"; exit 1; }
 echo more >>$ETC/other.conf || { echo "ASSERT FAIL: another file in the directory could not be written"; exit 1; }
@@ -124,7 +154,7 @@ for a in json.load(open(sys.argv[1])):
         g = (a.get("event") or {}).get("guard")
         seen[g] = seen.get(g, 0) + 1
 print("critical self-guard refusals:", seen)
-want = {"ptrace": 2, "loader": 9, "kill-switch": int(sys.argv[2])}
+want = {"ptrace": 2, "loader": 19, "kill-switch": int(sys.argv[2])}
 short = {g: n for g, n in want.items() if seen.get(g, 0) < n}
 if short:
     print("ASSERT FAIL: too few refusals for", short)

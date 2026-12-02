@@ -65,6 +65,10 @@ struct Cli {
     /// is read-only.
     #[arg(long, default_value = "/etc", hide = true)]
     etc_dir: PathBuf,
+    /// The directory whose systemd/system.conf.d PID 1 reads (S5 §1.2); a
+    /// stand-in in the VM scenarios, like --etc-dir.
+    #[arg(long, default_value = "/run", hide = true)]
+    run_dir: PathBuf,
     /// Debug builds only: exit at once, as a crash would, when this path
     /// appears. The VM scenarios need the daemon dead with its guard on, and
     /// nothing else may kill it.
@@ -163,8 +167,11 @@ fn main() -> Result<()> {
         !cli.no_selfguard,
         &rules.tables,
         &guarded,
-        &cli.shutdown_exe,
-        &cli.etc_dir,
+        &sentineld::loader::SystemPaths {
+            shutdown_exe: &cli.shutdown_exe,
+            etc_dir: &cli.etc_dir,
+            run_dir: &cli.run_dir,
+        },
     )
     .map_err(|e| anyhow::anyhow!("cannot start the kernel side: {e}"))?;
     {

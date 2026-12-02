@@ -19,7 +19,7 @@ use sentinel_common::event::EventKind;
 use sentinel_common::wire::{
     bpf_guard_key, FileId, GuardKey, GuardReason, KVerdict, RawEvent, BPF_CMD_MAP_FD_HOOK,
     BPF_CMD_PROG_FD_HOOK, BPF_KIND_LINK, BPF_KIND_MAP, BPF_KIND_MOUNT, BPF_KIND_PROG,
-    CFG_SELFGUARD, MARK_DAEMON, SYSFILE_ETC, SYSFILE_KILL_SWITCH, SYSFILE_LOADER,
+    CFG_SELFGUARD, MARK_DAEMON, SYSFILE_KEEP, SYSFILE_KILL_SWITCH, SYSFILE_LOADER,
 };
 
 pub fn selfguard_on() -> bool {
@@ -102,22 +102,30 @@ pub fn sysfile_bits(id: &FileId) -> u32 {
     unsafe { GUARDED_SYSFILES.get(id).copied().unwrap_or(0) }
 }
 
-/// Is `dentry`, a name in the directory `dir` (a dentry), a loader file of
-/// PID 1 -- `ld.so.preload` or `ld.so.cache` in `/etc` (S5 §1.2)? `None`
-/// when that cannot be read for a name that matches.
+/// Is `dentry`, a name in the directory `dir` (a dentry), a file PID 1
+/// reads on a re-exec (S5 §1.2) -- `ld.so.preload` or `ld.so.cache` in
+/// `/etc`, `system.conf` or `system.conf.d` in `/etc/systemd` or
+/// `/run/systemd`, any entry of a `system.conf.d`, or a `systemd` made in
+/// `/etc` or `/run`? `None` when that cannot be read where it matters.
 pub unsafe fn loader_name_in(dir: *const c_void, dentry: *const c_void) -> Option<bool> {
-    match shim::dentry_is_loader_name(dentry) {
-        Some(false) => Some(false),
-        Some(true) => Some(sysfile_bits(&shim::dentry_file_id(dir)?) & SYSFILE_ETC != 0),
-        None => None,
+    let class = shim::dentry_name_class(dentry);
+    let bits = match shim::dentry_file_id(dir) {
+        Some(id) => sysfile_bits(&id),
+        // An unknown directory: fail closed only for a guarded name.
+        None => return if class == Some(0) { Some(false) } else { None },
+    };
+    if bits == 0 {
+        return Some(false);
     }
+    Some(sentinel_common::wire::guarded_name(bits, class?))
 }
 
-/// Is `dentry` a loader file of PID 1, or `/etc` itself? Checked by its own
-/// identity and by its name in its parent. `None` when unreadable.
+/// Is `dentry` a file PID 1 reads on a re-exec, or a directory that holds
+/// them? Checked by its own identity and by its name in its parent. `None`
+/// when unreadable.
 pub unsafe fn loader_target(dentry: *const c_void) -> Option<bool> {
     if let Some(id) = shim::dentry_file_id(dentry) {
-        if sysfile_bits(&id) & (SYSFILE_ETC | SYSFILE_LOADER) != 0 {
+        if sysfile_bits(&id) & (SYSFILE_KEEP | SYSFILE_LOADER) != 0 {
             return Some(true);
         }
     }
@@ -404,14 +412,11 @@ unsafe fn path_in_guard(path: *const c_void) -> bool {
 }
 
 /// A new name `dentry` in the directory `dir_path` (a `struct path*`) that
-/// is a loader file of PID 1 (S5 §1.2). Fails closed once the name matches.
+/// PID 1 would read on a re-exec (S5 §1.2). Fails closed where it matters.
 unsafe fn loader_create(dir_path: *const c_void, dentry: *const c_void) -> bool {
-    match shim::dentry_is_loader_name(dentry) {
-        Some(false) => false,
-        _ => match shim::path_parts(dir_path) {
-            Some((_, dir)) => loader_name_in(dir, dentry) != Some(false),
-            None => true,
-        },
+    match shim::path_parts(dir_path) {
+        Some((_, dir)) => loader_name_in(dir, dentry) != Some(false),
+        None => shim::dentry_name_class(dentry) != Some(0),
     }
 }
 
@@ -483,7 +488,7 @@ pub fn guard_rename(ctx: LsmContext) -> i32 {
         if !exempt() {
             let (old_d, new_d) = (ctx.arg::<*const c_void>(1), ctx.arg::<*const c_void>(3));
             let moves_etc = |d: *const c_void| match shim::dentry_file_id(d) {
-                Some(id) => sysfile_bits(&id) & (SYSFILE_ETC | SYSFILE_LOADER) != 0,
+                Some(id) => sysfile_bits(&id) & (SYSFILE_KEEP | SYSFILE_LOADER) != 0,
                 None => false,
             };
             if loader_create(ctx.arg(2), new_d) || moves_etc(old_d) || moves_etc(new_d) {
@@ -545,6 +550,9 @@ pub fn guard_mkdir(ctx: LsmContext) -> i32 {
         let ret: i64 = ctx.arg(3);
         if ret != 0 {
             return ret as i32;
+        }
+        if let Some(r) = refuse_loader_create(ctx.arg(0), ctx.arg(1)) {
+            return r;
         }
         finish(selfguard_on() && path_in_guard(ctx.arg::<*const c_void>(0)))
     }

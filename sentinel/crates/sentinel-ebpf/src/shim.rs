@@ -93,7 +93,7 @@ unsafe extern "C" {
     fn shim_proc_oom_target(file: *const c_void, tgid: *mut u32) -> i32;
     fn shim_perf_target_tgid(event: *const c_void, tgid: *mut u32) -> i32;
     fn shim_dentry_file_id(dentry: *const c_void, out: *mut FileId) -> i32;
-    fn shim_dentry_is_loader_name(dentry: *const c_void) -> i32;
+    fn shim_dentry_name_class(dentry: *const c_void) -> i32;
     fn shim_mount_group(vfsmnt: *const c_void, group: *mut u32) -> i32;
 }
 
@@ -425,12 +425,10 @@ pub unsafe fn dentry_file_id(dentry: *const c_void) -> Option<FileId> {
     }
 }
 
-/// Whether a dentry is named `ld.so.preload` or `ld.so.cache`; `None`
-/// when unreadable.
-pub unsafe fn dentry_is_loader_name(dentry: *const c_void) -> Option<bool> {
-    match shim_dentry_is_loader_name(dentry) {
-        1 => Some(true),
-        0 => Some(false),
+/// The `NAME_*` classes of a dentry's name; `None` when unreadable.
+pub unsafe fn dentry_name_class(dentry: *const c_void) -> Option<u32> {
+    match shim_dentry_name_class(dentry) {
+        c if c >= 0 => Some(c as u32),
         _ => None,
     }
 }

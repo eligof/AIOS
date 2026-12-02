@@ -6,7 +6,9 @@ use aya_ebpf::{
 use sentinel_common::rule::{
     KRule, MAX_CIDRS, MAX_MOUNTS, MAX_PORT_SETS, MAX_RULES, MAX_UID_LITERALS,
 };
-use sentinel_common::wire::{CidrEntry, FileId, GuardKey, KConfig, PortRange, MAX_GUARDED_BPF};
+use sentinel_common::wire::{
+    CidrEntry, FileId, GuardKey, KConfig, PortRange, MAX_GUARDED_BPF, MAX_GUARDED_SYSFILES,
+};
 
 pub const RING_BYTES: u32 = 8 * 1024 * 1024;
 pub const NHOOKS: u32 = 8;
@@ -50,7 +52,8 @@ pub static SENTINEL_EXE: Array<FileId> = Array::with_max_entries(1, 0);
 /// `FileId`, with `SYSFILE_*` bits (S5 §1.2): code in PID 1 would inherit
 /// what PID 1 may do, and these kill the daemon past task_kill.
 #[map]
-pub static GUARDED_SYSFILES: HashMap<FileId, u32> = HashMap::with_max_entries(16, 0);
+pub static GUARDED_SYSFILES: HashMap<FileId, u32> =
+    HashMap::with_max_entries(MAX_GUARDED_SYSFILES as u32, 0);
 /// systemd-shutdown, recorded by every start (S5 §1.2): PID 1 signals the
 /// daemon only once it has exec'd that, at the very end of a shutdown.
 #[map]

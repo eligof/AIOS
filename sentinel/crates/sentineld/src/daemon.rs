@@ -82,7 +82,7 @@ pub fn guard_message(reason: GuardReason) -> &'static str {
     match reason {
         GuardReason::File => "refused: a write, rename, link or unlink of Sentinel's files",
         GuardReason::Signal => "refused: a signal to sentineld",
-        GuardReason::Ptrace => "refused: ptrace of sentineld",
+        GuardReason::Ptrace => "refused: ptrace attach of sentineld",
         GuardReason::BpfLoad => "refused: a BPF program able to observe or blind the system",
         GuardReason::BpfFd => "refused: an fd to one of Sentinel's BPF objects",
         GuardReason::Umount => {

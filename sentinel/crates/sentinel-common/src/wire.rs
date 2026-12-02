@@ -343,7 +343,9 @@ pub enum GuardReason {
     File = 1,
     /// A signal aimed at the daemon.
     Signal = 2,
-    /// A ptrace attach of the daemon, or a read by anyone but PID 1.
+    /// An attach-mode ptrace access check of the daemon (`ptrace(2)`,
+    /// `/proc/<pid>/mem`, `process_vm_*`, `pidfd_getfd`); read-mode checks
+    /// (`/proc/<pid>/exe`, `cmdline`, `fd`) pass (plan amendment 14).
     Ptrace = 3,
     /// A BPF program load able to observe or blind the system.
     BpfLoad = 4,

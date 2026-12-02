@@ -341,17 +341,19 @@ unsafe fn try_ptrace(ctx: &LsmContext) -> Result<i32, i32> {
     let me = crate::guard::current_tgid();
     // procfs makes PTRACE_MODE_READ checks whenever anything reads
     // /proc/<pid>/{environ,fd,exe,...} (sentineld itself does, to enrich
-    // every event; so does ps/htop/lsof). Those are not ptrace: attach
-    // (ptrace(2), /proc/<pid>/mem, process_vm_*) is. So a non-attach check
-    // emits nothing and the chained verdict passes through, unless its
-    // target is the daemon: attach from anyone, read from anyone but PID 1,
-    // is refused and reported. "The daemon" is the trust mark (S5 §1.1),
-    // read from the task itself, so it is decided before anything else.
+    // every event; so do journald for every line a process logs, and
+    // ps/htop/lsof). Those are not ptrace: attach (ptrace(2),
+    // /proc/<pid>/mem, process_vm_*, pidfd_getfd) is. So a read-mode check
+    // emits nothing and the chained verdict passes through, the daemon's
+    // included (plan amendment 14); an attach-mode check of the daemon is
+    // refused and reported for everyone but the daemon itself. "The daemon"
+    // is the trust mark (S5 §1.1), read from the task itself, so it is
+    // decided before anything else.
     let is_attach = (mode & PTRACE_MODE_ATTACH) != 0;
-    let guard_target = crate::guard::selfguard_on()
+    let guard_target = is_attach
+        && crate::guard::selfguard_on()
         && crate::guard::is_daemon(child)
-        && !crate::guard::current_is_daemon()
-        && (is_attach || me != 1);
+        && !crate::guard::current_is_daemon();
     let Some((tgid, uid)) = shim::ptrace_target(child as *const c_void) else {
         // Fail closed: a target that cannot be read is still the daemon.
         return if guard_target {

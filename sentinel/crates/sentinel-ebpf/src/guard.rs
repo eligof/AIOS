@@ -6,7 +6,9 @@
 //! image is the recorded `SENTINEL_EXE` and copied to every child (S5 §1.1).
 //! A tgid is never trusted: it outlives the process that owned it.
 
-use crate::maps::{CONFIG, GUARDED_BPF, GUARDED_MNTPTS, SENTINEL_EXE, SHUTDOWN_EXE, TRUST};
+use crate::maps::{
+    CONFIG, GUARDED_BPF, GUARDED_MNTPTS, GUARDED_SYSFILES, SENTINEL_EXE, SHUTDOWN_EXE, TRUST,
+};
 use crate::{emit, facts_kern, shim};
 use aya_ebpf::bindings::task_struct;
 use aya_ebpf::helpers::bpf_get_current_pid_tgid;
@@ -17,7 +19,7 @@ use sentinel_common::event::EventKind;
 use sentinel_common::wire::{
     bpf_guard_key, FileId, GuardKey, GuardReason, KVerdict, RawEvent, BPF_CMD_MAP_FD_HOOK,
     BPF_CMD_PROG_FD_HOOK, BPF_KIND_LINK, BPF_KIND_MAP, BPF_KIND_MOUNT, BPF_KIND_PROG,
-    CFG_SELFGUARD, MARK_DAEMON,
+    CFG_SELFGUARD, MARK_DAEMON, SYSFILE_ETC, SYSFILE_KILL_SWITCH, SYSFILE_LOADER,
 };
 
 pub fn selfguard_on() -> bool {
@@ -62,10 +64,15 @@ pub fn current_tgid() -> u32 {
     (bpf_get_current_pid_tgid() >> 32) as u32
 }
 
-/// PID 1 and the daemon may do what the self-guard refuses everyone else.
+/// Only the daemon may do what the self-guard refuses everyone else: code
+/// running in PID 1 -- injected with ptrace or through the dynamic loader on
+/// a re-exec -- would inherit any exemption PID 1 had (S5 §1.2). PID 1 keeps
+/// only what the manager needs: loading its own LSM program (libbpf's feature
+/// probes come with it) and opening pins (`BPFProgram=`), in `bpf_refusal`;
+/// and, as systemd-shutdown, signals and unmounts (`shutdown_exempt`).
 #[inline(always)]
 pub fn exempt() -> bool {
-    current_tgid() == 1 || current_is_daemon()
+    current_is_daemon()
 }
 
 /// Is the current task PID 1 running systemd-shutdown -- the end of a
@@ -82,10 +89,79 @@ pub fn pid1_shutting_down() -> bool {
     }
 }
 
-/// Who may signal the daemon: itself, and PID 1 as systemd-shutdown.
+/// Who may signal the daemon and take its bpffs away: itself, and PID 1 as
+/// systemd-shutdown, at the end of a shutdown.
 #[inline(always)]
-pub fn signal_exempt() -> bool {
+pub fn shutdown_exempt() -> bool {
     current_is_daemon() || pid1_shutting_down()
+}
+
+/// The `SYSFILE_*` bits of a file identity; 0 for every other file.
+#[inline(always)]
+pub fn sysfile_bits(id: &FileId) -> u32 {
+    unsafe { GUARDED_SYSFILES.get(id).copied().unwrap_or(0) }
+}
+
+/// Is `dentry`, a name in the directory `dir` (a dentry), a loader file of
+/// PID 1 -- `ld.so.preload` or `ld.so.cache` in `/etc` (S5 §1.2)? `None`
+/// when that cannot be read for a name that matches.
+pub unsafe fn loader_name_in(dir: *const c_void, dentry: *const c_void) -> Option<bool> {
+    match shim::dentry_is_loader_name(dentry) {
+        Some(false) => Some(false),
+        Some(true) => Some(sysfile_bits(&shim::dentry_file_id(dir)?) & SYSFILE_ETC != 0),
+        None => None,
+    }
+}
+
+/// Is `dentry` a loader file of PID 1, or `/etc` itself? Checked by its own
+/// identity and by its name in its parent. `None` when unreadable.
+pub unsafe fn loader_target(dentry: *const c_void) -> Option<bool> {
+    if let Some(id) = shim::dentry_file_id(dentry) {
+        if sysfile_bits(&id) & (SYSFILE_ETC | SYSFILE_LOADER) != 0 {
+            return Some(true);
+        }
+    }
+    let (_, parent) = shim::dentry_step(dentry)?;
+    if parent.is_null() {
+        return Some(false);
+    }
+    loader_name_in(parent, dentry)
+}
+
+/// A write-open of a kernel kill switch or of a loader file of PID 1: the
+/// reason to refuse it, if any. Unreadable identities are let through:
+/// this runs for every write-open on the system.
+pub unsafe fn sysfile_write_refusal(file: *const c_void, dentry: *const c_void) -> Option<GuardReason> {
+    if let Some(id) = shim::file_id(file) {
+        let bits = sysfile_bits(&id);
+        if bits & SYSFILE_KILL_SWITCH != 0 {
+            return Some(GuardReason::KillSwitch);
+        }
+        if bits & SYSFILE_LOADER != 0 {
+            return Some(GuardReason::Loader);
+        }
+    }
+    match shim::dentry_step(dentry) {
+        Some((_, parent)) if !parent.is_null() => match loader_name_in(parent, dentry) {
+            Some(false) => None,
+            _ => Some(GuardReason::Loader),
+        },
+        _ => None,
+    }
+}
+
+/// A mount placed over `path` (a `struct path*`) that would put another
+/// `/etc`, or another loader file, in front of PID 1: refused in the
+/// daemon's (PID 1's) mount namespace, and wherever the mount underneath is
+/// shared -- a peer would carry it into PID 1's. `None` when unreadable.
+pub unsafe fn mount_over_loader(path: *const c_void) -> Option<bool> {
+    let (mnt, dentry) = shim::path_parts(path)?;
+    if !loader_target(dentry)? {
+        return Some(false);
+    }
+    let want = CONFIG.get(0).map(|c| c.mnt_ns_inum).unwrap_or(0);
+    let here = want != 0 && shim::current_mnt_ns_inum() == Some(want);
+    Some(here || shim::mount_group(mnt)? != 0)
 }
 
 /// The daemon's tgid (`CONFIG.daemon_tgid`), for protection only; 0 unset.
@@ -327,6 +403,27 @@ unsafe fn path_in_guard(path: *const c_void) -> bool {
     }
 }
 
+/// A new name `dentry` in the directory `dir_path` (a `struct path*`) that
+/// is a loader file of PID 1 (S5 §1.2). Fails closed once the name matches.
+unsafe fn loader_create(dir_path: *const c_void, dentry: *const c_void) -> bool {
+    match shim::dentry_is_loader_name(dentry) {
+        Some(false) => false,
+        _ => match shim::path_parts(dir_path) {
+            Some((_, dir)) => loader_name_in(dir, dentry) != Some(false),
+            None => true,
+        },
+    }
+}
+
+/// Refuse a new loader file of PID 1, for everyone but the daemon.
+unsafe fn refuse_loader_create(dir_path: *const c_void, dentry: *const c_void) -> Option<i32> {
+    if selfguard_on() && !exempt() && loader_create(dir_path, dentry) {
+        Some(refuse(GuardReason::Loader))
+    } else {
+        None
+    }
+}
+
 unsafe fn finish(hit: bool) -> i32 {
     if hit && !exempt() {
         refuse(GuardReason::File)
@@ -381,6 +478,18 @@ pub fn guard_rename(ctx: LsmContext) -> i32 {
         if !selfguard_on() {
             return 0;
         }
+        // S5 §1.2: no loader file of PID 1 is renamed into /etc, and /etc
+        // itself is neither moved nor replaced.
+        if !exempt() {
+            let (old_d, new_d) = (ctx.arg::<*const c_void>(1), ctx.arg::<*const c_void>(3));
+            let moves_etc = |d: *const c_void| match shim::dentry_file_id(d) {
+                Some(id) => sysfile_bits(&id) & (SYSFILE_ETC | SYSFILE_LOADER) != 0,
+                None => false,
+            };
+            if loader_create(ctx.arg(2), new_d) || moves_etc(old_d) || moves_etc(new_d) {
+                return refuse(GuardReason::Loader);
+            }
+        }
         let mut hit = false;
         if let Some((mnt, d)) = shim::path_parts(ctx.arg::<*const c_void>(0)) {
             hit = under_guard(mnt, d) || is_guarded_dir(mnt, ctx.arg::<*const c_void>(1));
@@ -422,6 +531,9 @@ pub fn guard_link(ctx: LsmContext) -> i32 {
         if ret != 0 {
             return ret as i32;
         }
+        if let Some(r) = refuse_loader_create(ctx.arg(1), ctx.arg(2)) {
+            return r;
+        }
         finish(selfguard_on() && path_in_guard(ctx.arg::<*const c_void>(1)))
     }
 }
@@ -446,6 +558,9 @@ pub fn guard_mknod(ctx: LsmContext) -> i32 {
         if ret != 0 {
             return ret as i32;
         }
+        if let Some(r) = refuse_loader_create(ctx.arg(0), ctx.arg(1)) {
+            return r;
+        }
         finish(selfguard_on() && path_in_guard(ctx.arg::<*const c_void>(0)))
     }
 }
@@ -457,6 +572,9 @@ pub fn guard_symlink(ctx: LsmContext) -> i32 {
         let ret: i64 = ctx.arg(3);
         if ret != 0 {
             return ret as i32;
+        }
+        if let Some(r) = refuse_loader_create(ctx.arg(0), ctx.arg(1)) {
+            return r;
         }
         finish(selfguard_on() && path_in_guard(ctx.arg::<*const c_void>(0)))
     }
@@ -536,15 +654,19 @@ pub fn bpf_refusal(cmd: u32, prog_type: u32, id: Option<u32>) -> Option<GuardRea
     if !selfguard_on() || exempt() {
         return None;
     }
+    // PID 1 loads its own LSM program (systemd's restrict-fs, with libbpf's
+    // feature probes) and opens pins for BPFProgram=; it never needs an fd
+    // to one of Sentinel's objects by id (S5 §1.2).
+    let pid1 = current_tgid() == 1;
     let by_id = |kind: u32| match id {
         Some(id) if !bpf_guarded(kind, id as u64) => None,
         _ => Some(GuardReason::BpfFd),
     };
     match cmd {
-        BPF_PROG_LOAD if is_hostile_prog_type(prog_type) => Some(GuardReason::BpfLoad),
+        BPF_PROG_LOAD if !pid1 && is_hostile_prog_type(prog_type) => Some(GuardReason::BpfLoad),
         // Nothing but PID 1 and the daemon needs to open a pin, and a pinned
         // link reaches no LSM hook of its own: refuse every BPF_OBJ_GET.
-        BPF_OBJ_GET => Some(GuardReason::BpfFd),
+        BPF_OBJ_GET if !pid1 => Some(GuardReason::BpfFd),
         BPF_MAP_GET_FD_BY_ID => by_id(BPF_KIND_MAP),
         BPF_PROG_GET_FD_BY_ID => by_id(BPF_KIND_PROG),
         BPF_LINK_GET_FD_BY_ID => by_id(BPF_KIND_LINK),
@@ -687,7 +809,7 @@ pub fn guard_umount(ctx: LsmContext) -> i32 {
         if ret != 0 {
             return ret as i32;
         }
-        if !selfguard_on() || current_tgid() == 1 {
+        if !selfguard_on() || pid1_shutting_down() {
             return 0;
         }
         match holds_pins(ctx.arg(0)) {
@@ -712,8 +834,11 @@ pub fn guard_move_mount(ctx: LsmContext) -> i32 {
         if ret != 0 {
             return ret as i32;
         }
-        if !selfguard_on() || exempt() {
+        if !selfguard_on() || shutdown_exempt() {
             return 0;
+        }
+        if mount_over_loader(ctx.arg(1)) != Some(false) {
+            return refuse(GuardReason::Loader);
         }
         let from = match shim::path_mount_root(ctx.arg(0)) {
             Some((mnt, _)) => holds_pins(mnt),
@@ -770,7 +895,7 @@ pub fn guard_sb_mount(ctx: LsmContext) -> i32 {
         if ret != 0 {
             return ret as i32;
         }
-        if !selfguard_on() || exempt() {
+        if !selfguard_on() || shutdown_exempt() {
             return 0;
         }
         let flags: u64 = ctx.arg(3);
@@ -796,6 +921,11 @@ pub fn guard_sb_mount(ctx: LsmContext) -> i32 {
             && over_pins(ctx.arg(1)) != Some(false)
         {
             return refuse(GuardReason::Umount);
+        }
+        // A new mount or a bind (or a move) over /etc or a loader file of
+        // PID 1, where it would reach PID 1.
+        if flags & (MS_PROPAGATION | MS_REMOUNT) == 0 && mount_over_loader(ctx.arg(1)) != Some(false) {
+            return refuse(GuardReason::Loader);
         }
         0
     }

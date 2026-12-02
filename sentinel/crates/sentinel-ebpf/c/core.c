@@ -558,3 +558,49 @@ int shim_perf_target_tgid(const void *event, unsigned int *tgid)
 	*tgid = (unsigned int)tg;
 	return 1;
 }
+
+/* ---- PID 1's loader files and the kernel's kill switches (S5 §1.2) ---- */
+
+/* FileId of a dentry's inode. */
+int shim_dentry_file_id(const void *dentry, struct sentinel_file_id *o)
+{
+	const struct dentry *d = dentry;
+	const struct inode *inode = 0;
+
+	if (BPF_CORE_READ_INTO(&inode, d, d_inode) || !inode)
+		return -1;
+	return file_id_of(inode, o);
+}
+
+/* 1 when a dentry is named ld.so.preload or ld.so.cache, 0 when not,
+ * negative when unreadable. */
+int shim_dentry_is_loader_name(const void *dentry)
+{
+	const struct dentry *d = dentry;
+	const unsigned char *name = 0;
+	char n[16] = {};
+
+	if (BPF_CORE_READ_INTO(&name, d, d_name.name) || !name)
+		return -1;
+	if (bpf_probe_read_kernel_str(n, sizeof(n), name) < 0)
+		return -1;
+	if (!(n[0] == 'l' && n[1] == 'd' && n[2] == '.' && n[3] == 's' && n[4] == 'o' && n[5] == '.'))
+		return 0;
+	if (n[6] == 'p' && n[7] == 'r' && n[8] == 'e' && n[9] == 'l' && n[10] == 'o' &&
+	    n[11] == 'a' && n[12] == 'd' && n[13] == 0)
+		return 1;
+	if (n[6] == 'c' && n[7] == 'a' && n[8] == 'c' && n[9] == 'h' && n[10] == 'e' && n[11] == 0)
+		return 1;
+	return 0;
+}
+
+/* mount.mnt_group_id of the mount behind a struct vfsmount*: 0 = not shared. */
+int shim_mount_group(const void *vfsmnt, unsigned int *group)
+{
+	int g = 0;
+
+	if (BPF_CORE_READ_INTO(&g, real_mount_of(vfsmnt), mnt_group_id))
+		return -1;
+	*group = (unsigned int)g;
+	return 0;
+}

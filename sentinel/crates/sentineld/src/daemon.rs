@@ -91,6 +91,12 @@ pub fn guard_message(reason: GuardReason) -> &'static str {
         }
         GuardReason::Cgroup => "refused: a write to sentineld's cgroup",
         GuardReason::Mount => "a mount over Sentinel's files or one of their parent directories",
+        GuardReason::Loader => {
+            "refused: a change to /etc/ld.so.preload, /etc/ld.so.cache or /etc itself (code in PID 1)"
+        }
+        GuardReason::KillSwitch => {
+            "refused: a write to a kernel kill switch (sysrq-trigger, hard/soft_offline_page)"
+        }
         GuardReason::OomAdj => {
             "refused: raising sentineld's oom_score_adj (the OOM killer's SIGKILL passes no hook)"
         }

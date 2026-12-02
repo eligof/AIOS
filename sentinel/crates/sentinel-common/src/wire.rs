@@ -312,6 +312,17 @@ impl FileId {
 pub const MARK_DAEMON: u32 = 1 << 0;
 pub const MARK_LOADER: u32 = 1 << 1;
 
+/// `GUARDED_SYSFILES` value bits (S5 §1.2), by the file's `FileId`.
+/// A kernel interface that kills processes outside task_kill: write-opens
+/// refused.
+pub const SYSFILE_KILL_SWITCH: u32 = 1 << 0;
+/// `/etc`: not renamed or mounted over, and no `ld.so.preload` or
+/// `ld.so.cache` made, written, linked or renamed into it.
+pub const SYSFILE_ETC: u32 = 1 << 1;
+/// An existing `/etc/ld.so.preload` or `/etc/ld.so.cache` (through any
+/// hardlink): write-opens refused.
+pub const SYSFILE_LOADER: u32 = 1 << 2;
+
 /// `GUARDED_BPF` key kinds (S5 §1.2): each kind is its own id space.
 pub const BPF_KIND_MAP: u32 = 1;
 pub const BPF_KIND_PROG: u32 = 2;
@@ -371,6 +382,14 @@ pub enum GuardReason {
     /// A perf event aimed at one of the daemon's threads by anyone but the
     /// daemon: a `sigtrap` event's SIGTRAP never passes task_kill.
     Perf = 11,
+    /// A write of `/etc/ld.so.preload` or `/etc/ld.so.cache` (or a name
+    /// made for one), a rename of or mount over `/etc`: code the dynamic
+    /// loader would run inside PID 1 on its next re-exec.
+    Loader = 12,
+    /// A write-open of a kernel interface that kills processes outside
+    /// task_kill: `/proc/sysrq-trigger`, `hard_offline_page`,
+    /// `soft_offline_page`.
+    KillSwitch = 13,
 }
 
 impl GuardReason {
@@ -387,6 +406,8 @@ impl GuardReason {
             9 => Some(GuardReason::Rlimit),
             10 => Some(GuardReason::OomAdj),
             11 => Some(GuardReason::Perf),
+            12 => Some(GuardReason::Loader),
+            13 => Some(GuardReason::KillSwitch),
             _ => None,
         }
     }
@@ -405,6 +426,8 @@ impl GuardReason {
             GuardReason::Rlimit => "rlimit",
             GuardReason::OomAdj => "oom-adj",
             GuardReason::Perf => "perf",
+            GuardReason::Loader => "loader",
+            GuardReason::KillSwitch => "kill-switch",
         }
     }
 }
@@ -588,13 +611,15 @@ mod tests {
 
     #[test]
     fn guard_reasons_round_trip_and_are_named() {
-        for v in 1..=11u8 {
+        for v in 1..=13u8 {
             let r = GuardReason::from_u8(v).expect("a reason");
             assert_eq!(r as u8, v);
             assert!(!r.name().is_empty());
         }
         assert_eq!(GuardReason::from_u8(0), None);
-        assert_eq!(GuardReason::from_u8(12), None);
+        assert_eq!(GuardReason::from_u8(14), None);
+        assert_eq!(GuardReason::Loader.name(), "loader");
+        assert_eq!(GuardReason::KillSwitch.name(), "kill-switch");
         assert_eq!(GuardReason::OomAdj.name(), "oom-adj");
         assert_eq!(GuardReason::Perf.name(), "perf");
         assert_eq!(GuardReason::Rlimit.name(), "rlimit");

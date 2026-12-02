@@ -60,6 +60,11 @@ struct Cli {
     /// only process besides the daemon that may signal it (S5 §1.2).
     #[arg(long, default_value = "/usr/lib/systemd/systemd-shutdown")]
     shutdown_exe: PathBuf,
+    /// The directory whose ld.so.preload and ld.so.cache PID 1's dynamic
+    /// loader reads (S5 §1.2). The VM scenarios name a stand-in: their /etc
+    /// is read-only.
+    #[arg(long, default_value = "/etc", hide = true)]
+    etc_dir: PathBuf,
     /// Debug builds only: exit at once, as a crash would, when this path
     /// appears. The VM scenarios need the daemon dead with its guard on, and
     /// nothing else may kill it.
@@ -159,6 +164,7 @@ fn main() -> Result<()> {
         &rules.tables,
         &guarded,
         &cli.shutdown_exe,
+        &cli.etc_dir,
     )
     .map_err(|e| anyhow::anyhow!("cannot start the kernel side: {e}"))?;
     {

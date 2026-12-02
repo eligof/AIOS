@@ -12,7 +12,7 @@ use sentinel_common::wire::{CidrEntry, PortRange};
 pub const PIN_ROOT: &str = "/sys/fs/bpf/aios-sentinel";
 
 /// Every map the daemon binds, from the S2 ABI and S5 §1.
-pub const MAP_NAMES: [&str; 18] = [
+pub const MAP_NAMES: [&str; 19] = [
     "EVENTS",
     "DROPS",
     "HEARTBEAT",
@@ -31,6 +31,7 @@ pub const MAP_NAMES: [&str; 18] = [
     "GUARDED_BPF",
     "GUARDED_MNTPTS",
     "SHUTDOWN_EXE",
+    "GUARDED_SYSFILES",
 ];
 
 /// LSM programs as `(program name, kernel hook name)`. `Lsm::load` takes the
@@ -314,6 +315,7 @@ impl RealKernel {
         tables: &sentinel_rules::compile::Tables,
         guarded: &[PathBuf],
         shutdown_exe: &Path,
+        etc_dir: &Path,
     ) -> Result<RealKernel, KernelError> {
         // The bpffs guard keeps the mounts the pins hang on in the system's
         // mount table; in a private mount namespace it would keep a copy,
@@ -373,6 +375,7 @@ impl RealKernel {
         let start = Start {
             cfg,
             shutdown: shutdown.unwrap_or(sentinel_common::wire::FileId::NONE),
+            sysfiles: guarded_sysfiles(etc_dir)?,
             exe,
             on_overlayfs,
             tables,
@@ -475,6 +478,7 @@ impl RealKernel {
         };
         k.config(st.cfg)?;
         set_array(&mut k.bpf, "SHUTDOWN_EXE", 0, PodFileId(st.shutdown))?;
+        reseed_sysfiles(&mut k.bpf, &st.sysfiles)?;
         k.swap_rules(st.tables)?;
         k.seed_guarded()?;
         k.attach_memfd()?;
@@ -517,6 +521,7 @@ impl RealKernel {
         // 1. CONFIG, before attaching anything.
         set_array(&mut bpf, "CONFIG", 0, PodConfig(st.cfg))?;
         set_array(&mut bpf, "SHUTDOWN_EXE", 0, PodFileId(st.shutdown))?;
+        reseed_sysfiles(&mut bpf, &st.sysfiles)?;
 
         // 2. Rules and lookup tables.
         write_tables(&mut bpf, st.tables)?;
@@ -863,10 +868,76 @@ pub fn shutdown_matches(
     matches!((pid1, shutdown), (Some(a), Some(b)) if a.is_set() && a == b)
 }
 
+/// The kernel interfaces that kill processes outside task_kill (S5 §1.2):
+/// SysRq's every-process signals and the memory-failure page offliners.
+pub const KILL_SWITCHES: [&str; 3] = [
+    "/proc/sysrq-trigger",
+    "/sys/devices/system/memory/hard_offline_page",
+    "/sys/devices/system/memory/soft_offline_page",
+];
+
+/// The loader files of PID 1 (S5 §1.2): a dynamic systemd re-exec'd loads
+/// what `ld.so.preload` names, and where `ld.so.cache` says its libraries
+/// are.
+pub const LOADER_FILES: [&str; 2] = ["ld.so.preload", "ld.so.cache"];
+
+/// `GUARDED_SYSFILES` entries: every kill switch present, `etc_dir`, and
+/// the loader files present in it, each by `FileId` with its `SYSFILE_*`
+/// bits.
+fn guarded_sysfiles(
+    etc_dir: &Path,
+) -> Result<Vec<(sentinel_common::wire::FileId, u32)>, KernelError> {
+    use sentinel_common::wire::{SYSFILE_ETC, SYSFILE_KILL_SWITCH, SYSFILE_LOADER};
+    let id = |p: &Path| match sentinel_sys::fileid::of_path(p) {
+        Ok(id) => Ok(Some(id)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => ke(format!("cannot identify {}: {e}", p.display())),
+    };
+    let mut out = Vec::new();
+    for k in KILL_SWITCHES {
+        if let Some(f) = id(Path::new(k))? {
+            out.push((f, SYSFILE_KILL_SWITCH));
+        }
+    }
+    match id(etc_dir)? {
+        Some(f) => out.push((f, SYSFILE_ETC)),
+        None => return ke(format!("{} is missing", etc_dir.display())),
+    }
+    for name in LOADER_FILES {
+        if let Some(f) = id(&etc_dir.join(name))? {
+            out.push((f, SYSFILE_LOADER));
+        }
+    }
+    Ok(out)
+}
+
+/// Make the contents of `GUARDED_SYSFILES` exactly `entries`, new first.
+fn reseed_sysfiles(
+    bpf: &mut aya::Ebpf,
+    entries: &[(sentinel_common::wire::FileId, u32)],
+) -> Result<(), KernelError> {
+    let mut m = hash_map::<PodFileId, u32>(bpf, "GUARDED_SYSFILES")?;
+    for (id, bits) in entries {
+        m.insert(&PodFileId(*id), bits, 0)
+            .map_err(|e| KernelError(format!("GUARDED_SYSFILES: {}", chain(&e))))?;
+    }
+    let stale: Vec<PodFileId> = m
+        .keys()
+        .filter_map(Result::ok)
+        .filter(|k| !entries.iter().any(|(id, _)| *id == k.0))
+        .collect();
+    for k in stale {
+        m.remove(&k)
+            .map_err(|e| KernelError(format!("GUARDED_SYSFILES: clear: {}", chain(&e))))?;
+    }
+    Ok(())
+}
+
 /// What both start paths need.
 struct Start<'a> {
     cfg: sentinel_common::wire::KConfig,
     shutdown: sentinel_common::wire::FileId,
+    sysfiles: Vec<(sentinel_common::wire::FileId, u32)>,
     exe: sentinel_common::wire::FileId,
     on_overlayfs: bool,
     tables: &'a sentinel_rules::compile::Tables,
@@ -1779,7 +1850,7 @@ mod tests {
         assert!(PINNED_LINKS.contains(&"task_alloc"));
         assert!(PINNED_LINKS.contains(&"guard_sigio"));
         assert!(PINNED_LINKS.contains(&"guard_rlimit"));
-        assert_eq!(MAP_NAMES.len(), 18);
+        assert_eq!(MAP_NAMES.len(), 19);
         assert_eq!(PINNED_LINKS.len(), 31);
     }
 
@@ -1877,6 +1948,21 @@ mod tests {
         assert_eq!(p[&52], "/sys/fs/bpf");
         assert_eq!(p[&60], "/mnt/a b");
         assert_eq!(unescape_mountinfo("a\\134b\\0"), "a\\b\\0");
+    }
+
+    #[test]
+    fn the_sysfiles_are_the_kill_switches_etc_and_its_loader_files() {
+        use sentinel_common::wire::{SYSFILE_ETC, SYSFILE_LOADER};
+        let etc = tempfile::tempdir().unwrap();
+        std::fs::write(etc.path().join("ld.so.cache"), b"x").unwrap();
+        let s = guarded_sysfiles(etc.path()).unwrap();
+        let dir = sentinel_sys::fileid::of_path(etc.path()).unwrap();
+        let cache = sentinel_sys::fileid::of_path(&etc.path().join("ld.so.cache")).unwrap();
+        assert!(s.contains(&(dir, SYSFILE_ETC)));
+        assert!(s.contains(&(cache, SYSFILE_LOADER)));
+        // No ld.so.preload yet: guarded by name, under the /etc directory.
+        assert_eq!(s.iter().filter(|(_, b)| *b == SYSFILE_LOADER).count(), 1);
+        assert!(guarded_sysfiles(Path::new("/nonexistent/sentinel-etc")).is_err());
     }
 
     #[test]

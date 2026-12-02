@@ -92,6 +92,9 @@ unsafe extern "C" {
     fn shim_current_exe_file_id(out: *mut FileId) -> i32;
     fn shim_proc_oom_target(file: *const c_void, tgid: *mut u32) -> i32;
     fn shim_perf_target_tgid(event: *const c_void, tgid: *mut u32) -> i32;
+    fn shim_dentry_file_id(dentry: *const c_void, out: *mut FileId) -> i32;
+    fn shim_dentry_is_loader_name(dentry: *const c_void) -> i32;
+    fn shim_mount_group(vfsmnt: *const c_void, group: *mut u32) -> i32;
 }
 
 /// Core ids of the current task (pid/tid/ppid/uid/euid + cgroup id).
@@ -296,9 +299,7 @@ pub unsafe fn exec_file_id(bprm: *const c_void) -> Option<FileId> {
     }
 }
 
-/// `FileId` of a `struct file*`. Unused in §1; S5 §3 matches `exe_on` and
-/// the lockdown's `/usr` check with it.
-#[allow(dead_code)]
+/// `FileId` of a `struct file*`.
 pub unsafe fn file_id(file: *const c_void) -> Option<FileId> {
     let mut o = FileId::NONE;
     if shim_file_id(file, &mut o) == 0 && o.is_set() {
@@ -411,5 +412,36 @@ pub unsafe fn perf_target_tgid(event: *const c_void) -> Option<Option<u32>> {
         1 => Some(Some(v)),
         0 => Some(None),
         _ => None,
+    }
+}
+
+/// `FileId` of a `struct dentry*`'s inode.
+pub unsafe fn dentry_file_id(dentry: *const c_void) -> Option<FileId> {
+    let mut o = FileId::NONE;
+    if shim_dentry_file_id(dentry, &mut o) == 0 && o.is_set() {
+        Some(o)
+    } else {
+        None
+    }
+}
+
+/// Whether a dentry is named `ld.so.preload` or `ld.so.cache`; `None`
+/// when unreadable.
+pub unsafe fn dentry_is_loader_name(dentry: *const c_void) -> Option<bool> {
+    match shim_dentry_is_loader_name(dentry) {
+        1 => Some(true),
+        0 => Some(false),
+        _ => None,
+    }
+}
+
+/// The shared peer group of the mount behind a `struct vfsmount*`; 0 when
+/// it is not shared.
+pub unsafe fn mount_group(vfsmnt: *const c_void) -> Option<u32> {
+    let mut v = 0u32;
+    if shim_mount_group(vfsmnt, &mut v) == 0 {
+        Some(v)
+    } else {
+        None
     }
 }

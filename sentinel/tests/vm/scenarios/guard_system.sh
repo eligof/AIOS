@@ -1,0 +1,134 @@
+#!/bin/sh
+# Runs inside the VM as root. S5 §1.2: what PID 1 may do, code run inside
+# it would inherit -- and the kernel has switches that kill processes
+# outside task_kill. With every guard on, refused, each a critical
+# self-guard alert:
+#  - attach-mode access to PID 1 (here virtme's init): PTRACE_ATTACH and
+#    pidfd_getfd;
+#  - PID 1's loader files, in the directory the daemon was told is /etc (a
+#    stand-in on a tmpfs: the VM's /etc is read-only): creating, writing,
+#    renaming, hardlinking or symlinking ld.so.preload or ld.so.cache there,
+#    writing an existing ld.so.cache through a hardlink made before, moving
+#    that directory, and mounting over it or over ld.so.cache;
+#  - write-opens of /proc/sysrq-trigger, hard_offline_page and
+#    soft_offline_page.
+# Writing other files in that directory is allowed, and the daemon lives.
+set -eu
+HERE=$(cd "$(dirname "$0")" && pwd)
+SENTINEL=$(cd "$HERE/../../.." && pwd)
+# shellcheck disable=SC1091
+. "$SENTINEL/tests/vm/lib.sh"
+cd "$SENTINEL"
+
+# virtme boots without bpffs; systemd mounts it in production (spec 8.1).
+grep -q " /sys/fs/bpf " /proc/mounts || mount -t bpf bpffs /sys/fs/bpf
+
+D=/tmp/sy
+CLI="./target/debug/sentinel --socket $D/sock"
+mkdir -p $D/rules $D/alerts $D/fs
+cat >$D/rules/min.toml <<'TOML'
+[[rule]]
+id       = "module-load"
+desc     = "a kernel module was loaded"
+on       = "module"
+severity = "medium"
+action   = "alert"
+match    = { any = true }
+TOML
+CC=$(command -v cc || command -v clang)
+"$CC" -o $D/ptrace_probe tests/vm/payloads/ptrace_probe.c
+"$CC" -o $D/fd_probe tests/vm/payloads/fd_probe.c
+
+# The stand-in /etc, with an ld.so.cache and a hardlink to it made before
+# the daemon starts.
+mount -t tmpfs none $D/fs
+ETC=$D/fs/etc
+mkdir $ETC $D/fs/other
+echo cache >$ETC/ld.so.cache
+ln $ETC/ld.so.cache $D/fs/other/cache-link
+echo conf >$ETC/other.conf
+
+./target/debug/sentineld --config /nonexistent/sentinel.toml --rules $D/rules --alerts $D/alerts \
+    --socket $D/sock --state $D/state --etc-dir $ETC >$D/out 2>$D/err &
+DAEMON=$!
+i=0
+until grep -qF "sentineld: ready" $D/err 2>/dev/null; do
+    i=$((i + 1))
+    [ "$i" -le 50 ] || { echo "ASSERT FAIL: never became ready"; cat $D/err; exit 1; }
+    sleep 0.2
+done
+
+refused() { # desc cmd...
+    desc=$1
+    shift
+    rc=0
+    "$@" 2>>$D/refused.err || rc=$?
+    [ "$rc" -ne 0 ] || { echo "ASSERT FAIL: root could $desc"; exit 1; }
+    echo "refused: $desc"
+}
+wopen() { # path: open it for writing; "ok" or "errno=N"
+    python3 - "$1" <<'PY'
+import os, sys
+try:
+    os.close(os.open(sys.argv[1], os.O_WRONLY))
+    print("ok")
+except OSError as e:
+    print("errno=%d" % e.errno)
+PY
+}
+
+# Attach-mode access to PID 1.
+refused "PTRACE_ATTACH PID 1 ($(cat /proc/1/comm))" timeout 10 $D/ptrace_probe pid 1
+out=$(timeout 10 $D/fd_probe getfd 1 0) || true
+[ "$out" = "errno=1" ] || { echo "ASSERT FAIL: pidfd_getfd of PID 1's fd 0: $out"; exit 1; }
+echo "refused: pidfd_getfd of PID 1's fd 0"
+
+# PID 1's loader files.
+refused "create ld.so.preload" sh -c "echo /tmp/x.so >$ETC/ld.so.preload"
+refused "write ld.so.cache" sh -c "echo x >>$ETC/ld.so.cache"
+refused "write ld.so.cache through a hardlink made before" sh -c "echo x >>$D/fs/other/cache-link"
+echo /tmp/x.so >$D/fs/other/preload
+refused "rename a file to ld.so.preload" mv $D/fs/other/preload $ETC/ld.so.preload
+refused "hardlink a file as ld.so.preload" ln $D/fs/other/preload $ETC/ld.so.preload
+refused "symlink ld.so.preload" ln -s $D/fs/other/preload $ETC/ld.so.preload
+refused "move the directory away" mv $ETC $D/fs/etc.old
+refused "mount over the directory" mount -t tmpfs none $ETC
+refused "bind a file over ld.so.cache" mount --bind $D/fs/other/preload $ETC/ld.so.cache
+[ ! -e $ETC/ld.so.preload ] || { echo "ASSERT FAIL: ld.so.preload exists"; exit 1; }
+[ "$(cat $ETC/ld.so.cache)" = cache ] || { echo "ASSERT FAIL: ld.so.cache changed"; exit 1; }
+echo more >>$ETC/other.conf || { echo "ASSERT FAIL: another file in the directory could not be written"; exit 1; }
+echo new >$ETC/new.conf || { echo "ASSERT FAIL: a new file in the directory could not be made"; exit 1; }
+echo "allowed: other files in the directory"
+
+# The kernel's kill switches: not even opened for writing.
+n_ks=0
+for f in /proc/sysrq-trigger /sys/devices/system/memory/hard_offline_page /sys/devices/system/memory/soft_offline_page; do
+    [ -e "$f" ] || { echo "skipped: no $f"; continue; }
+    out=$(wopen "$f")
+    [ "$out" = "errno=1" ] || { echo "ASSERT FAIL: write-open of $f: $out"; exit 1; }
+    echo "refused: write-open of $f"
+    n_ks=$((n_ks + 1))
+done
+[ "$n_ks" -ge 2 ] || { echo "ASSERT FAIL: want sysrq-trigger and an offliner, got $n_ks"; exit 1; }
+
+test -d "/proc/$DAEMON" || { echo "ASSERT FAIL: the daemon died"; cat $D/err; exit 1; }
+[ "$(cat $D/state)" = "ok" ] || { echo "ASSERT FAIL: state is $(cat $D/state)"; exit 1; }
+sleep 1
+$CLI alerts --json >$D/alerts.json 2>&1 || { echo "ASSERT FAIL: alerts failed"; cat $D/alerts.json; exit 1; }
+python3 - $D/alerts.json "$n_ks" <<'PY'
+import json, sys
+seen = {}
+for a in json.load(open(sys.argv[1])):
+    if a.get("rule") == "self-guard" and a.get("severity") == "critical" \
+            and a.get("outcome") == "denied":
+        g = (a.get("event") or {}).get("guard")
+        seen[g] = seen.get(g, 0) + 1
+print("critical self-guard refusals:", seen)
+want = {"ptrace": 2, "loader": 9, "kill-switch": int(sys.argv[2])}
+short = {g: n for g, n in want.items() if seen.get(g, 0) < n}
+if short:
+    print("ASSERT FAIL: too few refusals for", short)
+    sys.exit(1)
+PY
+# The daemon stays up: the self-guard refuses our signals; VM teardown reaps it.
+echo "guard_system: PASS"

@@ -46,6 +46,11 @@ pub static TRUST: TaskStorage<u32> = TaskStorage::new();
 /// The daemon's executable, recorded by its first start.
 #[map]
 pub static SENTINEL_EXE: Array<FileId> = Array::with_max_entries(1, 0);
+/// `/etc`, the loader files in it, and the kernel's kill switches, by
+/// `FileId`, with `SYSFILE_*` bits (S5 §1.2): code in PID 1 would inherit
+/// what PID 1 may do, and these kill the daemon past task_kill.
+#[map]
+pub static GUARDED_SYSFILES: HashMap<FileId, u32> = HashMap::with_max_entries(16, 0);
 /// systemd-shutdown, recorded by every start (S5 §1.2): PID 1 signals the
 /// daemon only once it has exec'd that, at the very end of a shutdown.
 #[map]

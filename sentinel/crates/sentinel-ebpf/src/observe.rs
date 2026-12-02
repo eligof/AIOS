@@ -257,11 +257,14 @@ unsafe fn try_open(ctx: &LsmContext) -> Result<i32, i32> {
             }
         }
         if let Some((mnt, dentry, fmode)) = shim::file_path(file) {
-            if fmode & 2 != 0
-                && crate::guard::parent_under_guard(mnt, dentry)
-                && !crate::guard::exempt()
-            {
-                return Err(crate::guard::refuse(GuardReason::File));
+            if fmode & 2 != 0 && !crate::guard::exempt() {
+                // A kernel kill switch, or a loader file of PID 1 (S5 §1.2).
+                if let Some(r) = crate::guard::sysfile_write_refusal(file, dentry) {
+                    return Err(crate::guard::refuse(r));
+                }
+                if crate::guard::parent_under_guard(mnt, dentry) {
+                    return Err(crate::guard::refuse(GuardReason::File));
+                }
             }
         }
     }
@@ -364,13 +367,21 @@ unsafe fn try_ptrace(ctx: &LsmContext) -> Result<i32, i32> {
     // refused and reported for everyone but the daemon itself. "The daemon"
     // is the trust mark (S5 §1.1), read from the task itself, so it is
     // decided before anything else.
+    // PID 1 is kept from attach-mode access too (S5 §1.2): code run inside
+    // it inherits what it may do (ptrace, process_vm_writev, /proc/1/mem,
+    // pidfd_getfd). Only PID 1 itself and the daemon are exempt.
     let is_attach = (mode & PTRACE_MODE_ATTACH) != 0;
+    let target = shim::ptrace_target(child as *const c_void);
     let guard_target = is_attach
         && crate::guard::selfguard_on()
-        && crate::guard::is_daemon(child)
-        && !crate::guard::current_is_daemon();
-    let Some((tgid, uid)) = shim::ptrace_target(child as *const c_void) else {
-        // Fail closed: a target that cannot be read is still the daemon.
+        && !crate::guard::current_is_daemon()
+        && (crate::guard::is_daemon(child)
+            || match target {
+                Some((tgid, _)) => tgid == 1 && me != 1,
+                // Fail closed: a target that cannot be read may be either.
+                None => true,
+            });
+    let Some((tgid, uid)) = target else {
         return if guard_target {
             Err(crate::guard::refuse(GuardReason::Ptrace))
         } else {
@@ -568,7 +579,7 @@ unsafe fn try_signal(ctx: &LsmContext) -> Result<i32, i32> {
     // PID 1 too, unless it is systemd-shutdown (S5 §1.2): the manager
     // signals for `systemctl kill`; the unit's slice keeps it from stopping
     // the daemon at shutdown.
-    let refuse = crate::guard::selfguard_on() && !crate::guard::signal_exempt();
+    let refuse = crate::guard::selfguard_on() && !crate::guard::shutdown_exempt();
     let mut deny = None;
     if let Some(mut e) = emit::reserve() {
         let p = e.as_mut_ptr();

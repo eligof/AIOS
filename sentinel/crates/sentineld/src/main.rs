@@ -121,6 +121,10 @@ fn main() -> Result<()> {
     .map_err(|e| anyhow::anyhow!("cannot start the kernel side: {e}"))?;
     let degraded = real.mode == Mode::Degraded;
     let attached = real.attached.clone();
+    let trust_warning = real.trust_warning.clone();
+    if let Some(w) = &trust_warning {
+        eprintln!("sentineld: warning: {w}");
+    }
     let ring = real.take_ring();
 
     // 4. Report whatever the kernel did while nobody was watching (§8.3).
@@ -219,6 +223,7 @@ fn main() -> Result<()> {
         quarantines: 0,
         dns_monitor: false,
         store_error: None,
+        trust_warning,
     });
 
     let daemon = Arc::new(Mutex::new(daemon));

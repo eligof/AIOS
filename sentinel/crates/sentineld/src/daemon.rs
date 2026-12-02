@@ -88,6 +88,7 @@ pub fn guard_message(reason: GuardReason) -> &'static str {
         GuardReason::Umount => "refused: unmounting the bpffs that holds Sentinel's pins",
         GuardReason::Cgroup => "refused: a write to sentineld's cgroup",
         GuardReason::Mount => "a mount over Sentinel's files or one of their parent directories",
+        GuardReason::Rlimit => "refused: a change to sentineld's resource limits",
     }
 }
 
@@ -862,7 +863,7 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
 
     #[test]
     fn every_guard_reason_has_a_message() {
-        for v in 1..=8u8 {
+        for v in 1..=9u8 {
             assert!(!guard_message(GuardReason::from_u8(v).unwrap()).is_empty());
         }
     }

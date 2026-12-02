@@ -118,14 +118,20 @@ fn marks_for(id: &FileId) -> u32 {
 /// return, so a failed exec leaves no mark. Give the new image the marks its
 /// identity earns and take away every other one: a restarted daemon is
 /// trusted from its first instruction, a helper that execs anything else is
-/// not (S5 §1.1).
+/// not (S5 §1.1). An exec someone else can drive earns nothing, whatever the
+/// image: a traced one (its tracer would inject what it likes into a trusted
+/// process), one sharing its fs_struct, and one under seccomp.
 #[lsm(hook = "bprm_committed_creds")]
 pub fn exec_commit(ctx: LsmContext) -> i32 {
     unsafe {
         let bprm: *const c_void = ctx.arg(0);
-        let marks = match shim::exec_file_id(bprm) {
-            Some(id) => marks_for(&id),
-            None => 0,
+        let marks = if shim::exec_untrusted(bprm) {
+            0
+        } else {
+            match shim::exec_file_id(bprm) {
+                Some(id) => marks_for(&id),
+                None => 0,
+            }
         };
         let task = bpf_get_current_task_btf();
         if marks != 0 {
@@ -145,7 +151,9 @@ pub fn exec_commit(ctx: LsmContext) -> i32 {
 }
 
 /// task_alloc(task, clone_flags, ret@2): a new process or thread inherits
-/// its creator's marks, so every thread the daemon spawns is the daemon.
+/// its creator's marks, so every thread the daemon spawns is the daemon. A
+/// marked task whose child cannot carry the mark does not get the child
+/// (-ENOMEM): an unmarked daemon thread would be refused its own files.
 #[lsm(hook = "task_alloc")]
 pub fn task_alloc(ctx: LsmContext) -> i32 {
     unsafe {
@@ -160,8 +168,48 @@ pub fn task_alloc(ctx: LsmContext) -> i32 {
         let child: *mut task_struct = ctx.arg(0);
         let mut init = marks;
         let p = TRUST.get_or_insert(child, &mut init);
-        if !p.is_null() {
-            *p = marks;
+        if p.is_null() {
+            return -12; // -ENOMEM
+        }
+        *p = marks;
+        0
+    }
+}
+
+/// file_send_sigiotask(tsk, fown, sig, ret@3): `F_SETOWN`/`F_SETSIG` let
+/// anyone who can make an fd readable send any signal, `SIGKILL` included,
+/// to the task that owns it — without passing task_kill. The daemon never
+/// asks for SIGIO or SIGURG, so none reaches it. This can run in interrupt
+/// context, where the current task is whoever happened to be running: the
+/// target alone decides.
+#[lsm(hook = "file_send_sigiotask")]
+pub fn guard_sigio(ctx: LsmContext) -> i32 {
+    unsafe {
+        let ret: i64 = ctx.arg(3);
+        if ret != 0 {
+            return ret as i32;
+        }
+        let tsk: *mut task_struct = ctx.arg(0);
+        if selfguard_on() && is_daemon(tsk) {
+            return refuse(GuardReason::Signal);
+        }
+        0
+    }
+}
+
+/// task_setrlimit(p, resource, new_rlim, ret@3): a lowered `RLIMIT_CPU` is a
+/// kernel SIGKILL that never passes task_kill, and `RLIMIT_NOFILE` or
+/// `RLIMIT_AS` starve the daemon. Only the daemon changes its own limits.
+#[lsm(hook = "task_setrlimit")]
+pub fn guard_rlimit(ctx: LsmContext) -> i32 {
+    unsafe {
+        let ret: i64 = ctx.arg(3);
+        if ret != 0 {
+            return ret as i32;
+        }
+        let p: *mut task_struct = ctx.arg(0);
+        if selfguard_on() && is_daemon(p) && !current_is_daemon() {
+            return refuse(GuardReason::Rlimit);
         }
         0
     }

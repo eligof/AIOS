@@ -35,7 +35,7 @@ pub const MAP_NAMES: [&str; 15] = [
 /// before `task_alloc` is attached would not be the daemon (S5 §1.1). `bpf`
 /// is last on purpose: attaching it earlier would make the loader observe
 /// its own setup `bpf()` calls.
-pub const LSM_PROGRAMS: [(&str, &str); 20] = [
+pub const LSM_PROGRAMS: [(&str, &str); 22] = [
     ("exec_commit", "bprm_committed_creds"),
     ("task_alloc", "task_alloc"),
     ("exec", "bprm_check_security"),
@@ -47,6 +47,8 @@ pub const LSM_PROGRAMS: [(&str, &str); 20] = [
     ("module_read", "kernel_read_file"),
     ("module_data", "kernel_load_data"),
     ("signal", "task_kill"),
+    ("guard_sigio", "file_send_sigiotask"),
+    ("guard_rlimit", "task_setrlimit"),
     ("guard_unlink", "path_unlink"),
     ("guard_rmdir", "path_rmdir"),
     ("guard_rename", "path_rename"),
@@ -67,7 +69,7 @@ pub const OTHER_PROGRAMS: [&str; 4] = ["fork", "exit", "write_refused", "memfd"]
 /// gives no `FdLink` for a `TracePointLink`, so there is nothing to pin. A
 /// restart that reuses the pins therefore re-attaches that one program —
 /// cheap, and the alternative is losing memfd events after every restart.
-pub const PINNED_LINKS: [&str; 23] = [
+pub const PINNED_LINKS: [&str; 25] = [
     "exec_commit",
     "task_alloc",
     "exec",
@@ -79,6 +81,8 @@ pub const PINNED_LINKS: [&str; 23] = [
     "module_read",
     "module_data",
     "signal",
+    "guard_sigio",
+    "guard_rlimit",
     "guard_unlink",
     "guard_rmdir",
     "guard_rename",
@@ -175,6 +179,37 @@ fn mark_self(trust: &aya::maps::MapData) -> Result<(), KernelError> {
     .map_err(|e| KernelError(format!("cannot mark sentineld trusted: {e}")))
 }
 
+/// Whether a restart on the pins has to mark itself (S5 §1.1). `exec_commit`
+/// marks the recorded executable at exec, and withholds the mark from an
+/// exec someone else can drive: traced, sharing its fs_struct, or under
+/// seccomp. Marking itself then would hand that someone a trusted process,
+/// so an unmarked restart is refused — except from overlayfs, where the
+/// kernel's identity of the file never matches (spike row f) and the self-mark
+/// is the only way to be trusted (a dev and VM limit; production `/usr` is
+/// btrfs).
+fn restart_needs_self_mark(marked_at_exec: bool, on_overlayfs: bool) -> Result<bool, KernelError> {
+    if marked_at_exec {
+        return Ok(false);
+    }
+    if on_overlayfs {
+        return Ok(true);
+    }
+    ke(
+        "this sentineld was not marked at exec: it is traced, shares its fs_struct, or runs \
+        under seccomp, and a process someone else can drive does not take the kernel side",
+    )
+}
+
+/// The start-up warning for an executable on overlayfs (S5 §1 spike row f).
+pub fn trust_warning(on_overlayfs: bool) -> Option<String> {
+    on_overlayfs.then(|| {
+        "sentineld runs from overlayfs: the kernel's identity of a file there is not the one \
+         statx reports, so no exec of it earns the trust mark; a restart is trusted only once \
+         it marks itself, and a traced or seccomp-confined restart is not refused"
+            .to_string()
+    })
+}
+
 /// Only one sentineld drives the kernel side (S5 §1.1): an exclusive `flock`
 /// on the pin directory, taken before this instance writes any shared map and
 /// held for its lifetime. The kernel drops it when the process dies, so a
@@ -215,6 +250,9 @@ pub struct RealKernel {
     /// map access then has to go through the pins, because the freshly loaded
     /// object's own maps are not the ones the attached programs read.
     pub reused_pins: bool,
+    /// Set when this executable cannot earn its exec-time trust mark
+    /// (overlayfs); shown at start and in Status.
+    pub trust_warning: Option<String>,
     /// The single-instance lock on the pin directory, held for the
     /// daemon's lifetime.
     _instance_lock: std::os::fd::OwnedFd,
@@ -236,6 +274,8 @@ impl RealKernel {
         // filesystem FileId, the same in every mount namespace.
         let exe = sentinel_sys::fileid::of_path(Path::new("/proc/self/exe"))
             .map_err(|e| KernelError(format!("cannot identify /proc/self/exe: {e}")))?;
+        let on_overlayfs = sentinel_sys::fileid::on_overlayfs(Path::new("/proc/self/exe"))
+            .map_err(|e| KernelError(format!("cannot statfs /proc/self/exe: {e}")))?;
 
         let cfg = sentinel_common::wire::KConfig {
             lockdown_after_ns,
@@ -299,15 +339,22 @@ impl RealKernel {
                      ({pinned_exe:?}); a new sentineld takes effect after a reboot"
                 ));
             }
-            // Exec commit already marked this process; marking it again is
-            // idempotent and covers a kernel side whose exec_commit link was
-            // lost.
+            // Before anything else touches a shared map, this process's own
+            // mark included: a second instance stops here.
+            let lock = instance_lock(Path::new(PIN_ROOT))?;
+            // Exec commit marked this process, unless the exec was one
+            // someone else can drive (or overlayfs hides its identity).
             let trust = aya::maps::MapData::from_pin(map_pin_path("TRUST"))
                 .map_err(|e| KernelError(format!("pinned TRUST: {e}")))?;
-            mark_self(&trust)?;
-            // Before the first write to a shared map. After the pin checks,
-            // so an untrusted binary is refused by the guard first.
-            let lock = instance_lock(Path::new(PIN_ROOT))?;
+            let marked_at_exec = {
+                use std::os::fd::AsFd;
+                sentinel_sys::bpfsys::task_storage_get(trust.fd().as_fd(), std::process::id())
+                    .map_err(|e| KernelError(format!("pinned TRUST: {e}")))?
+                    .is_some_and(|m| m & sentinel_common::wire::MARK_DAEMON != 0)
+            };
+            if restart_needs_self_mark(marked_at_exec, on_overlayfs)? {
+                mark_self(&trust)?;
+            }
             let ring = aya::maps::RingBuf::try_from(pinned_map("EVENTS")?)
                 .map_err(|e| KernelError(format!("pinned EVENTS: {e}")))?;
             let mut k = RealKernel {
@@ -316,6 +363,7 @@ impl RealKernel {
                 attached: PINNED_LINKS.iter().map(|p| (*p).to_string()).collect(),
                 ring: Some(ring),
                 reused_pins: true,
+                trust_warning: trust_warning(on_overlayfs),
                 _instance_lock: lock,
             };
             k.config(cfg)?;
@@ -437,6 +485,7 @@ impl RealKernel {
             attached,
             ring: Some(ring),
             reused_pins: false,
+            trust_warning: trust_warning(on_overlayfs),
             _instance_lock: lock,
         })
     }
@@ -1043,7 +1092,9 @@ mod tests {
         assert_eq!(by_prog["guard_unlink"], "path_unlink");
         assert_eq!(by_prog["guard_rename"], "path_rename");
         assert_eq!(by_prog["bpf"], "bpf");
-        assert_eq!(LSM_PROGRAMS.len(), 20);
+        assert_eq!(by_prog["guard_sigio"], "file_send_sigiotask");
+        assert_eq!(by_prog["guard_rlimit"], "task_setrlimit");
+        assert_eq!(LSM_PROGRAMS.len(), 22);
     }
 
     #[test]
@@ -1059,8 +1110,30 @@ mod tests {
         assert!(MAP_NAMES.contains(&"SENTINEL_EXE"));
         assert!(PINNED_LINKS.contains(&"exec_commit"));
         assert!(PINNED_LINKS.contains(&"task_alloc"));
+        assert!(PINNED_LINKS.contains(&"guard_sigio"));
+        assert!(PINNED_LINKS.contains(&"guard_rlimit"));
         assert_eq!(MAP_NAMES.len(), 15);
-        assert_eq!(PINNED_LINKS.len(), 23);
+        assert_eq!(PINNED_LINKS.len(), 25);
+    }
+
+    #[test]
+    fn a_restart_is_trusted_only_by_its_exec_mark() {
+        // Marked at exec: nothing to add.
+        assert!(!restart_needs_self_mark(true, false).unwrap());
+        assert!(!restart_needs_self_mark(true, true).unwrap());
+        // Unmarked on overlayfs: the documented limit, it marks itself.
+        assert!(restart_needs_self_mark(false, true).unwrap());
+        // Unmarked anywhere else: the exec was traced, shared its fs_struct
+        // or ran under seccomp, and marking itself would undo the refusal.
+        let err = restart_needs_self_mark(false, false).unwrap_err();
+        assert!(err.0.contains("not marked at exec"), "{}", err.0);
+    }
+
+    #[test]
+    fn only_an_overlayfs_executable_gets_a_trust_warning() {
+        assert!(trust_warning(false).is_none());
+        let w = trust_warning(true).unwrap();
+        assert!(w.contains("overlayfs"), "{w}");
     }
 
     #[test]

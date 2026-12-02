@@ -209,15 +209,20 @@ impl GuardKey {
 }
 
 /// Filesystem identity of a file (S5 §1.1): stable across mount namespaces
-/// and bind mounts, which a mount id is not. On btrfs `id` is the subvolume
-/// (every subvolume restarts inode numbers); elsewhere it is the superblock's
-/// device in the kernel's `s_dev` encoding. `_pad` is always 0: the kernel
-/// compares and hashes it byte for byte.
+/// and bind mounts, which a mount id is not. `dev` is the device the inode
+/// numbers belong to, in the kernel's `s_dev` encoding (`major << 20 |
+/// minor`): on btrfs the subvolume's anonymous device
+/// (`BTRFS_I(inode)->root->anon_dev`, what `statx` reports as `stx_dev`),
+/// elsewhere the superblock's `s_dev`. On btrfs `id` is the subvolume id
+/// (every subvolume restarts inode numbers); elsewhere it repeats `dev`. A
+/// subvolume id alone is no identity — every btrfs filesystem has subvolume 5
+/// and gives inode 257 to its first file — so equality takes every field. The
+/// struct has no padding: the kernel compares and hashes it byte for byte.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FileId {
     pub kind: u32,
-    pub _pad: u32,
+    pub dev: u32,
     pub id: u64,
     pub ino: u64,
 }
@@ -236,15 +241,16 @@ impl FileId {
     /// No identity: `kind == 0` never equals a real file's.
     pub const NONE: FileId = FileId {
         kind: 0,
-        _pad: 0,
+        dev: 0,
         id: 0,
         ino: 0,
     };
 
-    pub const fn btrfs(subvol: u64, ino: u64) -> FileId {
+    /// A btrfs file: the subvolume's device (`stx_dev`), its id and the inode.
+    pub const fn btrfs(dev_major: u32, dev_minor: u32, subvol: u64, ino: u64) -> FileId {
         FileId {
             kind: FILE_ID_BTRFS,
-            _pad: 0,
+            dev: FileId::kernel_dev(dev_major, dev_minor) as u32,
             id: subvol,
             ino,
         }
@@ -253,7 +259,7 @@ impl FileId {
     pub const fn dev(major: u32, minor: u32, ino: u64) -> FileId {
         FileId {
             kind: FILE_ID_DEV,
-            _pad: 0,
+            dev: FileId::kernel_dev(major, minor) as u32,
             id: FileId::kernel_dev(major, minor),
             ino,
         }
@@ -282,7 +288,7 @@ impl FileId {
             if stx_mask & STATX_SUBVOL == 0 {
                 return None;
             }
-            return Some(FileId::btrfs(stx_subvol, stx_ino));
+            return Some(FileId::btrfs(dev_major, dev_minor, stx_subvol, stx_ino));
         }
         Some(FileId::dev(dev_major, dev_minor, stx_ino))
     }
@@ -318,6 +324,8 @@ pub enum GuardReason {
     Cgroup = 7,
     /// A mount over a guarded directory or one of its ancestors (reported, not refused).
     Mount = 8,
+    /// A change to the daemon's resource limits by anyone but the daemon.
+    Rlimit = 9,
 }
 
 impl GuardReason {
@@ -331,6 +339,7 @@ impl GuardReason {
             6 => Some(GuardReason::Umount),
             7 => Some(GuardReason::Cgroup),
             8 => Some(GuardReason::Mount),
+            9 => Some(GuardReason::Rlimit),
             _ => None,
         }
     }
@@ -346,6 +355,7 @@ impl GuardReason {
             GuardReason::Umount => "umount",
             GuardReason::Cgroup => "cgroup",
             GuardReason::Mount => "mount",
+            GuardReason::Rlimit => "rlimit",
         }
     }
 }
@@ -450,8 +460,17 @@ mod tests {
     fn file_id_is_24_bytes_8_aligned_and_unpadded() {
         assert_eq!(size_of::<FileId>(), 24);
         assert_eq!(align_of::<FileId>(), 8);
-        assert_eq!(FileId::btrfs(256, 9)._pad, 0);
-        assert_eq!(FileId::dev(8, 1, 9)._pad, 0);
+        assert_eq!(core::mem::offset_of!(FileId, dev), 4);
+        assert_eq!(core::mem::offset_of!(FileId, id), 8);
+        assert_eq!(core::mem::offset_of!(FileId, ino), 16);
+    }
+
+    #[test]
+    fn the_device_is_in_the_kernel_encoding() {
+        assert_eq!(FileId::btrfs(0, 45, 256, 9).dev, 45);
+        let d = FileId::dev(8, 1, 9);
+        assert_eq!(d.dev, (8 << 20) | 1);
+        assert_eq!(d.id, d.dev as u64);
     }
 
     #[test]
@@ -467,13 +486,20 @@ mod tests {
             ),
             Some(FileId {
                 kind: FILE_ID_BTRFS,
-                _pad: 0,
+                dev: 41,
                 id: 256,
                 ino: 1234
             })
         );
         // Every subvolume restarts inode numbers.
-        assert_ne!(FileId::btrfs(256, 5), FileId::btrfs(257, 5));
+        assert_ne!(FileId::btrfs(0, 41, 256, 5), FileId::btrfs(0, 41, 257, 5));
+    }
+
+    #[test]
+    fn the_same_subvolume_and_inode_on_another_btrfs_is_another_file() {
+        // Every btrfs filesystem has subvolume 5 and hands out inode 257
+        // first; only the subvolume's device tells two of them apart.
+        assert_ne!(FileId::btrfs(0, 66, 5, 257), FileId::btrfs(0, 68, 5, 257));
     }
 
     #[test]
@@ -491,7 +517,7 @@ mod tests {
             FileId::from_statx(TMPFS_MAGIC, STATX_INO, 0, 8, 1, 77),
             Some(FileId {
                 kind: FILE_ID_DEV,
-                _pad: 0,
+                dev: (8 << 20) | 1,
                 id: (8 << 20) | 1,
                 ino: 77
             })
@@ -513,13 +539,14 @@ mod tests {
 
     #[test]
     fn guard_reasons_round_trip_and_are_named() {
-        for v in 1..=8u8 {
+        for v in 1..=9u8 {
             let r = GuardReason::from_u8(v).expect("a reason");
             assert_eq!(r as u8, v);
             assert!(!r.name().is_empty());
         }
         assert_eq!(GuardReason::from_u8(0), None);
-        assert_eq!(GuardReason::from_u8(9), None);
+        assert_eq!(GuardReason::from_u8(10), None);
+        assert_eq!(GuardReason::Rlimit.name(), "rlimit");
         assert_eq!(GuardReason::BpfFd.name(), "bpf-fd");
         assert_eq!(GuardReason::Mount.name(), "mount");
     }

@@ -44,6 +44,10 @@ pub struct Status {
     pub dns_monitor: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub store_error: Option<String>,
+    /// Why this daemon's trust is weaker than designed (S5 §1.1: it runs
+    /// from overlayfs, where no exec earns the trust mark).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trust_warning: Option<String>,
 }
 
 /// Write `ok` or `degraded` where `aios-health.sh` looks (spec §11.5).
@@ -202,6 +206,7 @@ mod tests {
             quarantines: 2,
             dns_monitor: false,
             store_error: Some("disk full".to_string()),
+            trust_warning: Some("runs from overlayfs".to_string()),
         };
         let v = serde_json::to_value(&s).unwrap();
         assert_eq!(v["health"], "degraded");
@@ -213,6 +218,7 @@ mod tests {
         assert_eq!(v["heartbeatAgeMs"], 400);
         assert_eq!(v["dnsMonitor"], false);
         assert_eq!(v["storeError"], "disk full");
+        assert_eq!(v["trustWarning"], "runs from overlayfs");
     }
 
     #[test]

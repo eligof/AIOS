@@ -92,6 +92,16 @@ pub fn of_fd(fd: BorrowedFd<'_>) -> io::Result<FileId> {
     })
 }
 
+/// `statfs.f_type` of overlayfs.
+const OVERLAYFS_SUPER_MAGIC: u64 = 0x794c_7630;
+
+/// Whether `path` (followed) lives on overlayfs, where the kernel's `FileId`
+/// of a regular file is not the one `statx` reports (S5 §1 spike row f): an
+/// executable there never earns its exec-time trust mark.
+pub fn on_overlayfs(path: &Path) -> io::Result<bool> {
+    Ok(fs_magic(open_path(path)?.as_fd())? == OVERLAYFS_SUPER_MAGIC)
+}
+
 /// The `FileId` of `path`, following symlinks — so `/proc/self/exe` names
 /// the running executable.
 pub fn of_path(path: &Path) -> io::Result<FileId> {
@@ -129,7 +139,11 @@ mod tests {
         let id = of_path(&f).unwrap();
         let m = std::fs::metadata(&f).unwrap();
         assert_eq!(id.ino, m.ino());
-        assert_eq!(id._pad, 0);
+        // On btrfs too: st_dev is the subvolume's anonymous device.
+        assert_eq!(
+            id.dev as u64,
+            FileId::kernel_dev(libc::major(m.dev()), libc::minor(m.dev()))
+        );
         if on_btrfs(&f) {
             assert_eq!(id.kind, FILE_ID_BTRFS);
             assert_ne!(id.id, 0, "a btrfs subvolume id is never 0");
@@ -154,8 +168,17 @@ mod tests {
         }
         let (ia, ib) = (of_path(&a).unwrap(), of_path(&b).unwrap());
         assert_eq!(ia.kind, FILE_ID_BTRFS);
+        assert_eq!(ia.dev, ib.dev);
+        assert_ne!(ia.dev, 0, "a btrfs subvolume always has a device");
         assert_eq!(ia.id, ib.id);
         assert_ne!(ia.ino, ib.ino);
+    }
+
+    #[test]
+    fn a_tmpfs_or_btrfs_file_is_not_on_overlayfs() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(!on_overlayfs(d.path()).unwrap());
+        assert!(on_overlayfs(Path::new("/nonexistent/sentinel-fileid")).is_err());
     }
 
     #[test]

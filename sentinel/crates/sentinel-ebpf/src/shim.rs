@@ -68,6 +68,7 @@ unsafe extern "C" {
     fn shim_exec_file_id(bprm: *const c_void, out: *mut FileId) -> i32;
     fn shim_file_id(file: *const c_void, out: *mut FileId) -> i32;
     fn shim_inode_file_id(inode: *const c_void, out: *mut FileId) -> i32;
+    fn shim_exec_untrusted(bprm: *const c_void) -> i32;
 }
 
 /// Core ids of the current task (pid/tid/ppid/uid/euid + cgroup id).
@@ -254,6 +255,12 @@ pub unsafe fn open_flag(op: *const c_void) -> Option<i32> {
 /// Copy `nd->name->name` of a `struct nameidata*` into `out` (NUL-terminated).
 pub unsafe fn nd_filename(nd: *const c_void, out: *mut u8, cap: i32) -> bool {
     shim_nd_filename(nd, out, cap) == 0
+}
+
+/// Whether the exec now committing must earn no trust mark: traced, sharing
+/// its fs_struct, or under seccomp (S5 §1.1). True when unreadable.
+pub unsafe fn exec_untrusted(bprm: *const c_void) -> bool {
+    shim_exec_untrusted(bprm) != 0
 }
 
 /// `FileId` of the image an exec installs (`bprm->file`).

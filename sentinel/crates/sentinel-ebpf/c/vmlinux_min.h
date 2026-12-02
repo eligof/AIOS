@@ -11,11 +11,14 @@ typedef __u16 __be16; typedef __u32 __be32; typedef __u64 __be64;
 typedef __u16 __le16; typedef __u32 __le32; typedef __u64 __le64;
 typedef __u16 __sum16; typedef __u32 __wsum;
 #pragma clang attribute push (__attribute__((preserve_access_index)), apply_to = record)
+/* seccomp.mode: 0 = SECCOMP_MODE_DISABLED. */
+struct seccomp { int mode; };
 struct task_struct {
     int pid; int tgid;
     int exit_code;
     struct task_struct *real_parent;
     const struct cred *cred;
+    struct seccomp seccomp;
 };
 /* kuid_t/kgid_t are struct { uid_t val; } in-kernel; the shim reads ->val */
 typedef struct { __u32 val; } kuid_t;
@@ -30,7 +33,7 @@ struct inode { unsigned short i_mode; unsigned int i_nlink; unsigned int i_rdev;
  * reports as stx_subvol. btrfs is built in (CONFIG_BTRFS_FS=y), so these are
  * in vmlinux BTF; CO-RE matches the members by name. */
 struct btrfs_key { __u64 objectid; __u8 type; __u64 offset; } __attribute__((packed));
-struct btrfs_root { struct btrfs_key root_key; };
+struct btrfs_root { struct btrfs_key root_key; unsigned int anon_dev; };
 struct btrfs_inode { struct btrfs_root *root; struct inode vfs_inode; };
 struct vfsmount {};
 struct path { struct vfsmount *mnt; struct dentry *dentry; };
@@ -38,7 +41,7 @@ struct file { struct inode *f_inode; struct path f_path; unsigned int f_mode; };
 struct mount { struct vfsmount mnt; int mnt_id; };
 /* `filename` is the path execve was given. CO-RE matches by name, so listing
  * it after `file` costs nothing and does not depend on the kernel's order. */
-struct linux_binprm { struct file *file; const char *filename; };
+struct linux_binprm { struct file *file; const char *filename; int unsafe; };
 typedef unsigned short sa_family_t;
 struct in_addr { __be32 s_addr; };
 struct in6_addr { __u8 s6_addr[16]; };

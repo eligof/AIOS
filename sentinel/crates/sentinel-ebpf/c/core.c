@@ -249,9 +249,12 @@ int shim_open_flag(const void *op, int *out) {
 
 /* ---- filesystem identity (S5 §1.1) ---- */
 
-/* The FileId of an inode: the btrfs subvolume or the superblock's s_dev,
- * and the inode number. Unlike a mount id it is the same in every mount
- * namespace and through every bind mount. */
+/* The FileId of an inode: the device its inode numbers belong to (on btrfs
+ * the subvolume's anonymous device, BTRFS_I(inode)->root->anon_dev, which is
+ * what statx reports as stx_dev; elsewhere the superblock's s_dev), the
+ * btrfs subvolume id (elsewhere s_dev again), and the inode number. Unlike a
+ * mount id it is the same in every mount namespace and through every bind
+ * mount; unlike a subvolume id it differs between two btrfs filesystems. */
 static __always_inline int file_id_of(const struct inode *inode, struct sentinel_file_id *o)
 {
 	const struct super_block *sb = 0;
@@ -259,7 +262,7 @@ static __always_inline int file_id_of(const struct inode *inode, struct sentinel
 	int e = 0;
 
 	o->kind = 0;
-	o->_pad = 0;
+	o->dev = 0;
 	o->id = 0;
 	o->ino = 0;
 	if (!inode)
@@ -278,11 +281,13 @@ static __always_inline int file_id_of(const struct inode *inode, struct sentinel
 		if (e || !root)
 			return -1;
 		e |= BPF_CORE_READ_INTO(&o->id, root, root_key.objectid);
+		e |= BPF_CORE_READ_INTO(&o->dev, root, anon_dev);
 		o->kind = SENTINEL_FILE_ID_BTRFS;
 	} else {
 		unsigned int dev = 0;
 
 		e |= BPF_CORE_READ_INTO(&dev, sb, s_dev);
+		o->dev = dev;
 		o->id = dev;
 		o->kind = SENTINEL_FILE_ID_DEV;
 	}
@@ -314,4 +319,25 @@ int shim_exec_file_id(const void *bprm, struct sentinel_file_id *o)
 	if (BPF_CORE_READ_INTO(&f, b, file) || !f)
 		return -1;
 	return shim_file_id(f, o);
+}
+
+/* Nonzero when the exec now committing must not earn a trust mark (S5 §1.1):
+ * it is traced (LSM_UNSAFE_PTRACE: the tracer drives the new image), it
+ * shares its fs_struct with a task outside it (LSM_UNSAFE_SHARE), or it runs
+ * under seccomp, whose filter or user-notification supervisor can fake the
+ * answers to its system calls. Fails closed: a field that cannot be read
+ * withholds the mark. */
+int shim_exec_untrusted(const void *bprm)
+{
+	const struct linux_binprm *b = bprm;
+	const struct task_struct *t = (const void *)bpf_get_current_task();
+	int unsafe = 0, mode = 0;
+
+	if (BPF_CORE_READ_INTO(&unsafe, b, unsafe))
+		return 1;
+	if (unsafe & (SENTINEL_LSM_UNSAFE_SHARE | SENTINEL_LSM_UNSAFE_PTRACE))
+		return 1;
+	if (BPF_CORE_READ_INTO(&mode, t, seccomp.mode))
+		return 1;
+	return mode != 0;
 }

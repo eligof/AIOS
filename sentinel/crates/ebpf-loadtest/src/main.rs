@@ -728,6 +728,8 @@ fn load(enforce: bool, selfguard: bool, guard_dir: Option<std::path::PathBuf>) -
     attach_lsm(&mut bpf, &btf, "module_data", "kernel_load_data")?;
     attach_lsm(&mut bpf, &btf, "signal", "task_kill")?;
     for (prog, hook) in [
+        ("guard_sigio", "file_send_sigiotask"),
+        ("guard_rlimit", "task_setrlimit"),
         ("guard_unlink", "path_unlink"),
         ("guard_rmdir", "path_rmdir"),
         ("guard_rename", "path_rename"),

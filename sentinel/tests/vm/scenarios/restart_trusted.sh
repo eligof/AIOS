@@ -7,11 +7,15 @@
 #      write to a guarded file is refused (keyed on a tgid it was exempt;
 #      this is the check the old code fails);
 #  (b) the restarted daemon is trusted from its first instruction: it reopens
-#      the pins, is ready and ok, and is itself guarded; a second instance of
-#      the same binary started with --no-selfguard is stopped by the
-#      single-instance lock and changes nothing;
-#  (c) the refusal in (a), made while no daemon ran, reaches the new daemon's
-#      store as a critical self-guard alert.
+#      the pins, is ready and ok, and is itself guarded; a third instance of
+#      the binary, held before its first read, is already guarded, and
+#      started with --no-selfguard it is stopped by the single-instance lock;
+#  (d) nothing else earns the mark or reaches the daemon around task_kill:
+#      a copy of the binary, the same subvolume and inode on another btrfs,
+#      a traced exec (whose tracer would drive it), an exec under seccomp;
+#      SIGKILL through F_SETOWN/F_SETSIG, and a lowered RLIMIT_CPU;
+#  (c) the refusals, the one in (a) made while no daemon ran included, reach
+#      the new daemon's store as critical self-guard alerts.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 SENTINEL=$(cd "$HERE/../../.." && pwd)
@@ -24,7 +28,8 @@ grep -q " /sys/fs/bpf " /proc/mounts || mount -t bpf bpffs /sys/fs/bpf
 
 D=/tmp/rt
 CLI=./target/debug/sentinel
-mkdir -p $D/rules $D/alerts $D/fs
+CC=$(command -v cc || command -v clang)
+mkdir -p $D/rules $D/alerts $D/img $D/a $D/b
 cat >$D/rules/min.toml <<'TOML'
 [[rule]]
 id       = "module-load"
@@ -37,14 +42,33 @@ TOML
 # The restart must not race the lockdown, which refuses exec of anything off
 # /usr — and the build tree's sentineld is not on /usr.
 printf 'lockdown_after = "30s"\n' >$D/sentinel.toml
+"$CC" -o $D/traced_exec tests/vm/payloads/traced_exec.c
+"$CC" -o $D/seccomp_exec tests/vm/payloads/seccomp_exec.c
 
-# The trusted binary lives on a freshly mounted tmpfs: the VM's /tmp, the
-# shared build tree and /usr are overlayfs, where the kernel's FileId of a
-# regular file is not the one statx reports (S5 §1 spike row f), so an exec
-# from there never earns the mark.
-mount -t tmpfs none "$D/fs"
-cp ./target/debug/sentineld "$D/fs/sentineld"
-BIN=$D/fs/sentineld
+# The trusted binary lives on btrfs, as /usr/bin/sentineld does in
+# production: the VM's /tmp, the shared build tree and /usr are overlayfs,
+# where the kernel's FileId of a regular file is not the one statx reports
+# (S5 §1 spike row f). Two btrfs filesystems, each with the binary as its
+# first file: the same subvolume (5) and inode (257) on both, told apart
+# only by the subvolume's device. Debug info is stripped (~25 MB instead of
+# ~94 MB): the images live in RAM.
+modprobe loop 2>/dev/null || true
+mount -t tmpfs -o size=640m none $D/img
+for fs in a b; do
+    truncate -s 300M $D/img/$fs.img
+    mkfs.btrfs -q $D/img/$fs.img
+    mount -o loop $D/img/$fs.img $D/$fs
+done
+strip --strip-debug -o $D/img/sentineld ./target/debug/sentineld
+cp $D/img/sentineld $D/a/sentineld
+cp $D/img/sentineld $D/b/sentineld
+cp --reflink=always $D/a/sentineld $D/a/sentineld-copy
+BIN=$D/a/sentineld
+[ "$(stat -c %i $D/a/sentineld)" = "$(stat -c %i $D/b/sentineld)" ] || {
+    echo "ASSERT FAIL: the two btrfs copies do not share an inode number"; exit 1; }
+[ "$(stat -c %d $D/a/sentineld)" != "$(stat -c %d $D/b/sentineld)" ] || {
+    echo "ASSERT FAIL: the two btrfs copies share a device"; exit 1; }
+echo "btrfs: $D/a/sentineld and $D/b/sentineld are both inode $(stat -c %i $BIN) of subvolume 5"
 
 ready() {
     i=0
@@ -54,6 +78,28 @@ ready() {
         sleep 0.2
     done
 }
+# Wait (bounded) for a child to exit without signalling it: a trusted process
+# refuses signals. /proc/<pid>/status makes no ptrace check (stat would).
+exited() {
+    i=0
+    while [ -d "/proc/$1" ] && ! grep -q '^State:[[:space:]]*Z' "/proc/$1/status" 2>/dev/null; do
+        i=$((i + 1))
+        [ "$i" -le $(($2 * 10)) ] || return 1
+        sleep 0.1
+    done
+}
+# Wait for a background child to have exec'd: its comm becomes the image's.
+started() {
+    i=0
+    until [ "$(cat "/proc/$1/comm" 2>/dev/null)" = "$2" ]; do
+        i=$((i + 1))
+        [ "$i" -le 50 ] || { echo "ASSERT FAIL: $2 (pid $1) never started"; exit 1; }
+        sleep 0.1
+    done
+}
+alive() {
+    [ -d "/proc/$1" ] && ! grep -q '^State:[[:space:]]*Z' "/proc/$1/status"
+}
 
 $BIN --config $D/sentinel.toml --rules $D/rules --alerts $D/alerts \
     --socket $D/sock1 --state $D/state >$D/out1 2>$D/err1 &
@@ -61,6 +107,7 @@ D1=$!
 ready 1
 cat $D/err1
 grep -qF "reusing the pinned kernel side" $D/err1 && { echo "ASSERT FAIL: the first daemon found pins"; exit 1; }
+grep -qF "warning:" $D/err1 && { echo "ASSERT FAIL: a trust warning for a btrfs executable"; exit 1; }
 rc=0
 kill -STOP "$D1" 2>/dev/null || rc=$?
 [ "$rc" -ne 0 ] || { echo "ASSERT FAIL: root stopped the first daemon"; exit 1; }
@@ -68,10 +115,12 @@ echo "root's SIGSTOP to the first daemon was refused"
 
 # Kill the first daemon the way the self-guard cannot see: the OOM killer's
 # SIGKILL comes from the kernel (SEND_SIG_PRIV) and never reaches task_kill.
+# (A documented limit: the lockdown is what answers the daemon's death.)
 echo 1000 >"/proc/$D1/oom_score_adj"
 echo f >/proc/sysrq-trigger
+exited "$D1" 10 || { echo "ASSERT FAIL: the OOM killer did not take the first daemon"; exit 1; }
 wait "$D1" 2>/dev/null || true
-[ ! -d "/proc/$D1" ] || { echo "ASSERT FAIL: the OOM killer did not take the first daemon"; exit 1; }
+[ ! -d "/proc/$D1" ] || { echo "ASSERT FAIL: the first daemon was not reaped"; exit 1; }
 echo "first daemon $D1 is gone"
 
 # (a) ns_last_pid makes the next fork take the dead daemon's pid.
@@ -104,40 +153,44 @@ kill -STOP "$D2" 2>/dev/null || rc=$?
 echo "(b) the restarted daemon reused the pins, is ok, and refused root's SIGSTOP"
 
 # The mark comes from the exec itself (bprm_committed_creds), before the
-# binary runs a line of its own: the restarted daemon above also re-marks
-# itself through a pidfd, which would hide a broken exec mark. So hold a
-# second instance at its very first read (its config is a FIFO), before any
-# self-mark: it must already be guarded. A copy of the same bytes on the
-# same tmpfs (another FileId), held the same way, must not be.
-started() {
-    i=0
-    until [ "$(cat "/proc/$1/comm" 2>/dev/null)" = "$2" ]; do
-        i=$((i + 1))
-        [ "$i" -le 50 ] || { echo "ASSERT FAIL: $2 (pid $1) never started"; exit 1; }
-        sleep 0.1
-    done
-}
-mkfifo $D/cfg3 $D/cfgcopy
-cp $BIN $D/fs/sentineld-copy
-$D/fs/sentineld-copy --config $D/cfgcopy --rules $D/rules --alerts $D/alerts \
-    --socket $D/sockc --state $D/statec >$D/outc 2>$D/errc &
-DC=$!
-# A second instance of the trusted binary, with the guard switched off on
-# its command line, must not take over the running daemon's kernel side.
+# binary runs a line of its own. Hold each process below at its very first
+# read (its config is a FIFO), before any of its own code could mark it:
+#  - the trusted binary, with --no-selfguard: already guarded;
+#  - a reflink copy on the same btrfs (another inode): not trusted;
+#  - the same subvolume and inode on the second btrfs: not trusted;
+#  - the trusted binary exec'd under a seccomp filter: not trusted.
+mkfifo $D/cfg3 $D/cfgcopy $D/cfgb $D/cfgsc
 $BIN --no-selfguard --config $D/cfg3 --rules $D/rules \
     --alerts $D/alerts --socket $D/sock3 --state $D/state3 >$D/out3 2>$D/err3 &
 D3=$!
-started "$DC" sentineld-copy
+$D/a/sentineld-copy --config $D/cfgcopy --rules $D/rules --alerts $D/alerts \
+    --socket $D/sockc --state $D/statec >/dev/null 2>&1 &
+DC=$!
+$D/b/sentineld --config $D/cfgb --rules $D/rules --alerts $D/alerts \
+    --socket $D/sockb --state $D/stateb >/dev/null 2>&1 &
+DB=$!
+$D/seccomp_exec $BIN --config $D/cfgsc --rules $D/rules --alerts $D/alerts \
+    --socket $D/socks --state $D/states >/dev/null 2>$D/errsc &
+DS=$!
 started "$D3" sentineld
+started "$DC" sentineld-copy
+started "$DB" sentineld
+started "$DS" sentineld
 rc=0
 kill -STOP "$D3" 2>/dev/null || rc=$?
 [ "$rc" -ne 0 ] || { echo "ASSERT FAIL: root stopped a sentineld that had not marked itself yet"; exit 1; }
-kill -KILL "$DC" 2>/dev/null || { echo "ASSERT FAIL: root could not kill a copy of sentineld"; exit 1; }
-wait "$DC" 2>/dev/null || true
-[ ! -d "/proc/$DC" ] || { echo "ASSERT FAIL: the copy of sentineld survived SIGKILL"; exit 1; }
-echo "(b) the exec mark: the trusted binary is guarded before its first read, a copy is not"
-# Release the second instance: it must stop at the single-instance lock.
-cat $D/sentinel.toml >$D/cfg3
+echo "(b) the exec mark: the trusted binary is guarded before its first read"
+for p in "copy:$DC" "other-btrfs:$DB" "seccomp:$DS"; do
+    what=${p%%:*}
+    pid=${p#*:}
+    kill -KILL "$pid" 2>/dev/null || { echo "ASSERT FAIL: root could not kill the $what exec of sentineld"; exit 1; }
+    exited "$pid" 10 || { echo "ASSERT FAIL: the $what exec of sentineld survived SIGKILL"; exit 1; }
+    wait "$pid" 2>/dev/null || true
+    echo "(d) the $what exec of sentineld is not trusted: root killed it"
+done
+# Release the trusted instance: it must stop at the single-instance lock.
+timeout 10 sh -c "cat $D/sentinel.toml >$D/cfg3" || { echo "ASSERT FAIL: could not release the third instance"; exit 1; }
+exited "$D3" 20 || { echo "ASSERT FAIL: the third instance did not stop"; cat $D/err3; exit 1; }
 rc=0
 wait "$D3" || rc=$?
 cat $D/err3
@@ -150,15 +203,73 @@ kill -STOP "$D2" 2>/dev/null || rc=$?
 [ "$rc" -ne 0 ] || { echo "ASSERT FAIL: the second instance switched the guard off"; exit 1; }
 echo "(b) a second instance was stopped by the lock and the guard stayed on"
 
-# (c) the refusal made in the gap is in the new daemon's store
+# (d) A traced exec of the trusted binary: its tracer would drive a trusted
+# process. Inject kill(daemon, SIGKILL) at the stop right after the exec.
+timeout 20 $D/traced_exec $BIN "$D2" >$D/traced.out 2>&1 || true
+cat $D/traced.out
+assert_contains $D/traced.out "TRACED tracee"
+assert_contains $D/traced.out "TRACED injected kill($D2, SIGKILL) = -1"
+assert_contains $D/traced.out "TRACED kill(tracee, SIGKILL) = 0"
+alive "$D2" || { echo "ASSERT FAIL: the daemon died of a traced exec of its own binary"; exit 1; }
+echo "(d) a traced exec of sentineld is not trusted: its injected kill was refused, root killed it"
+
+# (d) SIGKILL through F_SETOWN/F_SETSIG on a pipe: no task_kill on the way.
+python3 - "$D2" >$D/sigio.out 2>&1 <<'PY' || true
+import fcntl, os, signal, sys
+pid = int(sys.argv[1])
+r, w = os.pipe()
+fcntl.fcntl(r, fcntl.F_SETOWN, pid)
+fcntl.fcntl(r, fcntl.F_SETSIG, signal.SIGKILL)
+fcntl.fcntl(r, fcntl.F_SETFL, fcntl.fcntl(r, fcntl.F_GETFL) | os.O_ASYNC)
+os.write(w, b"x")
+print("SIGIO: SIGKILL armed on a pipe owned by", pid, "and fired")
+PY
+cat $D/sigio.out
+assert_contains $D/sigio.out "SIGIO: SIGKILL armed on a pipe owned by $D2 and fired"
+sleep 0.5
+alive "$D2" || { echo "ASSERT FAIL: the daemon died of a SIGKILL sent through F_SETSIG"; exit 1; }
+echo "(d) a SIGKILL through F_SETOWN/F_SETSIG did not reach the daemon"
+
+# (d) A lowered RLIMIT_CPU is a kernel SIGXCPU/SIGKILL that skips task_kill.
+python3 - "$D2" >$D/rlimit.out 2>&1 <<'PY' || true
+import resource, sys
+pid = int(sys.argv[1])
+try:
+    resource.prlimit(pid, resource.RLIMIT_CPU, (1, 1))
+    print("RLIMIT: set RLIMIT_CPU of", pid)
+except OSError as e:
+    print("RLIMIT: refused errno", e.errno)
+PY
+cat $D/rlimit.out
+assert_contains $D/rlimit.out "RLIMIT: refused errno 1"
+echo "(d) root could not change the daemon's RLIMIT_CPU"
+
+# (c) the refusals, the one made in the gap included, are in the new
+# daemon's store, each a critical self-guard alert
 sleep 1
 $CLI --socket $D/sock2 alerts --json >$D/alerts.json 2>&1 || {
     echo "ASSERT FAIL: alerts failed"; cat $D/alerts.json; exit 1; }
-cat $D/alerts.json
 assert_contains $D/alerts.json '"rule": "self-guard"'
-assert_contains $D/alerts.json '"severity": "critical"'
-assert_contains $D/alerts.json '"guard": "file"'
-assert_contains $D/alerts.json '"guard": "signal"'
-echo "(c) the gap's refusal and the refused signals are critical self-guard alerts"
+python3 - $D/alerts.json <<'PY'
+import json, sys
+alerts = json.load(open(sys.argv[1]))
+seen = set()
+for a in alerts:
+    if a.get("rule") != "self-guard":
+        continue
+    ev = a.get("event") or {}
+    if a.get("severity") == "critical" and a.get("outcome") == "denied":
+        seen.add(ev.get("guard"))
+missing = {"file", "signal", "rlimit"} - seen
+if missing:
+    print("ASSERT FAIL: no critical, denied self-guard alert for", sorted(missing))
+    sys.exit(1)
+print("critical, denied self-guard alerts for", sorted(g for g in seen if g))
+PY
+echo "(c) the gap's refusal and every refusal since are critical self-guard alerts"
+
+alive "$D2" || { echo "ASSERT FAIL: the daemon is gone"; exit 1; }
+$CLI --socket $D/sock2 status >$D/status 2>&1 || { echo "ASSERT FAIL: status failed"; cat $D/status; exit 1; }
+assert_contains $D/status "health         ok"
 # D2 stays up: the self-guard refuses our signals; VM teardown reaps it.
 echo "restart_trusted: PASS"

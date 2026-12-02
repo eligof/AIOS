@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
-const MAP_NAMES: [&str; 13] = [
+const MAP_NAMES: [&str; 15] = [
     "EVENTS",
     "DROPS",
     "HEARTBEAT",
@@ -15,6 +15,8 @@ const MAP_NAMES: [&str; 13] = [
     "QUARANTINE",
     "GUARDED_DIRS",
     "CONFIG",
+    "TRUST",
+    "SENTINEL_EXE",
 ];
 
 #[derive(Parser)]
@@ -51,7 +53,7 @@ fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Selftest => {
             let data = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/sentinel-ebpf"));
-            let bpf = aya::Ebpf::load(data)?;
+            let bpf = load_object(data)?;
             let names: Vec<_> = bpf.programs().map(|(n, _)| n.to_string()).collect();
             println!("loaded object with {} programs: {:?}", names.len(), names);
             Ok(())
@@ -65,7 +67,7 @@ fn main() -> Result<()> {
         } => load(enforce, selfguard, guard_dir),
         Cmd::Maps => {
             let data = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/sentinel-ebpf"));
-            let bpf = aya::Ebpf::load(data)?;
+            let bpf = load_object(data)?;
             let mut missing = 0;
             for name in MAP_NAMES {
                 if bpf.map(name).is_some() {
@@ -97,6 +99,18 @@ unsafe impl aya::Pod for PodConfig {}
 struct PodGuardKey(sentinel_common::wire::GuardKey);
 // SAFETY: GuardKey is repr(C), Copy, with an explicit (zeroed) pad.
 unsafe impl aya::Pod for PodGuardKey {}
+
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+struct PodFileId(sentinel_common::wire::FileId);
+// SAFETY: FileId is repr(C), Copy, with an explicit pad that is always 0.
+unsafe impl aya::Pod for PodFileId {}
+
+/// Load the embedded object. aya 0.16 refuses its task-storage map (`TRUST`)
+/// unless asked to keep it as `Map::Unsupported` (S5 §1 spike, finding 1).
+fn load_object(data: &[u8]) -> Result<aya::Ebpf> {
+    Ok(aya::EbpfLoader::new().allow_unsupported_maps().load(data)?)
+}
 
 /// `(mnt_id, ino)` of a directory, from `statx`.
 fn guard_key(dir: &std::path::Path) -> Result<sentinel_common::wire::GuardKey> {
@@ -326,7 +340,7 @@ fn heartbeat_selftest() -> Result<()> {
     use sentinel_common::wire::KConfig;
 
     let data = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/sentinel-ebpf"));
-    let mut bpf = aya::Ebpf::load(data)?;
+    let mut bpf = load_object(data)?;
     let prog: &mut TracePoint = bpf
         .program_mut("probe")
         .ok_or_else(|| anyhow::anyhow!("program probe missing"))?
@@ -336,7 +350,7 @@ fn heartbeat_selftest() -> Result<()> {
 
     let cfg = KConfig {
         lockdown_after_ns: 200_000_000,
-        sentineld_tgid: std::process::id(),
+        _reserved: 0,
         flags: 0,
         usr_mnt_id: 0,
         _pad: 0,
@@ -396,12 +410,12 @@ fn probe_connect() -> i32 {
 fn quarantine_selftest() -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let data = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/sentinel-ebpf"));
-    let mut bpf = aya::Ebpf::load(data)?;
+    let mut bpf = load_object(data)?;
     let btf = aya::Btf::from_sys_fs()?;
     {
         let cfg = sentinel_common::wire::KConfig {
             lockdown_after_ns: 0,
-            sentineld_tgid: std::process::id(),
+            _reserved: 0,
             flags: sentinel_common::wire::CFG_ENFORCE,
             usr_mnt_id: 0,
             _pad: 0,
@@ -635,14 +649,14 @@ fn load(enforce: bool, selfguard: bool, guard_dir: Option<std::path::PathBuf>) -
     use std::sync::atomic::Ordering;
 
     let data = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/sentinel-ebpf"));
-    let mut bpf = aya::Ebpf::load(data)?;
+    let mut bpf = load_object(data)?;
     let btf = aya::Btf::from_sys_fs()?;
     {
         let usr = usr_mnt_id()?;
         eprintln!("load: /usr mnt_id {usr}");
         let cfg = sentinel_common::wire::KConfig {
             lockdown_after_ns: 1_500_000_000,
-            sentineld_tgid: std::process::id(),
+            _reserved: 0,
             flags: (if enforce {
                 sentinel_common::wire::CFG_ENFORCE
             } else {
@@ -681,6 +695,29 @@ fn load(enforce: bool, selfguard: bool, guard_dir: Option<std::path::PathBuf>) -
         )?;
         dirs.insert(&PodGuardKey(key), &1u8, 0)?;
     }
+    // Trust (S5 §1.1): this loader stands in for the daemon, so it records
+    // its own executable and marks itself before it spawns a thread.
+    let exe = sentinel_sys::fileid::of_path(std::path::Path::new("/proc/self/exe"))?;
+    {
+        let mut a = aya::maps::Array::<_, PodFileId>::try_from(
+            bpf.map_mut("SENTINEL_EXE")
+                .ok_or_else(|| anyhow::anyhow!("SENTINEL_EXE missing"))?,
+        )?;
+        a.set(0, &PodFileId(exe), 0)?;
+    }
+    match bpf.map("TRUST") {
+        Some(aya::maps::Map::Unsupported(m)) => {
+            use std::os::fd::AsFd;
+            sentinel_sys::bpfsys::task_storage_set(
+                m.fd().as_fd(),
+                std::process::id(),
+                sentinel_common::wire::MARK_DAEMON,
+            )?;
+        }
+        _ => anyhow::bail!("TRUST missing or not a task-storage map"),
+    }
+    attach_lsm(&mut bpf, &btf, "exec_commit", "bprm_committed_creds")?;
+    attach_lsm(&mut bpf, &btf, "task_alloc", "task_alloc")?;
     attach_lsm(&mut bpf, &btf, "exec", "bprm_check_security")?;
     attach_lsm(&mut bpf, &btf, "connect", "socket_connect")?;
     attach_lsm(&mut bpf, &btf, "sendmsg", "socket_sendmsg")?;

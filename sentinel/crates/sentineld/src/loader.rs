@@ -11,8 +11,8 @@ use sentinel_common::wire::{CidrEntry, PortRange};
 /// Where programs, links and maps are pinned (spec §8.1).
 pub const PIN_ROOT: &str = "/sys/fs/bpf/aios-sentinel";
 
-/// Every map the daemon binds, from the S2 ABI.
-pub const MAP_NAMES: [&str; 13] = [
+/// Every map the daemon binds, from the S2 ABI and S5 §1.
+pub const MAP_NAMES: [&str; 15] = [
     "EVENTS",
     "DROPS",
     "HEARTBEAT",
@@ -26,12 +26,18 @@ pub const MAP_NAMES: [&str; 13] = [
     "QUARANTINE",
     "GUARDED_DIRS",
     "CONFIG",
+    "TRUST",
+    "SENTINEL_EXE",
 ];
 
 /// LSM programs as `(program name, kernel hook name)`. `Lsm::load` takes the
-/// **hook** name (§17.7). `bpf` is last on purpose: attaching it earlier would
-/// make the loader observe its own setup `bpf()` calls.
-pub const LSM_PROGRAMS: [(&str, &str); 18] = [
+/// **hook** name (§17.7). The trust programs come first: a thread spawned
+/// before `task_alloc` is attached would not be the daemon (S5 §1.1). `bpf`
+/// is last on purpose: attaching it earlier would make the loader observe
+/// its own setup `bpf()` calls.
+pub const LSM_PROGRAMS: [(&str, &str); 20] = [
+    ("exec_commit", "bprm_committed_creds"),
+    ("task_alloc", "task_alloc"),
     ("exec", "bprm_check_security"),
     ("connect", "socket_connect"),
     ("sendmsg", "socket_sendmsg"),
@@ -61,7 +67,9 @@ pub const OTHER_PROGRAMS: [&str; 4] = ["fork", "exit", "write_refused", "memfd"]
 /// gives no `FdLink` for a `TracePointLink`, so there is nothing to pin. A
 /// restart that reuses the pins therefore re-attaches that one program —
 /// cheap, and the alternative is losing memfd events after every restart.
-pub const PINNED_LINKS: [&str; 21] = [
+pub const PINNED_LINKS: [&str; 23] = [
+    "exec_commit",
+    "task_alloc",
     "exec",
     "connect",
     "sendmsg",
@@ -148,6 +156,46 @@ struct PodPort(sentinel_common::wire::PortRange);
 // SAFETY: PortRange is repr(C), Copy, with an explicit padding field.
 unsafe impl aya::Pod for PodPort {}
 
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+struct PodFileId(sentinel_common::wire::FileId);
+// SAFETY: FileId is repr(C), Copy, with an explicit pad that is always 0.
+unsafe impl aya::Pod for PodFileId {}
+
+/// Mark this process as the daemon in `TRUST`, through a pidfd-keyed update
+/// (S5 §1.1). Only the main thread is marked, so this runs while it is the
+/// only thread; every thread spawned later inherits the mark at `task_alloc`.
+fn mark_self(trust: &aya::maps::MapData) -> Result<(), KernelError> {
+    use std::os::fd::AsFd;
+    sentinel_sys::bpfsys::task_storage_set(
+        trust.fd().as_fd(),
+        std::process::id(),
+        sentinel_common::wire::MARK_DAEMON,
+    )
+    .map_err(|e| KernelError(format!("cannot mark sentineld trusted: {e}")))
+}
+
+/// Only one sentineld drives the kernel side (S5 §1.1): an exclusive `flock`
+/// on the pin directory, taken before this instance writes any shared map and
+/// held for its lifetime. The kernel drops it when the process dies, so a
+/// restart after a crash takes it again; a second instance of the trusted
+/// binary fails here instead of rewriting `CONFIG` under the running one.
+/// The fd is `O_CLOEXEC` (std's default).
+fn instance_lock(root: &Path) -> Result<std::os::fd::OwnedFd, KernelError> {
+    use std::os::fd::AsRawFd;
+    let dir = std::fs::File::open(root)
+        .map_err(|e| KernelError(format!("open {}: {e}", root.display())))?;
+    // SAFETY: flock on a valid fd we own.
+    if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return ke(format!(
+            "another sentineld already holds the kernel side (flock on {}): {}",
+            root.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(std::os::fd::OwnedFd::from(dir))
+}
+
 /// Whether the LSM half attached (spec §12).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -167,6 +215,9 @@ pub struct RealKernel {
     /// map access then has to go through the pins, because the freshly loaded
     /// object's own maps are not the ones the attached programs read.
     pub reused_pins: bool,
+    /// The single-instance lock on the pin directory, held for the
+    /// daemon's lifetime.
+    _instance_lock: std::os::fd::OwnedFd,
 }
 
 impl RealKernel {
@@ -181,9 +232,14 @@ impl RealKernel {
     ) -> Result<RealKernel, KernelError> {
         use aya::programs::{BtfTracePoint, FExit, Lsm};
 
+        // The identity the kernel side trusts (S5 §1.1): this executable's
+        // filesystem FileId, the same in every mount namespace.
+        let exe = sentinel_sys::fileid::of_path(Path::new("/proc/self/exe"))
+            .map_err(|e| KernelError(format!("cannot identify /proc/self/exe: {e}")))?;
+
         let cfg = sentinel_common::wire::KConfig {
             lockdown_after_ns,
-            sentineld_tgid: std::process::id(),
+            _reserved: 0,
             flags: (if enforce {
                 sentinel_common::wire::CFG_ENFORCE
             } else {
@@ -200,7 +256,9 @@ impl RealKernel {
         let reuse = pins_complete(Path::new(PIN_ROOT));
 
         let data = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/sentinel-ebpf"));
-        let mut bpf = match aya::Ebpf::load(data) {
+        // aya 0.16 refuses a task-storage map (TRUST) unless asked to keep
+        // it as `Map::Unsupported` (S5 §1 spike, toolchain finding 1).
+        let mut bpf = match aya::EbpfLoader::new().allow_unsupported_maps().load(data) {
             Ok(b) => b,
             Err(e) => return ke(format!("cannot load the eBPF object: {e}")),
         };
@@ -228,6 +286,28 @@ impl RealKernel {
         // window in which nothing is observing (spec §8.1). Only `memfd` is
         // attached here, because a perf-event link cannot be pinned.
         if reuse {
+            eprintln!("sentineld: reusing the pinned kernel side under {PIN_ROOT}");
+            // Only the executable the first start recorded is trusted; a
+            // different binary is locked out of the pins, so say why plainly.
+            let pinned_exe = pinned_array::<PodFileId>("SENTINEL_EXE")?
+                .get(&0, 0)
+                .map_err(|e| KernelError(format!("pinned SENTINEL_EXE: {e}")))?
+                .0;
+            if pinned_exe != exe {
+                return ke(format!(
+                    "this sentineld ({exe:?}) is not the executable the pinned kernel side trusts \
+                     ({pinned_exe:?}); a new sentineld takes effect after a reboot"
+                ));
+            }
+            // Exec commit already marked this process; marking it again is
+            // idempotent and covers a kernel side whose exec_commit link was
+            // lost.
+            let trust = aya::maps::MapData::from_pin(map_pin_path("TRUST"))
+                .map_err(|e| KernelError(format!("pinned TRUST: {e}")))?;
+            mark_self(&trust)?;
+            // Before the first write to a shared map. After the pin checks,
+            // so an untrusted binary is refused by the guard first.
+            let lock = instance_lock(Path::new(PIN_ROOT))?;
             let ring = aya::maps::RingBuf::try_from(pinned_map("EVENTS")?)
                 .map_err(|e| KernelError(format!("pinned EVENTS: {e}")))?;
             let mut k = RealKernel {
@@ -236,12 +316,24 @@ impl RealKernel {
                 attached: PINNED_LINKS.iter().map(|p| (*p).to_string()).collect(),
                 ring: Some(ring),
                 reused_pins: true,
+                _instance_lock: lock,
             };
             k.config(cfg)?;
             k.swap_rules(tables)?;
             k.seed_guarded(guarded)?;
             k.attach_memfd()?;
             return Ok(k);
+        }
+
+        // 0. Trust (S5 §1.1): take the single-instance lock, record this
+        //    executable, and mark this process — still single-threaded — so
+        //    the guards attached below treat it, and every thread it spawns,
+        //    as the daemon.
+        let lock = instance_lock(Path::new(PIN_ROOT))?;
+        set_array(&mut bpf, "SENTINEL_EXE", 0, PodFileId(exe))?;
+        match bpf.map("TRUST") {
+            Some(aya::maps::Map::Unsupported(m)) => mark_self(m)?,
+            _ => return ke("TRUST is missing or not a task-storage map"),
         }
 
         // 1. CONFIG, before attaching anything.
@@ -345,6 +437,7 @@ impl RealKernel {
             attached,
             ring: Some(ring),
             reused_pins: false,
+            _instance_lock: lock,
         })
     }
 
@@ -353,8 +446,8 @@ impl RealKernel {
         attach_memfd_on(&mut self.bpf)
     }
 
-    /// Write `CONFIG`, the one map that must reflect *this* process: its tgid
-    /// is what the self-guard compares against.
+    /// Write `CONFIG`: a restart may run with other flags than the instance
+    /// whose pins it reuses.
     fn config(&mut self, cfg: sentinel_common::wire::KConfig) -> Result<(), KernelError> {
         if self.reused_pins {
             let mut m = pinned_array::<PodConfig>("CONFIG")?;
@@ -941,6 +1034,8 @@ mod tests {
     fn every_lsm_program_names_its_kernel_hook() {
         // The hook name, not the program name, is what Lsm::load takes (§17.7).
         let by_prog: std::collections::HashMap<&str, &str> = LSM_PROGRAMS.iter().copied().collect();
+        assert_eq!(by_prog["exec_commit"], "bprm_committed_creds");
+        assert_eq!(by_prog["task_alloc"], "task_alloc");
         assert_eq!(by_prog["exec"], "bprm_check_security");
         assert_eq!(by_prog["connect"], "socket_connect");
         assert_eq!(by_prog["signal"], "task_kill");
@@ -948,7 +1043,37 @@ mod tests {
         assert_eq!(by_prog["guard_unlink"], "path_unlink");
         assert_eq!(by_prog["guard_rename"], "path_rename");
         assert_eq!(by_prog["bpf"], "bpf");
-        assert_eq!(LSM_PROGRAMS.len(), 18);
+        assert_eq!(LSM_PROGRAMS.len(), 20);
+    }
+
+    #[test]
+    fn the_trust_programs_attach_before_anything_else() {
+        // A thread spawned before task_alloc is attached is not the daemon.
+        assert_eq!(LSM_PROGRAMS[0], ("exec_commit", "bprm_committed_creds"));
+        assert_eq!(LSM_PROGRAMS[1], ("task_alloc", "task_alloc"));
+    }
+
+    #[test]
+    fn the_trust_maps_and_links_are_pinned() {
+        assert!(MAP_NAMES.contains(&"TRUST"));
+        assert!(MAP_NAMES.contains(&"SENTINEL_EXE"));
+        assert!(PINNED_LINKS.contains(&"exec_commit"));
+        assert!(PINNED_LINKS.contains(&"task_alloc"));
+        assert_eq!(MAP_NAMES.len(), 15);
+        assert_eq!(PINNED_LINKS.len(), 23);
+    }
+
+    #[test]
+    fn a_second_instance_cannot_take_the_kernel_side() {
+        let d = tempfile::tempdir().unwrap();
+        let first = instance_lock(d.path()).unwrap();
+        let err = instance_lock(d.path()).unwrap_err();
+        assert!(err.0.contains("another sentineld"), "{}", err.0);
+        drop(first);
+        assert!(
+            instance_lock(d.path()).is_ok(),
+            "the lock goes with its holder"
+        );
     }
 
     #[test]

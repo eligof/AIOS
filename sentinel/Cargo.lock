@@ -330,6 +330,7 @@ dependencies = [
  "libc",
  "sentinel-common",
  "sentinel-rules",
+ "sentinel-sys",
 ]
 
 [[package]]
@@ -717,6 +718,7 @@ dependencies = [
  "sentinel-common",
  "sentinel-detect",
  "sentinel-rules",
+ "sentinel-sys",
  "serde",
  "serde_json",
  "sha2",

@@ -10,6 +10,7 @@ mod guard;
 mod maps;
 mod observe;
 mod shim;
+mod storage;
 
 #[tracepoint]
 pub fn probe(_ctx: TracePointContext) -> u32 {

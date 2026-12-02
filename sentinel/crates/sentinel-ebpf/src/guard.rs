@@ -1,5 +1,22 @@
-use crate::maps::CONFIG;
-use sentinel_common::wire::CFG_SELFGUARD;
+//! The self-guard (spec §8.2, S5 §1): who is exempt, the refusal path every
+//! guard shares, the trust-mark programs, and the hooks that keep other
+//! processes off Sentinel's files.
+//!
+//! Trust is a mark in task storage (`TRUST`), set at exec commit when the new
+//! image is the recorded `SENTINEL_EXE` and copied to every child (S5 §1.1).
+//! A tgid is never trusted: it outlives the process that owned it.
+
+use crate::maps::{CONFIG, SENTINEL_EXE, TRUST};
+use crate::{emit, facts_kern, shim};
+use aya_ebpf::bindings::task_struct;
+use aya_ebpf::helpers::bpf_get_current_pid_tgid;
+use aya_ebpf::helpers::generated::bpf_get_current_task_btf;
+use aya_ebpf::{macros::lsm, programs::LsmContext};
+use core::ffi::c_void;
+use sentinel_common::event::EventKind;
+use sentinel_common::wire::{
+    FileId, GuardKey, GuardReason, KVerdict, RawEvent, CFG_SELFGUARD, MARK_DAEMON,
+};
 
 pub fn selfguard_on() -> bool {
     CONFIG
@@ -8,38 +25,146 @@ pub fn selfguard_on() -> bool {
         .unwrap_or(false)
 }
 
-pub fn daemon_tgid() -> u32 {
-    CONFIG.get(0).map(|c| c.sentineld_tgid).unwrap_or(0)
+/// The TRUST marks `task` carries; 0 when it has none.
+#[inline(always)]
+pub fn marks_of(task: *mut task_struct) -> u32 {
+    let p = TRUST.get(task);
+    if p.is_null() {
+        0
+    } else {
+        unsafe { *p }
+    }
 }
 
-use crate::{emit, facts_kern, shim};
-use aya_ebpf::{macros::lsm, programs::LsmContext};
-use core::ffi::c_void;
-use sentinel_common::event::EventKind;
-use sentinel_common::wire::GuardKey;
+/// The current task's TRUST marks.
+#[inline(always)]
+pub fn current_marks() -> u32 {
+    marks_of(unsafe { bpf_get_current_task_btf() })
+}
 
-/// Emit an Open event with kverdict=Denied and return `Some(-EPERM)` unless the
-/// caller is the daemon (or PID 1). Used by every guarded-file hook.
-pub unsafe fn deny_guarded() -> Option<i32> {
-    let mut e = emit::reserve()?;
+/// Is `task` the daemon: one of its threads, or a child that has not exec'd
+/// anything else?
+#[inline(always)]
+pub fn is_daemon(task: *mut task_struct) -> bool {
+    marks_of(task) & MARK_DAEMON != 0
+}
+
+#[inline(always)]
+pub fn current_is_daemon() -> bool {
+    current_marks() & MARK_DAEMON != 0
+}
+
+/// The current task's tgid (its user-space pid).
+#[inline(always)]
+pub fn current_tgid() -> u32 {
+    (bpf_get_current_pid_tgid() >> 32) as u32
+}
+
+/// PID 1 and the daemon may do what the self-guard refuses everyone else.
+#[inline(always)]
+pub fn exempt() -> bool {
+    current_tgid() == 1 || current_is_daemon()
+}
+
+/// Mark an event being built as a self-guard refusal.
+pub unsafe fn mark_refused(p: *mut RawEvent, reason: GuardReason) {
+    (*p).hdr.kverdict = KVerdict::Denied as u8;
+    (*p).hdr.guard = reason as u8;
+}
+
+/// Report a self-guard event as an Open event with an empty payload.
+/// `refused` marks it Denied; otherwise (a mount, S5 §1.4) it carries only
+/// the reason. Best-effort: a full ring loses the report, never the verdict.
+pub unsafe fn report(reason: GuardReason, refused: bool) {
+    let Some(mut e) = emit::reserve() else {
+        return;
+    };
     let p = e.as_mut_ptr();
     let Some(core) = facts_kern::fill_header(p, EventKind::Open as u8) else {
         e.discard(0);
-        return None;
+        return;
     };
-    let d = daemon_tgid();
-    if core.pid == d || core.pid == 1 {
-        e.discard(0);
-        return None;
-    }
     facts_kern::set_uid_facts(p, core.uid);
     (*p).payload.open.dev_class = 0;
     (*p).payload.open._pad = 0;
     (*p).payload.open.mode = 0;
     (*p).payload.open.path_len = 0;
-    (*p).hdr.kverdict = sentinel_common::wire::KVerdict::Denied as u8;
+    if refused {
+        mark_refused(p, reason);
+    } else {
+        (*p).hdr.guard = reason as u8;
+    }
     e.submit(0);
-    Some(-1) // -EPERM
+}
+
+/// Refuse with -EPERM, and report it.
+pub unsafe fn refuse(reason: GuardReason) -> i32 {
+    report(reason, true);
+    -1 // -EPERM
+}
+
+/// The TRUST marks an executable earns (S5 §1.1; Task 8 adds `MARK_LOADER`).
+fn marks_for(id: &FileId) -> u32 {
+    let mut m = 0;
+    if let Some(exe) = SENTINEL_EXE.get(0) {
+        if exe.is_set() && exe == id {
+            m |= MARK_DAEMON;
+        }
+    }
+    m
+}
+
+/// bprm_committed_creds(bprm), void: the exec is past the point of no
+/// return, so a failed exec leaves no mark. Give the new image the marks its
+/// identity earns and take away every other one: a restarted daemon is
+/// trusted from its first instruction, a helper that execs anything else is
+/// not (S5 §1.1).
+#[lsm(hook = "bprm_committed_creds")]
+pub fn exec_commit(ctx: LsmContext) -> i32 {
+    unsafe {
+        let bprm: *const c_void = ctx.arg(0);
+        let marks = match shim::exec_file_id(bprm) {
+            Some(id) => marks_for(&id),
+            None => 0,
+        };
+        let task = bpf_get_current_task_btf();
+        if marks != 0 {
+            let mut init = marks;
+            let p = TRUST.get_or_insert(task, &mut init);
+            if !p.is_null() {
+                *p = marks;
+            }
+        } else {
+            let p = TRUST.get(task);
+            if !p.is_null() {
+                *p = 0;
+            }
+        }
+    }
+    0
+}
+
+/// task_alloc(task, clone_flags, ret@2): a new process or thread inherits
+/// its creator's marks, so every thread the daemon spawns is the daemon.
+#[lsm(hook = "task_alloc")]
+pub fn task_alloc(ctx: LsmContext) -> i32 {
+    unsafe {
+        let ret: i64 = ctx.arg(2);
+        if ret != 0 {
+            return ret as i32;
+        }
+        let marks = current_marks();
+        if marks == 0 {
+            return 0;
+        }
+        let child: *mut task_struct = ctx.arg(0);
+        let mut init = marks;
+        let p = TRUST.get_or_insert(child, &mut init);
+        if !p.is_null() {
+            *p = marks;
+        }
+        0
+    }
 }
 
 /// How many directory levels above a target are checked. Bounded for the
@@ -99,9 +224,9 @@ unsafe fn path_in_guard(path: *const c_void) -> bool {
     }
 }
 
-unsafe fn finish(deny: bool) -> i32 {
-    if deny {
-        deny_guarded().unwrap_or(0)
+unsafe fn finish(hit: bool) -> i32 {
+    if hit && !exempt() {
+        refuse(GuardReason::File)
     } else {
         0
     }
@@ -276,4 +401,28 @@ pub fn sendmsg(ctx: LsmContext) -> i32 {
         }
         0
     }
+}
+
+// ---- the BPF self-guard ----
+
+/// `enum bpf_cmd`: BPF_PROG_LOAD.
+pub const BPF_PROG_LOAD: u32 = 5;
+
+/// Program types able to observe or blind the system: kprobe, tracepoint,
+/// perf event, raw tracepoint (+writable), tracing (fentry/fexit/iter),
+/// extension, LSM.
+pub fn is_hostile_prog_type(t: u32) -> bool {
+    matches!(t, 2 | 5 | 7 | 17 | 24 | 26 | 28 | 29)
+}
+
+/// Whether the self-guard refuses this `bpf()` command, and why. Decided
+/// before any event is built, so a full ring cannot turn it into an allow.
+pub fn bpf_refusal(cmd: u32, prog_type: u32) -> Option<GuardReason> {
+    if !selfguard_on() || exempt() {
+        return None;
+    }
+    if cmd == BPF_PROG_LOAD && is_hostile_prog_type(prog_type) {
+        return Some(GuardReason::BpfLoad);
+    }
+    None
 }

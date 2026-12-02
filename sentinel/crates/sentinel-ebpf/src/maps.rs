@@ -1,11 +1,12 @@
+use crate::storage::TaskStorage;
 use aya_ebpf::{
-    macros::map,
+    macros::{btf_map, map},
     maps::{Array, HashMap, PerCpuArray, RingBuf},
 };
 use sentinel_common::rule::{
     KRule, MAX_CIDRS, MAX_MOUNTS, MAX_PORT_SETS, MAX_RULES, MAX_UID_LITERALS,
 };
-use sentinel_common::wire::{CidrEntry, GuardKey, KConfig, PortRange};
+use sentinel_common::wire::{CidrEntry, FileId, GuardKey, KConfig, PortRange};
 
 pub const RING_BYTES: u32 = 8 * 1024 * 1024;
 pub const NHOOKS: u32 = 8;
@@ -36,3 +37,12 @@ pub static QUARANTINE: HashMap<u64, u8> = HashMap::with_max_entries(1024, 0);
 pub static GUARDED_DIRS: HashMap<GuardKey, u8> = HashMap::with_max_entries(16, 0);
 #[map]
 pub static CONFIG: Array<KConfig> = Array::with_max_entries(1, 0);
+
+/// Trust marks (S5 §1.1): `MARK_DAEMON` on the daemon's threads,
+/// `MARK_LOADER` on `bpf_loaders` (§1.3). Set at exec commit, copied at
+/// fork, gone with the task — never a tgid.
+#[btf_map]
+pub static TRUST: TaskStorage<u32> = TaskStorage::new();
+/// The daemon's executable, recorded by its first start.
+#[map]
+pub static SENTINEL_EXE: Array<FileId> = Array::with_max_entries(1, 0);

@@ -164,7 +164,9 @@ pub struct PortRange {
 #[derive(Clone, Copy)]
 pub struct KConfig {
     pub lockdown_after_ns: u64,
-    pub sentineld_tgid: u32,
+    /// Was `sentineld_tgid`: trust is the TRUST mark now (S5 §1.1). Task 7
+    /// reuses the slot for `bpffs_dev`.
+    pub _reserved: u32,
     pub flags: u32,
     /// mnt_id of the read-only /usr mount (lockdown allows exec only from it).
     pub usr_mnt_id: u32,

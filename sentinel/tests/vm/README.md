@@ -62,6 +62,7 @@ the first failure, prints PASS/FAIL/SKIP per scenario and exits non-zero on fail
 | `proctree` | Fork and Exit events are emitted, with an exit matching a fork's child pid. |
 | `ptrace` | `PTRACE_ATTACH` of an unrelated pid emits a Ptrace event; attaching to own child does not. |
 | `quarantine` | A process in the quarantine cgroup gets EPERM on connect; its parent does not. |
+| `restart_trusted` | With every guard on, the daemon is OOM-killed, a new process takes its pid and is still refused a guarded write (trust is the exec-time mark, not a tgid), and a second daemon reuses the pins, is guarded, and stores the refusal as a critical `self-guard` alert; a third instance, held before its first read, is already guarded (a copy of the binary is not), and started with `--no-selfguard` it is stopped by the single-instance lock. The binary runs from a fresh tmpfs: overlayfs cannot host a trusted `sentineld` (S5 §1 spike row f). |
 | `rules` | An exec event's `matched_rule` resolves to the `exec-memfd` rule. |
 | `signal` | A signal to the daemon is reported; one to an unrelated pid is not. |
 | `write_refused` | A refused write (EROFS) on a read-only mount emits a WriteRefused event with the path. |

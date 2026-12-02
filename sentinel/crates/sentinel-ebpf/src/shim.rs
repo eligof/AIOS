@@ -1,5 +1,6 @@
 use aya_ebpf::helpers::{bpf_get_current_cgroup_id, bpf_get_current_task};
 use core::ffi::c_void;
+use sentinel_common::wire::FileId;
 
 #[repr(C)]
 pub struct TaskCore {
@@ -64,6 +65,9 @@ unsafe extern "C" {
     fn shim_bpf_prog_type(attr: *const c_void, out: *mut u32) -> i32;
     fn shim_task_tgid(task: *const c_void, out: *mut u32) -> i32;
     fn shim_task_exit_code(task: *const c_void, out: *mut i32) -> i32;
+    fn shim_exec_file_id(bprm: *const c_void, out: *mut FileId) -> i32;
+    fn shim_file_id(file: *const c_void, out: *mut FileId) -> i32;
+    fn shim_inode_file_id(inode: *const c_void, out: *mut FileId) -> i32;
 }
 
 /// Core ids of the current task (pid/tid/ppid/uid/euid + cgroup id).
@@ -250,4 +254,37 @@ pub unsafe fn open_flag(op: *const c_void) -> Option<i32> {
 /// Copy `nd->name->name` of a `struct nameidata*` into `out` (NUL-terminated).
 pub unsafe fn nd_filename(nd: *const c_void, out: *mut u8, cap: i32) -> bool {
     shim_nd_filename(nd, out, cap) == 0
+}
+
+/// `FileId` of the image an exec installs (`bprm->file`).
+pub unsafe fn exec_file_id(bprm: *const c_void) -> Option<FileId> {
+    let mut o = FileId::NONE;
+    if shim_exec_file_id(bprm, &mut o) == 0 && o.is_set() {
+        Some(o)
+    } else {
+        None
+    }
+}
+
+/// `FileId` of a `struct file*`. Unused in §1; S5 §3 matches `exe_on` and
+/// the lockdown's `/usr` check with it.
+#[allow(dead_code)]
+pub unsafe fn file_id(file: *const c_void) -> Option<FileId> {
+    let mut o = FileId::NONE;
+    if shim_file_id(file, &mut o) == 0 && o.is_set() {
+        Some(o)
+    } else {
+        None
+    }
+}
+
+/// `FileId` of a `struct inode*` (S5 §3).
+#[allow(dead_code)]
+pub unsafe fn inode_file_id(inode: *const c_void) -> Option<FileId> {
+    let mut o = FileId::NONE;
+    if shim_inode_file_id(inode, &mut o) == 0 && o.is_set() {
+        Some(o)
+    } else {
+        None
+    }
 }

@@ -5,9 +5,11 @@ use aya_ebpf::{
     macros::{btf_tracepoint, fexit, lsm, tracepoint},
     programs::{BtfTracePointContext, FExitContext, LsmContext, TracePointContext},
 };
+use aya_ebpf::bindings::task_struct;
 use core::ffi::c_void;
 use sentinel_common::event::EventKind;
 use sentinel_common::facts::*;
+use sentinel_common::wire::GuardReason;
 
 #[lsm(hook = "bprm_check_security")]
 pub fn exec(ctx: LsmContext) -> i32 {
@@ -240,10 +242,11 @@ unsafe fn try_open(ctx: &LsmContext) -> Result<i32, i32> {
     // Self-guard: deny write-intent opens of Sentinel's own files (FMODE_WRITE = 2).
     if crate::guard::selfguard_on() {
         if let Some((mnt, dentry, fmode)) = shim::file_path(file) {
-            if fmode & 2 != 0 && crate::guard::parent_under_guard(mnt, dentry) {
-                if let Some(r) = crate::guard::deny_guarded() {
-                    return Err(r);
-                }
+            if fmode & 2 != 0
+                && crate::guard::parent_under_guard(mnt, dentry)
+                && !crate::guard::exempt()
+            {
+                return Err(crate::guard::refuse(GuardReason::File));
             }
         }
     }
@@ -333,63 +336,61 @@ unsafe fn try_ptrace(ctx: &LsmContext) -> Result<i32, i32> {
     if ret != 0 {
         return Err(ret as c_int);
     }
-    let child: *const c_void = ctx.arg(0);
+    let child: *mut task_struct = ctx.arg(0);
     let mode: u32 = ctx.arg(1);
-    let Some((tgid, uid)) = shim::ptrace_target(child) else {
+    let Some((tgid, uid)) = shim::ptrace_target(child as *const c_void) else {
         return Ok(0);
     };
-    let Some(mut e) = emit::reserve() else {
-        return Ok(0);
-    };
-    let p = e.as_mut_ptr();
-    let Some(core) = facts_kern::fill_header(p, EventKind::Ptrace as u8) else {
-        e.discard(0);
-        return Ok(0);
-    };
-    if tgid == core.pid {
-        e.discard(0); // self-ptrace
-        return Ok(0);
+    let me = crate::guard::current_tgid();
+    if tgid == me {
+        return Ok(0); // self-ptrace
     }
     // procfs makes PTRACE_MODE_READ checks whenever anything reads
     // /proc/<pid>/{environ,fd,exe,...} (sentineld itself does, to enrich
     // every event; so does ps/htop/lsof). Those are not ptrace: attach
     // (ptrace(2), /proc/<pid>/mem, process_vm_*) is. So a non-attach check
-    // emits nothing and the chained verdict passes through, unless it is
-    // the daemon's own self-guard target, which keeps its exact behaviour
-    // below (attach from anyone, read from anyone but PID 1, denied and
-    // reported).
+    // emits nothing and the chained verdict passes through, unless its
+    // target is the daemon: attach from anyone, read from anyone but PID 1,
+    // is refused and reported. "The daemon" is the trust mark (S5 §1.1).
     let is_attach = (mode & PTRACE_MODE_ATTACH) != 0;
-    let guard_target = if crate::guard::selfguard_on() {
-        let d = crate::guard::daemon_tgid();
-        tgid == d && d != 0 && (is_attach || core.pid != 1)
-    } else {
-        false
-    };
+    let guard_target = crate::guard::selfguard_on()
+        && crate::guard::is_daemon(child)
+        && !crate::guard::current_is_daemon()
+        && (is_attach || me != 1);
     if !is_attach && !guard_target {
-        e.discard(0);
         return Ok(0);
     }
-    facts_kern::set_uid_facts(p, core.uid);
-    let mut bits = P_ANY;
-    if uid != core.uid {
-        bits |= P_OTHER_UID;
+    let mut deny = None;
+    if let Some(mut e) = emit::reserve() {
+        let p = e.as_mut_ptr();
+        if let Some(core) = facts_kern::fill_header(p, EventKind::Ptrace as u8) {
+            facts_kern::set_uid_facts(p, core.uid);
+            let mut bits = P_ANY;
+            if uid != core.uid {
+                bits |= P_OTHER_UID;
+            }
+            if !shim::is_descendant(child as *const c_void, core.pid) {
+                bits |= P_NON_DESCENDANT;
+            }
+            (*p).hdr.facts[G_PTRACE] |= bits;
+            (*p).payload.ptrace.target_pid = tgid;
+            (*p).payload.ptrace.target_uid = uid;
+            (*p).payload.ptrace.mode = mode;
+            (*p).payload.ptrace._pad = 0;
+            let v = crate::engine::evaluate((*p).hdr.kind, &Facts((*p).hdr.facts));
+            deny = crate::engine::apply_verdict(p, &v);
+            if guard_target {
+                crate::guard::mark_refused(p, GuardReason::Ptrace);
+            }
+            e.submit(0);
+        } else {
+            e.discard(0);
+        }
     }
-    if !shim::is_descendant(child, core.pid) {
-        bits |= P_NON_DESCENDANT;
-    }
-    (*p).hdr.facts[G_PTRACE] |= bits;
-    (*p).payload.ptrace.target_pid = tgid;
-    (*p).payload.ptrace.target_uid = uid;
-    (*p).payload.ptrace.mode = mode;
-    (*p).payload.ptrace._pad = 0;
-    let v = crate::engine::evaluate((*p).hdr.kind, &Facts((*p).hdr.facts));
-    let deny = crate::engine::apply_verdict(p, &v);
+    // The guard refuses whether or not the event could be reported.
     if guard_target {
-        (*p).hdr.kverdict = sentinel_common::wire::KVerdict::Denied as u8;
-        e.submit(0);
         return Err(-1); // -EPERM
     }
-    e.submit(0);
     match deny {
         Some(err) => Err(err),
         None => Ok(0),
@@ -455,9 +456,6 @@ unsafe fn try_module(ctx: &LsmContext, has_file: bool) -> Result<i32, i32> {
     Ok(0)
 }
 
-/// `enum bpf_cmd`: BPF_PROG_LOAD.
-const BPF_PROG_LOAD: u32 = 5;
-
 #[lsm(hook = "bpf")]
 pub fn bpf(ctx: LsmContext) -> i32 {
     match unsafe { try_bpf(&ctx) } {
@@ -474,46 +472,36 @@ unsafe fn try_bpf(ctx: &LsmContext) -> Result<i32, i32> {
     }
     let cmd: u32 = ctx.arg(0);
     let attr: *const c_void = ctx.arg(1);
-    let Some(mut e) = emit::reserve() else {
-        return Ok(0);
-    };
-    let p = e.as_mut_ptr();
-    let Some(core) = facts_kern::fill_header(p, EventKind::Bpf as u8) else {
-        e.discard(0);
-        return Ok(0);
-    };
-    facts_kern::set_uid_facts(p, core.uid);
-    (*p).payload.bpf.cmd = cmd;
-    (*p).payload.bpf.prog_type = if cmd == BPF_PROG_LOAD {
+    let prog_type = if cmd == crate::guard::BPF_PROG_LOAD {
         shim::bpf_prog_type(attr).unwrap_or(0)
     } else {
         0
     };
-    let v = crate::engine::evaluate((*p).hdr.kind, &Facts((*p).hdr.facts));
-    let deny = crate::engine::apply_verdict(p, &v);
-    // Self-guard: refuse blinding-capable program loads from anyone but the daemon / PID 1.
-    // S3: map detach / *_GET_FD_BY_ID / map-update against Sentinel's objects needs object-id tracking.
-    if crate::guard::selfguard_on()
-        && cmd == BPF_PROG_LOAD
-        && is_hostile_prog_type((*p).payload.bpf.prog_type)
-        && core.pid != 1
-        && core.pid != crate::guard::daemon_tgid()
-    {
-        (*p).hdr.kverdict = sentinel_common::wire::KVerdict::Denied as u8;
-        e.submit(0);
+    let refusal = crate::guard::bpf_refusal(cmd, prog_type);
+    let mut deny = None;
+    if let Some(mut e) = emit::reserve() {
+        let p = e.as_mut_ptr();
+        if let Some(core) = facts_kern::fill_header(p, EventKind::Bpf as u8) {
+            facts_kern::set_uid_facts(p, core.uid);
+            (*p).payload.bpf.cmd = cmd;
+            (*p).payload.bpf.prog_type = prog_type;
+            let v = crate::engine::evaluate((*p).hdr.kind, &Facts((*p).hdr.facts));
+            deny = crate::engine::apply_verdict(p, &v);
+            if let Some(r) = refusal {
+                crate::guard::mark_refused(p, r);
+            }
+            e.submit(0);
+        } else {
+            e.discard(0);
+        }
+    }
+    if refusal.is_some() {
         return Err(-1); // -EPERM
     }
-    e.submit(0);
     match deny {
         Some(err) => Err(err),
         None => Ok(0),
     }
-}
-
-/// Program types able to observe or blind the system: kprobe, tracepoint, perf event,
-/// raw tracepoint (+writable), tracing (fentry/fexit/iter), extension, LSM.
-fn is_hostile_prog_type(t: u32) -> bool {
-    matches!(t, 2 | 5 | 7 | 17 | 24 | 26 | 28 | 29)
 }
 
 #[lsm(hook = "task_kill")]
@@ -525,47 +513,40 @@ pub fn signal(ctx: LsmContext) -> i32 {
 }
 
 /// task_kill(struct task_struct *p, struct kernel_siginfo *info, int sig, const struct cred *cred, ret@4).
-/// Only signals aimed at sentineld are reported (keeps the ring quiet).
+/// Only signals aimed at the daemon (the trust mark, S5 §1.1) are reported,
+/// which keeps the ring quiet.
 unsafe fn try_signal(ctx: &LsmContext) -> Result<i32, i32> {
     let ret: i64 = ctx.arg(4);
     if ret != 0 {
         return Err(ret as c_int);
     }
-    let target: *const c_void = ctx.arg(0);
-    let sig: u32 = ctx.arg(2);
-    let Some(target_tgid) = shim::task_tgid(target) else {
-        return Ok(0);
-    };
-    let Some(cfg) = crate::maps::CONFIG.get(0) else {
-        return Ok(0);
-    };
-    let sentineld = cfg.sentineld_tgid;
-    if sentineld == 0 || target_tgid != sentineld {
+    let target: *mut task_struct = ctx.arg(0);
+    if !crate::guard::is_daemon(target) {
         return Ok(0);
     }
-    let Some(mut e) = emit::reserve() else {
-        return Ok(0);
-    };
-    let p = e.as_mut_ptr();
-    let Some(core) = facts_kern::fill_header(p, EventKind::Signal as u8) else {
-        e.discard(0);
-        return Ok(0);
-    };
-    facts_kern::set_uid_facts(p, core.uid);
-    (*p).payload.signal.target_pid = target_tgid;
-    (*p).payload.signal.sig = sig;
-    let v = crate::engine::evaluate((*p).hdr.kind, &Facts((*p).hdr.facts));
-    let deny = crate::engine::apply_verdict(p, &v);
-    if crate::guard::selfguard_on() {
-        let d = crate::guard::daemon_tgid();
-        let sender = core.pid;
-        if target_tgid == d && d != 0 && sender != d && sender != 1 {
-            (*p).hdr.kverdict = sentinel_common::wire::KVerdict::Denied as u8;
+    let sig: u32 = ctx.arg(2);
+    let target_tgid = shim::task_tgid(target as *const c_void).unwrap_or(0);
+    let refuse = crate::guard::selfguard_on() && !crate::guard::exempt();
+    let mut deny = None;
+    if let Some(mut e) = emit::reserve() {
+        let p = e.as_mut_ptr();
+        if let Some(core) = facts_kern::fill_header(p, EventKind::Signal as u8) {
+            facts_kern::set_uid_facts(p, core.uid);
+            (*p).payload.signal.target_pid = target_tgid;
+            (*p).payload.signal.sig = sig;
+            let v = crate::engine::evaluate((*p).hdr.kind, &Facts((*p).hdr.facts));
+            deny = crate::engine::apply_verdict(p, &v);
+            if refuse {
+                crate::guard::mark_refused(p, GuardReason::Signal);
+            }
             e.submit(0);
-            return Err(-1); // -EPERM
+        } else {
+            e.discard(0);
         }
     }
-    e.submit(0);
+    if refuse {
+        return Err(-1); // -EPERM
+    }
     match deny {
         Some(err) => Err(err),
         None => Ok(0),

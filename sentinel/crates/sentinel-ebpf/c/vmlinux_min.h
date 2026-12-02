@@ -24,7 +24,14 @@ struct cred { kuid_t uid; kuid_t euid; };
 struct qstr { const unsigned char *name; };
 struct inode;
 struct dentry { struct qstr d_name; struct inode *d_inode; struct dentry *d_parent; };
-struct inode { unsigned short i_mode; unsigned int i_nlink; unsigned int i_rdev; unsigned long i_ino; };
+struct super_block { unsigned int s_dev; unsigned long s_magic; };
+struct inode { unsigned short i_mode; unsigned int i_nlink; unsigned int i_rdev; unsigned long i_ino; struct super_block *i_sb; };
+/* FileId on btrfs: BTRFS_I(inode)->root->root_key.objectid, the id statx
+ * reports as stx_subvol. btrfs is built in (CONFIG_BTRFS_FS=y), so these are
+ * in vmlinux BTF; CO-RE matches the members by name. */
+struct btrfs_key { __u64 objectid; __u8 type; __u64 offset; } __attribute__((packed));
+struct btrfs_root { struct btrfs_key root_key; };
+struct btrfs_inode { struct btrfs_root *root; struct inode vfs_inode; };
 struct vfsmount {};
 struct path { struct vfsmount *mnt; struct dentry *dentry; };
 struct file { struct inode *f_inode; struct path f_path; unsigned int f_mode; };

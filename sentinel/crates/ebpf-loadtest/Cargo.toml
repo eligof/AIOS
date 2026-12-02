@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 aya.workspace = true
 sentinel-common.workspace = true
+sentinel-sys.workspace = true
 sentinel-rules = { path = "../sentinel-rules" }
 anyhow.workspace = true
 clap.workspace = true

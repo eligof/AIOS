@@ -246,3 +246,72 @@ int shim_open_flag(const void *op, int *out) {
     const struct open_flags *o = op;
     return BPF_CORE_READ_INTO(out, o, open_flag);
 }
+
+/* ---- filesystem identity (S5 §1.1) ---- */
+
+/* The FileId of an inode: the btrfs subvolume or the superblock's s_dev,
+ * and the inode number. Unlike a mount id it is the same in every mount
+ * namespace and through every bind mount. */
+static __always_inline int file_id_of(const struct inode *inode, struct sentinel_file_id *o)
+{
+	const struct super_block *sb = 0;
+	unsigned long magic = 0;
+	int e = 0;
+
+	o->kind = 0;
+	o->_pad = 0;
+	o->id = 0;
+	o->ino = 0;
+	if (!inode)
+		return -1;
+	e |= BPF_CORE_READ_INTO(&sb, inode, i_sb);
+	if (e || !sb)
+		return -1;
+	e |= BPF_CORE_READ_INTO(&magic, sb, s_magic);
+	e |= BPF_CORE_READ_INTO(&o->ino, inode, i_ino);
+	if (magic == SENTINEL_BTRFS_SUPER_MAGIC) {
+		unsigned long off = bpf_core_field_offset(((struct btrfs_inode *)0)->vfs_inode);
+		const struct btrfs_inode *bi = (const void *)((const char *)inode - off);
+		const struct btrfs_root *root = 0;
+
+		e |= BPF_CORE_READ_INTO(&root, bi, root);
+		if (e || !root)
+			return -1;
+		e |= BPF_CORE_READ_INTO(&o->id, root, root_key.objectid);
+		o->kind = SENTINEL_FILE_ID_BTRFS;
+	} else {
+		unsigned int dev = 0;
+
+		e |= BPF_CORE_READ_INTO(&dev, sb, s_dev);
+		o->id = dev;
+		o->kind = SENTINEL_FILE_ID_DEV;
+	}
+	return e;
+}
+
+/* For S5 §3 (exe_on, the lockdown /usr check) as much as for §1. */
+int shim_inode_file_id(const void *inode, struct sentinel_file_id *o)
+{
+	return file_id_of(inode, o);
+}
+
+int shim_file_id(const void *file, struct sentinel_file_id *o)
+{
+	const struct file *f = file;
+	const struct inode *inode = 0;
+
+	if (BPF_CORE_READ_INTO(&inode, f, f_inode))
+		return -1;
+	return file_id_of(inode, o);
+}
+
+/* The image an exec installs: bprm->file. */
+int shim_exec_file_id(const void *bprm, struct sentinel_file_id *o)
+{
+	const struct linux_binprm *b = bprm;
+	const struct file *f = 0;
+
+	if (BPF_CORE_READ_INTO(&f, b, file) || !f)
+		return -1;
+	return shim_file_id(f, o);
+}

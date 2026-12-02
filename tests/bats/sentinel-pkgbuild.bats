@@ -1,0 +1,79 @@
+#!/usr/bin/env bats
+# packaging/aios-sentinel: sentineld is linked statically (S5 §1.1: nothing can
+# preload code into it) and the PKGBUILD's check() refuses a dynamic one; the
+# unit it installs puts the daemon under no seccomp filter (an exec under one
+# earns no trust mark, so a restart would be refused).
+# shellcheck disable=SC2016,SC1090
+
+# The unit directives that make systemd install a seccomp filter in the
+# service's processes (man 5 systemd.exec), and NoNewPrivileges=.
+SECCOMP_KEYS='SystemCallFilter|SystemCallArchitectures|SystemCallErrorNumber|SystemCallLog'
+SECCOMP_KEYS+='|MemoryDenyWriteExecute|RestrictNamespaces|LockPersonality|RestrictRealtime'
+SECCOMP_KEYS+='|RestrictSUIDSGID|RestrictAddressFamilies|PrivateDevices|DynamicUser'
+SECCOMP_KEYS+='|ProtectKernelTunables|ProtectKernelModules|ProtectKernelLogs|ProtectClock'
+SECCOMP_KEYS+='|ProtectHostname|NoNewPrivileges'
+
+setup() {
+    ROOT=$(readlink -f "$BATS_TEST_DIRNAME/../..")
+    PKGBUILD=$ROOT/packaging/aios-sentinel/PKGBUILD
+    UNIT=$ROOT/packaging/aios-sentinel/aios-sentinel.service
+    SRCDIR=$BATS_TEST_TMPDIR/src
+    BIN=$SRCDIR/target/x86_64-unknown-linux-gnu/release
+    mkdir -p "$BIN"
+}
+
+# run_check: source the PKGBUILD as makepkg would and run its check().
+run_check() {
+    run bash -c 'error() { echo "ERROR: $*" >&2; }
+        AIOS_SRC_ROOT=$1
+        srcdir=$2
+        source "$3"
+        check' _ "$ROOT" "$SRCDIR" "$PKGBUILD"
+}
+
+# seccomp_lines UNIT: the lines that set one of SECCOMP_KEYS (a comment naming
+# one is not a directive). grep: 0 found, 1 none, 2 unreadable.
+seccomp_lines() {
+    grep -En "^[[:space:]]*($SECCOMP_KEYS)[[:space:]]*=" "$1"
+}
+
+@test "build() links statically, for an explicit target" {
+    grep -qF -- '-C target-feature=+crt-static' "$PKGBUILD"
+    grep -qF -- '--target x86_64-unknown-linux-gnu' "$PKGBUILD"
+}
+
+@test "check() accepts a statically linked sentineld" {
+    file -b /usr/bin/ldconfig | grep -Eq 'static(-pie|ally)? linked' || skip "no static binary on this host"
+    cp /usr/bin/ldconfig "$BIN/sentineld"
+    run_check
+    [ "$status" -eq 0 ]
+}
+
+@test "check() refuses a dynamically linked sentineld" {
+    cp /usr/bin/true "$BIN/sentineld"
+    run_check
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"not statically linked"* ]]
+}
+
+@test "check() refuses a missing sentineld" {
+    run_check
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"not statically linked"* ]]
+}
+
+@test "aios-sentinel.service sets no directive that installs a seccomp filter" {
+    run seccomp_lines "$UNIT"
+    [ "$status" -eq 1 ] || { echo "status $status: $output"; return 1; }
+}
+
+@test "the seccomp check finds a directive, not a comment that names one" {
+    cp "$UNIT" "$BATS_TEST_TMPDIR/unit"
+    printf '# SystemCallFilter=@system-service\n' >>"$BATS_TEST_TMPDIR/unit"
+    run seccomp_lines "$BATS_TEST_TMPDIR/unit"
+    [ "$status" -eq 1 ]
+    printf '[Service]\n  MemoryDenyWriteExecute = yes\n' >>"$BATS_TEST_TMPDIR/unit"
+    run seccomp_lines "$BATS_TEST_TMPDIR/unit"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"MemoryDenyWriteExecute = yes"* ]]
+}

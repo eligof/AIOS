@@ -34,6 +34,19 @@ RestartPreventExitStatus=3
 OOMScoreAdjust=-1000
 LogsDirectory=aios/sentinel
 LogsDirectoryMode=0700
+# No seccomp sandboxing (S5 §1.1). sentineld is trusted by a mark the kernel
+# gives the exec of its binary, and an exec under a seccomp filter gets none:
+# the filter, or a user-notification supervisor behind it, could drive the
+# trusted process. An unmarked restart refuses to take the kernel side, so a
+# directive that makes systemd install a filter would turn every restart into
+# a lockdown: SystemCallFilter=, SystemCallArchitectures=,
+# SystemCallErrorNumber=, SystemCallLog=, MemoryDenyWriteExecute=,
+# RestrictNamespaces=, LockPersonality=, RestrictRealtime=, RestrictSUIDSGID=,
+# RestrictAddressFamilies=, PrivateDevices=, DynamicUser=,
+# ProtectKernelTunables=, ProtectKernelModules=, ProtectKernelLogs=,
+# ProtectClock=, ProtectHostname=. NoNewPrivileges= installs none itself; it
+# stays out with them as the flag an unprivileged filter needs.
+# tests/bats/sentinel-pkgbuild.bats refuses every one of them here.
 
 [Install]
 WantedBy=sysinit.target

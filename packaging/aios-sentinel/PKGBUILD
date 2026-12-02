@@ -42,18 +42,35 @@ prepare() {
 build() {
   cd "$_root/sentinel"
   # Same replacement as aios-cli (generic x86_64, no build paths in the binary).
-  export RUSTFLAGS="-C target-cpu=x86-64 -C opt-level=3 \
+  # +crt-static (S5 §1.1): nothing can preload code into sentineld. With
+  # --target, RUSTFLAGS reach only the target's artifacts; without it they
+  # also reach build scripts and proc macros, which cannot be built static.
+  # The inner eBPF build is not affected: aya-build sets its own
+  # CARGO_ENCODED_RUSTFLAGS.
+  export RUSTFLAGS="-C target-cpu=x86-64 -C opt-level=3 -C target-feature=+crt-static \
 --remap-path-prefix=$HOME=/home/builder \
 --remap-path-prefix=$_root=/build/aios"
   export CFLAGS="${CFLAGS//-march=native/-march=x86-64}"
   export CXXFLAGS="${CXXFLAGS//-march=native/-march=x86-64}"
   export CARGO_TARGET_DIR="$srcdir/target"
-  cargo build --release --frozen -p sentineld -p sentinel
+  cargo build --release --frozen --target x86_64-unknown-linux-gnu -p sentineld -p sentinel
+}
+
+check() {
+  # S5 §1.1: LD_PRELOAD, /etc/ld.so.preload and a swapped program interpreter
+  # must not be able to load code into the trusted daemon.
+  local bin="$srcdir/target/x86_64-unknown-linux-gnu/release/sentineld"
+  # "static-pie linked" (Rust's default) or "statically linked".
+  file -b "$bin" | grep -Eq 'static(-pie|ally)? linked' || {
+    error "sentineld is not statically linked: $(file -b "$bin")"
+    return 1
+  }
 }
 
 package() {
-  install -Dm755 "$srcdir/target/release/sentineld" "$pkgdir/usr/bin/sentineld"
-  install -Dm755 "$srcdir/target/release/sentinel" "$pkgdir/usr/bin/sentinel"
+  local out="$srcdir/target/x86_64-unknown-linux-gnu/release"
+  install -Dm755 "$out/sentineld" "$pkgdir/usr/bin/sentineld"
+  install -Dm755 "$out/sentinel" "$pkgdir/usr/bin/sentinel"
   install -Dm644 "$_root/packaging/aios-sentinel/aios-sentinel.service" \
     "$pkgdir/usr/lib/systemd/system/aios-sentinel.service"
 }

@@ -74,6 +74,9 @@ sentinel-check:
 	cd sentinel && PATH="$$HOME/.cargo/bin:$$PATH" $(CARGO) build -p ebpf-loadtest -p sentineld -p sentinel
 	cd sentinel && PATH="$$HOME/.cargo/bin:$$PATH" RUSTFLAGS="-C target-feature=+crt-static" \
 		$(CARGO) build --target x86_64-unknown-linux-gnu -p sentineld
+	cd sentinel && bin=$${CARGO_TARGET_DIR:-target}/x86_64-unknown-linux-gnu/debug/sentineld && \
+		file -b "$$bin" | grep -Eq 'static(-pie|ally)? linked' || { \
+		echo "sentinel: $$bin is not statically linked: $$(file -b "$$bin")" >&2; exit 1; }
 
 # The shipped binary reads no AIOS_* variable at all, so any AIOS_ string in it means an
 # override leaked into the release build. Only grep's "no match" (status 1) passes: a read

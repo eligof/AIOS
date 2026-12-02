@@ -12,7 +12,8 @@ depends=(systemd)
 # sentineld's build script compiles the kernel object with it, through bpf-linker. Neither
 # is a package here: `make tools` installs the pinned nightly (with rust-src) and
 # bpf-linker for the build user.
-makedepends=(rustup clang llvm libbpf)
+# file: check() asks it whether sentineld is statically linked.
+makedepends=(rustup clang llvm libbpf file)
 # !lto and !debug: see aios-cli.
 options=(!lto !debug)
 

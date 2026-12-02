@@ -91,6 +91,12 @@ pub fn guard_message(reason: GuardReason) -> &'static str {
         }
         GuardReason::Cgroup => "refused: a write to sentineld's cgroup",
         GuardReason::Mount => "a mount over Sentinel's files or one of their parent directories",
+        GuardReason::OomAdj => {
+            "refused: raising sentineld's oom_score_adj (the OOM killer's SIGKILL passes no hook)"
+        }
+        GuardReason::Perf => {
+            "refused: a perf event aimed at sentineld (a sigtrap event's SIGTRAP passes no hook)"
+        }
         GuardReason::Rlimit => "refused: a change to sentineld's resource limits",
     }
 }

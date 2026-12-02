@@ -6,7 +6,7 @@
 //! image is the recorded `SENTINEL_EXE` and copied to every child (S5 §1.1).
 //! A tgid is never trusted: it outlives the process that owned it.
 
-use crate::maps::{CONFIG, GUARDED_BPF, GUARDED_MNTPTS, SENTINEL_EXE, TRUST};
+use crate::maps::{CONFIG, GUARDED_BPF, GUARDED_MNTPTS, SENTINEL_EXE, SHUTDOWN_EXE, TRUST};
 use crate::{emit, facts_kern, shim};
 use aya_ebpf::bindings::task_struct;
 use aya_ebpf::helpers::bpf_get_current_pid_tgid;
@@ -66,6 +66,59 @@ pub fn current_tgid() -> u32 {
 #[inline(always)]
 pub fn exempt() -> bool {
     current_tgid() == 1 || current_is_daemon()
+}
+
+/// Is the current task PID 1 running systemd-shutdown -- the end of a
+/// shutdown, which ends every process (S5 §1.2)? The manager itself, PID 1
+/// before it execs that, is not: `systemctl kill` goes through it.
+#[inline(always)]
+pub fn pid1_shutting_down() -> bool {
+    if current_tgid() != 1 {
+        return false;
+    }
+    match SHUTDOWN_EXE.get(0) {
+        Some(want) if want.is_set() => (unsafe { shim::current_exe_file_id() }) == Some(*want),
+        _ => false,
+    }
+}
+
+/// Who may signal the daemon: itself, and PID 1 as systemd-shutdown.
+#[inline(always)]
+pub fn signal_exempt() -> bool {
+    current_is_daemon() || pid1_shutting_down()
+}
+
+/// The daemon's tgid (`CONFIG.daemon_tgid`), for protection only; 0 unset.
+#[inline(always)]
+pub fn daemon_tgid() -> u32 {
+    CONFIG.get(0).map(|c| c.daemon_tgid).unwrap_or(0)
+}
+
+/// perf_event_alloc(event, ret@1): a per-task perf event aimed at one of
+/// the daemon's threads -- a `sigtrap` event's SIGTRAP is
+/// force_sig_perf(), which never passes task_kill, and with CAP_PERFMON and
+/// CAP_KILL perf_event_open makes no ptrace check -- is refused to everyone
+/// but the daemon (S5 §1.2). Fails closed.
+#[lsm(hook = "perf_event_alloc")]
+pub fn guard_perf(ctx: LsmContext) -> i32 {
+    unsafe {
+        let ret: i64 = ctx.arg(1);
+        if ret != 0 {
+            return ret as i32;
+        }
+        if !selfguard_on() || current_is_daemon() {
+            return 0;
+        }
+        let want = daemon_tgid();
+        if want == 0 {
+            return 0;
+        }
+        match shim::perf_target_tgid(ctx.arg(0)) {
+            Some(None) => 0,
+            Some(Some(t)) if t != want => 0,
+            _ => refuse(GuardReason::Perf),
+        }
+    }
 }
 
 /// Mark an event being built as a self-guard refusal.

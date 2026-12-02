@@ -1,6 +1,7 @@
 #!/bin/sh
-# Runs inside the VM as root. S5 §1.2: with no daemon running -- OOM-killed,
-# the one way the guard leaves open to root -- the pinned programs alone keep
+# Runs inside the VM as root. S5 §1.2: with no daemon running -- crashed (a
+# debug-only crash trigger: root has no way left to kill it) -- the pinned
+# programs alone keep
 # the bpffs that holds the pins mounted. With / rshared, as systemd mounts
 # it, refused:
 #  (a) a recursive bind of /sys (legacy mount(2)) under a tmpfs, then a lazy
@@ -90,18 +91,17 @@ alive_kernel_side() { # desc
     expect errno=1 "$1: a kprobe load" $D/bpf_ops prog kprobe
 }
 
-start 1
+start 1 --test-crash-on $D/crash1
 D1=$PID
 grep -F "guarding BPF objects" $D/err1
 assert_contains $D/err1 "mountpoints "
 
-# No daemon: the kernel's OOM SIGKILL never passes task_kill.
-echo 1000 >"/proc/$D1/oom_score_adj"
-echo f >/proc/sysrq-trigger
+# No daemon: it crashes.
+touch $D/crash1
 i=0
 while [ -d "/proc/$D1" ] && ! grep -q '^State:[[:space:]]*Z' "/proc/$D1/status" 2>/dev/null; do
     i=$((i + 1))
-    [ "$i" -le 100 ] || { echo "ASSERT FAIL: the OOM killer did not take the daemon"; exit 1; }
+    [ "$i" -le 100 ] || { echo "ASSERT FAIL: the daemon did not crash"; exit 1; }
     sleep 0.1
 done
 wait "$D1" 2>/dev/null || true

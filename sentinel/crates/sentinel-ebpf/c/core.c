@@ -464,3 +464,97 @@ int shim_current_mnt_ns_inum(const void *task, unsigned int *inum)
 
 	return BPF_CORE_READ_INTO(inum, t, nsproxy, mnt_ns, ns.inum);
 }
+
+/* ---- what kills the daemon without task_kill (S5 §1.2) ---- */
+
+/* FileId of the current task's executable (mm->exe_file). */
+int shim_current_exe_file_id(struct sentinel_file_id *o)
+{
+	const struct task_struct *t = (const void *)bpf_get_current_task();
+	const struct file *f = 0;
+
+	if (BPF_CORE_READ_INTO(&f, t, mm, exe_file) || !f)
+		return -1;
+	return shim_file_id(f, o);
+}
+
+/* tgid of the task a pid names (pid->tasks[PIDTYPE_PID]); 0 when it has none. */
+static __always_inline int pid_task_tgid(const struct pid *pid, unsigned int *tgid)
+{
+	unsigned long off = bpf_core_field_offset(((struct task_struct *)0)->pid_links);
+	const struct hlist_node *first = 0;
+	const struct task_struct *t;
+	int tg = 0;
+
+	if (BPF_CORE_READ_INTO(&first, pid, tasks[0].first))
+		return -1;
+	if (!first) {
+		*tgid = 0;
+		return 0;
+	}
+	t = (const void *)((const char *)first - off);
+	if (BPF_CORE_READ_INTO(&tg, t, tgid))
+		return -1;
+	*tgid = (unsigned int)tg;
+	return 0;
+}
+
+/* For a write-open of /proc/<pid>/oom_score_adj or oom_adj (procfs, those
+ * names): 1, with the tgid of the task it belongs to. 0 for every other
+ * file; negative when such a file's task cannot be read. */
+int shim_proc_oom_target(const void *file, unsigned int *tgid)
+{
+	const struct file *f = file;
+	const struct inode *inode = 0;
+	const struct super_block *sb = 0;
+	const struct dentry *d = 0;
+	const unsigned char *name = 0;
+	const struct proc_inode *pi;
+	const struct pid *pid = 0;
+	unsigned long magic = 0;
+	unsigned long off = bpf_core_field_offset(((struct proc_inode *)0)->vfs_inode);
+	char n[16] = {};
+
+	if (BPF_CORE_READ_INTO(&inode, f, f_inode) || !inode)
+		return 0;
+	if (BPF_CORE_READ_INTO(&sb, inode, i_sb) || !sb)
+		return 0;
+	if (BPF_CORE_READ_INTO(&magic, sb, s_magic) || magic != SENTINEL_PROC_SUPER_MAGIC)
+		return 0;
+	if (BPF_CORE_READ_INTO(&d, f, f_path.dentry) || !d)
+		return 0;
+	if (BPF_CORE_READ_INTO(&name, d, d_name.name) || !name)
+		return 0;
+	if (bpf_probe_read_kernel_str(n, sizeof(n), name) < 0)
+		return 0;
+	if (!(n[0] == 'o' && n[1] == 'o' && n[2] == 'm' && n[3] == '_'))
+		return 0;
+	if (!((n[4] == 'a' && n[5] == 'd' && n[6] == 'j' && n[7] == 0) ||
+	      (n[4] == 's' && n[5] == 'c' && n[6] == 'o' && n[7] == 'r' && n[8] == 'e' &&
+	       n[9] == '_' && n[10] == 'a' && n[11] == 'd' && n[12] == 'j' && n[13] == 0)))
+		return 0;
+	pi = (const void *)((const char *)inode - off);
+	if (BPF_CORE_READ_INTO(&pid, pi, pid) || !pid)
+		return -1;
+	if (pid_task_tgid(pid, tgid))
+		return -1;
+	return 1;
+}
+
+/* A perf event's target task (event->hw.target): 1 with its tgid, 0 for an
+ * event with no target task, negative when unreadable. */
+int shim_perf_target_tgid(const void *event, unsigned int *tgid)
+{
+	const struct perf_event *e = event;
+	const struct task_struct *t = 0;
+	int tg = 0;
+
+	if (BPF_CORE_READ_INTO(&t, e, hw.target))
+		return -1;
+	if (!t)
+		return 0;
+	if (BPF_CORE_READ_INTO(&tg, t, tgid))
+		return -1;
+	*tgid = (unsigned int)tg;
+	return 1;
+}

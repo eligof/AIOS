@@ -9,6 +9,7 @@ struct sentinel_file_id { unsigned int kind; unsigned int dev; unsigned long lon
 #define SENTINEL_FILE_ID_BTRFS 1
 #define SENTINEL_FILE_ID_DEV 2
 #define SENTINEL_BTRFS_SUPER_MAGIC 0x9123683EUL
+#define SENTINEL_PROC_SUPER_MAGIC 0x9fa0UL
 /* linux_binprm.unsafe bits (include/linux/security.h). */
 #define SENTINEL_LSM_UNSAFE_SHARE 1
 #define SENTINEL_LSM_UNSAFE_PTRACE 2

@@ -168,9 +168,12 @@ pub struct PortRange {
 #[derive(Clone, Copy)]
 pub struct KConfig {
     pub lockdown_after_ns: u64,
-    /// Was `sentineld_tgid`: trust is the TRUST mark now (S5 §1.1). Unused:
-    /// the bpffs umount guard keys on mount ids in `GUARDED_BPF` (S5 §1.2).
-    pub _reserved: u32,
+    /// The daemon's tgid, for protection only -- never for trust, which is
+    /// the TRUST mark (S5 §1.1): writes to its `oom_score_adj`/`oom_adj` and
+    /// perf events aimed at its threads are refused to unmarked tasks. A
+    /// trust-mark lookup needs a trusted task pointer, and the task a procfs
+    /// inode or a perf event names is not one. 0 = not set.
+    pub daemon_tgid: u32,
     pub flags: u32,
     /// mnt_id of the read-only /usr mount (lockdown allows exec only from it).
     pub usr_mnt_id: u32,
@@ -361,6 +364,13 @@ pub enum GuardReason {
     Mount = 8,
     /// A change to the daemon's resource limits by anyone but the daemon.
     Rlimit = 9,
+    /// A write-open of the daemon's `/proc/<pid>/oom_score_adj` or
+    /// `oom_adj` by anyone but the daemon: raising it lets the OOM killer
+    /// take the daemon, whose SIGKILL never passes task_kill.
+    OomAdj = 10,
+    /// A perf event aimed at one of the daemon's threads by anyone but the
+    /// daemon: a `sigtrap` event's SIGTRAP never passes task_kill.
+    Perf = 11,
 }
 
 impl GuardReason {
@@ -375,6 +385,8 @@ impl GuardReason {
             7 => Some(GuardReason::Cgroup),
             8 => Some(GuardReason::Mount),
             9 => Some(GuardReason::Rlimit),
+            10 => Some(GuardReason::OomAdj),
+            11 => Some(GuardReason::Perf),
             _ => None,
         }
     }
@@ -391,6 +403,8 @@ impl GuardReason {
             GuardReason::Cgroup => "cgroup",
             GuardReason::Mount => "mount",
             GuardReason::Rlimit => "rlimit",
+            GuardReason::OomAdj => "oom-adj",
+            GuardReason::Perf => "perf",
         }
     }
 }
@@ -574,13 +588,15 @@ mod tests {
 
     #[test]
     fn guard_reasons_round_trip_and_are_named() {
-        for v in 1..=9u8 {
+        for v in 1..=11u8 {
             let r = GuardReason::from_u8(v).expect("a reason");
             assert_eq!(r as u8, v);
             assert!(!r.name().is_empty());
         }
         assert_eq!(GuardReason::from_u8(0), None);
-        assert_eq!(GuardReason::from_u8(10), None);
+        assert_eq!(GuardReason::from_u8(12), None);
+        assert_eq!(GuardReason::OomAdj.name(), "oom-adj");
+        assert_eq!(GuardReason::Perf.name(), "perf");
         assert_eq!(GuardReason::Rlimit.name(), "rlimit");
         assert_eq!(GuardReason::BpfFd.name(), "bpf-fd");
         assert_eq!(GuardReason::Mount.name(), "mount");

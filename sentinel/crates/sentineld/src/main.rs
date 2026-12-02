@@ -56,9 +56,50 @@ struct Cli {
     /// instance dying, the same way `ebpf-loadtest` takes `--selfguard`.
     #[arg(long)]
     no_selfguard: bool,
+    /// systemd-shutdown: PID 1 running it -- the end of a shutdown -- is the
+    /// only process besides the daemon that may signal it (S5 §1.2).
+    #[arg(long, default_value = "/usr/lib/systemd/systemd-shutdown")]
+    shutdown_exe: PathBuf,
+    /// Debug builds only: exit at once, as a crash would, when this path
+    /// appears. The VM scenarios need the daemon dead with its guard on, and
+    /// nothing else may kill it.
+    #[cfg(debug_assertions)]
+    #[arg(long, hide = true)]
+    test_crash_on: Option<PathBuf>,
+}
+
+/// SIGTERM, blocked in every thread and taken by one (S5 §1.2): the
+/// self-guard lets only PID 1 running systemd-shutdown send it, and the
+/// daemon exits for nothing else -- with `--no-selfguard` too.
+fn block_sigterm() -> libc::sigset_t {
+    // SAFETY: a zeroed sigset_t initialised by sigemptyset; plain libc calls.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        set
+    }
+}
+
+fn take_sigterm(set: libc::sigset_t, shutdown: Option<sentinel_common::wire::FileId>) {
+    loop {
+        let mut sig = 0;
+        // SAFETY: `set` is an initialised sigset_t; `sig` a valid out-pointer.
+        if unsafe { libc::sigwait(&set, &mut sig) } != 0 || sig != libc::SIGTERM {
+            continue;
+        }
+        if sentineld::loader::pid1_is_shutdown(shutdown) {
+            eprintln!("sentineld: SIGTERM from systemd-shutdown; exiting");
+            std::process::exit(0);
+        }
+        eprintln!("sentineld: SIGTERM ignored: PID 1 is not systemd-shutdown");
+    }
 }
 
 fn main() -> Result<()> {
+    // Before any thread exists, so every thread inherits the mask.
+    let sigterm = block_sigterm();
     let cli = Cli::parse();
 
     // 1. Configuration. An absent file means the documented defaults (§11.1).
@@ -117,8 +158,24 @@ fn main() -> Result<()> {
         !cli.no_selfguard,
         &rules.tables,
         &guarded,
+        &cli.shutdown_exe,
     )
     .map_err(|e| anyhow::anyhow!("cannot start the kernel side: {e}"))?;
+    {
+        let shutdown = real.shutdown_exe;
+        std::thread::spawn(move || take_sigterm(sigterm, shutdown));
+    }
+    #[cfg(debug_assertions)]
+    if let Some(path) = cli.test_crash_on.clone() {
+        std::thread::spawn(move || loop {
+            if path.exists() {
+                eprintln!("sentineld: test crash ({} appeared)", path.display());
+                // SAFETY: _exit ends the process at once, as a crash would.
+                unsafe { libc::_exit(137) };
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        });
+    }
     let degraded = real.mode == Mode::Degraded;
     let attached = real.attached.clone();
     let trust_warning = real.trust_warning.clone();

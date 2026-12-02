@@ -89,6 +89,9 @@ unsafe extern "C" {
     fn shim_mount_walk_step(w: *mut MountWalk) -> i32;
     fn shim_path_mount_root(path: *const c_void, mnt: *mut *const c_void) -> i32;
     fn shim_current_mnt_ns_inum(task: *const c_void, inum: *mut u32) -> i32;
+    fn shim_current_exe_file_id(out: *mut FileId) -> i32;
+    fn shim_proc_oom_target(file: *const c_void, tgid: *mut u32) -> i32;
+    fn shim_perf_target_tgid(event: *const c_void, tgid: *mut u32) -> i32;
 }
 
 /// Core ids of the current task (pid/tid/ppid/uid/euid + cgroup id).
@@ -375,5 +378,38 @@ pub unsafe fn current_mnt_ns_inum() -> Option<u32> {
         Some(v)
     } else {
         None
+    }
+}
+
+/// `FileId` of the current task's executable.
+pub unsafe fn current_exe_file_id() -> Option<FileId> {
+    let mut o = FileId::NONE;
+    if shim_current_exe_file_id(&mut o) == 0 && o.is_set() {
+        Some(o)
+    } else {
+        None
+    }
+}
+
+/// For a `/proc/<pid>/oom_score_adj` or `oom_adj` file: `Some(Some(tgid))`
+/// of its task; `Some(None)` for any other file; `None` when such a file's
+/// task cannot be read.
+pub unsafe fn proc_oom_target(file: *const c_void) -> Option<Option<u32>> {
+    let mut v = 0u32;
+    match shim_proc_oom_target(file, &mut v) {
+        1 => Some(Some(v)),
+        0 => Some(None),
+        _ => None,
+    }
+}
+
+/// A perf event's target task's tgid: `Some(None)` for an event with none,
+/// `None` when unreadable.
+pub unsafe fn perf_target_tgid(event: *const c_void) -> Option<Option<u32>> {
+    let mut v = 0u32;
+    match shim_perf_target_tgid(event, &mut v) {
+        1 => Some(Some(v)),
+        0 => Some(None),
+        _ => None,
     }
 }

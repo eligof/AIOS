@@ -241,6 +241,21 @@ unsafe fn try_open(ctx: &LsmContext) -> Result<i32, i32> {
     let file: *const c_void = ctx.arg(0);
     // Self-guard: deny write-intent opens of Sentinel's own files (FMODE_WRITE = 2).
     if crate::guard::selfguard_on() {
+        // The daemon's oom_score_adj / oom_adj (S5 §1.2): raised, the OOM
+        // killer takes the daemon with a SIGKILL that never passes
+        // task_kill. Decided before anything else; fails closed.
+        let want = crate::guard::daemon_tgid();
+        if want != 0 && !crate::guard::current_is_daemon() {
+            if let Some((_, _, fmode)) = shim::file_path(file) {
+                if fmode & 2 != 0 {
+                    match shim::proc_oom_target(file) {
+                        Some(None) => {}
+                        Some(Some(t)) if t != want => {}
+                        _ => return Err(crate::guard::refuse(GuardReason::OomAdj)),
+                    }
+                }
+            }
+        }
         if let Some((mnt, dentry, fmode)) = shim::file_path(file) {
             if fmode & 2 != 0
                 && crate::guard::parent_under_guard(mnt, dentry)
@@ -550,7 +565,10 @@ unsafe fn try_signal(ctx: &LsmContext) -> Result<i32, i32> {
     }
     let sig: u32 = ctx.arg(2);
     let target_tgid = shim::task_tgid(target as *const c_void).unwrap_or(0);
-    let refuse = crate::guard::selfguard_on() && !crate::guard::exempt();
+    // PID 1 too, unless it is systemd-shutdown (S5 §1.2): the manager
+    // signals for `systemctl kill`; the unit's slice keeps it from stopping
+    // the daemon at shutdown.
+    let refuse = crate::guard::selfguard_on() && !crate::guard::signal_exempt();
     let mut deny = None;
     if let Some(mut e) = emit::reserve() {
         let p = e.as_mut_ptr();

@@ -11,12 +11,17 @@ typedef __u16 __be16; typedef __u32 __be32; typedef __u64 __be64;
 typedef __u16 __le16; typedef __u32 __le32; typedef __u64 __le64;
 typedef __u16 __sum16; typedef __u32 __wsum;
 #pragma clang attribute push (__attribute__((preserve_access_index)), apply_to = record)
+struct hlist_node { struct hlist_node *next, **pprev; };
+struct hlist_head { struct hlist_node *first; };
 /* seccomp.mode: 0 = SECCOMP_MODE_DISABLED. */
 struct seccomp { int mode; };
 /* S5 §1.2: the current task's mount namespace (nsfs inode number). */
 struct ns_common { unsigned int inum; };
 struct mnt_namespace { struct ns_common ns; };
 struct nsproxy { struct mnt_namespace *mnt_ns; };
+struct file;
+/* S5 §1.2: the executable of PID 1 (systemd-shutdown at the very end). */
+struct mm_struct { struct file *exe_file; };
 struct task_struct {
     int pid; int tgid;
     int exit_code;
@@ -24,6 +29,8 @@ struct task_struct {
     const struct cred *cred;
     struct seccomp seccomp;
     struct nsproxy *nsproxy;
+    struct mm_struct *mm;
+    struct hlist_node pid_links[4];
 };
 /* kuid_t/kgid_t are struct { uid_t val; } in-kernel; the shim reads ->val */
 typedef struct { __u32 val; } kuid_t;
@@ -35,6 +42,11 @@ struct inode;
 struct dentry { struct qstr d_name; struct inode *d_inode; struct dentry *d_parent; };
 struct super_block { unsigned int s_dev; unsigned long s_magic; };
 struct inode { unsigned short i_mode; unsigned int i_nlink; unsigned int i_rdev; unsigned long i_ino; struct super_block *i_sb; };
+/* S5 §1.2: the task a /proc/<pid>/ inode names, and a perf event's target. */
+struct pid { struct hlist_head tasks[4]; };
+struct proc_inode { struct pid *pid; struct inode vfs_inode; };
+struct hw_perf_event { struct task_struct *target; };
+struct perf_event { struct hw_perf_event hw; };
 /* FileId on btrfs: BTRFS_I(inode)->root->root_key.objectid, the id statx
  * reports as stx_subvol. btrfs is built in (CONFIG_BTRFS_FS=y), so these are
  * in vmlinux BTF; CO-RE matches the members by name. */

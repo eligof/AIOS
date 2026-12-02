@@ -1,7 +1,8 @@
 #!/bin/sh
 # Runs inside the VM as root. S5 §1.1: trust comes from an exec-time mark,
-# not a tgid. With every guard on, the daemon dies the one way the guard
-# leaves open to root (the kernel's OOM SIGKILL never passes task_kill), a
+# not a tgid. With every guard on, root cannot kill the daemon -- not with a
+# signal, nor by raising its oom_score_adj or oom_adj for the OOM killer
+# (S5 §1.2) -- so it dies as a crash would (a debug-only crash trigger); a
 # new process takes over its pid, and a second daemon restarts on the pins.
 #  (a) the process that reused the dead daemon's pid is NOT trusted: its
 #      write to a guarded file is refused (keyed on a tgid it was exempt;
@@ -13,7 +14,8 @@
 #  (d) nothing else earns the mark or reaches the daemon around task_kill:
 #      a copy of the binary, the same subvolume and inode on another btrfs,
 #      a traced exec (whose tracer would drive it), an exec under seccomp;
-#      SIGKILL through F_SETOWN/F_SETSIG, and a lowered RLIMIT_CPU; and no
+#      SIGKILL through F_SETOWN/F_SETSIG, a lowered RLIMIT_CPU, and a perf
+#      event with sigtrap on each of its threads (S5 §1.2); and no
 #      code runs in a clean, marked exec of the binary before its own: it is
 #      linked statically, so LD_PRELOAD, /etc/ld.so.preload and a program
 #      interpreter bind-mounted in a private mount namespace load nothing;
@@ -120,7 +122,7 @@ alive() {
 }
 
 $BIN --config $D/sentinel.toml --rules $D/rules --alerts $D/alerts \
-    --socket $D/sock1 --state $D/state >$D/out1 2>$D/err1 &
+    --socket $D/sock1 --state $D/state --test-crash-on $D/crash1 >$D/out1 2>$D/err1 &
 D1=$!
 ready 1
 cat $D/err1
@@ -131,12 +133,24 @@ kill -STOP "$D1" 2>/dev/null || rc=$?
 [ "$rc" -ne 0 ] || { echo "ASSERT FAIL: root stopped the first daemon"; exit 1; }
 echo "root's SIGSTOP to the first daemon was refused"
 
-# Kill the first daemon the way the self-guard cannot see: the OOM killer's
-# SIGKILL comes from the kernel (SEND_SIG_PRIV) and never reaches task_kill.
-# (A documented limit: the lockdown is what answers the daemon's death.)
-echo 1000 >"/proc/$D1/oom_score_adj"
-echo f >/proc/sysrq-trigger
-exited "$D1" 10 || { echo "ASSERT FAIL: the OOM killer did not take the first daemon"; exit 1; }
+# The OOM killer's SIGKILL comes from the kernel and never reaches
+# task_kill: root may not raise the daemon's oom_score_adj (or the legacy
+# oom_adj), through the process or one of its threads (S5 §1.2).
+TID=""
+for t in "/proc/$D1"/task/*; do
+    [ "${t##*/}" = "$D1" ] || { TID=${t##*/}; break; }
+done
+[ -n "$TID" ] || { echo "ASSERT FAIL: the first daemon has no thread but its main one"; exit 1; }
+for f in "/proc/$D1/oom_score_adj" "/proc/$D1/oom_adj" "/proc/$D1/task/$TID/oom_score_adj"; do
+    rc=0
+    (echo 1000 >"$f") 2>/dev/null || rc=$?
+    [ "$rc" -ne 0 ] || { echo "ASSERT FAIL: root raised $f"; exit 1; }
+done
+[ "$(cat /proc/$D1/oom_score_adj)" = 0 ] || { echo "ASSERT FAIL: oom_score_adj is $(cat /proc/$D1/oom_score_adj)"; exit 1; }
+echo "root could not raise the first daemon's oom_score_adj or oom_adj"
+# Nothing root does kills it: it dies as a crash would.
+touch $D/crash1
+exited "$D1" 10 || { echo "ASSERT FAIL: the first daemon did not crash"; exit 1; }
 wait "$D1" 2>/dev/null || true
 [ ! -d "/proc/$D1" ] || { echo "ASSERT FAIL: the first daemon was not reaped"; exit 1; }
 echo "first daemon $D1 is gone"
@@ -295,6 +309,16 @@ sleep 0.5
 alive "$D2" || { echo "ASSERT FAIL: the daemon died of a SIGKILL sent through F_SETSIG"; exit 1; }
 echo "(d) a SIGKILL through F_SETOWN/F_SETSIG did not reach the daemon"
 
+# (d) A perf event with sigtrap on each of the daemon's threads: the
+# kernel's SIGTRAP (force_sig_perf) skips task_kill, and with CAP_PERFMON
+# and CAP_KILL perf_event_open makes no ptrace check.
+"$CC" -o $D/perf_sigtrap tests/vm/payloads/perf_sigtrap.c
+timeout 20 $D/perf_sigtrap "$D2" >$D/perf.out 2>&1 || true
+cat $D/perf.out
+assert_contains $D/perf.out "opened 0"
+alive "$D2" || { echo "ASSERT FAIL: the daemon died of a perf sigtrap event"; exit 1; }
+echo "(d) no perf event could be aimed at the daemon's threads"
+
 # (d) A lowered RLIMIT_CPU is a kernel SIGXCPU/SIGKILL that skips task_kill.
 python3 - "$D2" >$D/rlimit.out 2>&1 <<'PY' || true
 import resource, sys
@@ -394,7 +418,7 @@ for a in alerts:
     ev = a.get("event") or {}
     if a.get("severity") == "critical" and a.get("outcome") == "denied":
         seen.add(ev.get("guard"))
-missing = {"file", "signal", "rlimit", "bpf-fd"} - seen
+missing = {"file", "signal", "rlimit", "bpf-fd", "oom-adj", "perf"} - seen
 if missing:
     print("ASSERT FAIL: no critical, denied self-guard alert for", sorted(missing))
     sys.exit(1)

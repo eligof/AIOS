@@ -12,7 +12,7 @@ use sentinel_common::wire::{CidrEntry, PortRange};
 pub const PIN_ROOT: &str = "/sys/fs/bpf/aios-sentinel";
 
 /// Every map the daemon binds, from the S2 ABI and S5 §1.
-pub const MAP_NAMES: [&str; 17] = [
+pub const MAP_NAMES: [&str; 18] = [
     "EVENTS",
     "DROPS",
     "HEARTBEAT",
@@ -30,6 +30,7 @@ pub const MAP_NAMES: [&str; 17] = [
     "SENTINEL_EXE",
     "GUARDED_BPF",
     "GUARDED_MNTPTS",
+    "SHUTDOWN_EXE",
 ];
 
 /// LSM programs as `(program name, kernel hook name)`. `Lsm::load` takes the
@@ -38,7 +39,7 @@ pub const MAP_NAMES: [&str; 17] = [
 /// is last on purpose: attaching it earlier would make the loader observe
 /// its own setup `bpf()` calls; the BPF-object and bpffs guards come just
 /// before it (S5 §1.2).
-pub const LSM_PROGRAMS: [(&str, &str); 27] = [
+pub const LSM_PROGRAMS: [(&str, &str); 28] = [
     ("exec_commit", "bprm_committed_creds"),
     ("task_alloc", "task_alloc"),
     ("exec", "bprm_check_security"),
@@ -52,6 +53,7 @@ pub const LSM_PROGRAMS: [(&str, &str); 27] = [
     ("signal", "task_kill"),
     ("guard_sigio", "file_send_sigiotask"),
     ("guard_rlimit", "task_setrlimit"),
+    ("guard_perf", "perf_event_alloc"),
     ("guard_unlink", "path_unlink"),
     ("guard_rmdir", "path_rmdir"),
     ("guard_rename", "path_rename"),
@@ -77,7 +79,7 @@ pub const OTHER_PROGRAMS: [&str; 4] = ["fork", "exit", "write_refused", "memfd"]
 /// gives no `FdLink` for a `TracePointLink`, so there is nothing to pin. A
 /// restart that reuses the pins therefore re-attaches that one program —
 /// cheap, and the alternative is losing memfd events after every restart.
-pub const PINNED_LINKS: [&str; 30] = [
+pub const PINNED_LINKS: [&str; 31] = [
     "exec_commit",
     "task_alloc",
     "exec",
@@ -91,6 +93,7 @@ pub const PINNED_LINKS: [&str; 30] = [
     "signal",
     "guard_sigio",
     "guard_rlimit",
+    "guard_perf",
     "guard_unlink",
     "guard_rmdir",
     "guard_rename",
@@ -282,6 +285,9 @@ pub struct RealKernel {
     /// `GUARDED_BPF`-shaped maps that hold objects but that no loaded LSM
     /// program uses, seen at start: decoys left to block a start (S5 §1.2).
     pub decoys: Vec<u32>,
+    /// The `FileId` of systemd-shutdown, when it was found: PID 1 running it
+    /// may signal the daemon (S5 §1.2).
+    pub shutdown_exe: Option<sentinel_common::wire::FileId>,
     /// The single-instance lock on the pin directory, held for the
     /// daemon's lifetime (taken again when the pins move to a new bpffs).
     _instance_lock: std::os::fd::OwnedFd,
@@ -307,6 +313,7 @@ impl RealKernel {
         selfguard: bool,
         tables: &sentinel_rules::compile::Tables,
         guarded: &[PathBuf],
+        shutdown_exe: &Path,
     ) -> Result<RealKernel, KernelError> {
         // The bpffs guard keeps the mounts the pins hang on in the system's
         // mount table; in a private mount namespace it would keep a copy,
@@ -324,9 +331,17 @@ impl RealKernel {
         let on_overlayfs = sentinel_sys::fileid::on_overlayfs(Path::new("/proc/self/exe"))
             .map_err(|e| KernelError(format!("cannot statfs /proc/self/exe: {e}")))?;
 
+        // systemd-shutdown: PID 1 running it ends every process, the daemon
+        // included; PID 1 as the manager may not signal the daemon (S5 §1.2).
+        // Absent (no systemd), PID 1 never may.
+        let shutdown = match sentinel_sys::fileid::of_path(shutdown_exe) {
+            Ok(id) => Some(id),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return ke(format!("cannot identify {}: {e}", shutdown_exe.display())),
+        };
         let cfg = sentinel_common::wire::KConfig {
             lockdown_after_ns,
-            _reserved: 0,
+            daemon_tgid: std::process::id(),
             flags: (if enforce {
                 sentinel_common::wire::CFG_ENFORCE
             } else {
@@ -357,6 +372,7 @@ impl RealKernel {
         let data = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/sentinel-ebpf"));
         let start = Start {
             cfg,
+            shutdown: shutdown.unwrap_or(sentinel_common::wire::FileId::NONE),
             exe,
             on_overlayfs,
             tables,
@@ -448,6 +464,7 @@ impl RealKernel {
             attached: PINNED_LINKS.iter().map(|p| (*p).to_string()).collect(),
             ring: Some(ring),
             reused_pins: true,
+            shutdown_exe: st.shutdown.is_set().then_some(st.shutdown),
             trust_warning: trust_warning(st.on_overlayfs),
             decoys: sides.decoys,
             _instance_lock: lock,
@@ -457,6 +474,7 @@ impl RealKernel {
             mounts: Vec::new(),
         };
         k.config(st.cfg)?;
+        set_array(&mut k.bpf, "SHUTDOWN_EXE", 0, PodFileId(st.shutdown))?;
         k.swap_rules(st.tables)?;
         k.seed_guarded()?;
         k.attach_memfd()?;
@@ -498,6 +516,7 @@ impl RealKernel {
 
         // 1. CONFIG, before attaching anything.
         set_array(&mut bpf, "CONFIG", 0, PodConfig(st.cfg))?;
+        set_array(&mut bpf, "SHUTDOWN_EXE", 0, PodFileId(st.shutdown))?;
 
         // 2. Rules and lookup tables.
         write_tables(&mut bpf, st.tables)?;
@@ -611,6 +630,7 @@ impl RealKernel {
             attached,
             ring: Some(ring),
             reused_pins: false,
+            shutdown_exe: st.shutdown.is_set().then_some(st.shutdown),
             trust_warning: trust_warning(st.on_overlayfs),
             decoys: sides.decoys,
             _instance_lock: lock,
@@ -826,9 +846,27 @@ fn uncover(path: &Path, want: u64) -> Result<usize, KernelError> {
     ke(format!("more than 16 mounts cover {}", path.display()))
 }
 
+/// Whether PID 1 now runs `shutdown`, the executable recorded at start: its
+/// SIGTERM is the end of a shutdown, which the daemon obeys (S5 §1.2).
+pub fn pid1_is_shutdown(shutdown: Option<sentinel_common::wire::FileId>) -> bool {
+    shutdown_matches(
+        sentinel_sys::fileid::of_path(Path::new("/proc/1/exe")).ok(),
+        shutdown,
+    )
+}
+
+/// PID 1's executable is the recorded systemd-shutdown (both known).
+pub fn shutdown_matches(
+    pid1: Option<sentinel_common::wire::FileId>,
+    shutdown: Option<sentinel_common::wire::FileId>,
+) -> bool {
+    matches!((pid1, shutdown), (Some(a), Some(b)) if a.is_set() && a == b)
+}
+
 /// What both start paths need.
 struct Start<'a> {
     cfg: sentinel_common::wire::KConfig,
+    shutdown: sentinel_common::wire::FileId,
     exe: sentinel_common::wire::FileId,
     on_overlayfs: bool,
     tables: &'a sentinel_rules::compile::Tables,
@@ -1722,7 +1760,8 @@ mod tests {
         assert_eq!(by_prog["bpf"], "bpf");
         assert_eq!(by_prog["guard_sigio"], "file_send_sigiotask");
         assert_eq!(by_prog["guard_rlimit"], "task_setrlimit");
-        assert_eq!(LSM_PROGRAMS.len(), 27);
+        assert_eq!(LSM_PROGRAMS.len(), 28);
+        assert_eq!(by_prog["guard_perf"], "perf_event_alloc");
     }
 
     #[test]
@@ -1740,8 +1779,8 @@ mod tests {
         assert!(PINNED_LINKS.contains(&"task_alloc"));
         assert!(PINNED_LINKS.contains(&"guard_sigio"));
         assert!(PINNED_LINKS.contains(&"guard_rlimit"));
-        assert_eq!(MAP_NAMES.len(), 17);
-        assert_eq!(PINNED_LINKS.len(), 30);
+        assert_eq!(MAP_NAMES.len(), 18);
+        assert_eq!(PINNED_LINKS.len(), 31);
     }
 
     #[test]
@@ -1838,6 +1877,21 @@ mod tests {
         assert_eq!(p[&52], "/sys/fs/bpf");
         assert_eq!(p[&60], "/mnt/a b");
         assert_eq!(unescape_mountinfo("a\\134b\\0"), "a\\b\\0");
+    }
+
+    #[test]
+    fn only_systemd_shutdown_as_pid_1_may_end_the_daemon() {
+        use sentinel_common::wire::FileId;
+        let shutdown = FileId::btrfs(0, 40, 256, 900);
+        let systemd = FileId::btrfs(0, 40, 256, 901);
+        assert!(shutdown_matches(Some(shutdown), Some(shutdown)));
+        assert!(!shutdown_matches(Some(systemd), Some(shutdown)));
+        // No systemd-shutdown on this system: nothing matches.
+        assert!(!shutdown_matches(Some(systemd), None));
+        assert!(!shutdown_matches(None, Some(shutdown)));
+        assert!(!shutdown_matches(Some(FileId::NONE), Some(FileId::NONE)));
+        // This test is not PID 1.
+        assert!(!pid1_is_shutdown(None));
     }
 
     #[test]

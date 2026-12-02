@@ -1,6 +1,8 @@
 #!/bin/sh
 # After a daemon dies and a new one starts, the gap and the per-hook denial
-# counts are reported as a critical alert (spec 8.3).
+# counts are reported as a critical alert (spec 8.3). The daemon exits on
+# SIGTERM only when PID 1 runs systemd-shutdown (S5 §1.2): the first ignores
+# one; the second, told PID 1's own executable is systemd-shutdown, exits.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 SENTINEL=$(cd "$HERE/../../.." && pwd)
@@ -25,23 +27,32 @@ cp ./target/debug/sentinel /usr/bin/sentinel-test || {
 DAEMON_BIN=/usr/bin/sentineld-test
 CLI=/usr/bin/sentinel-test
 
-start() {
+start() { # n [flags]
+    n=$1
+    shift
     # --no-selfguard: with the self-guard on, nothing may signal the daemon
     # (spec 8.2), so the gap this scenario is about could not be created.
     "$DAEMON_BIN" \
-        --no-selfguard \
+        --no-selfguard "$@" \
         --config /nonexistent/sentinel.toml \
         --rules /tmp/lk/rules \
         --alerts /tmp/lk/alerts \
-        --socket "/tmp/lk/sock$1" \
+        --socket "/tmp/lk/sock$n" \
         --state /tmp/lk/state \
-        >"/tmp/lk/out$1" 2>"/tmp/lk/err$1" &
+        >"/tmp/lk/out$n" 2>"/tmp/lk/err$n" &
     echo $!
 }
 
 D1=$(start 1)
 sleep 3
 grep -qF "sentineld: ready" /tmp/lk/err1 || { echo "ASSERT FAIL: first daemon not ready"; cat /tmp/lk/err1; exit 1; }
+
+# SIGTERM from anyone while PID 1 is not systemd-shutdown: ignored.
+kill -TERM "$D1"
+sleep 1
+[ -d "/proc/$D1" ] || { echo "ASSERT FAIL: the first daemon exited on SIGTERM"; exit 1; }
+assert_contains /tmp/lk/err1 "SIGTERM ignored: PID 1 is not systemd-shutdown"
+echo "the first daemon ignored SIGTERM"
 
 # SIGKILL: no clean-up, so the heartbeat goes stale and the kernel locks down.
 kill -9 "$D1"
@@ -55,7 +66,9 @@ if /tmp/gap_test 2>/dev/null; then
 fi
 echo "lockdown refused the /tmp exec"
 
-D2=$(start 2)
+# PID 1's own executable through its magic link (a path to it may resolve
+# through another mount in this VM): it stands in for systemd-shutdown.
+D2=$(start 2 --shutdown-exe /proc/1/exe)
 sleep 3
 grep -qF "sentineld: ready" /tmp/lk/err2 || { echo "ASSERT FAIL: second daemon not ready"; cat /tmp/lk/err2; exit 1; }
 
@@ -69,5 +82,16 @@ assert_contains /tmp/lk/alerts.json "critical"
     echo "ASSERT FAIL: chain broken across the restart"; cat /tmp/lk/verify; exit 1; }
 assert_contains /tmp/lk/verify "alert chain is intact"
 
-kill -TERM "$D2" 2>/dev/null || true
+# PID 1's executable stands in for systemd-shutdown here: SIGTERM ends D2.
+kill -TERM "$D2"
+i=0
+while [ -d "/proc/$D2" ] && ! grep -q '^State:[[:space:]]*Z' "/proc/$D2/status" 2>/dev/null; do
+    i=$((i + 1))
+    [ "$i" -le 50 ] || { echo "ASSERT FAIL: the second daemon did not exit on SIGTERM"; cat /tmp/lk/err2; exit 1; }
+    sleep 0.1
+done
+# (D2 is not this shell's child: its exit status is the line it logs
+# right before exit(0).)
+assert_contains /tmp/lk/err2 "SIGTERM from systemd-shutdown; exiting"
+echo "the second daemon exited on SIGTERM"
 echo "lockdown_report: PASS"

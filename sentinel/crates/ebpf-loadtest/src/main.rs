@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
-const MAP_NAMES: [&str; 17] = [
+const MAP_NAMES: [&str; 18] = [
     "EVENTS",
     "DROPS",
     "HEARTBEAT",
@@ -19,6 +19,7 @@ const MAP_NAMES: [&str; 17] = [
     "SENTINEL_EXE",
     "GUARDED_BPF",
     "GUARDED_MNTPTS",
+    "SHUTDOWN_EXE",
 ];
 
 #[derive(Parser)]
@@ -352,7 +353,7 @@ fn heartbeat_selftest() -> Result<()> {
 
     let cfg = KConfig {
         lockdown_after_ns: 200_000_000,
-        _reserved: 0,
+        daemon_tgid: 0,
         flags: 0,
         usr_mnt_id: 0,
         mnt_ns_inum: 0,
@@ -417,7 +418,7 @@ fn quarantine_selftest() -> Result<()> {
     {
         let cfg = sentinel_common::wire::KConfig {
             lockdown_after_ns: 0,
-            _reserved: 0,
+            daemon_tgid: 0,
             flags: sentinel_common::wire::CFG_ENFORCE,
             usr_mnt_id: 0,
             mnt_ns_inum: 0,
@@ -661,7 +662,7 @@ fn load(enforce: bool, selfguard: bool, guard_dir: Option<std::path::PathBuf>) -
         eprintln!("load: /usr mnt_id {usr}");
         let cfg = sentinel_common::wire::KConfig {
             lockdown_after_ns: 1_500_000_000,
-            _reserved: 0,
+            daemon_tgid: 0,
             flags: (if enforce {
                 sentinel_common::wire::CFG_ENFORCE
             } else {

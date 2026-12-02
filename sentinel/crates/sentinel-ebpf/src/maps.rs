@@ -46,6 +46,10 @@ pub static TRUST: TaskStorage<u32> = TaskStorage::new();
 /// The daemon's executable, recorded by its first start.
 #[map]
 pub static SENTINEL_EXE: Array<FileId> = Array::with_max_entries(1, 0);
+/// systemd-shutdown, recorded by every start (S5 §1.2): PID 1 signals the
+/// daemon only once it has exec'd that, at the very end of a shutdown.
+#[map]
+pub static SHUTDOWN_EXE: Array<FileId> = Array::with_max_entries(1, 0);
 
 /// Sentinel's own maps, programs and links, and the mounts its pins hang on,
 /// as `bpf_guard_key(kind, id)` (S5 §1.2): fds to the objects are refused to

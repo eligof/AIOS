@@ -360,30 +360,84 @@ int shim_bpf_prog_id(const void *prog, unsigned int *id)
 
 /* ---- the mounts Sentinel's pins hang on (S5 §1.2) ---- */
 
-/* Facts of the mount behind a struct vfsmount*: unique id, peer group,
- * superblock device, and its parent's peer group (a namespace root and a
- * detached mount are their own parent). */
-int shim_mount_facts(const void *vfsmnt, struct sentinel_mount_facts *o)
+static __always_inline const struct mount *real_mount_of(const void *vfsmnt)
 {
 	unsigned long off = bpf_core_field_offset(((struct mount *)0)->mnt);
-	const struct mount *m = (const struct mount *)((const char *)vfsmnt - off);
-	const struct mount *p = 0;
-	const struct super_block *sb = 0;
-	int group = 0, pgroup = 0;
-	int e = 0;
 
-	o->_pad = 0;
-	e |= BPF_CORE_READ_INTO(&o->id, m, mnt_id_unique);
-	e |= BPF_CORE_READ_INTO(&group, m, mnt_group_id);
-	e |= BPF_CORE_READ_INTO(&sb, m, mnt.mnt_sb);
-	e |= BPF_CORE_READ_INTO(&p, m, mnt_parent);
-	if (e || !sb || !p)
+	return (const struct mount *)((const char *)vfsmnt - off);
+}
+
+/* mount.mnt_id_unique of the mount behind a struct vfsmount*. */
+int shim_mount_unique_id(const void *vfsmnt, unsigned long long *id)
+{
+	return BPF_CORE_READ_INTO(id, real_mount_of(vfsmnt), mnt_id_unique);
+}
+
+/* Start a walk over the subtree of the mount behind a struct vfsmount*. */
+void shim_mount_walk_start(const void *vfsmnt, struct sentinel_mount_walk *w)
+{
+	w->cur = (__u64)real_mount_of(vfsmnt);
+	w->root = w->cur;
+	w->parent_shared = 0;
+	w->_pad = 0;
+}
+
+/* Examine w->cur -- the FileId of the inode it is mounted on, and whether its
+ * parent is shared (a namespace root and a detached mount are their own
+ * parent) -- then move w->cur to the next mount of the subtree in preorder,
+ * 0 at the end (the kernel's next_mnt()). Negative when something cannot be
+ * read, or the subtree is deeper than the walk climbs. */
+int shim_mount_walk_step(struct sentinel_mount_walk *w)
+{
+	unsigned long mounts_off = bpf_core_field_offset(((struct mount *)0)->mnt_mounts);
+	unsigned long child_off = bpf_core_field_offset(((struct mount *)0)->mnt_child);
+	const struct mount *m = (const void *)w->cur;
+	const struct mount *p = 0;
+	const struct dentry *mp = 0;
+	const struct inode *inode = 0;
+	const char *next = 0;
+	int group = 0;
+
+	if (!m)
 		return -1;
-	e |= BPF_CORE_READ_INTO(&o->dev, sb, s_dev);
-	e |= BPF_CORE_READ_INTO(&pgroup, p, mnt_group_id);
-	o->group = (unsigned int)group;
-	o->parent_group = (unsigned int)pgroup;
-	return e;
+	if (BPF_CORE_READ_INTO(&p, m, mnt_parent) || !p)
+		return -1;
+	if (BPF_CORE_READ_INTO(&mp, m, mnt_mountpoint) || !mp)
+		return -1;
+	if (BPF_CORE_READ_INTO(&inode, mp, d_inode) || !inode)
+		return -1;
+	if (file_id_of(inode, &w->mp))
+		return -1;
+	if (BPF_CORE_READ_INTO(&group, p, mnt_group_id))
+		return -1;
+	w->parent_shared = p != m && group != 0;
+
+	/* First child, if any. */
+	if (BPF_CORE_READ_INTO(&next, m, mnt_mounts.next))
+		return -1;
+	if (next != (const char *)m + mounts_off) {
+		w->cur = (__u64)(next - child_off);
+		return 0;
+	}
+	/* Else the next sibling of the nearest ancestor, within the root. */
+	for (int i = 0; i < 32; i++) {
+		const struct mount *up = 0;
+
+		if ((__u64)m == w->root) {
+			w->cur = 0;
+			return 0;
+		}
+		if (BPF_CORE_READ_INTO(&next, m, mnt_child.next))
+			return -1;
+		if (BPF_CORE_READ_INTO(&up, m, mnt_parent) || !up)
+			return -1;
+		if (next != (const char *)up + mounts_off) {
+			w->cur = (__u64)(next - child_off);
+			return 0;
+		}
+		m = up;
+	}
+	return -1;
 }
 
 /* The vfsmount of a struct path*, and whether the path is that mount's root

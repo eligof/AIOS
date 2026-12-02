@@ -30,6 +30,7 @@ typedef struct { __u32 val; } kuid_t;
 struct cred { kuid_t uid; kuid_t euid; };
 /* exec-file info. mount.mnt_id confirmed in host BTF. */
 struct qstr { const unsigned char *name; };
+struct list_head { struct list_head *next, *prev; };
 struct inode;
 struct dentry { struct qstr d_name; struct inode *d_inode; struct dentry *d_parent; };
 struct super_block { unsigned int s_dev; unsigned long s_magic; };
@@ -51,7 +52,10 @@ struct file { struct inode *f_inode; struct path f_path; unsigned int f_mode; };
  * peer group, 0 when the mount is not shared. */
 struct mount {
     struct mount *mnt_parent;
+    struct dentry *mnt_mountpoint;
     struct vfsmount mnt;
+    struct list_head mnt_mounts;
+    struct list_head mnt_child;
     int mnt_id;
     __u64 mnt_id_unique;
     int mnt_group_id;

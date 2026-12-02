@@ -3,8 +3,9 @@
  *   bpf_ops obj-get PATH                       open a pin
  *   bpf_ops own-map                            create a map, reopen it by id
  *   bpf_ops pin-maps PATH...                   create one map, pin it at every PATH
- *   bpf_ops decoy PATH                         a map shaped and named like Sentinel's
- *                                              GUARDED_BPF, holding a key, pinned at PATH
+ *   bpf_ops decoy PATH [PROG_ID]               a map shaped and named like Sentinel's
+ *                                              GUARDED_BPF, holding a key, pinned at PATH,
+ *                                              and bound to program PROG_ID if given
  *   bpf_ops prog TYPE                          load a 2-instruction program of TYPE:
  *       kprobe tracepoint raw_tp perf_event tracing lsm ext socket_filter
  * Prints "ok" and exits 0, or "errno=N" and exits 1. A tracing, lsm or ext
@@ -107,12 +108,12 @@ static int pin_maps(int n, char **paths)
 
 /* A decoy: what a start that trusted a map's name and shape would take for a
  * live kernel side. */
-static int decoy(const char *path)
+static int decoy(const char *path, const char *prog_id)
 {
 	union bpf_attr a;
 	uint64_t key = 1;
 	uint8_t one = 1;
-	long fd;
+	long fd, prog;
 
 	memset(&a, 0, sizeof(a));
 	a.map_type = BPF_MAP_TYPE_HASH;
@@ -132,7 +133,19 @@ static int decoy(const char *path)
 	memset(&a, 0, sizeof(a));
 	a.bpf_fd = (uint32_t)fd;
 	a.pathname = (uint64_t)(uintptr_t)path;
-	return done(sys_bpf(BPF_OBJ_PIN, &a));
+	if (sys_bpf(BPF_OBJ_PIN, &a) < 0)
+		return done(-1);
+	if (!prog_id)
+		return done(0);
+	memset(&a, 0, sizeof(a));
+	a.prog_id = (uint32_t)strtoul(prog_id, NULL, 10);
+	prog = sys_bpf(BPF_PROG_GET_FD_BY_ID, &a);
+	if (prog < 0)
+		return done(prog);
+	memset(&a, 0, sizeof(a));
+	a.prog_bind_map.prog_fd = (uint32_t)prog;
+	a.prog_bind_map.map_fd = (uint32_t)fd;
+	return done(sys_bpf(BPF_PROG_BIND_MAP, &a));
 }
 
 static int prog(const char *type)
@@ -173,6 +186,8 @@ int main(int argc, char **argv)
 {
 	if (argc == 2 && !strcmp(argv[1], "own-map"))
 		return own_map();
+	if (argc == 4 && !strcmp(argv[1], "decoy"))
+		return decoy(argv[2], argv[3]);
 	if (argc >= 3 && !strcmp(argv[1], "pin-maps"))
 		return pin_maps(argc - 2, argv + 2);
 	if (argc != 3) {
@@ -188,7 +203,7 @@ int main(int argc, char **argv)
 	if (!strcmp(argv[1], "obj-get"))
 		return obj_get(argv[2]);
 	if (!strcmp(argv[1], "decoy"))
-		return decoy(argv[2]);
+		return decoy(argv[2], NULL);
 	if (!strcmp(argv[1], "prog"))
 		return prog(argv[2]);
 	fprintf(stderr, "unknown operation %s\n", argv[1]);

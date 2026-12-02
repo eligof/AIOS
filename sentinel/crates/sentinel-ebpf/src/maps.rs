@@ -53,3 +53,9 @@ pub static SENTINEL_EXE: Array<FileId> = Array::with_max_entries(1, 0);
 /// but PID 1.
 #[map]
 pub static GUARDED_BPF: HashMap<u64, u8> = HashMap::with_max_entries(MAX_GUARDED_BPF as u32, 0);
+/// The inodes the mounts the pins hang on are mounted on (the bpffs's
+/// directory in sysfs, sysfs's in the root filesystem), by `FileId` (S5
+/// §1.2): a mount there under a shared parent is a peer's copy of one of
+/// them, and unmounting it propagates to the daemon's.
+#[map]
+pub static GUARDED_MNTPTS: HashMap<FileId, u8> = HashMap::with_max_entries(8, 0);

@@ -12,7 +12,7 @@ use sentinel_common::wire::{CidrEntry, PortRange};
 pub const PIN_ROOT: &str = "/sys/fs/bpf/aios-sentinel";
 
 /// Every map the daemon binds, from the S2 ABI and S5 §1.
-pub const MAP_NAMES: [&str; 16] = [
+pub const MAP_NAMES: [&str; 17] = [
     "EVENTS",
     "DROPS",
     "HEARTBEAT",
@@ -29,6 +29,7 @@ pub const MAP_NAMES: [&str; 16] = [
     "TRUST",
     "SENTINEL_EXE",
     "GUARDED_BPF",
+    "GUARDED_MNTPTS",
 ];
 
 /// LSM programs as `(program name, kernel hook name)`. `Lsm::load` takes the
@@ -514,6 +515,7 @@ impl RealKernel {
         }
         let mounts = guarded_chain()?;
         guard_insert(&mut bpf, &guard_keys(&maps, &[], &[], &mounts)?)?;
+        reseed_mountpoints(&mut bpf, &guarded_mountpoints(&mounts)?)?;
 
         // 5. Attach. The tracing programs first: if LSM fails we still observe.
         let mut attached = Vec::new();
@@ -705,18 +707,26 @@ impl RealKernel {
             progs.push(info.id());
         }
         let mounts = guarded_chain()?;
+        let mountpoints = guarded_mountpoints(&mounts)?;
         let keys = guard_keys(&maps, &progs, &links, &mounts)?;
         reseed_bpf(
             &mut hash_map::<u64, u8>(&mut self.bpf, "GUARDED_BPF")?,
             &keys,
         )?;
+        reseed_mountpoints(&mut self.bpf, &mountpoints)?;
         let list = |v: &[u32]| v.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
         eprintln!(
-            "sentineld: guarding BPF objects: maps {} programs {} links {} mounts {}",
+            "sentineld: guarding BPF objects: maps {} programs {} links {} mounts {} \
+             mountpoints {}",
             list(&maps),
             list(&progs),
             list(&links),
-            describe_mounts(&mounts)
+            describe_mounts(&mounts),
+            mountpoints
+                .iter()
+                .map(|m| format!("{}:{}:{}", m.dev, m.id, m.ino))
+                .collect::<Vec<_>>()
+                .join(",")
         );
         self.mounts = mounts;
         Ok(())
@@ -733,8 +743,19 @@ impl RealKernel {
     /// `Some(what happened)` for a critical alert.
     fn watch_pins(&mut self) -> Result<Option<String>, KernelError> {
         let own = map_id(&self.bpf, "GUARDED_BPF")?;
-        let pinned = sentinel_sys::mounts::mount_id_of(Path::new(PIN_ROOT)).ok()
-            == self.mounts.first().map(|m| m.id)
+        let bpffs = self.mounts.first().map(|m| m.id).unwrap_or(0);
+        let at = sentinel_sys::mounts::mount_id_of(Path::new(PIN_ROOT)).ok();
+        // The pins' bpffs is still in this namespace, but a mount over the
+        // pin directory hides it: take that mount away.
+        if at != Some(bpffs) && sentinel_sys::mounts::statmount(bpffs).is_ok() {
+            let n =
+                uncover(Path::new("/sys/fs/bpf"), bpffs)? + uncover(Path::new(PIN_ROOT), bpffs)?;
+            return Ok(Some(format!(
+                "{n} mount(s) over Sentinel's pin directory hid the pins of mount {bpffs}; \
+                 they are unmounted"
+            )));
+        }
+        let pinned = at == Some(bpffs)
             && aya::maps::MapInfo::from_pin(map_pin_path("GUARDED_BPF"))
                 .map(|i| i.id())
                 .ok()
@@ -760,12 +781,9 @@ impl RealKernel {
     /// the bpffs holding them was taken from the daemon's mount namespace.
     fn repin(&mut self) -> Result<String, KernelError> {
         let was = self.mounts.first().map(|m| m.id).unwrap_or(0);
-        let bpffs = Path::new("/sys/fs/bpf");
-        let usable = sentinel_sys::fileid::fs_magic_of(bpffs).ok() == Some(BPF_FS_MAGIC)
-            && !Path::new(PIN_ROOT).exists();
-        if !usable {
-            mount_bpffs(bpffs)?;
-        }
+        // Always a fresh bpffs of this process's own: one found on
+        // /sys/fs/bpf, if any, was not made for the pins.
+        mount_bpffs(Path::new("/sys/fs/bpf"))?;
         for sub in ["maps", "links"] {
             std::fs::create_dir_all(Path::new(PIN_ROOT).join(sub))
                 .map_err(|e| KernelError(format!("cannot create {PIN_ROOT}/{sub}: {e}")))?;
@@ -782,6 +800,32 @@ impl RealKernel {
     }
 }
 
+/// Lazily unmount what is mounted over `path` until the mount with unique
+/// id `want` is what `path` resolves on again; how many went.
+fn uncover(path: &Path, want: u64) -> Result<usize, KernelError> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| KernelError(format!("{}: path contains NUL", path.display())))?;
+    for n in 0..16 {
+        match sentinel_sys::mounts::mount_id_of(path) {
+            Ok(id) if id == want => return Ok(n),
+            // Not on the pins' bpffs (the bpffs's own root covered, or a
+            // path that does not exist there): nothing of the pins to uncover.
+            Err(_) if n == 0 => return Ok(0),
+            _ => {}
+        }
+        // SAFETY: a NUL-terminated path that outlives the call.
+        if unsafe { libc::umount2(c.as_ptr(), libc::MNT_DETACH) } != 0 {
+            return ke(format!(
+                "cannot unmount what covers {}: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    ke(format!("more than 16 mounts cover {}", path.display()))
+}
+
 /// What both start paths need.
 struct Start<'a> {
     cfg: sentinel_common::wire::KConfig,
@@ -790,9 +834,6 @@ struct Start<'a> {
     tables: &'a sentinel_rules::compile::Tables,
     guarded: &'a [PathBuf],
 }
-
-/// `statfs.f_type` of bpffs.
-const BPF_FS_MAGIC: u64 = 0xcafe_4a11;
 
 /// The pinned link a restart anchors the kernel side on: an LSM program of
 /// it uses the pinned `GUARDED_BPF`, which no forgery can arrange while the
@@ -1064,8 +1105,7 @@ fn reseed_guarded<T: std::borrow::BorrowMut<aya::maps::MapData>>(
 /// `GUARDED_BPF` keys for Sentinel's maps, programs and links and the mounts
 /// its pins hang on (S5 §1.2), sorted and without duplicates; an error when
 /// they would not fit. `mounts` is the pins' bpffs mount and every mount
-/// above it, bpffs first: each by its unique id, each shared one's peer
-/// group, and the superblock device of each that hangs on a shared one.
+/// above it, bpffs first, each by its unique id.
 pub fn guard_keys(
     maps: &[u32],
     progs: &[u32],
@@ -1073,8 +1113,7 @@ pub fn guard_keys(
     mounts: &[sentinel_sys::mounts::MountFacts],
 ) -> Result<Vec<u64>, KernelError> {
     use sentinel_common::wire::{
-        bpf_guard_key, BPF_KIND_LINK, BPF_KIND_MAP, BPF_KIND_MOUNT, BPF_KIND_MOUNT_DEV,
-        BPF_KIND_PEER_GROUP, BPF_KIND_PROG, MAX_GUARDED_BPF,
+        bpf_guard_key, BPF_KIND_LINK, BPF_KIND_MAP, BPF_KIND_MOUNT, BPF_KIND_PROG, MAX_GUARDED_BPF,
     };
     let mut keys: Vec<u64> = maps
         .iter()
@@ -1090,20 +1129,7 @@ pub fn guard_keys(
                 .map(|&i| bpf_guard_key(BPF_KIND_LINK, i as u64)),
         )
         .chain(mounts.iter().map(|m| bpf_guard_key(BPF_KIND_MOUNT, m.id)))
-        .chain(
-            mounts
-                .iter()
-                .filter(|m| m.peer_group != 0)
-                .map(|m| bpf_guard_key(BPF_KIND_PEER_GROUP, m.peer_group)),
-        )
         .collect();
-    // A mount whose parent is shared: a mount of its superblock under a
-    // peer of that parent sits where it does.
-    for w in mounts.windows(2) {
-        if w[0].parent == w[1].id && w[1].peer_group != 0 {
-            keys.push(bpf_guard_key(BPF_KIND_MOUNT_DEV, w[0].dev as u64));
-        }
-    }
     keys.sort_unstable();
     keys.dedup();
     if keys.len() > MAX_GUARDED_BPF {
@@ -1150,6 +1176,104 @@ fn guarded_chain() -> Result<Vec<sentinel_sys::mounts::MountFacts>, KernelError>
     let id = sentinel_sys::mounts::mount_id_of(Path::new(PIN_ROOT))
         .map_err(|e| KernelError(format!("statx {PIN_ROOT}: {e}")))?;
     sentinel_sys::mounts::chain(id).map_err(|e| KernelError(format!("statmount {id}: {e}")))
+}
+
+/// The inodes the guarded mounts are mounted on (S5 §1.2): for each mount
+/// of `chain` whose parent this process sees in its mount table, the
+/// directory under it -- the bpffs's in sysfs, sysfs's in the root
+/// filesystem. The kernel refuses an unmount that would take a copy of one
+/// of them from a shared parent, whatever the copy's ids.
+fn guarded_mountpoints(
+    chain: &[sentinel_sys::mounts::MountFacts],
+) -> Result<Vec<sentinel_common::wire::FileId>, KernelError> {
+    let info = std::fs::read_to_string("/proc/self/mountinfo")
+        .map_err(|e| KernelError(format!("mountinfo: {e}")))?;
+    let points = mount_points(&info);
+    let mut out = Vec::new();
+    for w in chain.windows(2) {
+        let (child, parent) = (&w[0], &w[1]);
+        let (Some(cp), Some(pp)) = (points.get(&child.old_id), points.get(&parent.old_id)) else {
+            continue;
+        };
+        let Some(rel) = relative_to(cp, pp) else {
+            return ke(format!("mount point {cp} is not under {pp}"));
+        };
+        let id = sentinel_sys::mounts::mountpoint_id(Path::new(pp), parent.id, Path::new(&rel))
+            .map_err(|e| KernelError(format!("the mountpoint of {cp}: {e}")))?;
+        out.push(id);
+    }
+    if out.is_empty() {
+        return ke("no mountpoint of the mounts the pins hang on is visible");
+    }
+    Ok(out)
+}
+
+/// `rel` such that `parent/rel` is `child`, for absolute mount points.
+pub fn relative_to(child: &str, parent: &str) -> Option<String> {
+    if parent == "/" {
+        return child.strip_prefix('/').map(str::to_string);
+    }
+    let rest = child.strip_prefix(parent)?;
+    if rest.is_empty() {
+        return Some(String::new());
+    }
+    rest.strip_prefix('/').map(str::to_string)
+}
+
+/// Undo mountinfo's octal escapes (`\040` for a space, ...).
+fn unescape_mountinfo(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let octal = b
+            .get(i + 1..i + 4)
+            .filter(|d| d.iter().all(|c| (b'0'..=b'7').contains(c)));
+        match (b[i], octal) {
+            (b'\\', Some(d)) => {
+                out.push((d[0] - b'0') * 64 + (d[1] - b'0') * 8 + (d[2] - b'0'));
+                i += 4;
+            }
+            (c, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Mount point of every mount in a mountinfo body, by its (old) id.
+pub fn mount_points(mountinfo: &str) -> std::collections::HashMap<u32, String> {
+    mountinfo
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split(' ').collect();
+            Some((f.first()?.parse().ok()?, unescape_mountinfo(f.get(4)?)))
+        })
+        .collect()
+}
+
+/// Make the contents of `GUARDED_MNTPTS` exactly `ids`, new ones first.
+fn reseed_mountpoints(
+    bpf: &mut aya::Ebpf,
+    ids: &[sentinel_common::wire::FileId],
+) -> Result<(), KernelError> {
+    let mut m = hash_map::<PodFileId, u8>(bpf, "GUARDED_MNTPTS")?;
+    for id in ids {
+        m.insert(&PodFileId(*id), &1u8, 0)
+            .map_err(|e| KernelError(format!("GUARDED_MNTPTS: {}", chain(&e))))?;
+    }
+    let stale: Vec<PodFileId> = m
+        .keys()
+        .filter_map(Result::ok)
+        .filter(|k| !ids.contains(&k.0))
+        .collect();
+    for k in stale {
+        m.remove(&k)
+            .map_err(|e| KernelError(format!("GUARDED_MNTPTS: clear: {}", chain(&e))))?;
+    }
+    Ok(())
 }
 
 /// `id(group)` for each mount, for the log.
@@ -1243,7 +1367,11 @@ fn scan_kernel_sides() -> (Vec<(u32, bool)>, LsmMaps) {
     const BPF_PROG_TYPE_LSM: u32 = 29;
     let mut lsm = std::collections::HashMap::new();
     for p in aya::programs::loaded_programs().flatten() {
-        if p.program_type() as u32 == BPF_PROG_TYPE_LSM {
+        // Only Sentinel's anchor program: another LSM program (systemd's
+        // restrict-fs, loaded at every boot) can have a decoy bound to it
+        // with BPF_PROG_BIND_MAP; binding to Sentinel's own needs an fd the
+        // guard refuses, and while it is up no untrusted LSM program loads.
+        if p.program_type() as u32 == BPF_PROG_TYPE_LSM && p.name_as_str() == Some(ANCHOR_LINK) {
             if let Ok(Some(ids)) = p.map_ids() {
                 lsm.insert(p.id(), ids);
             }
@@ -1612,7 +1740,7 @@ mod tests {
         assert!(PINNED_LINKS.contains(&"task_alloc"));
         assert!(PINNED_LINKS.contains(&"guard_sigio"));
         assert!(PINNED_LINKS.contains(&"guard_rlimit"));
-        assert_eq!(MAP_NAMES.len(), 16);
+        assert_eq!(MAP_NAMES.len(), 17);
         assert_eq!(PINNED_LINKS.len(), 30);
     }
 
@@ -1644,6 +1772,7 @@ mod tests {
             peer_group,
             dev,
             fs_magic: 0,
+            old_id: 0,
         }
     }
 
@@ -1671,11 +1800,9 @@ mod tests {
     }
 
     #[test]
-    fn the_guarded_mounts_name_their_peer_groups_and_the_devices_under_shared_parents() {
-        use sentinel_common::wire::{
-            bpf_guard_key, BPF_KIND_MOUNT, BPF_KIND_MOUNT_DEV, BPF_KIND_PEER_GROUP,
-        };
-        // bpffs (group 9) on /sys (group 3) on / (group 1) on rootfs (private).
+    fn the_guarded_mounts_are_keyed_by_their_unique_ids_only() {
+        use sentinel_common::wire::{bpf_guard_key, BPF_KIND_MOUNT};
+        // bpffs (group 9) on /sys (group 3) on / (group 1) on rootfs.
         let chain = [
             mount(1 << 31 | 76, 1 << 31 | 29, 9, 63),
             mount(1 << 31 | 29, 1 << 31 | 28, 3, 27),
@@ -1683,29 +1810,34 @@ mod tests {
             mount(1 << 31 | 1, 1 << 31 | 1, 0, 2),
         ];
         let k = guard_keys(&[], &[], &[], &chain).unwrap();
+        assert_eq!(k.len(), 4, "no peer-group or device keys");
         for m in &chain {
             assert!(k.contains(&bpf_guard_key(BPF_KIND_MOUNT, m.id)));
         }
-        for g in [9, 3, 1] {
-            assert!(k.contains(&bpf_guard_key(BPF_KIND_PEER_GROUP, g)));
-        }
-        assert!(!k.contains(&bpf_guard_key(BPF_KIND_PEER_GROUP, 0)));
-        // bpffs and sysfs hang on shared mounts; / hangs on a private one,
-        // so a mount of its filesystem elsewhere (/home) stays unguarded.
-        assert!(k.contains(&bpf_guard_key(BPF_KIND_MOUNT_DEV, 63)));
-        assert!(k.contains(&bpf_guard_key(BPF_KIND_MOUNT_DEV, 27)));
-        assert!(!k.contains(&bpf_guard_key(BPF_KIND_MOUNT_DEV, 26)));
-        assert_eq!(k.len(), 4 + 3 + 2);
     }
 
     #[test]
-    fn with_private_mounts_only_the_mounts_themselves_are_guarded() {
-        let chain = [
-            mount(76, 29, 0, 63),
-            mount(29, 28, 0, 27),
-            mount(28, 28, 0, 26),
-        ];
-        assert_eq!(guard_keys(&[], &[], &[], &chain).unwrap().len(), 3);
+    fn a_mountpoint_is_named_relative_to_its_parent() {
+        assert_eq!(relative_to("/sys", "/").as_deref(), Some("sys"));
+        assert_eq!(
+            relative_to("/sys/fs/bpf", "/sys").as_deref(),
+            Some("fs/bpf")
+        );
+        assert_eq!(relative_to("/sys", "/sys").as_deref(), Some(""));
+        assert_eq!(relative_to("/sysfoo/x", "/sys"), None);
+        assert_eq!(relative_to("/tmp/x", "/sys"), None);
+    }
+
+    #[test]
+    fn mountinfo_mount_points_are_unescaped() {
+        let info = "47 45 0:27 / /sys rw - sysfs sysfs rw\n\
+                    52 47 0:34 / /sys/fs/bpf rw - bpf bpf rw\n\
+                    60 45 0:40 / /mnt/a\\040b rw - tmpfs t rw\n";
+        let p = mount_points(info);
+        assert_eq!(p[&47], "/sys");
+        assert_eq!(p[&52], "/sys/fs/bpf");
+        assert_eq!(p[&60], "/mnt/a b");
+        assert_eq!(unescape_mountinfo("a\\134b\\0"), "a\\b\\0");
     }
 
     #[test]

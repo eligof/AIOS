@@ -6,7 +6,7 @@ use std::io;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 
-use crate::fileid::{cpath, statx_at};
+use crate::fileid::{cpath, statx_at, FileId};
 
 /// `statx` mask bit for `stx_mnt_id` as the unique, never reused mount id
 /// (kernel 6.8; not in libc 0.2.191).
@@ -87,6 +87,8 @@ pub struct MountFacts {
     pub dev: u32,
     /// `super_block.s_magic`.
     pub fs_magic: u64,
+    /// The reused id `/proc/self/mountinfo` lists it by.
+    pub old_id: u32,
 }
 
 /// `statmount(2)` of the mount with unique id `id` in this process's mount
@@ -130,6 +132,7 @@ pub fn statmount(id: u64) -> io::Result<MountFacts> {
         peer_group: h.mnt_peer_group,
         dev: sentinel_common::wire::FileId::kernel_dev(h.sb_dev_major, h.sb_dev_minor) as u32,
         fs_magic: h.sb_magic,
+        old_id: h.mnt_id_old,
     })
 }
 
@@ -150,6 +153,57 @@ pub fn chain(id: u64) -> io::Result<Vec<MountFacts>> {
         }
     }
     Ok(out)
+}
+
+/// `open_tree(2)` (kernel 5.2; not in libc 0.2.191 for x86_64).
+const SYS_OPEN_TREE: libc::c_long = 428;
+const OPEN_TREE_CLONE: libc::c_uint = 1;
+
+/// The `FileId` of the inode a mount is mounted on: `rel` (relative) below
+/// the root of its parent, the mount with unique id `parent` that
+/// `parent_point` names. That inode is hidden under the mount, so it is
+/// looked up in a detached, non-recursive clone of the parent, which has no
+/// mounts on it; the clone goes away with its fd.
+pub fn mountpoint_id(parent_point: &Path, parent: u64, rel: &Path) -> io::Result<FileId> {
+    if mount_id_of(parent_point)? != parent {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{} is not mount {parent}", parent_point.display()),
+        ));
+    }
+    let c = cpath(parent_point)?;
+    // SAFETY: open_tree reads a NUL-terminated path and returns a new fd or -1.
+    let fd = unsafe {
+        libc::syscall(
+            SYS_OPEN_TREE,
+            libc::AT_FDCWD,
+            c.as_ptr(),
+            OPEN_TREE_CLONE | libc::O_CLOEXEC as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the kernel just returned this fd; nothing else owns it.
+    let clone = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+    if rel.as_os_str().is_empty() {
+        return crate::fileid::of_fd(clone.as_fd());
+    }
+    let r = cpath(rel)?;
+    // SAFETY: openat reads a NUL-terminated relative path under a live fd.
+    let at = unsafe {
+        libc::openat(
+            clone.as_raw_fd(),
+            r.as_ptr(),
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if at < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: as above.
+    let at = unsafe { OwnedFd::from_raw_fd(at) };
+    crate::fileid::of_fd(at.as_fd())
 }
 
 fn ns_ino(pidfd: &OwnedFd, req: libc::c_ulong) -> io::Result<u64> {
@@ -224,6 +278,23 @@ mod tests {
         for w in c.windows(2) {
             assert_eq!(w[0].parent, w[1].id);
         }
+    }
+
+    #[test]
+    fn a_mountpoint_is_the_inode_under_the_mount() {
+        // /proc hangs on /, on the root filesystem's /proc directory.
+        let proc = statmount(mount_id_of(Path::new("/proc")).unwrap()).unwrap();
+        let root = statmount(proc.parent).unwrap();
+        match mountpoint_id(Path::new("/"), root.id, Path::new("proc")) {
+            Ok(id) => {
+                let over = crate::fileid::of_path(Path::new("/proc")).unwrap();
+                assert_ne!(id, over, "the procfs root is not its mountpoint");
+                assert_ne!(id.dev, over.dev);
+            }
+            // open_tree(OPEN_TREE_CLONE) wants CAP_SYS_ADMIN.
+            Err(e) => assert_eq!(e.raw_os_error(), Some(libc::EPERM), "{e}"),
+        }
+        assert!(mountpoint_id(Path::new("/"), proc.id, Path::new("proc")).is_err());
     }
 
     #[test]

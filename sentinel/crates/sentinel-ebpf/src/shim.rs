@@ -29,17 +29,16 @@ pub struct FileDev {
     pub name: [u8; 64],
 }
 
-/// What the bpffs guard asks of a mount (S5 §1.2).
+/// One step of a walk over a mount subtree (S5 §1.2).
 #[repr(C)]
-pub struct MountFacts {
-    /// `mount.mnt_id_unique`.
-    pub id: u64,
-    /// `mount.mnt_group_id`: the shared peer group, 0 when not shared.
-    pub group: u32,
-    /// `mnt.mnt_sb->s_dev`.
-    pub dev: u32,
-    /// The parent mount's peer group.
-    pub parent_group: u32,
+pub struct MountWalk {
+    /// The `struct mount *` to examine next; 0 once the walk is done.
+    pub cur: u64,
+    pub root: u64,
+    /// The examined mount's mountpoint inode.
+    pub mp: FileId,
+    /// Its parent is in a peer group.
+    pub parent_shared: u32,
     pub _pad: u32,
 }
 
@@ -85,7 +84,9 @@ unsafe extern "C" {
     fn shim_exec_untrusted(bprm: *const c_void) -> i32;
     fn shim_bpf_map_id(map: *const c_void, id: *mut u32) -> i32;
     fn shim_bpf_prog_id(prog: *const c_void, id: *mut u32) -> i32;
-    fn shim_mount_facts(vfsmnt: *const c_void, out: *mut MountFacts) -> i32;
+    fn shim_mount_unique_id(vfsmnt: *const c_void, id: *mut u64) -> i32;
+    fn shim_mount_walk_start(vfsmnt: *const c_void, w: *mut MountWalk);
+    fn shim_mount_walk_step(w: *mut MountWalk) -> i32;
     fn shim_path_mount_root(path: *const c_void, mnt: *mut *const c_void) -> i32;
     fn shim_current_mnt_ns_inum(task: *const c_void, inum: *mut u32) -> i32;
 }
@@ -335,15 +336,26 @@ pub unsafe fn bpf_prog_id(prog: *const c_void) -> Option<u32> {
     }
 }
 
-/// Unique id, peer group, superblock device and parent's peer group of the
-/// mount behind a `struct vfsmount*`.
-pub unsafe fn mount_facts(vfsmnt: *const c_void) -> Option<MountFacts> {
-    let mut o: MountFacts = core::mem::zeroed();
-    if shim_mount_facts(vfsmnt, &mut o) == 0 {
-        Some(o)
+/// `mount.mnt_id_unique` of the mount behind a `struct vfsmount*`.
+pub unsafe fn mount_unique_id(vfsmnt: *const c_void) -> Option<u64> {
+    let mut v = 0u64;
+    if shim_mount_unique_id(vfsmnt, &mut v) == 0 {
+        Some(v)
     } else {
         None
     }
+}
+
+/// A walk over the subtree of the mount behind a `struct vfsmount*`.
+pub unsafe fn mount_walk_start(vfsmnt: *const c_void) -> MountWalk {
+    let mut w: MountWalk = core::mem::zeroed();
+    shim_mount_walk_start(vfsmnt, &mut w);
+    w
+}
+
+/// Examine `w.cur` and step to the next mount; false when unreadable.
+pub unsafe fn mount_walk_step(w: &mut MountWalk) -> bool {
+    shim_mount_walk_step(w) == 0
 }
 
 /// `(path->mnt, whether path is that mount's root)` of a `struct path*`.

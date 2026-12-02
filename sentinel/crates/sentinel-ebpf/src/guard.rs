@@ -6,7 +6,7 @@
 //! image is the recorded `SENTINEL_EXE` and copied to every child (S5 §1.1).
 //! A tgid is never trusted: it outlives the process that owned it.
 
-use crate::maps::{CONFIG, GUARDED_BPF, SENTINEL_EXE, TRUST};
+use crate::maps::{CONFIG, GUARDED_BPF, GUARDED_MNTPTS, SENTINEL_EXE, TRUST};
 use crate::{emit, facts_kern, shim};
 use aya_ebpf::bindings::task_struct;
 use aya_ebpf::helpers::bpf_get_current_pid_tgid;
@@ -16,8 +16,8 @@ use core::ffi::c_void;
 use sentinel_common::event::EventKind;
 use sentinel_common::wire::{
     bpf_guard_key, FileId, GuardKey, GuardReason, KVerdict, RawEvent, BPF_CMD_MAP_FD_HOOK,
-    BPF_CMD_PROG_FD_HOOK, BPF_KIND_LINK, BPF_KIND_MAP, BPF_KIND_MOUNT, BPF_KIND_MOUNT_DEV,
-    BPF_KIND_PEER_GROUP, BPF_KIND_PROG, CFG_SELFGUARD, MARK_DAEMON,
+    BPF_CMD_PROG_FD_HOOK, BPF_KIND_LINK, BPF_KIND_MAP, BPF_KIND_MOUNT, BPF_KIND_PROG,
+    CFG_SELFGUARD, MARK_DAEMON,
 };
 
 pub fn selfguard_on() -> bool {
@@ -559,34 +559,74 @@ pub fn guard_bpf_prog(ctx: LsmContext) -> i32 {
     }
 }
 
+/// How many mounts a subtree walk examines before it gives up (and the
+/// guard refuses).
+const MAX_MOUNT_WALK: u32 = 512;
+
+struct MountWalkCtx {
+    w: shim::MountWalk,
+    /// 0 walking, 1 done and clear, 2 a mount on a guarded mountpoint under
+    /// a shared parent, 3 unreadable.
+    verdict: u32,
+}
+
+/// `bpf_loop` callback: one mount of the subtree.
+unsafe extern "C" fn mount_walk_one(_i: u64, ctx: *mut c_void) -> i64 {
+    let c = &mut *(ctx as *mut MountWalkCtx);
+    if !shim::mount_walk_step(&mut c.w) {
+        c.verdict = 3;
+        return 1;
+    }
+    if c.w.parent_shared != 0 && GUARDED_MNTPTS.get(&c.w.mp).is_some() {
+        c.verdict = 2;
+        return 1;
+    }
+    if c.w.cur == 0 {
+        c.verdict = 1;
+        return 1;
+    }
+    0
+}
+
 /// Would taking the mount behind `vfsmnt` away -- unmounting or moving it --
 /// take the bpffs holding Sentinel's pins with it (S5 §1.2)? True for the
-/// bpffs mount and every mount it hangs under in the daemon's namespace
-/// (`BPF_KIND_MOUNT`, by unique id); for a peer of one of them in any
-/// namespace, whose unmount propagates to the daemon's (`BPF_KIND_PEER_GROUP`);
-/// and for a mount of the same superblock as a guarded one whose parent is
-/// such a peer -- it sits where the guarded one does, so its unmount
-/// propagates through the parent's peer group whatever its own propagation
-/// (`BPF_KIND_MOUNT_DEV`). `None` when the mount cannot be read.
+/// bpffs mount and every mount it hangs under in the daemon's namespace (by
+/// unique id), and for any mount whose subtree holds a mount sitting on one
+/// of their mountpoints (`GUARDED_MNTPTS`) under a shared parent: that is a
+/// peer's copy -- in another namespace, or one a bind made -- and unmounting
+/// it propagates through the parent's peer group to the daemon's. Decided
+/// by the pinned programs alone, so it holds while no daemon runs. `None`
+/// when a mount cannot be read or the subtree is larger than the walk.
 unsafe fn holds_pins(vfsmnt: *const c_void) -> Option<bool> {
-    let f = shim::mount_facts(vfsmnt)?;
-    Some(
-        bpf_guarded(BPF_KIND_MOUNT, f.id)
-            || (f.group != 0 && bpf_guarded(BPF_KIND_PEER_GROUP, f.group as u64))
-            || (f.parent_group != 0
-                && bpf_guarded(BPF_KIND_PEER_GROUP, f.parent_group as u64)
-                && bpf_guarded(BPF_KIND_MOUNT_DEV, f.dev as u64)),
-    )
+    if bpf_guarded(BPF_KIND_MOUNT, shim::mount_unique_id(vfsmnt)?) {
+        return Some(true);
+    }
+    let mut c = MountWalkCtx {
+        w: shim::mount_walk_start(vfsmnt),
+        verdict: 0,
+    };
+    aya_ebpf::helpers::bpf_loop(
+        MAX_MOUNT_WALK,
+        mount_walk_one as *mut c_void,
+        &mut c as *mut MountWalkCtx as *mut c_void,
+        0,
+    );
+    match c.verdict {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
 }
 
 /// sb_umount(mnt, flags, ret@2): the pins' bpffs stays mounted for everyone
 /// but PID 1 (shutdown). Unmounting it drops every pin, and with them every
 /// link the daemon does not hold; a lazy unmount of `/sys` detaches it
 /// without this hook ever seeing the bpffs; and an unmount propagates from
-/// a peer in another mount namespace (one `unshare -m --propagation
-/// unchanged` made) to the daemon's. Mounts that are no peer of a guarded
-/// one stay their owner's: systemd's PrivateNetwork= unmounts /sys and all
-/// under it in every such service's own (slave) namespace. Fails closed.
+/// a peer's copy -- in a namespace `unshare -m --propagation unchanged`
+/// made, or under a mount a recursive bind made -- to the daemon's. A copy
+/// under a parent that propagates nowhere stays its owner's: systemd's
+/// PrivateNetwork= unmounts /sys and all under it in every such service's
+/// own (slave) namespace. Fails closed.
 #[lsm(hook = "sb_umount")]
 pub fn guard_umount(ctx: LsmContext) -> i32 {
     unsafe {
@@ -644,11 +684,19 @@ const MS_MOVE: u64 = 1 << 13;
 const MS_PROPAGATION: u64 = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20);
 
 /// Is `path` the root of one of the daemon's guarded mounts -- the mount
-/// itself, as a propagation change or a mount over it names it? `None`
-/// when unreadable.
+/// itself, as a propagation change names it? `None` when unreadable.
 unsafe fn names_guarded_mount(path: *const c_void) -> Option<bool> {
     match shim::path_mount_root(path)? {
-        (mnt, true) => Some(bpf_guarded(BPF_KIND_MOUNT, shim::mount_facts(mnt)?.id)),
+        (mnt, true) => Some(bpf_guarded(BPF_KIND_MOUNT, shim::mount_unique_id(mnt)?)),
+        (_, false) => Some(false),
+    }
+}
+
+/// Is `path` the root of a mount that holds the pins (`holds_pins`) -- the
+/// target of a mount or bind over it? `None` when unreadable.
+unsafe fn over_pins(path: *const c_void) -> Option<bool> {
+    match shim::path_mount_root(path)? {
+        (mnt, true) => holds_pins(mnt),
         (_, false) => Some(false),
     }
 }
@@ -682,10 +730,18 @@ pub fn guard_sb_mount(ctx: LsmContext) -> i32 {
                 return refuse(GuardReason::Umount);
             }
         }
-        // A propagation change, a new mount or a bind -- not a remount or
-        // a move -- naming a guarded mount as its target.
-        let over = flags & MS_PROPAGATION != 0 || flags & (MS_REMOUNT | MS_MOVE) == 0;
-        if over && names_guarded_mount(ctx.arg(1)) != Some(false) {
+        // A propagation change of one of the daemon's guarded mounts (by
+        // id only: systemd makes / a slave in every new service namespace,
+        // whose copies of the guarded mounts are no business of this).
+        if flags & MS_PROPAGATION != 0 && names_guarded_mount(ctx.arg(1)) != Some(false) {
+            return refuse(GuardReason::Umount);
+        }
+        // A new mount or a bind -- not a remount or a move -- over a mount
+        // that holds the pins: in a peer namespace it propagates over the
+        // daemon's.
+        if flags & (MS_PROPAGATION | MS_REMOUNT | MS_MOVE) == 0
+            && over_pins(ctx.arg(1)) != Some(false)
+        {
             return refuse(GuardReason::Umount);
         }
         0

@@ -317,13 +317,7 @@ pub const BPF_KIND_LINK: u32 = 3;
 /// the pins' bpffs with it: the bpffs mount and every mount it hangs under,
 /// in the daemon's mount namespace.
 pub const BPF_KIND_MOUNT: u32 = 4;
-/// The shared peer group of such a mount: unmounting any peer -- in any
-/// mount namespace -- propagates to the daemon's.
-pub const BPF_KIND_PEER_GROUP: u32 = 5;
-/// The superblock device of such a mount that hangs on another of them: a
-/// mount of it whose parent is a peer of a guarded mount sits where the
-/// guarded one does, and its unmount propagates the same way.
-pub const BPF_KIND_MOUNT_DEV: u32 = 6;
+
 /// Capacity of `GUARDED_BPF`.
 pub const MAX_GUARDED_BPF: usize = 256;
 /// `BpfPayload.cmd` of a refusal by the `bpf_map` / `bpf_prog` backstop
@@ -609,10 +603,6 @@ mod tests {
         assert_ne!(
             bpf_guard_key(BPF_KIND_LINK, 7),
             bpf_guard_key(BPF_KIND_MOUNT, 7)
-        );
-        assert_ne!(
-            bpf_guard_key(BPF_KIND_PEER_GROUP, 7),
-            bpf_guard_key(BPF_KIND_MOUNT_DEV, 7)
         );
         assert_eq!(bpf_guard_key(BPF_KIND_LINK, 7) & 0xffff_ffff, 7);
         assert_eq!(bpf_guard_key(BPF_KIND_LINK, 7) >> 56, BPF_KIND_LINK as u64);

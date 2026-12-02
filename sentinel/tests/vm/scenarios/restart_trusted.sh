@@ -21,8 +21,9 @@
 #      impostor (the same bytes at another inode) is refused the pins; the
 #      trusted binary in a private mount namespace does not start; shown a
 #      fresh bpffs over the live one it loads no second kernel side, and
-#      shown a forged pin set it does not drive it; a decoy GUARDED_BPF
-#      stops no restart and is reported;
+#      shown a forged pin set it does not drive it; a decoy GUARDED_BPF,
+#      bound to an LSM program that is not Sentinel's, stops no restart
+#      and is reported;
 #  (c) the refusals, the one in (a) made while no daemon ran included, reach
 #      the new daemon's store as critical self-guard alerts.
 set -eu
@@ -54,6 +55,12 @@ printf 'lockdown_after = "30s"\n' >$D/sentinel.toml
 "$CC" -o $D/traced_exec tests/vm/payloads/traced_exec.c
 "$CC" -o $D/seccomp_exec tests/vm/payloads/seccomp_exec.c
 "$CC" -o $D/bpf_ops tests/vm/payloads/bpf_ops.c
+# An LSM program that is not Sentinel's, loaded before it, as systemd's
+# restrict_filesystems is at every boot: a decoy is bound to it below.
+clang -O2 -g -target bpf -c tests/vm/payloads/other_lsm.bpf.c -o $D/other_lsm.o
+bpftool prog load $D/other_lsm.o /sys/fs/bpf/other_lsm
+OTHER=$(bpftool prog show pinned /sys/fs/bpf/other_lsm | sed -n 's/^\([0-9]*\): lsm.*/\1/p')
+[ -n "$OTHER" ] || { echo "ASSERT FAIL: the other LSM program did not load"; exit 1; }
 
 # The trusted binary lives on btrfs, as /usr/bin/sentineld does in
 # production: the VM's /tmp, the shared build tree and /usr are overlayfs,
@@ -191,9 +198,11 @@ assert_contains $D/err-forged "reusing the pinned kernel side"
 assert_contains $D/err-forged "is not the live kernel side"
 umount $P
 echo "(e) the trusted binary over a forged pin set did not drive it"
-# A decoy -- a map named and shaped like GUARDED_BPF, holding a key, that no
-# Sentinel program uses -- must not stop the restart below; it is reported.
-[ "$($D/bpf_ops decoy /sys/fs/bpf/decoy)" = ok ] || { echo "ASSERT FAIL: no decoy"; exit 1; }
+# A decoy -- a map named and shaped like GUARDED_BPF, holding a key, bound
+# (BPF_PROG_BIND_MAP) to an LSM program that is not Sentinel's -- must not
+# stop the restart below; it is reported.
+[ "$($D/bpf_ops decoy /sys/fs/bpf/decoy "$OTHER")" = ok ] || { echo "ASSERT FAIL: no decoy"; exit 1; }
+echo "(e) a decoy GUARDED_BPF is bound to LSM program $OTHER"
 
 # (b) the restart, on the pins, with the guard on
 $BIN --config $D/sentinel.toml --rules $D/rules --alerts $D/alerts \

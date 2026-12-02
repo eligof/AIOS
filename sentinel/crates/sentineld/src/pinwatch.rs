@@ -53,7 +53,7 @@ pub fn run(daemon: Arc<Mutex<Daemon>>, kernel: Arc<Mutex<Box<dyn Kernel>>>, stop
         };
         let now = k.wall_ms();
         drop(k);
-        eprintln!("sentineld: {found}");
+        eprintln!("sentineld: mount watch: {found}");
         d.raise_bpffs(&found, now);
     }
 }

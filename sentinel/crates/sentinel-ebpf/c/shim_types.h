@@ -12,12 +12,12 @@ struct sentinel_file_id { unsigned int kind; unsigned int dev; unsigned long lon
 /* linux_binprm.unsafe bits (include/linux/security.h). */
 #define SENTINEL_LSM_UNSAFE_SHARE 1
 #define SENTINEL_LSM_UNSAFE_PTRACE 2
-/* S5 §1.2: what the bpffs guard asks of a mount. */
-struct sentinel_mount_facts {
-    __u64 id;           /* mount.mnt_id_unique */
-    __u32 group;        /* mount.mnt_group_id, 0 = not shared */
-    __u32 dev;          /* mnt.mnt_sb->s_dev */
-    __u32 parent_group; /* mnt_parent->mnt_group_id */
+/* S5 §1.2: one step of a walk over a mount subtree, in preorder. */
+struct sentinel_mount_walk {
+    __u64 cur;                      /* struct mount * to examine; 0 once done */
+    __u64 root;                     /* the subtree's root */
+    struct sentinel_file_id mp;     /* the examined mount's mountpoint inode */
+    __u32 parent_shared;            /* its parent is in a peer group */
     __u32 _pad;
 };
 #endif

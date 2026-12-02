@@ -100,11 +100,6 @@ pub fn on_overlayfs(path: &Path) -> io::Result<bool> {
     Ok(fs_magic(open_path(path)?.as_fd())? == OVERLAYFS_SUPER_MAGIC)
 }
 
-/// `statfs.f_type` of the filesystem `path` (followed) lives on.
-pub fn fs_magic_of(path: &Path) -> io::Result<u64> {
-    fs_magic(open_path(path)?.as_fd())
-}
-
 /// The `FileId` of `path`, following symlinks — so `/proc/self/exe` names
 /// the running executable.
 pub fn of_path(path: &Path) -> io::Result<FileId> {

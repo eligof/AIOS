@@ -7,7 +7,8 @@ use sentinel_common::rule::{
     KRule, MAX_CIDRS, MAX_MOUNTS, MAX_PORT_SETS, MAX_RULES, MAX_UID_LITERALS,
 };
 use sentinel_common::wire::{
-    CidrEntry, FileId, GuardKey, KConfig, PortRange, MAX_GUARDED_BPF, MAX_GUARDED_SYSFILES,
+    CidrEntry, FileId, GuardKey, KConfig, PortRange, MAX_BPF_LOADERS, MAX_GUARDED_BPF,
+    MAX_GUARDED_SYSFILES,
 };
 
 pub const RING_BYTES: u32 = 8 * 1024 * 1024;
@@ -71,3 +72,7 @@ pub static GUARDED_BPF: HashMap<u64, u8> = HashMap::with_max_entries(MAX_GUARDED
 /// them, and unmounting it propagates to the daemon's.
 #[map]
 pub static GUARDED_MNTPTS: HashMap<FileId, u8> = HashMap::with_max_entries(8, 0);
+/// `[sentinel] bpf_loaders` by `FileId` (S5 §1.3): exec commit gives a
+/// matching image `MARK_LOADER`.
+#[map]
+pub static BPF_LOADERS: HashMap<FileId, u8> = HashMap::with_max_entries(MAX_BPF_LOADERS as u32, 0);

@@ -367,6 +367,59 @@ pub const BPF_KIND_MOUNT: u32 = 4;
 
 /// Capacity of `GUARDED_BPF`.
 pub const MAX_GUARDED_BPF: usize = 256;
+/// Capacity of `BPF_LOADERS` (`[sentinel] bpf_loaders`, S5 §1.3).
+pub const MAX_BPF_LOADERS: usize = 16;
+
+/// The `bpf_prog_type`s a `bpf_loaders` executable may load (S5 §1.3):
+/// kprobe (2), tracepoint (5), perf event (7) and raw tracepoint (17).
+/// Never tracing (fentry, fexit and fmod_ret can override Sentinel's
+/// verdicts), LSM, extension, or writable raw tracepoints.
+pub const fn loader_prog_type(t: u32) -> bool {
+    matches!(t, 2 | 5 | 7 | 17)
+}
+
+/// Helpers no program a loader loads may call (plan amendment 15), each
+/// able to kill, fail or blind the daemon without passing task_kill:
+/// `bpf_probe_write_user` (36, also refused by `lockdown=integrity`),
+/// `bpf_override_return` (58, fails its system calls), `bpf_send_signal`
+/// (109) and `bpf_send_signal_thread` (117).
+pub const LOADER_REFUSED_HELPERS: [i32; 4] = [36, 58, 109, 117];
+
+/// Is `raw` -- one `struct bpf_insn` as the kernel holds it, read as a
+/// little-endian u64 (code, dst_reg in the low nibble and src_reg in the
+/// high nibble of byte 1, off, imm) -- an instruction no program a loader
+/// loads may contain (plan amendment 15)? A call (the `BPF_CALL` op of the
+/// `BPF_JMP` or `BPF_JMP32` class) of a helper in `LOADER_REFUSED_HELPERS`,
+/// or of any kfunc (`BPF_PSEUDO_KFUNC_CALL`: `bpf_send_signal_task`
+/// signals any task), or with a source the verifier would reject. A
+/// bpf-to-bpf call (`BPF_PSEUDO_CALL`) and every other instruction pass.
+pub const fn loader_insn_refused(raw: u64) -> bool {
+    const BPF_JMP: u8 = 0x05;
+    const BPF_JMP32: u8 = 0x06;
+    const BPF_CALL: u8 = 0x80;
+    const BPF_PSEUDO_CALL: u8 = 1;
+    let code = (raw & 0xff) as u8;
+    let class = code & 0x07;
+    if !((class == BPF_JMP || class == BPF_JMP32) && code & 0xf0 == BPF_CALL) {
+        return false;
+    }
+    let src = ((raw >> 12) & 0x0f) as u8;
+    let imm = (raw >> 32) as u32 as i32;
+    match src {
+        0 => {
+            let mut i = 0;
+            while i < LOADER_REFUSED_HELPERS.len() {
+                if LOADER_REFUSED_HELPERS[i] == imm {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        }
+        BPF_PSEUDO_CALL => false,
+        _ => true,
+    }
+}
 /// `BpfPayload.cmd` of a refusal by the `bpf_map` / `bpf_prog` backstop
 /// hooks, which see an fd being made rather than a command.
 pub const BPF_CMD_MAP_FD_HOOK: u32 = 1000;
@@ -724,5 +777,79 @@ mod tests {
         assert_eq!(MARK_DAEMON & MARK_LOADER, 0);
         assert_ne!(MARK_DAEMON, 0);
         assert_ne!(MARK_LOADER, 0);
+    }
+
+    /// A `struct bpf_insn` as the kernel holds it, read as a little-endian
+    /// u64: code, dst_reg (low nibble) and src_reg (high nibble), off, imm.
+    fn insn(code: u8, dst: u8, src: u8, off: i16, imm: i32) -> u64 {
+        let mut b = [0u8; 8];
+        b[0] = code;
+        b[1] = (dst & 0xf) | (src << 4);
+        b[2..4].copy_from_slice(&off.to_le_bytes());
+        b[4..8].copy_from_slice(&imm.to_le_bytes());
+        u64::from_le_bytes(b)
+    }
+    const JMP_CALL: u8 = 0x05 | 0x80;
+    const JMP32_CALL: u8 = 0x06 | 0x80;
+
+    #[test]
+    fn a_loader_loads_kprobe_tracepoint_perf_event_and_raw_tracepoint_only() {
+        for t in [2, 5, 7, 17] {
+            assert!(loader_prog_type(t), "type {t}");
+        }
+        // socket filter, tracing (fentry), raw_tp writable, ext, lsm, syscall
+        for t in [0, 1, 24, 26, 28, 29, 31] {
+            assert!(!loader_prog_type(t), "type {t}");
+        }
+    }
+
+    #[test]
+    fn a_loader_program_calls_no_helper_that_kills_or_fails_the_daemon() {
+        for helper in [36, 58, 109, 117] {
+            assert!(
+                loader_insn_refused(insn(JMP_CALL, 0, 0, 0, helper)),
+                "{helper}"
+            );
+        }
+        // bpf_map_lookup_elem, ktime_get_ns, trace_printk, get_current_pid_tgid
+        for helper in [1, 5, 6, 14] {
+            assert!(
+                !loader_insn_refused(insn(JMP_CALL, 0, 0, 0, helper)),
+                "{helper}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_loader_program_calls_no_kfunc_but_may_call_its_own_functions() {
+        // BPF_PSEUDO_KFUNC_CALL, whatever the BTF id (and module fd in off).
+        assert!(loader_insn_refused(insn(JMP_CALL, 0, 2, 0, 80767)));
+        assert!(loader_insn_refused(insn(JMP_CALL, 0, 2, 3, 12)));
+        // BPF_PSEUDO_CALL: a bpf-to-bpf call, by relative offset.
+        assert!(!loader_insn_refused(insn(JMP_CALL, 0, 1, 0, 109)));
+        assert!(!loader_insn_refused(insn(JMP_CALL, 0, 1, 0, -4)));
+        // Any other source the verifier would reject is refused, not trusted.
+        for src in 3..16 {
+            assert!(
+                loader_insn_refused(insn(JMP_CALL, 0, src, 0, 5)),
+                "src {src}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_calls_are_examined() {
+        // A JMP32-class call is a reserved encoding: refused like a call.
+        assert!(loader_insn_refused(insn(JMP32_CALL, 0, 0, 0, 109)));
+        // The same immediates elsewhere are data: mov r1, 109; exit; ja;
+        // jeq r1, 117; the second half of an ld_imm64 (code 0).
+        assert!(!loader_insn_refused(insn(0x07 | 0xb0, 1, 0, 0, 109)));
+        assert!(!loader_insn_refused(insn(0x05 | 0x90, 0, 0, 0, 109)));
+        assert!(!loader_insn_refused(insn(0x05, 0, 0, 2, 109)));
+        assert!(!loader_insn_refused(insn(0x05 | 0x10, 1, 0, 1, 117)));
+        assert!(!loader_insn_refused(insn(0x18, 1, 2, 0, 58)));
+        assert!(!loader_insn_refused(insn(0, 0, 0, 0, 36)));
+        // A call with the BPF_X source bit is still a call.
+        assert!(loader_insn_refused(insn(JMP_CALL | 0x08, 0, 0, 0, 109)));
     }
 }

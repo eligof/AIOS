@@ -8,6 +8,11 @@
  *                                              and bound to program PROG_ID if given
  *   bpf_ops prog TYPE                          load a 2-instruction program of TYPE:
  *       kprobe tracepoint raw_tp perf_event tracing lsm ext socket_filter
+ *   bpf_ops helper TYPE N                      load a TYPE program calling helper N
+ *                                              with arguments the verifier accepts
+ *   bpf_ops kfunc TYPE ID                      load a TYPE program calling the kfunc
+ *                                              of vmlinux BTF id ID on its context
+ *   bpf_ops subprog TYPE                       load a TYPE program with a bpf-to-bpf call
  * Prints "ok" and exits 0, or "errno=N" and exits 1. A tracing, lsm or ext
  * load names no attach target, so the kernel fails it with EINVAL once the
  * self-guard lets it through: anything but errno=1 means "not refused". */
@@ -148,38 +153,123 @@ static int decoy(const char *path, const char *prog_id)
 	return done(sys_bpf(BPF_PROG_BIND_MAP, &a));
 }
 
-static int prog(const char *type)
-{
-	static const struct { const char *name; int type; int attach; } k[] = {
-		{ "kprobe", BPF_PROG_TYPE_KPROBE, 0 },
-		{ "tracepoint", BPF_PROG_TYPE_TRACEPOINT, 0 },
-		{ "raw_tp", BPF_PROG_TYPE_RAW_TRACEPOINT, 0 },
-		{ "perf_event", BPF_PROG_TYPE_PERF_EVENT, 0 },
-		{ "tracing", BPF_PROG_TYPE_TRACING, BPF_TRACE_FENTRY },
-		{ "lsm", BPF_PROG_TYPE_LSM, BPF_LSM_MAC },
-		{ "ext", BPF_PROG_TYPE_EXT, 0 },
-		{ "socket_filter", BPF_PROG_TYPE_SOCKET_FILTER, 0 },
-	};
+static const struct prog_kind {
+	const char *name;
+	int type;
+	int attach;
+} kinds[] = {
+	{ "kprobe", BPF_PROG_TYPE_KPROBE, 0 },
+	{ "tracepoint", BPF_PROG_TYPE_TRACEPOINT, 0 },
+	{ "raw_tp", BPF_PROG_TYPE_RAW_TRACEPOINT, 0 },
+	{ "perf_event", BPF_PROG_TYPE_PERF_EVENT, 0 },
+	{ "tracing", BPF_PROG_TYPE_TRACING, BPF_TRACE_FENTRY },
+	{ "lsm", BPF_PROG_TYPE_LSM, BPF_LSM_MAC },
+	{ "ext", BPF_PROG_TYPE_EXT, 0 },
+	{ "socket_filter", BPF_PROG_TYPE_SOCKET_FILTER, 0 },
+};
 
-	for (unsigned i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
-		struct bpf_insn insn[2];
+static struct bpf_insn ins(uint8_t code, uint8_t dst, uint8_t src, int16_t off, int32_t imm)
+{
+	struct bpf_insn i;
+
+	memset(&i, 0, sizeof(i));
+	i.code = code;
+	i.dst_reg = dst;
+	i.src_reg = src;
+	i.off = off;
+	i.imm = imm;
+	return i;
+}
+
+#define MOV_IMM(dst, imm) ins(BPF_ALU64 | BPF_MOV | BPF_K, dst, 0, 0, imm)
+#define MOV_REG(dst, src) ins(BPF_ALU64 | BPF_MOV | BPF_X, dst, src, 0, 0)
+#define ADD_IMM(dst, imm) ins(BPF_ALU64 | BPF_ADD | BPF_K, dst, 0, 0, imm)
+#define CALL(src, imm) ins(BPF_JMP | BPF_CALL, 0, src, 0, imm)
+#define EXIT() ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0)
+
+/* Load n instructions as a program of the named type. */
+static int load(const char *type, const struct bpf_insn *insn, int n)
+{
+	for (unsigned i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
 		union bpf_attr a;
 
-		if (strcmp(type, k[i].name))
+		if (strcmp(type, kinds[i].name))
 			continue;
-		memset(insn, 0, sizeof(insn));
-		insn[0].code = BPF_ALU64 | BPF_MOV | BPF_K; /* r0 = 0 */
-		insn[1].code = BPF_JMP | BPF_EXIT;
 		memset(&a, 0, sizeof(a));
-		a.prog_type = k[i].type;
-		a.expected_attach_type = k[i].attach;
-		a.insn_cnt = 2;
+		a.prog_type = kinds[i].type;
+		a.expected_attach_type = kinds[i].attach;
+		a.insn_cnt = n;
 		a.insns = (uint64_t)(uintptr_t)insn;
 		a.license = (uint64_t)(uintptr_t)"GPL";
 		return done(sys_bpf(BPF_PROG_LOAD, &a));
 	}
 	fprintf(stderr, "unknown program type %s\n", type);
 	return 2;
+}
+
+static int prog(const char *type)
+{
+	struct bpf_insn insn[] = { MOV_IMM(BPF_REG_0, 0), EXIT() };
+
+	return load(type, insn, 2);
+}
+
+/* A call of helper n, with arguments of the types it takes: the program
+ * would load if nothing refused the helper. */
+static int helper(const char *type, const char *n)
+{
+	struct bpf_insn insn[16];
+	int id = atoi(n), k = 0;
+
+	switch (id) {
+	case 36: /* probe_write_user(dst, src, len): 8 stack bytes to NULL */
+		insn[k++] = ins(BPF_ST | BPF_MEM | BPF_DW, BPF_REG_10, 0, -8, 0);
+		insn[k++] = MOV_IMM(BPF_REG_1, 0);
+		insn[k++] = MOV_REG(BPF_REG_2, BPF_REG_10);
+		insn[k++] = ADD_IMM(BPF_REG_2, -8);
+		insn[k++] = MOV_IMM(BPF_REG_3, 8);
+		break;
+	case 58: /* override_return(ctx, rc): r1 holds the context on entry */
+		insn[k++] = MOV_IMM(BPF_REG_2, 0);
+		break;
+	case 109: /* send_signal(sig) */
+	case 117: /* send_signal_thread(sig) */
+		insn[k++] = MOV_IMM(BPF_REG_1, 9);
+		break;
+	default: /* no arguments, e.g. 5 ktime_get_ns */
+		break;
+	}
+	insn[k++] = CALL(0, id);
+	insn[k++] = MOV_IMM(BPF_REG_0, 0);
+	insn[k++] = EXIT();
+	return load(type, insn, k);
+}
+
+/* A call of the kfunc with vmlinux BTF id `id`, on the program's context
+ * (r1 on entry), e.g. bpf_cast_to_kern_ctx. */
+static int kfunc(const char *type, const char *id)
+{
+	struct bpf_insn insn[] = {
+		CALL(BPF_PSEUDO_KFUNC_CALL, (int32_t)strtol(id, NULL, 10)),
+		MOV_IMM(BPF_REG_0, 0),
+		EXIT(),
+	};
+
+	return load(type, insn, 3);
+}
+
+/* A bpf-to-bpf call (BPF_PSEUDO_CALL) of a subprogram returning 0. */
+static int subprog(const char *type)
+{
+	struct bpf_insn insn[] = {
+		CALL(BPF_PSEUDO_CALL, 2),
+		MOV_IMM(BPF_REG_0, 0),
+		EXIT(),
+		MOV_IMM(BPF_REG_0, 0),
+		EXIT(),
+	};
+
+	return load(type, insn, 5);
 }
 
 int main(int argc, char **argv)
@@ -190,6 +280,10 @@ int main(int argc, char **argv)
 		return decoy(argv[2], argv[3]);
 	if (argc >= 3 && !strcmp(argv[1], "pin-maps"))
 		return pin_maps(argc - 2, argv + 2);
+	if (argc == 4 && !strcmp(argv[1], "helper"))
+		return helper(argv[2], argv[3]);
+	if (argc == 4 && !strcmp(argv[1], "kfunc"))
+		return kfunc(argv[2], argv[3]);
 	if (argc != 3) {
 		fprintf(stderr, "usage: see the header comment of bpf_ops.c\n");
 		return 2;
@@ -206,6 +300,8 @@ int main(int argc, char **argv)
 		return decoy(argv[2], NULL);
 	if (!strcmp(argv[1], "prog"))
 		return prog(argv[2]);
+	if (!strcmp(argv[1], "subprog"))
+		return subprog(argv[2]);
 	fprintf(stderr, "unknown operation %s\n", argv[1]);
 	return 2;
 }

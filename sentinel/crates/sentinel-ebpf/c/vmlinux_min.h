@@ -54,10 +54,14 @@ struct btrfs_key { __u64 objectid; __u8 type; __u64 offset; } __attribute__((pac
 struct btrfs_root { struct btrfs_key root_key; unsigned int anon_dev; };
 struct btrfs_inode { struct btrfs_root *root; struct inode vfs_inode; };
 struct vfsmount { struct dentry *mnt_root; struct super_block *mnt_sb; };
-/* S5 §1.2: object ids, for the bpf_map / bpf_prog backstop hooks. */
+/* S5 §1.2: object ids, for the bpf_map / bpf_prog backstop hooks. S5 §1.3:
+ * the instructions of a program being loaded. In the kernel insnsi is a
+ * flexible array in an anonymous struct of an anonymous union; CO-RE
+ * matches the member by name through them. */
 struct bpf_map { __u32 id; };
 struct bpf_prog_aux { __u32 id; };
-struct bpf_prog { struct bpf_prog_aux *aux; };
+struct bpf_insn { __u8 code; __u8 regs; __s16 off; __s32 imm; };
+struct bpf_prog { struct bpf_prog_aux *aux; __u32 len; struct bpf_insn insnsi[]; };
 struct path { struct vfsmount *mnt; struct dentry *dentry; };
 struct file { struct inode *f_inode; struct path f_path; unsigned int f_mode; };
 /* S5 §1.2: mnt_id_unique is never reused (6.8); mnt_group_id is the shared

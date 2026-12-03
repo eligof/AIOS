@@ -358,6 +358,29 @@ int shim_bpf_prog_id(const void *prog, unsigned int *id)
 	return BPF_CORE_READ_INTO(id, p, aux, id);
 }
 
+/* ---- what a bpf_loaders executable loads (S5 §1.3) ---- */
+
+/* prog->len: how many instructions a program being loaded has. */
+int shim_prog_len(const void *prog, unsigned int *len)
+{
+	const struct bpf_prog *p = prog;
+
+	return BPF_CORE_READ_INTO(len, p, len);
+}
+
+/* Instruction i of a program being loaded, as the 8 bytes of its struct
+ * bpf_insn: the kernel's own copy (prog->insnsi), which bpf_prog_load()
+ * fills before security_bpf_prog_load() and the verifier rewrites only
+ * after it -- no user memory, so nothing to race. */
+int shim_prog_insn(const void *prog, unsigned int i, __u64 *raw)
+{
+	unsigned long off = bpf_core_field_offset(((struct bpf_prog *)0)->insnsi);
+
+	*raw = 0;
+	return bpf_probe_read_kernel(raw, sizeof(*raw),
+				     (const char *)prog + off + (unsigned long)i * sizeof(*raw));
+}
+
 /* ---- the mounts Sentinel's pins hang on (S5 §1.2) ---- */
 
 static __always_inline const struct mount *real_mount_of(const void *vfsmnt)

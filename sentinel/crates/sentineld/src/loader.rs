@@ -12,7 +12,7 @@ use sentinel_common::wire::{CidrEntry, PortRange};
 pub const PIN_ROOT: &str = "/sys/fs/bpf/aios-sentinel";
 
 /// Every map the daemon binds, from the S2 ABI and S5 §1.
-pub const MAP_NAMES: [&str; 19] = [
+pub const MAP_NAMES: [&str; 20] = [
     "EVENTS",
     "DROPS",
     "HEARTBEAT",
@@ -32,6 +32,7 @@ pub const MAP_NAMES: [&str; 19] = [
     "GUARDED_MNTPTS",
     "SHUTDOWN_EXE",
     "GUARDED_SYSFILES",
+    "BPF_LOADERS",
 ];
 
 /// LSM programs as `(program name, kernel hook name)`. `Lsm::load` takes the
@@ -39,8 +40,9 @@ pub const MAP_NAMES: [&str; 19] = [
 /// before `task_alloc` is attached would not be the daemon (S5 §1.1). `bpf`
 /// is last on purpose: attaching it earlier would make the loader observe
 /// its own setup `bpf()` calls; the BPF-object and bpffs guards come just
-/// before it (S5 §1.2).
-pub const LSM_PROGRAMS: [(&str, &str); 28] = [
+/// before it (S5 §1.2), and the check of what a `bpf_loaders` executable
+/// loads (S5 §1.3).
+pub const LSM_PROGRAMS: [(&str, &str); 29] = [
     ("exec_commit", "bprm_committed_creds"),
     ("task_alloc", "task_alloc"),
     ("exec", "bprm_check_security"),
@@ -68,6 +70,7 @@ pub const LSM_PROGRAMS: [(&str, &str); 28] = [
     ("guard_umount", "sb_umount"),
     ("guard_move_mount", "move_mount"),
     ("guard_sb_mount", "sb_mount"),
+    ("guard_prog_load", "bpf_prog_load"),
     ("bpf", "bpf"),
 ];
 
@@ -80,7 +83,7 @@ pub const OTHER_PROGRAMS: [&str; 4] = ["fork", "exit", "write_refused", "memfd"]
 /// gives no `FdLink` for a `TracePointLink`, so there is nothing to pin. A
 /// restart that reuses the pins therefore re-attaches that one program —
 /// cheap, and the alternative is losing memfd events after every restart.
-pub const PINNED_LINKS: [&str; 31] = [
+pub const PINNED_LINKS: [&str; 32] = [
     "exec_commit",
     "task_alloc",
     "exec",
@@ -108,6 +111,7 @@ pub const PINNED_LINKS: [&str; 31] = [
     "guard_umount",
     "guard_move_mount",
     "guard_sb_mount",
+    "guard_prog_load",
     "bpf",
     "fork",
     "exit",
@@ -307,13 +311,15 @@ pub struct RealKernel {
 
 impl RealKernel {
     /// Load, configure, attach and pin. `enforce` and `selfguard` set the
-    /// `CONFIG` flags; `guarded` seeds `GUARDED_DIRS` (spec §8.2).
+    /// `CONFIG` flags; `guarded` seeds `GUARDED_DIRS` (spec §8.2);
+    /// `loaders` fills `BPF_LOADERS` (S5 §1.3).
     pub fn load(
         lockdown_after_ns: u64,
         enforce: bool,
         selfguard: bool,
         tables: &sentinel_rules::compile::Tables,
         guarded: &[PathBuf],
+        loaders: &[PathBuf],
         system: &SystemPaths<'_>,
     ) -> Result<RealKernel, KernelError> {
         let (shutdown_exe, etc_dir, run_dir) =
@@ -381,6 +387,7 @@ impl RealKernel {
             on_overlayfs,
             tables,
             guarded,
+            loaders,
         };
         // A complete pin set means the previous instance is still attached.
         // Re-open its maps rather than attaching again, so a restart leaves no
@@ -482,6 +489,7 @@ impl RealKernel {
         reseed_sysfiles(&mut k.bpf, &st.sysfiles)?;
         k.swap_rules(st.tables)?;
         k.seed_guarded()?;
+        reseed_loaders(&mut k.bpf, st.loaders)?;
         k.attach_memfd()?;
         k.guard_own_objects()?;
         Ok(k)
@@ -529,6 +537,9 @@ impl RealKernel {
 
         // 3. Guarded directories (the alert store and the pin directory).
         seed_guarded_dirs(&mut bpf, st.guarded)?;
+
+        // 3b. bpf_loaders (S5 §1.3), before exec_commit attaches.
+        reseed_loaders(&mut bpf, st.loaders)?;
 
         // 4. GUARDED_BPF: this object's maps (by its own ids, not by what a
         //    stale pin names) and the mounts the pins will hang on, before
@@ -1007,6 +1018,7 @@ struct Start<'a> {
     on_overlayfs: bool,
     tables: &'a sentinel_rules::compile::Tables,
     guarded: &'a [PathBuf],
+    loaders: &'a [PathBuf],
 }
 
 /// The pinned link a restart anchors the kernel side on: an LSM program of
@@ -1272,6 +1284,47 @@ fn reseed_guarded<T: std::borrow::BorrowMut<aya::maps::MapData>>(
                 .map_err(|e| KernelError(format!("GUARDED_DIRS: {}: {e}", p.display())))?,
             Err(e) => eprintln!("sentineld: not guarding {}: {e}", p.display()),
         }
+    }
+    Ok(())
+}
+
+/// Make `BPF_LOADERS` the `FileId`s of `[sentinel] bpf_loaders` (S5 §1.3).
+/// A path that cannot be identified -- not there (yet) -- is skipped with a
+/// warning, and so is a file on overlayfs, whose identity no exec matches
+/// (S5 §1 spike row f). What the config no longer lists goes first, so a
+/// restart drops it and the map never holds more than the list; an entry
+/// both lists hold stays in throughout.
+fn reseed_loaders(bpf: &mut aya::Ebpf, loaders: &[PathBuf]) -> Result<(), KernelError> {
+    let mut ids = Vec::with_capacity(loaders.len());
+    for p in loaders {
+        match sentinel_sys::fileid::of_path(p) {
+            Ok(id) => {
+                if sentinel_sys::fileid::on_overlayfs(p).unwrap_or(false) {
+                    eprintln!(
+                        "sentineld: warning: bpf loader {} is on overlayfs: no exec of it earns \
+                         the loader mark",
+                        p.display()
+                    );
+                }
+                eprintln!("sentineld: bpf loader {} ({id:?})", p.display());
+                ids.push(id);
+            }
+            Err(e) => eprintln!("sentineld: bpf loader {} skipped: {e}", p.display()),
+        }
+    }
+    let mut m = hash_map::<PodFileId, u8>(bpf, "BPF_LOADERS")?;
+    let stale: Vec<PodFileId> = m
+        .keys()
+        .filter_map(Result::ok)
+        .filter(|k| !ids.contains(&k.0))
+        .collect();
+    for k in stale {
+        m.remove(&k)
+            .map_err(|e| KernelError(format!("BPF_LOADERS: clear: {}", chain(&e))))?;
+    }
+    for id in ids {
+        m.insert(&PodFileId(id), &1u8, 0)
+            .map_err(|e| KernelError(format!("BPF_LOADERS: {}", chain(&e))))?;
     }
     Ok(())
 }
@@ -1942,7 +1995,7 @@ mod tests {
         assert_eq!(by_prog["bpf"], "bpf");
         assert_eq!(by_prog["guard_sigio"], "file_send_sigiotask");
         assert_eq!(by_prog["guard_rlimit"], "task_setrlimit");
-        assert_eq!(LSM_PROGRAMS.len(), 28);
+        assert_eq!(LSM_PROGRAMS.len(), 29);
         assert_eq!(by_prog["guard_perf"], "perf_event_alloc");
     }
 
@@ -1961,8 +2014,23 @@ mod tests {
         assert!(PINNED_LINKS.contains(&"task_alloc"));
         assert!(PINNED_LINKS.contains(&"guard_sigio"));
         assert!(PINNED_LINKS.contains(&"guard_rlimit"));
-        assert_eq!(MAP_NAMES.len(), 19);
-        assert_eq!(PINNED_LINKS.len(), 31);
+        assert_eq!(MAP_NAMES.len(), 20);
+        assert_eq!(PINNED_LINKS.len(), 32);
+    }
+
+    #[test]
+    fn the_loader_list_is_a_pinned_map() {
+        assert!(MAP_NAMES.contains(&"BPF_LOADERS"));
+    }
+
+    #[test]
+    fn the_loader_program_check_is_pinned_before_the_bpf_hook() {
+        // S5 §1.3, plan amendment 15: a loader's program is checked in
+        // bpf_prog_load, after its instructions are in and before the
+        // verifier rewrites them.
+        let by_prog: std::collections::HashMap<&str, &str> = LSM_PROGRAMS.iter().copied().collect();
+        assert_eq!(by_prog["guard_prog_load"], "bpf_prog_load");
+        assert!(PINNED_LINKS.contains(&"guard_prog_load"));
     }
 
     #[test]

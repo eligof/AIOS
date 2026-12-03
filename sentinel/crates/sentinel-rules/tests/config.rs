@@ -77,3 +77,27 @@ fn out_of_range_values_are_rejected() {
     };
     assert!(validate(&c).iter().any(|m| m.contains("action")));
 }
+
+#[test]
+fn bpf_loaders_are_absolute_distinct_and_few() {
+    let with = |l: Vec<String>| SentinelConfig {
+        bpf_loaders: l,
+        ..Default::default()
+    };
+    assert!(validate(&with(vec!["/usr/bin/bpftool".into()])).is_empty());
+    assert!(validate(&with(vec!["bpftool".into()]))
+        .iter()
+        .any(|m| m.contains("bpf_loaders") && m.contains("absolute")));
+    assert!(validate(&with(vec![
+        "/usr/bin/bpftool".into(),
+        "/usr/bin/bpftool".into()
+    ]))
+    .iter()
+    .any(|m| m.contains("twice")));
+    let many = (0..17).map(|i| format!("/usr/bin/l{i}")).collect();
+    assert!(validate(&with(many))
+        .iter()
+        .any(|m| m.contains("at most 16")));
+    let sixteen = (0..16).map(|i| format!("/usr/bin/l{i}")).collect();
+    assert!(validate(&with(sixteen)).is_empty());
+}

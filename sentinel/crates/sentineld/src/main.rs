@@ -161,12 +161,14 @@ fn main() -> Result<()> {
         cli.alerts.clone(),
         PathBuf::from(sentineld::loader::PIN_ROOT),
     ];
+    let loaders: Vec<PathBuf> = config.bpf_loaders.iter().map(PathBuf::from).collect();
     let mut real = RealKernel::load(
         lockdown_after_ns,
         !cli.no_enforce,
         !cli.no_selfguard,
         &rules.tables,
         &guarded,
+        &loaders,
         &sentineld::loader::SystemPaths {
             shutdown_exe: &cli.shutdown_exe,
             etc_dir: &cli.etc_dir,

@@ -7,7 +7,8 @@
 //! A tgid is never trusted: it outlives the process that owned it.
 
 use crate::maps::{
-    CONFIG, GUARDED_BPF, GUARDED_MNTPTS, GUARDED_SYSFILES, SENTINEL_EXE, SHUTDOWN_EXE, TRUST,
+    BPF_LOADERS, CONFIG, GUARDED_BPF, GUARDED_MNTPTS, GUARDED_SYSFILES, SENTINEL_EXE, SHUTDOWN_EXE,
+    TRUST,
 };
 use crate::{emit, facts_kern, shim};
 use aya_ebpf::bindings::task_struct;
@@ -17,9 +18,10 @@ use aya_ebpf::{macros::lsm, programs::LsmContext};
 use core::ffi::c_void;
 use sentinel_common::event::EventKind;
 use sentinel_common::wire::{
-    bpf_guard_key, FileId, GuardKey, GuardReason, KVerdict, RawEvent, BPF_CMD_MAP_FD_HOOK,
-    BPF_CMD_PROG_FD_HOOK, BPF_KIND_LINK, BPF_KIND_MAP, BPF_KIND_MOUNT, BPF_KIND_PROG,
-    CFG_SELFGUARD, MARK_DAEMON, SYSFILE_KEEP, SYSFILE_KILL_SWITCH, SYSFILE_LOADER, SYSFILE_USR,
+    bpf_guard_key, loader_insn_refused, loader_prog_type, FileId, GuardKey, GuardReason, KVerdict,
+    RawEvent, BPF_CMD_MAP_FD_HOOK, BPF_CMD_PROG_FD_HOOK, BPF_KIND_LINK, BPF_KIND_MAP,
+    BPF_KIND_MOUNT, BPF_KIND_PROG, CFG_SELFGUARD, MARK_DAEMON, MARK_LOADER, SYSFILE_KEEP,
+    SYSFILE_KILL_SWITCH, SYSFILE_LOADER, SYSFILE_USR,
 };
 
 pub fn selfguard_on() -> bool {
@@ -315,13 +317,20 @@ pub unsafe fn refuse(reason: GuardReason) -> i32 {
     -1 // -EPERM
 }
 
-/// The TRUST marks an executable earns (S5 §1.1; Task 8 adds `MARK_LOADER`).
+/// The TRUST marks an executable earns: `MARK_DAEMON` for the recorded
+/// `SENTINEL_EXE` (S5 §1.1), `MARK_LOADER` for a `bpf_loaders` entry
+/// (§1.3). `exec_commit` asks only for an exec nobody else drives, so the
+/// loader mark is withheld from a traced, fs-sharing or seccomp'd exec
+/// exactly as the daemon's is (plan amendment 7).
 fn marks_for(id: &FileId) -> u32 {
     let mut m = 0;
     if let Some(exe) = SENTINEL_EXE.get(0) {
         if exe.is_set() && exe == id {
             m |= MARK_DAEMON;
         }
+    }
+    if unsafe { BPF_LOADERS.get(id) }.is_some() {
+        m |= MARK_LOADER;
     }
     m
 }
@@ -751,7 +760,15 @@ pub fn bpf_refusal(cmd: u32, prog_type: u32, id: Option<u32>) -> Option<GuardRea
         _ => Some(GuardReason::BpfFd),
     };
     match cmd {
-        BPF_PROG_LOAD if is_hostile_prog_type(prog_type) => Some(GuardReason::BpfLoad),
+        // A bpf_loaders executable may load what it is listed for (S5
+        // §1.3); guard_prog_load then checks what the program calls. It is
+        // not the daemon, so every refusal below applies to it unchanged.
+        BPF_PROG_LOAD
+            if is_hostile_prog_type(prog_type)
+                && !(current_marks() & MARK_LOADER != 0 && loader_prog_type(prog_type)) =>
+        {
+            Some(GuardReason::BpfLoad)
+        }
         // Nothing but PID 1 and the daemon needs to open a pin, and a pinned
         // link reaches no LSM hook of its own: refuse every BPF_OBJ_GET.
         BPF_OBJ_GET if !pid1 => Some(GuardReason::BpfFd),
@@ -766,22 +783,120 @@ pub fn bpf_refusal(cmd: u32, prog_type: u32, id: Option<u32>) -> Option<GuardRea
 /// as a Bpf event naming the object. The verdict is already made: a full
 /// ring loses the report, never the refusal.
 pub unsafe fn refuse_bpf(cmd: u32, id: u32) -> i32 {
+    refuse_bpf_as(cmd, 0, id, GuardReason::BpfFd)
+}
+
+/// Refuse a `bpf()` operation for `reason`, reported as a Bpf event with
+/// `cmd`, `prog_type` and `id`. Best-effort, as `refuse_bpf`.
+unsafe fn refuse_bpf_as(cmd: u32, prog_type: u32, id: u32, reason: GuardReason) -> i32 {
     if let Some(mut e) = emit::reserve() {
         let p = e.as_mut_ptr();
         match facts_kern::fill_header(p, EventKind::Bpf as u8) {
             Some(core) => {
                 facts_kern::set_uid_facts(p, core.uid);
                 (*p).payload.bpf.cmd = cmd;
-                (*p).payload.bpf.prog_type = 0;
+                (*p).payload.bpf.prog_type = prog_type;
                 (*p).payload.bpf.id = id;
                 (*p).payload.bpf._pad = 0;
-                mark_refused(p, GuardReason::BpfFd);
+                mark_refused(p, reason);
                 e.submit(0);
             }
             None => e.discard(0),
         }
     }
     -1 // -EPERM
+}
+
+/// The most instructions the walk over a loader's program visits:
+/// `bpf_loop`'s own limit (`BPF_MAX_LOOPS`), above the 1M instructions a
+/// privileged load may have. A longer program is refused.
+const MAX_INSN_WALK: u32 = 8 * 1024 * 1024;
+
+struct InsnWalkCtx {
+    /// The `struct bpf_prog *` being loaded.
+    prog: u64,
+    /// Instructions examined and found clean.
+    clean: u32,
+    /// 0 walking, 1 a refused instruction, 2 unreadable.
+    verdict: u32,
+}
+
+/// `bpf_loop` callback: instruction `i` of the program being loaded.
+unsafe extern "C" fn insn_one(i: u64, ctx: *mut c_void) -> i64 {
+    let c = &mut *(ctx as *mut InsnWalkCtx);
+    match shim::prog_insn(c.prog as *const c_void, i as u32) {
+        Some(raw) if !loader_insn_refused(raw) => {
+            c.clean += 1;
+            0
+        }
+        Some(_) => {
+            c.verdict = 1;
+            1
+        }
+        None => {
+            c.verdict = 2;
+            1
+        }
+    }
+}
+
+/// Does `prog` hold an instruction no loader's program may
+/// (`loader_insn_refused`)? Every instruction is read from the kernel's
+/// copy. True as well when one cannot be read, or when the walk does not
+/// reach the last: fails closed.
+unsafe fn loader_insns_refused(prog: *const c_void) -> bool {
+    let Some(len) = shim::prog_len(prog) else {
+        return true;
+    };
+    if len > MAX_INSN_WALK {
+        return true;
+    }
+    let mut c = InsnWalkCtx {
+        prog: prog as u64,
+        clean: 0,
+        verdict: 0,
+    };
+    let n = aya_ebpf::helpers::bpf_loop(
+        len,
+        insn_one as *mut c_void,
+        &mut c as *mut InsnWalkCtx as *mut c_void,
+        0,
+    );
+    !(c.verdict == 0 && c.clean == len && n == len as i64)
+}
+
+/// bpf_prog_load(prog, attr, token, kernel, ret@4): the program's
+/// instructions are in the kernel's copy, and the verifier -- which
+/// rewrites every call's immediate -- has not run (S5 §1.3, plan amendment
+/// 15). A program of a type a loader may load (`bpf_refusal` let it through
+/// the `bpf` hook) may call no helper that kills, fails or blinds the
+/// daemon past task_kill -- `bpf_send_signal`, `bpf_send_signal_thread`,
+/// `bpf_override_return`, `bpf_probe_write_user` -- and no kfunc
+/// (`bpf_send_signal_task` signals any task). Decided before any event is
+/// built; fails closed.
+#[lsm(hook = "bpf_prog_load")]
+pub fn guard_prog_load(ctx: LsmContext) -> i32 {
+    unsafe {
+        let ret: i64 = ctx.arg(4);
+        if ret != 0 {
+            return ret as i32;
+        }
+        if !selfguard_on() || exempt() || current_marks() & MARK_LOADER == 0 {
+            return 0;
+        }
+        // attr is the kernel's copy, the one the bpf hook read.
+        let prog_type = match shim::bpf_prog_type(ctx.arg(1)) {
+            // Any other type is loaded as anyone else's: refused at the bpf
+            // hook if hostile, unchecked if not.
+            Some(t) if !loader_prog_type(t) => return 0,
+            Some(t) => t,
+            None => return refuse_bpf_as(BPF_PROG_LOAD, 0, 0, GuardReason::BpfLoad),
+        };
+        if loader_insns_refused(ctx.arg(0)) {
+            return refuse_bpf_as(BPF_PROG_LOAD, prog_type, 0, GuardReason::BpfLoad);
+        }
+        0
+    }
 }
 
 /// bpf_map(map, fmode, ret@2): every new fd to a map passes here, whatever

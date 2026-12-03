@@ -84,6 +84,8 @@ unsafe extern "C" {
     fn shim_exec_untrusted(bprm: *const c_void) -> i32;
     fn shim_bpf_map_id(map: *const c_void, id: *mut u32) -> i32;
     fn shim_bpf_prog_id(prog: *const c_void, id: *mut u32) -> i32;
+    fn shim_prog_len(prog: *const c_void, len: *mut u32) -> i32;
+    fn shim_prog_insn(prog: *const c_void, i: u32, raw: *mut u64) -> i32;
     fn shim_mount_unique_id(vfsmnt: *const c_void, id: *mut u64) -> i32;
     fn shim_mount_walk_start(vfsmnt: *const c_void, w: *mut MountWalk);
     fn shim_mount_walk_step(w: *mut MountWalk) -> i32;
@@ -334,6 +336,27 @@ pub unsafe fn bpf_map_id(map: *const c_void) -> Option<u32> {
 pub unsafe fn bpf_prog_id(prog: *const c_void) -> Option<u32> {
     let mut v = 0u32;
     if shim_bpf_prog_id(prog, &mut v) == 0 {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+/// `prog->len` of a `struct bpf_prog*` being loaded (S5 §1.3).
+pub unsafe fn prog_len(prog: *const c_void) -> Option<u32> {
+    let mut v = 0u32;
+    if shim_prog_len(prog, &mut v) == 0 {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+/// Instruction `i` of a `struct bpf_prog*` being loaded, as the raw 8 bytes
+/// of its `struct bpf_insn` (S5 §1.3).
+pub unsafe fn prog_insn(prog: *const c_void, i: u32) -> Option<u64> {
+    let mut v = 0u64;
+    if shim_prog_insn(prog, i, &mut v) == 0 {
         Some(v)
     } else {
         None

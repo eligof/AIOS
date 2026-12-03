@@ -41,6 +41,7 @@ the first failure, prints PASS/FAIL/SKIP per scenario and exits non-zero on fail
 | `selftest` | The object loads and attaches ("loaded object with ..."). |
 | `maps` | All expected BPF maps are found (CONFIG, none MISSING). |
 | `bpf` | A socket-filter `BPF_PROG_LOAD` surfaces as a Bpf event. |
+| `bpf_loaders` | A `bpf_loaders` executable (on a fresh tmpfs) loads kprobe, tracepoint, raw tracepoint and perf event programs, with helper and bpf-to-bpf calls, but not one calling `bpf_send_signal`, `bpf_send_signal_thread`, `bpf_override_return`, `bpf_probe_write_user` or any kfunc -- each of which loads before Sentinel does -- nor tracing, lsm or ext programs, and gets no fd to Sentinel's maps, programs, links or pins; an unlisted copy of it, and a traced or seccomp'd exec of it, load nothing. Each refusal is a critical `self-guard` alert. |
 | `connect` | Non-loopback `connect()` attempts emit Connect events; loopback does not. |
 | `deny` | In enforce mode, memfd exec and exec from `/tmp` are denied. |
 | `apply_generation` | `LoadGeneration` with the rule files (and the config and manifest commit), as `aios apply` sends them, swaps a valid set and raises a critical alert only when something changed; an invalid set or config is refused and the running rules stay loaded. |

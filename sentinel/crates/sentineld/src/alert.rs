@@ -122,9 +122,13 @@ impl Alert {
     }
 }
 
-use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::Path;
+
+use sentinel_sys::dirfd::Dir;
+
+/// The live file's name in the store directory.
+const LIVE: &str = "alerts.jsonl";
 
 /// Rotation threshold (spec §9).
 pub const ROTATE_AT: u64 = 64 * 1024 * 1024;
@@ -149,8 +153,10 @@ fn err<T>(msg: impl Into<String>) -> Result<T, StoreError> {
 /// The hash-chained alert log (spec §9).
 #[derive(Debug)]
 pub struct Store {
-    dir: PathBuf,
-    live: PathBuf,
+    /// The store directory, held open: every file operation is a plain name
+    /// relative to this fd, never followed through a symlink, so a mount
+    /// over the path (or an ancestor) cannot redirect the store (S5 §1.4).
+    dir: Dir,
     last: String,
     /// Bytes after which the live file rotates. Public so tests can shrink it.
     pub rotate_at: u64,
@@ -164,13 +170,12 @@ pub struct Store {
 impl Store {
     /// Open (creating the directory if needed) and recover the chain head.
     pub fn open(dir: &Path) -> Result<Store, StoreError> {
-        if let Err(e) = std::fs::create_dir_all(dir) {
-            return err(format!("cannot create {}: {e}", dir.display()));
-        }
-        let live = dir.join("alerts.jsonl");
+        let dir = match Dir::open(dir) {
+            Ok(d) => d,
+            Err(e) => return err(format!("cannot open {}: {e}", dir.display())),
+        };
         let mut s = Store {
-            dir: dir.to_path_buf(),
-            live,
+            dir,
             last: GENESIS.to_string(),
             rotate_at: ROTATE_AT,
             recovered_tail: None,
@@ -193,21 +198,20 @@ impl Store {
     /// latency matters). `read_all` and `verify` remain the operations that
     /// walk the full chain; this one deliberately does not.
     fn recover_last_hash(&mut self) -> Result<String, StoreError> {
-        if self.live.exists() {
-            let live = self.live.clone();
-            if let Some(h) = self.recover_from_file(&live, true)? {
+        if self.dir.exists(LIVE) {
+            if let Some(h) = self.recover_from_file(LIVE, true)? {
                 return Ok(h);
             }
         }
-        if let Some((_, path)) = self.rotated()?.into_iter().next_back() {
-            if let Some(h) = self.recover_from_file(&path, false)? {
+        if let Some((_, name)) = self.rotated()?.into_iter().next_back() {
+            if let Some(h) = self.recover_from_file(&name, false)? {
                 return Ok(h);
             }
         }
         Ok(GENESIS.to_string())
     }
 
-    /// Read `path` looking only for its last record's hash. A parse failure
+    /// Read `name` looking only for its last record's hash. A parse failure
     /// on any line other than the final one, or any parse failure at all
     /// when `tolerate_torn_tail` is false (a rotated file: it was only
     /// renamed into place after a complete, synced write, so it should
@@ -221,13 +225,18 @@ impl Store {
     /// later task can surface this in `Status` and as an alert.
     fn recover_from_file(
         &mut self,
-        path: &Path,
+        name: &str,
         tolerate_torn_tail: bool,
     ) -> Result<Option<String>, StoreError> {
-        let bytes = match std::fs::read(path) {
-            Ok(b) => b,
-            Err(e) => return err(format!("cannot read {}: {e}", path.display())),
-        };
+        let shown = self.dir.display_of(name);
+        let mut bytes = Vec::new();
+        if let Err(e) = self
+            .dir
+            .open_file(name, libc::O_RDONLY, 0)
+            .and_then(|mut f| f.read_to_end(&mut bytes))
+        {
+            return err(format!("cannot read {shown}: {e}"));
+        }
         // Byte ranges of each non-empty line, found by scanning for `\n`
         // directly rather than `read_to_string` + `BufRead::lines`, so a
         // crash that tears a multi-byte UTF-8 character mid-write is still
@@ -257,70 +266,58 @@ impl Store {
                 Ok(a) => last_hash = Some(a.hash),
                 Err(e) => {
                     if tolerate_torn_tail && i == last_index {
-                        let f = match OpenOptions::new().write(true).open(path) {
+                        let f = match self.dir.open_file(name, libc::O_WRONLY, 0) {
                             Ok(f) => f,
                             Err(e) => {
                                 return err(format!(
-                                    "cannot open {} to drop a torn final record: {e}",
-                                    path.display()
+                                    "cannot open {shown} to drop a torn final record: {e}"
                                 ));
                             }
                         };
                         if let Err(e) = f.set_len(line_start as u64) {
-                            return err(format!("cannot truncate {}: {e}", path.display()));
+                            return err(format!("cannot truncate {shown}: {e}"));
                         }
                         self.recovered_tail = Some(format!(
-                            "{}: dropped an incomplete final record (line {}): {e}",
-                            path.display(),
+                            "{shown}: dropped an incomplete final record (line {}): {e}",
                             i + 1
                         ));
                         return Ok(last_hash);
                     }
-                    return err(format!("{}: line {}: {e}", path.display(), i + 1));
+                    return err(format!("{shown}: line {}: {e}", i + 1));
                 }
             }
         }
         Ok(last_hash)
     }
 
-    /// Parsed `alerts.<n>.jsonl` entries in this directory, sorted by `n`
-    /// ascending. Directory-iteration errors are surfaced rather than
-    /// silently skipped (`flatten`-ing them would make `verify` miss a
-    /// whole file and misreport a real I/O problem as a broken chain).
-    fn rotated(&self) -> Result<Vec<(u32, PathBuf)>, StoreError> {
-        let mut rotated: Vec<(u32, PathBuf)> = Vec::new();
-        let rd = match std::fs::read_dir(&self.dir) {
-            Ok(rd) => rd,
-            Err(e) => return err(format!("cannot read {}: {e}", self.dir.display())),
+    /// Parsed `alerts.<n>.jsonl` names in the store directory, sorted by
+    /// `n` ascending. Listing errors are surfaced rather than silently
+    /// skipped (skipping would make `verify` miss a whole file and
+    /// misreport a real I/O problem as a broken chain).
+    fn rotated(&self) -> Result<Vec<(u32, String)>, StoreError> {
+        let names = match self.dir.names() {
+            Ok(n) => n,
+            Err(e) => return err(format!("cannot read {}: {e}", self.dir.path().display())),
         };
-        for ent in rd {
-            let ent = match ent {
-                Ok(ent) => ent,
-                Err(e) => {
-                    return err(format!(
-                        "cannot read an entry in {}: {e}",
-                        self.dir.display()
-                    ));
-                }
-            };
-            let name = ent.file_name().to_string_lossy().into_owned();
-            if let Some(n) = name
-                .strip_prefix("alerts.")
-                .and_then(|r| r.strip_suffix(".jsonl"))
-                .and_then(|n| n.parse::<u32>().ok())
-            {
-                rotated.push((n, ent.path()));
-            }
-        }
+        let mut rotated: Vec<(u32, String)> = names
+            .into_iter()
+            .filter_map(|name| {
+                let n = name
+                    .strip_prefix("alerts.")
+                    .and_then(|r| r.strip_suffix(".jsonl"))
+                    .and_then(|n| n.parse::<u32>().ok())?;
+                Some((n, name))
+            })
+            .collect();
         rotated.sort_by_key(|(n, _)| *n);
         Ok(rotated)
     }
 
     /// The rotated files, oldest first, then the live file.
-    fn files(&self) -> Result<Vec<PathBuf>, StoreError> {
-        let mut out: Vec<PathBuf> = self.rotated()?.into_iter().map(|(_, p)| p).collect();
-        if self.live.exists() {
-            out.push(self.live.clone());
+    fn files(&self) -> Result<Vec<String>, StoreError> {
+        let mut out: Vec<String> = self.rotated()?.into_iter().map(|(_, n)| n).collect();
+        if self.dir.exists(LIVE) {
+            out.push(LIVE.to_string());
         }
         Ok(out)
     }
@@ -328,22 +325,23 @@ impl Store {
     /// Every record, oldest first, across rotated files.
     pub fn read_all(&self) -> Result<Vec<Alert>, StoreError> {
         let mut out = Vec::new();
-        for p in self.files()? {
-            let f = match File::open(&p) {
+        for name in self.files()? {
+            let shown = self.dir.display_of(&name);
+            let f = match self.dir.open_file(&name, libc::O_RDONLY, 0) {
                 Ok(f) => f,
-                Err(e) => return err(format!("cannot read {}: {e}", p.display())),
+                Err(e) => return err(format!("cannot read {shown}: {e}")),
             };
             for (i, line) in BufReader::new(f).lines().enumerate() {
                 let line = match line {
                     Ok(l) => l,
-                    Err(e) => return err(format!("{}: line {}: {e}", p.display(), i + 1)),
+                    Err(e) => return err(format!("{shown}: line {}: {e}", i + 1)),
                 };
                 if line.trim().is_empty() {
                     continue;
                 }
                 match serde_json::from_str::<Alert>(&line) {
                     Ok(a) => out.push(a),
-                    Err(e) => return err(format!("{}: line {}: {e}", p.display(), i + 1)),
+                    Err(e) => return err(format!("{shown}: line {}: {e}", i + 1)),
                 }
             }
         }
@@ -366,16 +364,14 @@ impl Store {
             Ok(l) => l,
             Err(e) => return err(format!("cannot serialise alert {}: {e}", a.id)),
         };
-        let mut f = match OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.live)
-        {
+        let shown = self.dir.display_of(LIVE);
+        let append = libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT;
+        let mut f = match self.dir.open_file(LIVE, append, 0o666) {
             Ok(f) => f,
-            Err(e) => return err(format!("cannot open {}: {e}", self.live.display())),
+            Err(e) => return err(format!("cannot open {shown}: {e}")),
         };
         if let Err(e) = writeln!(f, "{line}").and_then(|()| f.sync_data()) {
-            return err(format!("cannot write {}: {e}", self.live.display()));
+            return err(format!("cannot write {shown}: {e}"));
         }
         self.last = a.hash.clone();
         // Propagated rather than defaulted to 0: defaulting would make
@@ -384,7 +380,7 @@ impl Store {
         // `Status` to report.
         let size = match f.metadata() {
             Ok(m) => m.len(),
-            Err(e) => return err(format!("cannot stat {}: {e}", self.live.display())),
+            Err(e) => return err(format!("cannot stat {shown}: {e}")),
         };
         if size >= self.rotate_at {
             self.rotate()?;
@@ -407,12 +403,12 @@ impl Store {
             .max()
             .unwrap_or(0)
             + 1;
-        let to = self.dir.join(format!("alerts.{next}.jsonl"));
-        if let Err(e) = std::fs::rename(&self.live, &to) {
+        let to = format!("alerts.{next}.jsonl");
+        if let Err(e) = self.dir.rename(LIVE, &to) {
             return err(format!(
                 "cannot rotate {} to {}: {e}",
-                self.live.display(),
-                to.display()
+                self.dir.display_of(LIVE),
+                self.dir.display_of(&to)
             ));
         }
         Ok(())
@@ -837,5 +833,63 @@ mod tests {
             err.to_string().contains("chains from"),
             "expected the prev_hash chain-link branch, got: {err}"
         );
+    }
+
+    // S5 §1.4: the store resolves every name relative to the directory fd it
+    // opened once, so swapping the directory under its path — what a mount
+    // over the path or an ancestor does — redirects none of its I/O.
+    #[test]
+    fn the_store_keeps_writing_where_it_was_opened_when_the_path_is_replaced() {
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("alerts");
+        let mut s = Store::open(&path).unwrap();
+        s.append(store_alert("A1")).unwrap();
+        // Swap the directory under the path, as a mount over it would.
+        let moved = parent.path().join("moved");
+        std::fs::rename(&path, &moved).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        s.append(store_alert("A2")).unwrap();
+        assert!(
+            !path.join("alerts.jsonl").exists(),
+            "nothing went through the path"
+        );
+        let text = std::fs::read_to_string(moved.join("alerts.jsonl")).unwrap();
+        assert_eq!(text.lines().count(), 2);
+        assert_eq!(s.verify().unwrap(), 2);
+
+        // Rotation (listing and rename) stays on the held directory too.
+        s.rotate_at = 1;
+        s.append(store_alert("A3")).unwrap();
+        assert!(moved.join("alerts.1.jsonl").exists());
+        assert!(!moved.join("alerts.jsonl").exists());
+        assert!(!path.join("alerts.1.jsonl").exists());
+        assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
+        assert_eq!(s.verify().unwrap(), 3);
+    }
+
+    #[test]
+    fn a_planted_symlink_is_not_followed() {
+        let d = tempfile::tempdir().unwrap();
+        let store = d.path().join("store");
+        std::fs::create_dir(&store).unwrap();
+        std::fs::write(d.path().join("outside"), b"").unwrap();
+        std::os::unix::fs::symlink(d.path().join("outside"), store.join("alerts.jsonl")).unwrap();
+        assert!(
+            Store::open(&store).is_err(),
+            "the store must not read through a symlink"
+        );
+    }
+
+    // A symlink planted after `open` must not take the appends either.
+    #[test]
+    fn an_append_does_not_write_through_a_planted_symlink() {
+        let d = tempfile::tempdir().unwrap();
+        let store = d.path().join("store");
+        let mut s = Store::open(&store).unwrap();
+        let outside = d.path().join("outside");
+        std::fs::write(&outside, b"").unwrap();
+        std::os::unix::fs::symlink(&outside, store.join("alerts.jsonl")).unwrap();
+        assert!(s.append(store_alert("a1")).is_err());
+        assert_eq!(std::fs::read(&outside).unwrap(), b"");
     }
 }

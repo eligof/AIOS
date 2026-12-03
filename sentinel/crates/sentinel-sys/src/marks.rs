@@ -16,7 +16,9 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use sentinel_common::wire::{GM_ANCESTOR, GM_CG, GM_CG_ANCESTOR, GM_CG_SELF, GM_GUARD};
+use sentinel_common::wire::{
+    DAEMON_SLICE, GM_ANCESTOR, GM_CG, GM_CG_ANCESTOR, GM_CG_CTL, GM_CG_SELF, GM_GUARD,
+};
 
 pub use sentinel_common::wire::FileId;
 
@@ -69,11 +71,13 @@ fn collect(p: &Path, depth: usize, out: &mut BTreeMap<PathBuf, u32>) -> io::Resu
 
 /// The cgroup directories the cgroup guard marks (S5 §1.5): the daemon's
 /// own (`rel`, its cgroup v2 path as `/proc/self/cgroup` gives it) gets
-/// `GM_CG_SELF`, each ancestor up to and including `root` (the cgroup2
-/// mount) `GM_CG_ANCESTOR`. Empty in the root cgroup, whose files every
-/// service writes, and for a path that is not plainly below the root (a
-/// cgroup namespace shows a cgroup outside it as `/../x`): joined to the
-/// root it would name a directory that is no cgroup at all.
+/// `GM_CG_SELF`, and so does its parent when that is `DAEMON_SLICE`, the
+/// slice production runs it in alone; every other ancestor up to and
+/// including `root` (the cgroup2 mount) gets `GM_CG_ANCESTOR`. Empty in the
+/// root cgroup, whose files every service writes, and for a path that is
+/// not plainly below the root (a cgroup namespace shows a cgroup outside it
+/// as `/../x`): joined to the root it would name a directory that is no
+/// cgroup at all.
 pub fn cgroup_targets(root: &Path, rel: &str) -> Vec<(PathBuf, u32)> {
     let rel = rel.trim_matches('/');
     if rel.is_empty()
@@ -87,7 +91,11 @@ pub fn cgroup_targets(root: &Path, rel: &str) -> Vec<(PathBuf, u32)> {
     let mut out = vec![(own.clone(), GM_CG_SELF)];
     let mut cur = own.parent();
     while let Some(p) = cur {
-        out.push((p.to_path_buf(), GM_CG_ANCESTOR));
+        let slice = out.len() == 1 && p != root && p.file_name() == Some(DAEMON_SLICE.as_ref());
+        out.push((
+            p.to_path_buf(),
+            if slice { GM_CG_SELF } else { GM_CG_ANCESTOR },
+        ));
         if p == root {
             break;
         }
@@ -97,14 +105,22 @@ pub fn cgroup_targets(root: &Path, rel: &str) -> Vec<(PathBuf, u32)> {
 }
 
 /// The files the cgroup guard marks by their own identity (S5 §1.5), for
-/// the directories `cgroup_targets` gave: every file in the daemon's
-/// cgroup, and `cgroup.kill` and `cgroup.freeze` of each ancestor that has
-/// them, each `GM_CG_SELF`. Reached by a handle, a file is no name under a
+/// the directories `cgroup_targets` gave: every file in a `GM_CG_SELF` one
+/// (the daemon's cgroup, its slice), and `cgroup.kill` and `cgroup.freeze`
+/// of each other ancestor that has them, each `GM_CG_SELF`, and those two
+/// `GM_CG_CTL` as well. Reached by a handle, a file is no name under a
 /// marked directory; and clone3(`CLONE_INTO_CGROUP`)'s permission check
-/// names the daemon's `cgroup.procs` by its inode alone. Child cgroups are
-/// left to the directory's mark. An error when the daemon's cgroup cannot
-/// be listed.
+/// names a `cgroup.procs` by its inode alone. Child cgroups are left to
+/// their directory's mark. An error when a `GM_CG_SELF` cgroup cannot be
+/// listed.
 pub fn cgroup_files(dirs: &[(PathBuf, u32)]) -> io::Result<Vec<(PathBuf, u32)>> {
+    let marked = |p: PathBuf| {
+        let ctl = matches!(
+            p.file_name().and_then(|n| n.to_str()),
+            Some("cgroup.kill" | "cgroup.freeze")
+        );
+        (p, GM_CG_SELF | if ctl { GM_CG_CTL } else { 0 })
+    };
     let mut out = Vec::new();
     for (dir, bits) in dirs {
         if bits & GM_CG_SELF != 0 {
@@ -116,12 +132,12 @@ pub fn cgroup_files(dirs: &[(PathBuf, u32)]) -> io::Result<Vec<(PathBuf, u32)>> 
                 }
             }
             files.sort();
-            out.extend(files.into_iter().map(|p| (p, GM_CG_SELF)));
+            out.extend(files.into_iter().map(marked));
         } else if bits & GM_CG_ANCESTOR != 0 {
             for name in ["cgroup.kill", "cgroup.freeze"] {
                 let p = dir.join(name);
                 if p.is_file() {
-                    out.push((p, GM_CG_SELF));
+                    out.push(marked(p));
                 }
             }
         }
@@ -533,6 +549,37 @@ ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0  [vsyscall]
     }
 
     #[test]
+    fn the_daemon_s_own_slice_is_guarded_whole_and_only_its_own_parent() {
+        use sentinel_common::wire::{DAEMON_SLICE, GM_CG_ANCESTOR, GM_CG_SELF};
+        let root = Path::new("/sys/fs/cgroup");
+        assert_eq!(DAEMON_SLICE, "aios-sentinel-daemon.slice");
+        assert_eq!(
+            cgroup_targets(root, "/aios-sentinel-daemon.slice/aios-sentinel.service"),
+            vec![
+                (
+                    root.join("aios-sentinel-daemon.slice/aios-sentinel.service"),
+                    GM_CG_SELF
+                ),
+                (root.join("aios-sentinel-daemon.slice"), GM_CG_SELF),
+                (root.to_path_buf(), GM_CG_ANCESTOR),
+            ]
+        );
+        // Further up, or not the daemon's parent, it is an ancestor like any.
+        assert_eq!(
+            cgroup_targets(
+                root,
+                "/aios-sentinel-daemon.slice/x.slice/aios-sentinel.service"
+            )[2],
+            (root.join("aios-sentinel-daemon.slice"), GM_CG_ANCESTOR)
+        );
+        // The name must be exact.
+        assert_eq!(
+            cgroup_targets(root, "/aios-sentinel-daemon.slice.d/aios-sentinel.service")[1],
+            (root.join("aios-sentinel-daemon.slice.d"), GM_CG_ANCESTOR)
+        );
+    }
+
+    #[test]
     fn the_root_cgroup_is_not_guarded() {
         let root = Path::new("/sys/fs/cgroup");
         assert!(cgroup_targets(root, "/").is_empty());
@@ -551,7 +598,7 @@ ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0  [vsyscall]
 
     #[test]
     fn every_file_of_the_daemon_cgroup_and_kill_and_freeze_of_each_ancestor_are_marked() {
-        use sentinel_common::wire::GM_CG_SELF;
+        use sentinel_common::wire::{GM_CG_CTL, GM_CG_SELF};
         let d = tempfile::tempdir().unwrap();
         let root = d.path();
         let slice = root.join("a.slice");
@@ -565,21 +612,46 @@ ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0  [vsyscall]
         std::fs::write(root.join("cgroup.procs"), b"").unwrap();
         let dirs = cgroup_targets(root, "/a.slice/b.service");
         let files: BTreeMap<PathBuf, u32> = cgroup_files(&dirs).unwrap().into_iter().collect();
+        let ctl = GM_CG_SELF | GM_CG_CTL;
         let want: BTreeMap<PathBuf, u32> = [
-            svc.join("cgroup.freeze"),
-            svc.join("cgroup.kill"),
-            svc.join("cgroup.procs"),
-            svc.join("memory.max"),
-            slice.join("cgroup.freeze"),
-            slice.join("cgroup.kill"),
+            (svc.join("cgroup.freeze"), ctl),
+            (svc.join("cgroup.kill"), ctl),
+            (svc.join("cgroup.procs"), GM_CG_SELF),
+            (svc.join("memory.max"), GM_CG_SELF),
+            (slice.join("cgroup.freeze"), ctl),
+            (slice.join("cgroup.kill"), ctl),
         ]
         .into_iter()
-        .map(|p| (p, GM_CG_SELF))
         .collect();
         assert_eq!(
             files, want,
             "no child cgroup, no other file of an ancestor, nothing of the root"
         );
+    }
+
+    #[test]
+    fn every_file_of_the_daemon_s_own_slice_is_marked_but_no_other_cgroup_in_it() {
+        use sentinel_common::wire::{GM_CG_CTL, GM_CG_SELF};
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let slice = root.join("aios-sentinel-daemon.slice");
+        let svc = slice.join("aios-sentinel.service");
+        std::fs::create_dir_all(&svc).unwrap();
+        for f in ["cgroup.kill", "memory.max", "cpu.max"] {
+            std::fs::write(slice.join(f), b"").unwrap();
+        }
+        std::fs::write(svc.join("cgroup.procs"), b"").unwrap();
+        let dirs = cgroup_targets(root, "/aios-sentinel-daemon.slice/aios-sentinel.service");
+        let files: BTreeMap<PathBuf, u32> = cgroup_files(&dirs).unwrap().into_iter().collect();
+        assert_eq!(files[&slice.join("cgroup.kill")], GM_CG_SELF | GM_CG_CTL);
+        assert_eq!(files[&slice.join("memory.max")], GM_CG_SELF);
+        assert_eq!(files[&slice.join("cpu.max")], GM_CG_SELF);
+        assert_eq!(files[&svc.join("cgroup.procs")], GM_CG_SELF);
+        assert!(
+            !files.contains_key(&svc),
+            "the service is a directory, marked as one"
+        );
+        assert_eq!(files.len(), 4);
     }
 
     #[test]
@@ -591,7 +663,7 @@ ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0  [vsyscall]
 
     #[test]
     fn a_previous_cgroup_loses_its_marks_and_nothing_else_does() {
-        use sentinel_common::wire::{GM_CG_ANCESTOR, GM_CG_SELF};
+        use sentinel_common::wire::{GM_CG_ANCESTOR, GM_CG_CTL, GM_CG_SELF};
         let id = |ino| FileId::dev(0, 40, ino);
         let entries = [
             (id(1), GM_CG_SELF),                   // a previous daemon's cgroup
@@ -600,10 +672,16 @@ ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0  [vsyscall]
             (id(4), GM_GUARD | GM_CG_SELF),        // both: the file guard's stays
             (id(5), GM_CG_SELF),                   // this daemon's cgroup
             (id(6), GM_ANCESTOR | GM_CG_ANCESTOR), // a previous parent
+            (id(7), GM_CG_SELF | GM_CG_CTL),       // a previous cgroup.kill
         ];
         assert_eq!(
             stale_cgroup_marks(&entries, &[id(2), id(5)]),
-            vec![(id(1), 0), (id(4), GM_GUARD), (id(6), GM_ANCESTOR)]
+            vec![
+                (id(1), 0),
+                (id(4), GM_GUARD),
+                (id(6), GM_ANCESTOR),
+                (id(7), 0)
+            ]
         );
     }
 }

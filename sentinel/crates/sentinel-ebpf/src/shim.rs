@@ -101,6 +101,7 @@ unsafe extern "C" {
     fn shim_dentry_marks(dentry: *const c_void) -> i32;
     fn shim_open_marks(dentry: *const c_void) -> i32;
     fn shim_inode_cg_self(inode: *const c_void) -> i32;
+    fn shim_sb_magic(sb: *const c_void, magic: *mut u64) -> i32;
     fn shim_path_marks(path: *const c_void) -> i32;
     fn shim_path_own_marks(path: *const c_void) -> i32;
 }
@@ -489,8 +490,8 @@ pub unsafe fn dentry_marks(dentry: *const c_void) -> u32 {
 }
 
 /// The marks a write-open of a `struct dentry*` meets: `dentry_marks`, with
-/// `GM_CG_SELF` added for `cgroup.kill` or `cgroup.freeze` directly in a
-/// parent of the daemon's cgroup (`GM_CG_ANCESTOR`, S5 §1.5).
+/// `GM_CG_SELF | GM_CG_CTL` added for `cgroup.kill` or `cgroup.freeze`
+/// directly in a guarded cgroup or a parent of one (S5 §1.5).
 pub unsafe fn open_marks(dentry: *const c_void) -> u32 {
     shim_open_marks(dentry) as u32
 }
@@ -499,6 +500,12 @@ pub unsafe fn open_marks(dentry: *const c_void) -> u32 {
 /// one of the daemon's cgroup's files (S5 §1.5)?
 pub unsafe fn inode_cg_self(inode: *const c_void) -> bool {
     shim_inode_cg_self(inode) == 1
+}
+
+/// `s_magic` of a `struct super_block*`; `None` when unreadable.
+pub unsafe fn sb_magic(sb: *const c_void) -> Option<u64> {
+    let mut m = 0u64;
+    (shim_sb_magic(sb, &mut m) == 0).then_some(m)
 }
 
 /// The same from a `struct path*`'s dentry.

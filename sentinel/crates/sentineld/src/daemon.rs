@@ -100,9 +100,9 @@ pub fn guard_message(reason: GuardReason) -> &'static str {
              propagation change of it or a mount it hangs under)"
         }
         GuardReason::Cgroup => {
-            "refused: a write in sentineld's cgroup (cgroup.kill, cgroup.freeze, a limit, \
-             cgroup.procs), cgroup.kill or cgroup.freeze of a parent cgroup, spawning into it, \
-             or moving sentineld to another cgroup"
+            "refused: a write in sentineld's cgroup or its slice (cgroup.kill, cgroup.freeze, a \
+             limit, cgroup.procs), cgroup.kill or cgroup.freeze of a parent cgroup, spawning \
+             into it, or moving sentineld to another cgroup"
         }
         GuardReason::Mount => {
             "a mount on Sentinel's files (refused) or over one of their parent directories \
@@ -133,8 +133,13 @@ pub fn guard_message(reason: GuardReason) -> &'static str {
              value or I/O priority)"
         }
         GuardReason::CgroupV1 => {
-            "sentineld was moved to a cgroup v1 hierarchy, whose writes pass no hook that could \
-             refuse it (a v1 freezer there stops it; the heartbeat lockdown answers that)"
+            "sentineld was moved to a cgroup v1 hierarchy mounted before the guard was up, whose \
+             writes pass no hook that could refuse it (a v1 freezer there stops it; the \
+             heartbeat lockdown answers that)"
+        }
+        GuardReason::CgroupV1Mount => {
+            "refused: mounting a cgroup v1 hierarchy (its cgroup.procs writes pass no hook: a v1 \
+             freezer would stop sentineld)"
         }
     }
 }
@@ -983,9 +988,10 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
 
     #[test]
     fn every_guard_reason_has_a_message() {
-        for v in 1..=16u8 {
+        for v in 1..=17u8 {
             assert!(!guard_message(GuardReason::from_u8(v).unwrap()).is_empty());
         }
+        assert!(guard_message(GuardReason::CgroupV1Mount).starts_with("refused: "));
         // A refusal says so; what could not be refused does not.
         assert!(guard_message(GuardReason::Sched).starts_with("refused: "));
         assert!(guard_message(GuardReason::Cgroup).starts_with("refused: "));

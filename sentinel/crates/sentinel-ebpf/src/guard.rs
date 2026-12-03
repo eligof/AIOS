@@ -21,12 +21,13 @@ use aya_ebpf::{
 use core::ffi::c_void;
 use sentinel_common::event::EventKind;
 use sentinel_common::wire::{
-    all_kfuncs_refused, bpf_guard_key, ctx_write_refused, is_err_ptr, loader_prog_type,
-    prog_insn_refused, struct_ops_refused, write_check_without_open, FileId, GuardReason, KVerdict,
-    RawEvent, BPF_CMD_MAP_FD_HOOK, BPF_CMD_PROG_FD_HOOK, BPF_CMD_PROG_LOAD_HOOK, BPF_KIND_LINK,
-    BPF_KIND_MAP, BPF_KIND_MOUNT, BPF_KIND_PROG, BPF_PROG_TYPE_STRUCT_OPS, CFG_SELFGUARD,
-    DENY_KFUNCS_RESOLVED, GM_ANCESTOR, GM_CG_SELF, GM_GUARD, MARK_DAEMON, MARK_LOADER,
-    SYSFILE_KEEP, SYSFILE_KILL_SWITCH, SYSFILE_LOADER, SYSFILE_USR,
+    all_kfuncs_refused, bpf_guard_key, cgroup_v1_superblock, ctx_write_refused, is_err_ptr,
+    loader_prog_type, prog_insn_refused, struct_ops_refused, write_check_without_open, FileId,
+    GuardReason, KVerdict, RawEvent, BPF_CMD_MAP_FD_HOOK, BPF_CMD_PROG_FD_HOOK,
+    BPF_CMD_PROG_LOAD_HOOK, BPF_KIND_LINK, BPF_KIND_MAP, BPF_KIND_MOUNT, BPF_KIND_PROG,
+    BPF_PROG_TYPE_STRUCT_OPS, CFG_SELFGUARD, DENY_KFUNCS_RESOLVED, GM_ANCESTOR, GM_CG_CTL,
+    GM_GUARD, MARK_DAEMON, MARK_LOADER, SYSFILE_KEEP, SYSFILE_KILL_SWITCH, SYSFILE_LOADER,
+    SYSFILE_USR,
 };
 
 pub fn selfguard_on() -> bool {
@@ -495,14 +496,48 @@ pub fn guard_ioprio(ctx: LsmContext) -> i32 {
     }
 }
 
-/// The cgroup guard (S5 §1.5) on a write-open that met the marks `m`
-/// (`shim::open_marks`): anything in the daemon's cgroup, and `cgroup.kill`
-/// or `cgroup.freeze` of a parent of it, is refused to everyone but the
-/// daemon -- let through before this is asked -- and PID 1, which manages
-/// the unit's cgroup (it creates, limits, freezes and removes it).
+/// The cgroup guard (S5 §1.5) on a write-open or mkdir that met the marks
+/// `m` (`shim::open_marks`): anything in the daemon's cgroup or its slice,
+/// and `cgroup.kill` or `cgroup.freeze` of a parent, is refused to everyone
+/// but the daemon -- let through before this is asked. PID 1 keeps what its
+/// cgroup realize and daemon-reload write (limits, `cgroup.procs`, the unit's
+/// cgroup itself), but not `cgroup.kill` or `cgroup.freeze` (`GM_CG_CTL`)
+/// unless it runs systemd-shutdown: systemd 262 writes those only when asked
+/// (`systemctl kill -s KILL`, `systemctl freeze`), the same request task_kill
+/// already refuses it.
 #[inline(always)]
 pub fn cgroup_write_refused(m: u32) -> bool {
-    m & GM_CG_SELF != 0 && current_tgid() != 1
+    let pid1 = current_tgid() == 1;
+    let ending = pid1 && m & GM_CG_CTL != 0 && pid1_shutting_down();
+    sentinel_common::wire::cgroup_write_refused(m, pid1, ending)
+}
+
+/// sb_set_mnt_opts(sb, mnt_opts, kern_flags, set_kern_flags, ret@4): every
+/// superblock a mount gets, by `mount(2)` or `fsconfig(FSCONFIG_CMD_CREATE)`
+/// alike -- `vfs_get_tree` asks before the tree is returned (S5 §1.5). A
+/// cgroup v1 hierarchy is refused to everyone but the daemon, PID 1
+/// included and in every mount namespace (a private one still sees the
+/// init namespace's pids): its `cgroup.procs` and `tasks` writes pass no
+/// hook, so the daemon could be moved into a v1 freezer and frozen. The
+/// accepted cost: no cgroup v1 hierarchy while the guard is up, so a
+/// container that needs one does not run (systemd 262 mounts only cgroup2).
+/// A superblock whose magic cannot be read is let through: this runs for
+/// every mount on the system.
+#[lsm(hook = "sb_set_mnt_opts")]
+pub fn guard_cgroup_v1(ctx: LsmContext) -> i32 {
+    unsafe {
+        let ret: i64 = ctx.arg(4);
+        if ret != 0 {
+            return ret as i32;
+        }
+        if !selfguard_on() || exempt() {
+            return 0;
+        }
+        match shim::sb_magic(ctx.arg(0)) {
+            Some(m) if cgroup_v1_superblock(m) => refuse(GuardReason::CgroupV1Mount),
+            _ => 0,
+        }
+    }
 }
 
 /// fexit cgroup_procs_write_start(buf, threadgroup, lock_mode) -> task@3:
@@ -574,7 +609,9 @@ pub fn guard_cgroup_move(ctx: LsmContext) -> i32 {
 /// `cgroup_move_start` saw, `cgroup_mutex` still held. A slot nothing took
 /// is a move of the daemon that met no permission check: a cgroup v1
 /// hierarchy's `cgroup.procs` or `tasks`, whose writes make none -- no hook
-/// can refuse it, so it is reported (S5 §1.8). The slot is cleared.
+/// can refuse it, so it is reported. `guard_cgroup_v1` leaves only a
+/// hierarchy mounted before the guard was up (S5 §1.8). The slot is
+/// cleared.
 #[fentry(function = "cgroup_procs_write_finish")]
 pub fn cgroup_move_end(_ctx: FEntryContext) -> i32 {
     unsafe {

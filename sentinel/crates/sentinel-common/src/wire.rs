@@ -511,20 +511,58 @@ pub const GM_GUARD: u32 = 1 << 0;
 /// An ancestor of a guarded directory: a mount over it raises an alert.
 pub const GM_ANCESTOR: u32 = 1 << 1;
 /// What no one but the daemon and PID 1 writes (S5 §1.5): the daemon's own
-/// cgroup directory -- every write-open under it is refused -- and, by
-/// their own identity, every file in it and `cgroup.kill` and
-/// `cgroup.freeze` of each ancestor, so a handle or clone3's
-/// `CLONE_INTO_CGROUP`, which walk no path, find it too. PID 1 is exempt:
-/// systemd manages the unit's cgroup. Besides a write-open, only `mkdir`
-/// is refused under it -- a child cgroup would take processes spawned into
-/// it, charged to the daemon's limits; unlike `GM_GUARD`, nothing else
-/// (unlink, rename, setattr) is.
+/// cgroup directory and, when it is the daemon's parent, its dedicated
+/// `DAEMON_SLICE` -- every write-open under them is refused -- and, by
+/// their own identity, every file in them and `cgroup.kill` and
+/// `cgroup.freeze` of each other ancestor, so a handle or clone3's
+/// `CLONE_INTO_CGROUP`, which walk no path, find it too. PID 1 keeps the
+/// writes systemd's realize and daemon-reload make (limits,
+/// `cgroup.procs`), not `GM_CG_CTL`. Besides a write-open, only `mkdir` is
+/// refused under it -- a child cgroup would take processes spawned into it,
+/// charged to the daemon's limits; unlike `GM_GUARD`, nothing else (unlink,
+/// rename, setattr) is.
 pub const GM_CG_SELF: u32 = 1 << 2;
 /// An ancestor of the daemon's cgroup: `cgroup.kill` and `cgroup.freeze`
 /// directly in it are refused, by name; its other files stay writable.
 pub const GM_CG_ANCESTOR: u32 = 1 << 3;
+/// `cgroup.kill` or `cgroup.freeze` of a guarded cgroup (with `GM_CG_SELF`):
+/// refused to PID 1 too unless it runs systemd-shutdown, as task_kill is --
+/// systemd writes them only when asked (`systemctl kill -s KILL`,
+/// `systemctl freeze`), which would make PID 1 the deputy that stops the
+/// daemon.
+pub const GM_CG_CTL: u32 = 1 << 4;
 /// Every cgroup guard bit.
-pub const GM_CG: u32 = GM_CG_SELF | GM_CG_ANCESTOR;
+pub const GM_CG: u32 = GM_CG_SELF | GM_CG_ANCESTOR | GM_CG_CTL;
+/// The slice the daemon runs in (packaging/aios-sentinel), which holds
+/// nothing else: as the daemon's parent it is guarded whole (S5 §1.5), so
+/// its limits (`memory.max`, `cpu.max`, `pids.max`, `io.max`) are the
+/// daemon's own.
+pub const DAEMON_SLICE: &str = "aios-sentinel-daemon.slice";
+
+/// The cgroup guard's verdict on a write in a cgroup that met the marks
+/// `marks` (S5 §1.5): refused under `GM_CG_SELF` -- to PID 1 only for
+/// `cgroup.kill` and `cgroup.freeze` (`GM_CG_CTL`), and not while it runs
+/// systemd-shutdown. The daemon is let through before this is asked.
+pub const fn cgroup_write_refused(marks: u32, pid1: bool, pid1_shutting_down: bool) -> bool {
+    if marks & GM_CG_SELF == 0 {
+        return false;
+    }
+    if !pid1 {
+        return true;
+    }
+    marks & GM_CG_CTL != 0 && !pid1_shutting_down
+}
+
+/// `CGROUP_SUPER_MAGIC` (`include/uapi/linux/magic.h`): a cgroup v1
+/// hierarchy's superblock; cgroup2's is `CGROUP2_SUPER_MAGIC`.
+pub const CGROUP_SUPER_MAGIC: u64 = 0x27e0eb;
+
+/// Is a superblock's `s_magic` a cgroup v1 hierarchy's -- whose
+/// `cgroup.procs` and `tasks` writes pass no LSM hook, so the daemon could be
+/// moved there and frozen (S5 §1.5)?
+pub const fn cgroup_v1_superblock(magic: u64) -> bool {
+    magic == CGROUP_SUPER_MAGIC
+}
 /// Capacity of `GUARD_IDS` (`core.c` sizes the map with the same number).
 pub const MAX_GUARD_IDS: usize = 1024;
 
@@ -587,8 +625,13 @@ pub enum GuardReason {
     /// signal stops it.
     Sched = 15,
     /// The daemon moved to a cgroup v1 hierarchy: that write passes no LSM
-    /// hook, so it is reported, not refused (S5 §1.8).
+    /// hook, so it is reported, not refused. With `CgroupV1Mount` only a
+    /// hierarchy mounted before the guard was up is left (S5 §1.8).
     CgroupV1 = 16,
+    /// Mounting a cgroup v1 hierarchy (`mount(2)` or `fsconfig(2)`) while
+    /// the guard is up, in any mount namespace: a v1 freezer would stop
+    /// the daemon through writes no hook sees.
+    CgroupV1Mount = 17,
 }
 
 impl GuardReason {
@@ -610,6 +653,7 @@ impl GuardReason {
             14 => Some(GuardReason::PivotRoot),
             15 => Some(GuardReason::Sched),
             16 => Some(GuardReason::CgroupV1),
+            17 => Some(GuardReason::CgroupV1Mount),
             _ => None,
         }
     }
@@ -633,6 +677,7 @@ impl GuardReason {
             GuardReason::PivotRoot => "pivot-root",
             GuardReason::Sched => "sched",
             GuardReason::CgroupV1 => "cgroup-v1",
+            GuardReason::CgroupV1Mount => "cgroup-v1-mount",
         }
     }
 }
@@ -726,7 +771,7 @@ mod tests {
     }
     #[test]
     fn the_guard_marks_are_distinct_bits() {
-        let all = [GM_GUARD, GM_ANCESTOR, GM_CG_SELF, GM_CG_ANCESTOR];
+        let all = [GM_GUARD, GM_ANCESTOR, GM_CG_SELF, GM_CG_ANCESTOR, GM_CG_CTL];
         for (i, a) in all.iter().enumerate() {
             assert_eq!(a.count_ones(), 1);
             for b in &all[i + 1..] {
@@ -762,6 +807,7 @@ mod tests {
         assert_eq!(defined("SENTINEL_GM_ANCESTOR"), Some(GM_ANCESTOR));
         assert_eq!(defined("SENTINEL_GM_CG_SELF"), Some(GM_CG_SELF));
         assert_eq!(defined("SENTINEL_GM_CG_ANCESTOR"), Some(GM_CG_ANCESTOR));
+        assert_eq!(defined("SENTINEL_GM_CG_CTL"), Some(GM_CG_CTL));
     }
     #[test]
     fn kverdict_discriminants_are_stable() {
@@ -858,13 +904,14 @@ mod tests {
 
     #[test]
     fn guard_reasons_round_trip_and_are_named() {
-        for v in 1..=16u8 {
+        for v in 1..=17u8 {
             let r = GuardReason::from_u8(v).expect("a reason");
             assert_eq!(r as u8, v);
             assert!(!r.name().is_empty());
         }
         assert_eq!(GuardReason::from_u8(0), None);
-        assert_eq!(GuardReason::from_u8(17), None);
+        assert_eq!(GuardReason::from_u8(18), None);
+        assert_eq!(GuardReason::CgroupV1Mount.name(), "cgroup-v1-mount");
         assert_eq!(GuardReason::Cgroup.name(), "cgroup");
         assert_eq!(GuardReason::Sched.name(), "sched");
         assert_eq!(GuardReason::CgroupV1.name(), "cgroup-v1");
@@ -1177,6 +1224,32 @@ mod tests {
         // Not a write at all.
         assert!(!write_check_without_open(4));
         assert!(!write_check_without_open(1));
+    }
+
+    #[test]
+    fn pid_1_writes_the_daemon_s_cgroup_but_kills_or_freezes_it_only_as_systemd_shutdown() {
+        // (marks, PID 1, PID 1 runs systemd-shutdown)
+        let ctl = GM_CG_SELF | GM_CG_CTL;
+        // Anyone else: every write in a guarded cgroup.
+        assert!(cgroup_write_refused(GM_CG_SELF, false, false));
+        assert!(cgroup_write_refused(ctl, false, false));
+        // PID 1: limits and cgroup.procs (realize, daemon-reload) ...
+        assert!(!cgroup_write_refused(GM_CG_SELF, true, false));
+        // ... but cgroup.kill/cgroup.freeze only at the end of a shutdown.
+        assert!(cgroup_write_refused(ctl, true, false));
+        assert!(!cgroup_write_refused(ctl, true, true));
+        // Nothing guarded, nothing refused.
+        assert!(!cgroup_write_refused(GM_CG_ANCESTOR, false, false));
+        assert!(!cgroup_write_refused(GM_GUARD, false, false));
+        assert!(!cgroup_write_refused(0, false, false));
+        assert_eq!(GM_CG, GM_CG_SELF | GM_CG_ANCESTOR | GM_CG_CTL);
+    }
+
+    #[test]
+    fn only_the_cgroup_v1_superblock_is_refused_a_mount() {
+        assert!(cgroup_v1_superblock(0x27e0eb));
+        assert!(!cgroup_v1_superblock(0x6367_7270)); // cgroup2
+        assert!(!cgroup_v1_superblock(0x0102_1994)); // tmpfs
     }
 
     #[test]

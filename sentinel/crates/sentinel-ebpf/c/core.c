@@ -297,6 +297,7 @@ static __always_inline int file_id_of(const struct inode *inode, struct sentinel
 #define SENTINEL_GM_ANCESTOR 2u
 #define SENTINEL_GM_CG_SELF 4u
 #define SENTINEL_GM_CG_ANCESTOR 8u
+#define SENTINEL_GM_CG_CTL 16u
 #define SENTINEL_MAX_GUARD_IDS 1024
 /* How many dentries a walk looks at: the target and seven ancestors. */
 #define SENTINEL_GUARD_WALK 8
@@ -384,19 +385,32 @@ static __always_inline int cg_kill_or_freeze(const struct dentry *d)
 }
 
 /* The marks a write-open of a struct dentry* meets: the walk's (S5 §1.4),
- * with GM_CG_SELF added for cgroup.kill or cgroup.freeze directly in a
- * directory marked GM_CG_ANCESTOR -- either would take the daemon down with
- * every other cgroup below that parent (S5 §1.5). One walk, one lookup per
- * level, as for every other write-open; the name is read only in such a
- * parent. */
+ * with GM_CG_SELF | GM_CG_CTL added for cgroup.kill or cgroup.freeze
+ * directly in a directory marked GM_CG_ANCESTOR or GM_CG_SELF -- either
+ * would take the daemon down with every other cgroup below that parent (S5
+ * §1.5). Those files carry the bits by their own identity too; the name
+ * also covers one that appeared since. One walk, one lookup per level, as
+ * for every other write-open; the name is read only in such a parent. */
 int shim_open_marks(const void *dentry)
 {
 	__u32 parent = 0;
 	__u32 m = walk_marks(dentry, &parent);
 
-	if ((parent & SENTINEL_GM_CG_ANCESTOR) && cg_kill_or_freeze(dentry))
-		m |= SENTINEL_GM_CG_SELF;
+	if ((parent & (SENTINEL_GM_CG_ANCESTOR | SENTINEL_GM_CG_SELF)) && cg_kill_or_freeze(dentry))
+		m |= SENTINEL_GM_CG_SELF | SENTINEL_GM_CG_CTL;
 	return m;
+}
+
+/* s_magic of a struct super_block*: which filesystem a mount gets. */
+int shim_sb_magic(const void *sb, unsigned long long *magic)
+{
+	const struct super_block *b = sb;
+	unsigned long m = 0;
+
+	if (!b || BPF_CORE_READ_INTO(&m, b, s_magic))
+		return -1;
+	*magic = m;
+	return 0;
 }
 
 /* 1 when a struct inode* is a regular file carrying GM_CG_SELF itself: one

@@ -48,7 +48,7 @@ pub const MAP_NAMES: [&str; 25] = [
 /// its own setup `bpf()` calls; the BPF-object and bpffs guards come just
 /// before it (S5 §1.2), and the check of what a `bpf_loaders` executable
 /// loads (S5 §1.3).
-pub const LSM_PROGRAMS: [(&str, &str); 38] = [
+pub const LSM_PROGRAMS: [(&str, &str); 39] = [
     ("exec_commit", "bprm_committed_creds"),
     ("task_alloc", "task_alloc"),
     ("exec", "bprm_check_security"),
@@ -86,6 +86,7 @@ pub const LSM_PROGRAMS: [(&str, &str); 38] = [
     ("guard_prog_load", "bpf_prog_load"),
     ("guard_pivotroot", "sb_pivotroot"),
     ("guard_cgroup_move", "inode_permission"),
+    ("guard_cgroup_v1", "sb_set_mnt_opts"),
     ("bpf", "bpf"),
 ];
 
@@ -116,7 +117,7 @@ pub const TRACING_PROGRAMS: [(&str, &str, bool); 3] = [
 /// gives no `FdLink` for a `TracePointLink`, so there is nothing to pin. A
 /// restart that reuses the pins therefore re-attaches that one program —
 /// cheap, and the alternative is losing memfd events after every restart.
-pub const PINNED_LINKS: [&str; 43] = [
+pub const PINNED_LINKS: [&str; 44] = [
     "exec_commit",
     "task_alloc",
     "exec",
@@ -154,6 +155,7 @@ pub const PINNED_LINKS: [&str; 43] = [
     "guard_prog_load",
     "guard_pivotroot",
     "guard_cgroup_move",
+    "guard_cgroup_v1",
     "bpf",
     "fork",
     "exit",
@@ -1563,8 +1565,15 @@ fn mark_cgroup(
                 .iter()
                 .filter(|(p, _)| p.parent() == Some(own.as_path()))
                 .count();
+            // The daemon's own slice, guarded whole (S5 §1.5).
+            let whole = match dirs.get(1) {
+                Some((p, b)) if b & sentinel_common::wire::GM_CG_SELF != 0 => {
+                    format!(", {} guarded whole", p.display())
+                }
+                _ => String::new(),
+            };
             eprintln!(
-                "sentineld: cgroup guard: {r} ({n} files) and {} parents",
+                "sentineld: cgroup guard: {r} ({n} files) and {} parents{whole}",
                 dirs.len() - 1
             );
         }
@@ -2558,7 +2567,7 @@ mod tests {
         assert_eq!(by_prog["guard_sigio"], "file_send_sigiotask");
         assert_eq!(by_prog["guard_rlimit"], "task_setrlimit");
         assert_eq!(by_prog["guard_pivotroot"], "sb_pivotroot");
-        assert_eq!(LSM_PROGRAMS.len(), 38);
+        assert_eq!(LSM_PROGRAMS.len(), 39);
         assert_eq!(by_prog["guard_perf"], "perf_event_alloc");
     }
 
@@ -2580,7 +2589,7 @@ mod tests {
         assert_eq!(MAP_NAMES.len(), 25);
         assert!(MAP_NAMES.contains(&"ACTIVE_SET"));
         assert!(PINNED_LINKS.contains(&"guard_pivotroot"));
-        assert_eq!(PINNED_LINKS.len(), 43);
+        assert_eq!(PINNED_LINKS.len(), 44);
     }
 
     #[test]
@@ -2960,6 +2969,9 @@ mod tests {
         // S5 §1.5: the permission check of a migration and of
         // clone3(CLONE_INTO_CGROUP).
         assert_eq!(by_prog["guard_cgroup_move"], "inode_permission");
+        // Every superblock a mount gets, by mount(2) or fsconfig(2).
+        assert_eq!(by_prog["guard_cgroup_v1"], "sb_set_mnt_opts");
+        assert!(PINNED_LINKS.contains(&"guard_cgroup_v1"));
         // The task a cgroup.procs write names, from the kernel's own parse.
         let tracing: std::collections::HashMap<&str, (&str, bool)> = TRACING_PROGRAMS
             .iter()

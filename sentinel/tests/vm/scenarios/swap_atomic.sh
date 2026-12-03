@@ -7,7 +7,10 @@
 # RULE_COUNT to 0 while it wrote, and let some through. Every swap writes the
 # set the hooks do not read and flips ACTIVE_SET, so the swaps alternate
 # between the kernel's two sets, and each waits out the hooks still on the
-# old one. The maps the swap added (ACTIVE_SET and the RCU barrier) are
+# old one. Every denial reaches the store named by the rule that judged it:
+# an event judged by one set and drained after a swap is named by that set's
+# rules, not by whatever the new set holds at its position, and never
+# dropped. The maps the swap added (ACTIVE_SET and the RCU barrier) are
 # pinned and guarded like every other.
 #
 # The loops are paced so the daemon drains every event: a hook that finds
@@ -80,12 +83,7 @@ cp /bin/true /dev/shm/t
 
 ./target/debug/sentineld --config /nonexistent/sentinel.toml --rules $D/rules --alerts $D/alerts \
     --socket $D/sock --state $D/state >$D/out 2>$D/err &
-i=0
-until grep -qF "sentineld: ready" $D/err 2>/dev/null; do
-    i=$((i + 1))
-    [ "$i" -le 50 ] || { echo "ASSERT FAIL: never became ready"; cat $D/err; exit 1; }
-    sleep 0.2
-done
+wait_ready $D/err
 
 # Both sets deny, each checked once before the storm (connect_probe exits
 # with the connect's errno: 1 is EPERM).
@@ -157,6 +155,62 @@ echo "flips: set 0 $n0, set 1 $n1"
 if grep -F "waiting for hooks on the old set failed" $D/err; then
     echo "ASSERT FAIL: a swap could not wait out the old set's readers"; exit 1
 fi
+
+# Every refused exec and connect has its denial alert, named by the rule
+# that judged it (S5 §1.6): the old daemon named an event judged by one set
+# by the other set's rule at the same position (shift-mount for a
+# /dev/shm/t exec, shift-net for a connect to 10.0.2.99) and dropped it when
+# that set had no such position. The two checks before the storm add one
+# of each. The store is read through ListAlerts once the drain caught up.
+refused=$(sed -n 's/^ran=0 refused=\([0-9]*\) other=0$/\1/p' $D/exec.out)
+eperm=$(sed -n 's/^eperm=\([0-9]*\) other=0$/\1/p' $D/connect.out)
+want_exec=$((refused + 2))
+want_conn=$((eperm + 2))
+tally() {
+    timeout 20 $CLI --socket $D/sock alerts --json >$D/alerts.json 2>&1 || {
+        echo "ASSERT FAIL: alerts failed"; head -5 $D/alerts.json; exit 1; }
+    python3 - $D/alerts.json >$D/tally <<'PY'
+import json
+import sys
+
+alerts = json.load(open(sys.argv[1]))
+n = dict.fromkeys(["exec", "exec_named", "conn", "conn_named", "misnamed", "unnamed"], 0)
+for a in alerts:
+    ev, exe = a.get("event") or {}, (a.get("process") or {}).get("exe")
+    shm = ev.get("on") == "exec" and exe == "/dev/shm/t"
+    net = ev.get("on") == "connect" and ev.get("addr") == "10.0.2.99" and ev.get("port") == 9
+    if a["rule"].startswith("shift-") and (shm or net):
+        n["misnamed"] += 1
+    if a["rule"] == "previous-generation":
+        n["unnamed"] += 1
+    if a["outcome"] != "denied":
+        continue
+    if shm:
+        n["exec"] += 1
+        n["exec_named"] += a["rule"] == "deny-shm"
+    if net:
+        n["conn"] += 1
+        n["conn_named"] += a["rule"] == "deny-net"
+for k, v in n.items():
+    print(k, v)
+PY
+}
+count() { sed -n "s/^$1 //p" $D/tally; }
+i=0
+while :; do
+    tally
+    [ "$(count exec)" -lt $want_exec ] || [ "$(count conn)" -lt $want_conn ] || break
+    i=$((i + 1))
+    [ "$i" -le 40 ] || break
+    sleep 0.5
+done
+tr '\n' ' ' <$D/tally; echo "(want exec $want_exec, conn $want_conn)"
+[ "$(count misnamed)" -eq 0 ] || { echo "ASSERT FAIL: a shift-* alert names a /dev/shm/t exec or a 10.0.2.99 connect"; exit 1; }
+[ "$(count unnamed)" -eq 0 ] || { echo "ASSERT FAIL: a denial within this daemon's generations went unnamed"; exit 1; }
+[ "$(count exec)" -eq $want_exec ] || { echo "ASSERT FAIL: $(count exec) exec denial alerts for $want_exec refused execs"; exit 1; }
+[ "$(count exec_named)" -eq $want_exec ] || { echo "ASSERT FAIL: an exec denial is not named deny-shm"; exit 1; }
+[ "$(count conn)" -eq $want_conn ] || { echo "ASSERT FAIL: $(count conn) connect denial alerts for $want_conn refused connects"; exit 1; }
+[ "$(count conn_named)" -eq $want_conn ] || { echo "ASSERT FAIL: a connect denial is not named deny-net"; exit 1; }
 
 # The maps the swap added are Sentinel's like every other (S5 §1.2): pinned,
 # and refused to everyone but the daemon, by pin and by id. They are the

@@ -17,7 +17,7 @@ use sentinel_common::rule::{
 use sentinel_common::wire::{CidrEntry, PortRange};
 use sentinel_rules::compile::Tables;
 
-use crate::kernel::KernelError;
+use crate::kernel::{ActiveSet, KernelError};
 
 /// Everything a rule swap writes, in the shape the maps hold it.
 #[derive(Debug, Clone)]
@@ -170,6 +170,9 @@ fn unused_port() -> PortRange {
 /// [`apply_tables`] is tested without a kernel. Every table method takes the
 /// set it writes; the sink turns `(set, i)` into the map's slot or key.
 pub trait TableSink {
+    /// `CLOCK_MONOTONIC` in ns: the clock `bpf_ktime_get_ns` reads, which
+    /// stamps every event.
+    fn monotonic_ns(&mut self) -> u64;
     /// The set the hooks read now (`ACTIVE_SET[0]`).
     fn active_set(&mut self) -> Result<u32, KernelError>;
     /// Point the hooks at `set`: one 4-byte map update.
@@ -193,11 +196,13 @@ pub trait TableSink {
 /// off: until the flip every hook reads the old, complete set; after it, the
 /// new, complete one. All checks are done before the first write, and a
 /// planning, wait or write error leaves the old set active and in force.
+/// Returns the set made active and the time that separates its events from
+/// those of the generation it overwrote ([`ActiveSet`]).
 pub fn apply_tables(
     sink: &mut dyn TableSink,
     t: &Tables,
     mount_id_for: impl Fn(&str) -> Option<u64>,
-) -> Result<(), KernelError> {
+) -> Result<ActiveSet, KernelError> {
     let active = sink.active_set()? & 1;
     let next = 1 - active;
     let existing = sink.mount_ids(next)?;
@@ -207,6 +212,10 @@ pub fn apply_tables(
     // failed. Wait it out before writing over it.
     sink.rcu_barrier()
         .map_err(|e| KernelError(format!("no rule was changed: {e}")))?;
+    // Every hook on `next`'s previous generation has finished, and none
+    // reads `next` again until the flip: an event of `next` stamped before
+    // this time is the old generation's, one stamped after is the new one's.
+    let since_ns = sink.monotonic_ns();
     write_planned(sink, next, &w)
         .and_then(|()| sink.set_active(next))
         .map_err(|e| {
@@ -225,7 +234,10 @@ pub fn apply_tables(
             "sentineld: the new rules are active; waiting for hooks on the old set failed: {e}"
         );
     }
-    Ok(())
+    Ok(ActiveSet {
+        set: next as u8,
+        since_ns,
+    })
 }
 
 fn write_planned(sink: &mut dyn TableSink, set: u32, w: &TableWrites) -> Result<(), KernelError> {
@@ -402,6 +414,8 @@ mod tests {
         barriers: usize,
         /// The n-th barrier (1-based) fails.
         fail_barrier: Option<usize>,
+        /// Each clock read, as (barriers passed, ops done) at the time.
+        clock_reads: Vec<(usize, usize)>,
     }
 
     impl Log {
@@ -415,6 +429,10 @@ mod tests {
     }
 
     impl TableSink for Log {
+        fn monotonic_ns(&mut self) -> u64 {
+            self.clock_reads.push((self.barriers, self.ops.len()));
+            1000 * self.clock_reads.len() as u64
+        }
         fn active_set(&mut self) -> Result<u32, KernelError> {
             Ok(self.active)
         }
@@ -472,7 +490,18 @@ mod tests {
     #[test]
     fn a_swap_waits_writes_the_inactive_set_flips_and_waits_again() {
         let mut log = Log::default(); // set 0 is active
-        apply_tables(&mut log, &one_rule_tables(), resolver).unwrap();
+        let at = apply_tables(&mut log, &one_rule_tables(), resolver).unwrap();
+        assert_eq!(
+            at,
+            ActiveSet {
+                set: 1,
+                since_ns: 1000
+            }
+        );
+        // The boundary is read after the first wait and before any write:
+        // every hook on an older generation of set 1 stamped its event
+        // before it, every hook on this one after.
+        assert_eq!(log.clock_reads, vec![(1, 2)]);
         let ops = &log.ops;
         assert_eq!(
             ops[0], "ids 1",
@@ -512,7 +541,8 @@ mod tests {
         let mut log = Log::default();
         apply_tables(&mut log, &one_rule_tables(), resolver).unwrap();
         log.ops.clear();
-        apply_tables(&mut log, &one_rule_tables(), resolver).unwrap();
+        let at = apply_tables(&mut log, &one_rule_tables(), resolver).unwrap();
+        assert_eq!(at.set, 0);
         assert_eq!(log.ops[0], "ids 0");
         assert!(log.ops.contains(&"count 0 1".to_string()));
         assert!(log.ops.contains(&"active 0".to_string()));
@@ -563,7 +593,8 @@ mod tests {
             fail_barrier: Some(2),
             ..Log::default()
         };
-        apply_tables(&mut log, &one_rule_tables(), resolver).unwrap();
+        let at = apply_tables(&mut log, &one_rule_tables(), resolver).unwrap();
+        assert_eq!(at.set, 1, "the new set is in force");
         assert_eq!(log.active, 1);
     }
 

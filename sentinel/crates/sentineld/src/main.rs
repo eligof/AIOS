@@ -246,6 +246,7 @@ fn main() -> Result<()> {
         });
     }
     let degraded = real.mode == Mode::Degraded;
+    let rules_at = real.rules_at;
     let attached = real.attached.clone();
     let trust_warning = real.trust_warning.clone();
     let decoys = real.decoys.clone();
@@ -302,6 +303,8 @@ fn main() -> Result<()> {
         policy,
         binds,
     );
+    // Name kernel hits by the rules the kernel holds, and where (S5 §1.6).
+    daemon.kernel_loaded(rules_at);
     daemon.seed_table();
     match std::fs::read_to_string(&cli.generation_file)
         .map_err(|e| e.to_string())

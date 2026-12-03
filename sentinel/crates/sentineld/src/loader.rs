@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::kernel::{Kernel, KernelError, NHOOKS};
+use crate::kernel::{ActiveSet, Kernel, KernelError, NHOOKS};
 use crate::plan::{apply_tables, TableSink};
 use sentinel_common::rule::{cidr_slot, mount_key, port_slot, rule_slot, uid_slot, KRule};
 use sentinel_common::wire::{CidrEntry, PortRange};
@@ -293,6 +293,9 @@ pub struct RealKernel {
     /// object is loaded onto the pinned maps (S5 §1.2), so `bpf` holds the
     /// live maps either way.
     pub reused_pins: bool,
+    /// Where `load` put the boot rules (S5 §1.6), for the daemon to name
+    /// the rule of a kernel hit by.
+    pub rules_at: ActiveSet,
     /// Set when this executable cannot earn its exec-time trust mark
     /// (overlayfs); shown at start and in Status.
     pub trust_warning: Option<String>,
@@ -509,6 +512,11 @@ impl RealKernel {
             attached: PINNED_LINKS.iter().map(|p| (*p).to_string()).collect(),
             ring: Some(ring),
             reused_pins: true,
+            // Set by the swap below, before anything reads it.
+            rules_at: ActiveSet {
+                set: 0,
+                since_ns: 0,
+            },
             shutdown_exe: st.shutdown.is_set().then_some(st.shutdown),
             trust_warning: trust_warning(st.on_overlayfs),
             decoys: sides.decoys,
@@ -522,7 +530,7 @@ impl RealKernel {
         k.config(st.cfg)?;
         set_array(&mut k.bpf, "SHUTDOWN_EXE", 0, PodFileId(st.shutdown))?;
         reseed_sysfiles(&mut k.bpf, &st.sysfiles)?;
-        k.swap_rules(st.tables)?;
+        k.rules_at = k.swap_rules(st.tables)?;
         // The file guard, read afresh: OR-ed into what the previous
         // instance marked, which stays (S5 §1.4).
         {
@@ -579,7 +587,7 @@ impl RealKernel {
         // 2. Rules and lookup tables: ACTIVE_SET is 0 in a fresh object, so
         //    they land in set 1, which the flip makes live -- before anything
         //    is attached, so the swap's waits find no hook to wait for.
-        write_tables(&mut bpf, st.tables)?;
+        let rules_at = write_tables(&mut bpf, st.tables)?;
 
         // 3. The file guard (S5 §1.4), before anything is attached: the
         //    alert store and the pin directory, and the guarded files.
@@ -708,6 +716,7 @@ impl RealKernel {
             attached,
             ring: Some(ring),
             reused_pins: false,
+            rules_at,
             shutdown_exe: st.shutdown.is_set().then_some(st.shutdown),
             trust_warning: trust_warning(st.on_overlayfs),
             decoys: sides.decoys,
@@ -2034,6 +2043,9 @@ fn map_err(name: &str, i: impl std::fmt::Display, e: impl std::fmt::Display) -> 
 }
 
 impl TableSink for BpfSink<'_> {
+    fn monotonic_ns(&mut self) -> u64 {
+        monotonic_ns_now()
+    }
     fn active_set(&mut self) -> Result<u32, KernelError> {
         array::<u32>(self.0, "ACTIVE_SET")?
             .get(&0, 0)
@@ -2116,7 +2128,7 @@ fn resolve_mount(path: &str) -> Option<u64> {
 fn write_tables(
     bpf: &mut aya::Ebpf,
     t: &sentinel_rules::compile::Tables,
-) -> Result<(), KernelError> {
+) -> Result<ActiveSet, KernelError> {
     apply_tables(&mut BpfSink(bpf), t, resolve_mount)
 }
 
@@ -2203,7 +2215,10 @@ impl Kernel for RealKernel {
         Ok(out)
     }
 
-    fn swap_rules(&mut self, tables: &sentinel_rules::compile::Tables) -> Result<(), KernelError> {
+    fn swap_rules(
+        &mut self,
+        tables: &sentinel_rules::compile::Tables,
+    ) -> Result<ActiveSet, KernelError> {
         write_tables(&mut self.bpf, tables)
     }
 

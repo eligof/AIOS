@@ -7,7 +7,10 @@ use sentinel_rules::config::SentinelConfig;
 
 use crate::action::{self, Registry};
 use crate::alert::{Alert, ProcRef, Store};
-use crate::engine::{Decision, Detectors, Outcome, Policy, RuleSet, StormBrake};
+use crate::engine::{
+    Decision, Detectors, KernelGenerations, Outcome, Policy, RuleSet, StormBrake,
+    PREVIOUS_GENERATION,
+};
 use crate::kernel::Kernel;
 use crate::proc::ProcSource;
 use crate::report::Sink;
@@ -17,6 +20,10 @@ use crate::table::Table;
 /// Everything the daemon owns. The threads share one `Mutex<Daemon>`.
 pub struct Daemon {
     pub rules: RuleSet,
+    /// The kernel rule generations a kernel hit is named by (S5 §1.6): the
+    /// kernel judges an event by the set it read, which may be one `rules`
+    /// has since replaced.
+    pub kernel_rules: KernelGenerations,
     pub config: SentinelConfig,
     /// The `[sentinel]` config of the latest loaded generation. Config changes
     /// are NOT applied live in this version: `config` (what the daemon
@@ -135,6 +142,7 @@ impl Daemon {
         let detectors = Detectors::new(&config.beacon, &config.dns_tunnel);
         Daemon {
             rules,
+            kernel_rules: KernelGenerations::default(),
             config_latest: config.clone(),
             config,
             table: Table::default(),
@@ -153,6 +161,12 @@ impl Daemon {
             status: None,
             last_wall_ms: 0,
         }
+    }
+
+    /// The kernel now holds `rules`' tables where `at` says (the boot load;
+    /// `load_generation` records every later swap itself).
+    pub fn kernel_loaded(&mut self, at: crate::kernel::ActiveSet) {
+        self.kernel_rules.loaded(at, &self.rules);
     }
 
     /// The snapshot the read methods answer from.
@@ -230,11 +244,12 @@ impl Daemon {
             );
         }
 
-        {
+        let at = {
             let mut k = kernel.lock().map_err(|_| vec!["kernel busy".to_string()])?;
             k.swap_rules(&next.tables)
-                .map_err(|e| vec![e.to_string()])?;
-        }
+                .map_err(|e| vec![e.to_string()])?
+        };
+        self.kernel_rules.loaded(at, &next);
         self.rules = next;
         if let Some(new) = new_config {
             self.config_latest = new;
@@ -626,8 +641,16 @@ impl Daemon {
             }
         }
 
-        // 5. Decisions.
-        let decisions = self.rules.decide(&r, &self.policy, now_ms);
+        // 5. Decisions: the kernel's own match first, named by the rules
+        //    that judged it (S5 §1.6), then the user rules.
+        let protected = self.policy.is_protected_event(&r);
+        let mut decisions: Vec<Decision> = self
+            .kernel_rules
+            .decide(&r, protected)
+            .into_iter()
+            .collect();
+        decisions.extend(self.rules.decide(&r, &self.policy, now_ms));
+        self.kernel_rules.drained(r.ts_ns);
         for d in decisions {
             self.apply(&r, d, now_ms, k);
         }
@@ -691,6 +714,10 @@ impl Daemon {
 
         let mut a = self.alert_for(r, &d, outcome, now_ms);
         a.message = message;
+        if d.rule_id == PREVIOUS_GENERATION && a.message.is_empty() {
+            // No rule to look up: say which set and position the kernel named.
+            a.message = d.desc.clone();
+        }
         if quarantine.is_some() {
             // Keep the alert id and the cgroup name in step.
             a.id = id;
@@ -1033,6 +1060,182 @@ match = { env_ld = true }
         assert_eq!(d.generation, "gen-0002");
         let alerts = d.read_view().alerts;
         assert!(alerts.iter().any(|a| a.rule == "config-changed"));
+    }
+
+    /// swap_atomic's two packs (S5 §1.6): the same denials, at kernel
+    /// positions 0 and 1 in A and 2 and 3 in B, behind two alert rules.
+    const KPACK_A: &str = r#"
+[[rule]]
+id = "deny-shm"
+on = "exec"
+severity = "low"
+action = "deny"
+match = { exe_on = ["/dev/shm"] }
+
+[[rule]]
+id = "deny-net"
+on = "connect"
+severity = "low"
+action = "deny"
+match = { dest = ["10.0.2.99/32"], port = [9] }
+"#;
+
+    const KPACK_B: &str = r#"
+[[rule]]
+id = "shift-mount"
+on = "exec"
+severity = "low"
+action = "alert"
+match = { exe_on = ["/tmp"] }
+
+[[rule]]
+id = "shift-net"
+on = "connect"
+severity = "low"
+action = "alert"
+match = { dest = ["192.0.2.0/24"], port = [1, 2, 3] }
+
+[[rule]]
+id = "deny-shm"
+on = "exec"
+severity = "low"
+action = "deny"
+match = { exe_on = ["/dev/shm"] }
+
+[[rule]]
+id = "deny-net"
+on = "connect"
+severity = "low"
+action = "deny"
+match = { dest = ["10.0.2.99/32"], port = [9] }
+"#;
+
+    /// A daemon booted on KPACK_A, which the kernel holds in set 1 since
+    /// t = 100 ns; and a kernel whose next swap lands in set 0 at t = 5 ms.
+    fn kdaemon(
+        dir: &std::path::Path,
+    ) -> (Daemon, std::sync::Arc<std::sync::Mutex<Box<dyn Kernel>>>) {
+        let (mut d, _) = daemon(dir);
+        d.rules = crate::engine::RuleSet::compile(
+            sentinel_rules::load_files(&[("a.toml".to_string(), KPACK_A.to_string())].into())
+                .unwrap(),
+        )
+        .unwrap();
+        d.kernel_loaded(crate::kernel::ActiveSet {
+            set: 1,
+            since_ns: 100,
+        });
+        let mut k = FakeKernel::default();
+        k.rules_set = 1;
+        k.advance_ms(5);
+        (d, std::sync::Arc::new(std::sync::Mutex::new(Box::new(k))))
+    }
+
+    /// A denied exec of pid 200, judged by `set` at kernel position `pos`.
+    fn kernel_denial(set: u8, pos: i32, ts_ns: u64) -> RawEvent {
+        let mut ev = exec_event(200);
+        ev.hdr.set = set;
+        ev.hdr.matched_rule = pos;
+        ev.hdr.ts_ns = ts_ns;
+        ev.hdr.kverdict = KVerdict::Denied as u8;
+        ev
+    }
+
+    fn rule_alerts(d: &Daemon) -> Vec<(String, String, String)> {
+        d.read_view()
+            .alerts
+            .into_iter()
+            .filter(|a| a.rule != "config-changed")
+            .map(|a| (a.rule, a.severity, a.outcome))
+            .collect()
+    }
+
+    #[test]
+    fn a_denial_judged_by_the_old_set_after_a_swap_names_the_old_rule() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, kernel) = kdaemon(tmp.path());
+        d.load_generation(
+            "gen-b",
+            &files("b.toml", KPACK_B),
+            None,
+            None,
+            kernel.clone(),
+        )
+        .unwrap();
+        // B's kernel positions: the alert rules come first.
+        assert_eq!(d.rules.tables.rules.len(), 4);
+        let mut k = kernel.lock().unwrap();
+        // Judged by A (set 1, position 0: deny-shm) before the swap, drained
+        // after it. B's position 0 is shift-mount: the alert must not say so.
+        d.on_event(&kernel_denial(1, 0, 1_000), k.as_mut());
+        // Judged by B (set 0, position 2: deny-shm).
+        d.on_event(&kernel_denial(0, 2, 6_000_000), k.as_mut());
+        let deny = (
+            "deny-shm".to_string(),
+            "low".to_string(),
+            "denied".to_string(),
+        );
+        assert_eq!(rule_alerts(&d), vec![deny.clone(), deny]);
+    }
+
+    #[test]
+    fn a_denial_whose_position_the_old_set_had_but_the_new_one_lacks_is_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, kernel) = kdaemon(tmp.path());
+        // Boot on B this time: deny-shm at position 2, then swap to A, which
+        // has no position 2.
+        d.rules = crate::engine::RuleSet::compile(
+            sentinel_rules::load_files(&[("b.toml".to_string(), KPACK_B.to_string())].into())
+                .unwrap(),
+        )
+        .unwrap();
+        d.kernel_rules = crate::engine::KernelGenerations::default();
+        d.kernel_loaded(crate::kernel::ActiveSet {
+            set: 1,
+            since_ns: 100,
+        });
+        d.load_generation(
+            "gen-a",
+            &files("a.toml", KPACK_A),
+            None,
+            None,
+            kernel.clone(),
+        )
+        .unwrap();
+        let mut k = kernel.lock().unwrap();
+        d.on_event(&kernel_denial(1, 2, 1_000), k.as_mut());
+        assert_eq!(
+            rule_alerts(&d),
+            vec![(
+                "deny-shm".to_string(),
+                "low".to_string(),
+                "denied".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_denial_from_a_set_with_no_known_rules_is_a_critical_alert() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, kernel) = kdaemon(tmp.path());
+        let mut k = kernel.lock().unwrap();
+        // Set 0 was a previous instance's (a restart): never loaded here.
+        d.on_event(&kernel_denial(0, 0, 1_000), k.as_mut());
+        // Set 1, but a position A never had.
+        d.on_event(&kernel_denial(1, 7, 1_000), k.as_mut());
+        let prev = (
+            crate::engine::PREVIOUS_GENERATION.to_string(),
+            "critical".to_string(),
+            "denied".to_string(),
+        );
+        assert_eq!(rule_alerts(&d), vec![prev.clone(), prev]);
+        let alerts = d.read_view().alerts;
+        assert!(
+            alerts[0].message.contains("set 0, position 0"),
+            "{}",
+            alerts[0].message
+        );
+        assert_eq!(alerts[0].action, "deny");
     }
 
     fn config_alerts(d: &Daemon) -> Vec<Alert> {

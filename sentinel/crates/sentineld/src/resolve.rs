@@ -95,6 +95,9 @@ pub struct Resolved {
     pub uid: u32,
     pub cgroup_id: u64,
     pub ts_ns: u64,
+    /// The kernel rule-table set the hook judged this by (S5 §1.6):
+    /// `matched_rule` is a position in it.
+    pub set: u8,
     pub matched_rule: i32,
     pub kverdict: KVerdict,
     pub exe: String,
@@ -329,6 +332,7 @@ impl Resolved {
             uid: h.uid,
             cgroup_id: h.cgroup_id,
             ts_ns: h.ts_ns,
+            set: h.set,
             matched_rule: h.matched_rule,
             kverdict: match h.kverdict {
                 1 => KVerdict::Denied,
@@ -451,6 +455,22 @@ mod tests {
         assert_eq!(r.detail["on"], "exec");
         assert_eq!(r.detail["mnt_id"], 42);
         assert_eq!(r.detail["memfd"], true);
+    }
+
+    #[test]
+    fn a_kernel_hit_keeps_the_rule_set_and_time_it_was_judged_by() {
+        // S5 §1.6: `matched_rule` is a position in the set the hook read, so
+        // the set (and the time, which tells two generations in one set
+        // apart) travels with it.
+        let (t, src) = fixture();
+        let mut ev = RawEvent {
+            hdr: hdr(EventKind::Exec, 200),
+            payload: exec_payload(42),
+        };
+        ev.hdr.set = 1;
+        ev.hdr.matched_rule = 3;
+        let r = Resolved::from_raw(&ev, &t, &src, &HomeBinds::default()).expect("a known kind");
+        assert_eq!((r.set, r.matched_rule, r.ts_ns), (1, 3, 5_000_000_000));
     }
 
     /// An exec payload carrying the path the kernel read out of `bprm`.

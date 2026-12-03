@@ -75,9 +75,12 @@ pub fn current_tgid() -> u32 {
 /// Only the daemon may do what the self-guard refuses everyone else: code
 /// running in PID 1 -- injected with ptrace or through the dynamic loader on
 /// a re-exec -- would inherit any exemption PID 1 had (S5 §1.2). PID 1 keeps
-/// only what the manager needs: loading its own LSM program (libbpf's feature
-/// probes come with it) and opening pins (`BPFProgram=`), in `bpf_refusal`;
-/// and, as systemd-shutdown, signals and unmounts (`shutdown_exempt`).
+/// only what the manager needs: opening pins (`BPFProgram=`, in
+/// `bpf_refusal`; the backstops still refuse it Sentinel's maps and
+/// programs), the cgroup writes its realize makes (`cgroup_write_refused`),
+/// kfunc calls while the deny set is unresolved (`all_kfuncs_refused`); and,
+/// as systemd-shutdown, signals and unmounts (`shutdown_exempt`). It loads
+/// no program of a hostile type once the guard is up.
 #[inline(always)]
 pub fn exempt() -> bool {
     current_is_daemon()

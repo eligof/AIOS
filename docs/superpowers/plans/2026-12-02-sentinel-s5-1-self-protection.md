@@ -1,5 +1,7 @@
 # Sentinel S5 §1 — Kernel Self-Protection Implementation Plan
 
+> **Status (2026-12-03): complete.** Tasks 1–14 are done; every step below is ticked. The code is at `8d7af2a` (branch `s5/1-t14`, on the §1 implementation `5754646`): `MAP_NAMES` 25, `LSM_PROGRAMS` 39, `PINNED_LINKS` 47, 42 VM scenarios. The text below predates about 40 commits of review fixes; where it differs, the code, `sentinel/crates/sentinel-ebpf/README.md` and the spec's *As built* notes (§1.1–§1.6) and §1.8 are current.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Close the kernel self-protection gaps of S5 §1: trust that survives a restart (an exec-time task-storage mark keyed on the daemon's filesystem identity, never a tgid), Sentinel's BPF objects and its bpffs out of root's reach, `bpf_loaders` consumed, a file guard keyed by inode storage that hardlinks, bind mounts and mount namespaces cannot dodge, the daemon's cgroup guarded, and an atomic double-buffered rule swap — each proven by a VM scenario that fails on the old code.
@@ -158,7 +160,7 @@ Sub-spikes, pass criteria and fallbacks:
 | f | Kernel `FileId` of an exec'd image equals user-space `statx` `FileId`: tmpfs, the shared build tree, a btrfs subvolume, the same file through a bind mount and inside `unshare -m`; `/usr` overlay informational | every `SPIKE f-*` PASS except `f-usr-overlay` (INFO, recorded either way) | A filesystem that disagrees cannot host `sentineld`: Task 5's restart check names it; VM scenarios run the binary from a filesystem that agrees (Task 5, "If spike row f failed") |
 | g | Harness: the kernel's OOM SIGKILL reaches a guarded task (bypasses `task_kill`); `ns_last_pid` hands a dead task's pid to a new process | `SPIKE g-oom-kill` and `SPIKE g-pid-reuse` PASS | OOM: run the daemon as pid 2 of `unshare -p -f sh -c '… & wait'` and kill that `sh` (namespace teardown sends SIGKILL with `SEND_SIG_PRIV`, which also skips `task_kill`) (Task 5, "If spike row g failed") |
 
-- [ ] **Step 1: Create the throwaway worktree**
+- [x] **Step 1: Create the throwaway worktree**
 
 ```bash
 cd /home/eli/Development/AIOS
@@ -168,7 +170,7 @@ cd ../AIOS-s5-spike
 
 Steps 2–8 run in `../AIOS-s5-spike`.
 
-- [ ] **Step 2: Write the 1A BPF object**
+- [x] **Step 2: Write the 1A BPF object**
 
 Create `sentinel/tests/vm/spike/spike.bpf.c`:
 
@@ -404,7 +406,7 @@ int BPF_PROG(spin, struct task_struct *p, int ret)
 }
 ```
 
-- [ ] **Step 3: Write the 1A user tool and the idle payload**
+- [x] **Step 3: Write the 1A user tool and the idle payload**
 
 Create `sentinel/tests/vm/spike/spike.c`:
 
@@ -813,7 +815,7 @@ int main(int argc, char **argv)
 }
 ```
 
-- [ ] **Step 4: Write the 1A scenario**
+- [x] **Step 4: Write the 1A scenario**
 
 Create `sentinel/tests/vm/scenarios/spike_kernel.sh`:
 
@@ -957,12 +959,12 @@ echo "SPIKE summary: $FAILS failed"
 [ "$FAILS" -eq 0 ]
 ```
 
-- [ ] **Step 5: Run 1A**
+- [x] **Step 5: Run 1A**
 
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest spike_kernel 2>&1 | tee /tmp/spike_kernel.log`
 Expected: one `SPIKE …` line per row of the table above, `SPIKE f-usr-overlay: INFO …` when `/usr` is writable in the VM, and `SPIKE summary: 0 failed`. Any FAIL is a finding, not a bug to fix in the spike: record it (Step 9); that row's fallback becomes the path for the later task.
 
-- [ ] **Step 6: Write the 1B toolchain probe (eBPF side)**
+- [x] **Step 6: Write the 1B toolchain probe (eBPF side)**
 
 Create `sentinel/crates/sentinel-ebpf/src/storage.rs` with exactly the content of Task 5 Step 4 (it is the file this probe validates).
 
@@ -1028,7 +1030,7 @@ pub fn spike_mknod(ctx: LsmContext) -> i32 {
 
 In `sentinel/crates/sentinel-ebpf/src/main.rs` add `mod spike;` and `mod storage;` beside the other `mod` lines.
 
-- [ ] **Step 7: Write the 1B toolchain probe (loader side) and its scenario**
+- [x] **Step 7: Write the 1B toolchain probe (loader side) and its scenario**
 
 In `sentinel/crates/ebpf-loadtest/src/main.rs`, add a variant to `enum Cmd`:
 
@@ -1155,12 +1157,12 @@ grep -q " /sys/fs/bpf " /proc/mounts || mount -t bpf bpffs /sys/fs/bpf
 ! grep -q ": FAIL" /tmp/spt.out
 ```
 
-- [ ] **Step 8: Run 1B**
+- [x] **Step 8: Run 1B**
 
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest spike_toolchain 2>&1 | tee /tmp/spike_toolchain.log`
 Expected: eight `SPIKE toolchain-…: PASS` lines (`trust-map`, `trust-pin`, `pidfd-update`, `attach-spike_task_alloc`, `attach-spike_mknod`, `inode-storage-update`, `walk-refuses`, `fork-copy`). A build error in the eBPF crate (bpf-linker rejecting the BTF map), or a verifier log for `spike_mknod` containing `expected=ptr_` or `invalid mem access 'scalar'`, is the FAIL evidence for rows a and c — copy the first 40 lines of the error into the notes.
 
-- [ ] **Step 9: Record the findings on the real branch**
+- [x] **Step 9: Record the findings on the real branch**
 
 Back in the main worktree (`cd /home/eli/Development/AIOS`), create `docs/superpowers/plans/2026-12-02-sentinel-s5-1-spike-notes.md` from this skeleton. Fill every Result and Evidence cell from `/tmp/spike_kernel.log` and `/tmp/spike_toolchain.log` (the verbatim `SPIKE` lines), and paste the `rcu round` lines and the `bpf-hooks` table under their headings:
 
@@ -1190,7 +1192,7 @@ Plan: `2026-12-02-sentinel-s5-1-self-protection.md`, Task 1.
 
 Result is `PASS`, `FAIL` or `INFO` (f-usr-overlay only). Under Decisions write one sentence per FAIL row naming the fallback taken and the task it changes, or the single sentence "All rows passed; every task follows its primary path."
 
-- [ ] **Step 10: Commit the notes and remove the worktree**
+- [x] **Step 10: Commit the notes and remove the worktree**
 
 ```bash
 cd /home/eli/Development/AIOS
@@ -1217,7 +1219,7 @@ git worktree remove ../AIOS-s5-spike
 
 Spec §1.1 and the controller amendment. Pure data: nothing reads these yet, but every later task does, so the ABI lands first and on its own. `EventHeader._pad0: [u8; 2]` becomes `guard: u8, _pad0: u8`; the header stays 80 bytes.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 Append to the `tests` module at the end of `sentinel/crates/sentinel-common/src/wire.rs`:
 
@@ -1294,12 +1296,12 @@ Append to the `tests` module at the end of `sentinel/crates/sentinel-common/src/
     }
 ```
 
-- [ ] **Step 2: Run them to verify they fail**
+- [x] **Step 2: Run them to verify they fail**
 
 Run: `cd sentinel && cargo test -p sentinel-common`
 Expected: FAIL to compile — ``cannot find type `FileId` in this scope``, ``cannot find type `GuardReason` ``, ``no field `guard` on type `EventHeader` ``.
 
-- [ ] **Step 3: Add the types**
+- [x] **Step 3: Add the types**
 
 In `sentinel/crates/sentinel-common/src/wire.rs`, replace the first lines of `EventHeader`:
 
@@ -1463,7 +1465,7 @@ pub use wire::{
 };
 ```
 
-- [ ] **Step 4: Follow the header rename in the eBPF object and the loadtest**
+- [x] **Step 4: Follow the header rename in the eBPF object and the loadtest**
 
 In `sentinel/crates/sentinel-ebpf/src/facts_kern.rs`, replace `(*ev).hdr._pad0 = [0; 2];` with:
 
@@ -1485,17 +1487,17 @@ In `sentinel/crates/ebpf-loadtest/src/main.rs` `event_json`, replace the final `
     )
 ```
 
-- [ ] **Step 5: Run the tests to verify they pass**
+- [x] **Step 5: Run the tests to verify they pass**
 
 Run: `cd sentinel && cargo test -p sentinel-common`
 Expected: PASS, including the 9 new tests.
 
-- [ ] **Step 6: Run the sentinel suite and the stable consumers**
+- [x] **Step 6: Run the sentinel suite and the stable consumers**
 
 Run: `make sentinel-check && (cd aios-cli && cargo test -p aios-manifest)`
 Expected: PASS. `make sentinel-check` builds the eBPF object (the `facts_kern.rs` edit); `aios-manifest` links `sentinel-rules` → `sentinel-common` on stable.
 
-- [ ] **Step 7: Commit**
+- [x] **Step 7: Commit**
 
 ```bash
 git add sentinel/crates/sentinel-common/src/wire.rs sentinel/crates/sentinel-common/src/lib.rs \
@@ -1519,7 +1521,7 @@ MSG
 
 aya 0.16 has no task-storage wrapper (`Map::Unsupported`), so the daemon's self-mark is a raw `BPF_MAP_UPDATE_ELEM` whose key is a pidfd. `sentineld` and `ebpf-loadtest` both need it, and both need the user-space half of `FileId`; one crate keeps a single copy.
 
-- [ ] **Step 1: Create the crate with failing tests**
+- [x] **Step 1: Create the crate with failing tests**
 
 `sentinel/crates/sentinel-sys/Cargo.toml`:
 
@@ -1657,12 +1659,12 @@ In `sentinel/Cargo.toml` add `"crates/sentinel-sys",` to `members` (after `"crat
 sentinel-sys = { path = "crates/sentinel-sys" }
 ```
 
-- [ ] **Step 2: Run the tests to verify they fail**
+- [x] **Step 2: Run the tests to verify they fail**
 
 Run: `cd sentinel && cargo test -p sentinel-sys`
 Expected: FAIL to compile — ``cannot find type `ElemAttr` ``, ``cannot find function `pidfd_open` ``, ``cannot find function `of_path` ``.
 
-- [ ] **Step 3: Implement `bpfsys`**
+- [x] **Step 3: Implement `bpfsys`**
 
 Put this above the `tests` module in `sentinel/crates/sentinel-sys/src/bpfsys.rs`:
 
@@ -1747,7 +1749,7 @@ pub fn task_storage_get(map: BorrowedFd<'_>, pid: u32) -> io::Result<Option<u32>
 }
 ```
 
-- [ ] **Step 4: Implement `fileid`**
+- [x] **Step 4: Implement `fileid`**
 
 Put this above the `tests` module in `sentinel/crates/sentinel-sys/src/fileid.rs`:
 
@@ -1839,17 +1841,17 @@ pub fn of_path(path: &Path) -> io::Result<FileId> {
 
 `cpath` and `statx_at` are `pub(crate)`: Task 7's `kernel_dev_of` and Task 9's `dirfd` reuse them. Until then `cpath` is unused; mark it `#[allow(dead_code)]` with the comment `// used by kernel_dev_of (Task 7)` so `clippy -D warnings` stays green, and drop the attribute in Task 7.
 
-- [ ] **Step 5: Run the tests to verify they pass**
+- [x] **Step 5: Run the tests to verify they pass**
 
 Run: `cd sentinel && cargo test -p sentinel-sys`
 Expected: PASS, 8 tests.
 
-- [ ] **Step 6: Run the sentinel suite**
+- [x] **Step 6: Run the sentinel suite**
 
 Run: `make sentinel-check`
 Expected: PASS (fmt, clippy `-D warnings`, tests, object build).
 
-- [ ] **Step 7: Commit**
+- [x] **Step 7: Commit**
 
 ```bash
 git add sentinel/Cargo.toml sentinel/Cargo.lock sentinel/crates/sentinel-sys
@@ -1871,7 +1873,7 @@ MSG
 
 Spec §1.2 "every refusal raises a critical self-guard alert", §1.1 "starting with `--no-enforce` or `--no-selfguard` raises a critical alert", and §1.4's mount alert. Today a kernel self-guard refusal (`kverdict = Denied`, `matched_rule = -1`) raises **no** alert: `RuleSet::decide` only reports rule hits (`engine.rs:222`) and the default pack has no self-guard rule. From Task 5 on, every guard sets `EventHeader.guard`; this task makes the daemon turn that byte into an alert, host-tested now so the VM scenarios of Tasks 5–11 can assert on it.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 Add to the `tests` module of `sentinel/crates/sentineld/src/daemon.rs` (after `exec_event`):
 
@@ -1964,12 +1966,12 @@ Add to the `tests` module of `sentinel/crates/sentineld/src/daemon.rs` (after `e
 
 (`GuardReason` reaches the test module through `use super::*` once Step 3 imports it in `daemon.rs`.)
 
-- [ ] **Step 2: Run them to verify they fail**
+- [x] **Step 2: Run them to verify they fail**
 
 Run: `cd sentinel && cargo test -p sentineld daemon::tests`
 Expected: FAIL to compile — ``cannot find function `guard_message` ``, ``no method named `raise_unguarded` ``.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 In `sentinel/crates/sentineld/src/daemon.rs`, change the import `use sentinel_common::wire::RawEvent;` to:
 
@@ -2063,17 +2065,17 @@ In `sentinel/crates/sentineld/src/main.rs`, after the `if degraded { … }` bloc
     }
 ```
 
-- [ ] **Step 4: Run the tests to verify they pass**
+- [x] **Step 4: Run the tests to verify they pass**
 
 Run: `cd sentinel && cargo test -p sentineld daemon::tests`
 Expected: PASS, including the 5 new tests.
 
-- [ ] **Step 5: Run the sentinel suite**
+- [x] **Step 5: Run the sentinel suite**
 
 Run: `make sentinel-check`
 Expected: PASS.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add sentinel/crates/sentineld/src/daemon.rs sentinel/crates/sentineld/src/main.rs
@@ -2099,7 +2101,7 @@ MSG
 
 Spec §1.1. Every self-guard exemption that keyed on `CONFIG.sentineld_tgid` keys on the `TRUST` mark instead: `task_kill` (target and sender), `ptrace_access_check` (target), the `bpf` program-load guard, the file guard. `bprm_committed_creds` sets or clears the mark from the new image's `FileId`; `task_alloc` copies it; the daemon marks itself through a pidfd on first start, before it has a thread. The same change makes the three event-building guards fail closed when the ring is full (see the contract reference). The first test is the VM scenario: its check (a) fails on the old code because the tgid design exempts whichever process inherits the dead daemon's pid.
 
-- [ ] **Step 1: Write the failing scenario**
+- [x] **Step 1: Write the failing scenario**
 
 Create `sentinel/tests/vm/scenarios/restart_trusted.sh`:
 
@@ -2243,12 +2245,12 @@ wait "$NS" 2>/dev/null || true
 echo "first daemon $D1 is gone"
 ```
 
-- [ ] **Step 2: Run it on the old code to watch it fail**
+- [x] **Step 2: Run it on the old code to watch it fail**
 
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest restart_trusted`
 Expected: FAIL with `ASSERT FAIL: a process that reused the dead daemon's pid wrote a guarded file` — `CONFIG.sentineld_tgid` still names the dead daemon, so `deny_guarded` (`guard.rs:30-34`) exempts whatever process holds that pid now.
 
-- [ ] **Step 3: Write the failing loader unit tests**
+- [x] **Step 3: Write the failing loader unit tests**
 
 In `sentinel/crates/sentineld/src/loader.rs` `tests`, replace `every_lsm_program_names_its_kernel_hook` with:
 
@@ -2306,7 +2308,7 @@ Expected: FAIL — `LSM_PROGRAMS.len()` is 18, `MAP_NAMES` has no `TRUST`, and `
 
 Why the lock: trust now comes from the binary, so root can exec a *second* `/usr/bin/sentineld` — with `--no-selfguard`, say — and it is trusted. Without a lock it would reuse the pins and rewrite `CONFIG` under the running daemon (raising only `unguarded-start`). With an exclusive `flock` on the pin directory, held for the daemon's lifetime and dropped by the kernel when it dies, the second instance stops before it writes anything; a restart after a crash takes the lock as before.
 
-- [ ] **Step 4: The task-storage map definition**
+- [x] **Step 4: The task-storage map definition**
 
 Create `sentinel/crates/sentinel-ebpf/src/storage.rs`:
 
@@ -2397,7 +2399,7 @@ __attribute__((always_inline)) __u32 *shim_trust(void *task, int create)
 
 then in `shim.rs` declare `fn shim_trust(task: *mut c_void, create: i32) -> *mut u32;` with the wrapper `pub unsafe fn trust(task: *mut task_struct, create: bool) -> *mut u32 { shim_trust(task.cast(), create as i32) }`; drop the `TRUST` line from `maps.rs` (Step 5); and in Step 6 write `shim::trust(task, false)` where the code says `TRUST.get(task)`, and `shim::trust(task, true)` followed by the write of the value where it says `TRUST.get_or_insert(task, &mut init)`.
 
-- [ ] **Step 5: Maps and the `FileId` shim**
+- [x] **Step 5: Maps and the `FileId` shim**
 
 In `sentinel/crates/sentinel-ebpf/src/maps.rs`, replace the `use` lines at the top with:
 
@@ -2567,7 +2569,7 @@ pub unsafe fn inode_file_id(inode: *const c_void) -> Option<FileId> {
 }
 ```
 
-- [ ] **Step 6: Trust in `guard.rs`**
+- [x] **Step 6: Trust in `guard.rs`**
 
 In `sentinel/crates/sentinel-ebpf/src/guard.rs`, replace lines 1–43 (both `use` groups, `selfguard_on`, `daemon_tgid` and `deny_guarded`) with:
 
@@ -2782,7 +2784,7 @@ pub fn bpf_refusal(cmd: u32, prog_type: u32) -> Option<GuardReason> {
 }
 ```
 
-- [ ] **Step 7: Every exemption in `observe.rs` on the mark, decided before the ring**
+- [x] **Step 7: Every exemption in `observe.rs` on the mark, decided before the ring**
 
 In `sentinel/crates/sentinel-ebpf/src/observe.rs`, add to the imports:
 
@@ -2976,7 +2978,7 @@ unsafe fn try_signal(ctx: &LsmContext) -> Result<i32, i32> {
 
 The `signal` and `ptrace` program functions themselves are unchanged.
 
-- [ ] **Step 8: `KConfig` no longer carries a tgid**
+- [x] **Step 8: `KConfig` no longer carries a tgid**
 
 In `sentinel/crates/sentinel-common/src/wire.rs`, in `KConfig`, replace `pub sentineld_tgid: u32,` with:
 
@@ -2986,7 +2988,7 @@ In `sentinel/crates/sentinel-common/src/wire.rs`, in `KConfig`, replace `pub sen
     pub _reserved: u32,
 ```
 
-- [ ] **Step 9: The loader records its identity and marks itself**
+- [x] **Step 9: The loader records its identity and marks itself**
 
 In `sentinel/crates/sentineld/Cargo.toml` add `sentinel-sys.workspace = true` under `[dependencies]`.
 
@@ -3229,7 +3231,7 @@ Replace the doc comment of `fn config` (lines 356–357) with:
 
 **If spike row f failed for a filesystem**, `sentineld` cannot be trusted across a restart when it runs from that filesystem. The VM scenarios then copy the binary to a filesystem whose `f-*` row passed and run that copy (`cp ./target/debug/sentineld /tmp/sentineld-vm`), and Task 14 records the limit in §1.8.
 
-- [ ] **Step 10: The loadtest stand-in does the same**
+- [x] **Step 10: The loadtest stand-in does the same**
 
 In `sentinel/crates/ebpf-loadtest/Cargo.toml` add `sentinel-sys.workspace = true` under `[dependencies]`.
 
@@ -3271,17 +3273,17 @@ In `sentinel/tests/vm/scenarios/signal.sh`, change line 2 to:
 # Runs inside the VM as root. A signal to the loader (trust-marked as the daemon) is reported; one to an unrelated pid is not.
 ```
 
-- [ ] **Step 11: Run the unit tests and the suite**
+- [x] **Step 11: Run the unit tests and the suite**
 
 Run: `cd sentinel && cargo test -p sentineld loader::tests && cd .. && make sentinel-check`
 Expected: PASS. The eBPF object builds with `storage.rs`, the two new programs and the C `FileId` shim.
 
-- [ ] **Step 12: Run the VM suite**
+- [x] **Step 12: Run the VM suite**
 
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest all`
 Expected: `31/31 scenarios passed`, `restart_trusted: PASS` among them. A verifier rejection of `exec_commit` or `task_alloc` shows up in the first scenario that attaches them (`signal`); compare it with spike rows a/b before changing code.
 
-- [ ] **Step 13: Document the scenario and commit**
+- [x] **Step 13: Document the scenario and commit**
 
 In `sentinel/tests/vm/README.md`, add to the scenario table (alphabetical position):
 
@@ -3320,7 +3322,7 @@ MSG
 
 Spec §1.1: a static `sentineld` cannot be made to load code through `LD_PRELOAD` or `/etc/ld.so.preload`. `RUSTFLAGS=-C target-feature=+crt-static` reaches build scripts and proc macros too unless the build names `--target` (a proc macro cannot be built with `+crt-static`), so the package builds for an explicit `x86_64-unknown-linux-gnu`; aya-build sets `CARGO_ENCODED_RUSTFLAGS` for the inner eBPF build, so the flag cannot reach the `bpfel` object. makepkg runs `check()` by default (`make repo` passes no `--nocheck`, `Makefile:174`), so a dynamic binary fails the package.
 
-- [ ] **Step 1: Write the failing bats test**
+- [x] **Step 1: Write the failing bats test**
 
 Create `tests/bats/sentinel-pkgbuild.bats`:
 
@@ -3369,12 +3371,12 @@ run_check() {
 
 In `Makefile`, append `tests/bats/sentinel-pkgbuild.bats` to `BATS_FILES` (after `tests/bats/pacstrap-layout.bats`).
 
-- [ ] **Step 2: Run it to verify it fails**
+- [x] **Step 2: Run it to verify it fails**
 
 Run: `make bats-check`
 Expected: FAIL — `build() links statically` (no `crt-static` in the PKGBUILD) and both `check()` tests (`check: command not found`).
 
-- [ ] **Step 3: Static build, explicit target, `check()`**
+- [x] **Step 3: Static build, explicit target, `check()`**
 
 In `packaging/aios-sentinel/PKGBUILD`, replace `build()` and `package()` and add `check()` between them:
 
@@ -3416,12 +3418,12 @@ package() {
 }
 ```
 
-- [ ] **Step 4: Run the bats tests**
+- [x] **Step 4: Run the bats tests**
 
 Run: `make bats-check shell-check`
 Expected: PASS, the three new tests included; shellcheck is clean on the new `.bats` file.
 
-- [ ] **Step 5: Verify a real static build**
+- [x] **Step 5: Verify a real static build**
 
 Run:
 
@@ -3437,7 +3439,7 @@ Expected: `file` prints `… static-pie linked …` (or `statically linked`); `l
 
 **If the glibc static link fails** (no `libc.a`, or an NSS warning that becomes a link error), switch the package to musl, which is static by default: in `build()` replace `--target x86_64-unknown-linux-gnu` with `--target x86_64-unknown-linux-musl` and drop `-C target-feature=+crt-static`; in `check()` and `package()` replace the `x86_64-unknown-linux-gnu` path component with `x86_64-unknown-linux-musl`; add `targets = ["x86_64-unknown-linux-musl"]` to the `[toolchain]` table of `sentinel/rust-toolchain.toml` so `make tools` installs it; and in the bats test replace both `x86_64-unknown-linux-gnu` strings the same way. `sentineld` calls no NSS function (`varlink.rs:72-110` parses `/etc/group` itself), so the glibc path is expected to work.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add packaging/aios-sentinel/PKGBUILD tests/bats/sentinel-pkgbuild.bats Makefile
@@ -3464,7 +3466,7 @@ MSG
 
 Spec §1.2 (closing G-new-1). `security_bpf` refuses untrusted callers `*_GET_FD_BY_ID` for any id in `GUARDED_BPF` and every `BPF_OBJ_GET` (PID 1 and the daemon exempt); the `bpf_map`/`bpf_prog` hooks refuse fds to guarded objects as a backstop; `sb_umount` of the bpffs that holds the pins is refused to all but PID 1; the daemon holds every link fd. Map, program and link ids are separate id spaces, so `GUARDED_BPF` keys are `kind << 32 | id`. Spike row e confirmed which hook sees what.
 
-- [ ] **Step 1: Write the probe and the failing scenario**
+- [x] **Step 1: Write the probe and the failing scenario**
 
 Create `sentinel/tests/vm/payloads/bpf_ops.c`:
 
@@ -3716,12 +3718,12 @@ and after `assert_contains $D/alerts.json '"guard": "signal"'` add:
 assert_contains $D/alerts.json '"guard": "bpf-fd"'
 ```
 
-- [ ] **Step 2: Run them on the current code to watch them fail**
+- [x] **Step 2: Run them on the current code to watch them fail**
 
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest guard_bpf_fd; cargo run -q -p xtask -- vmtest restart_trusted`
 Expected: `guard_bpf_fd` FAILS with `ASSERT FAIL: no guarded-object list` (the daemon prints none yet); `restart_trusted` FAILS with `ASSERT FAIL: the impostor was not refused the pins` — nothing refuses its `BPF_OBJ_GET`, so it gets as far as Task 5's identity check and exits with "is not the executable the pinned kernel side trusts" instead of being kept off the pins. (Before this task any root process could open the `TRUST` pin and mark itself; this task is what closes that.)
 
-- [ ] **Step 3: Write the failing unit tests**
+- [x] **Step 3: Write the failing unit tests**
 
 Append to the `tests` module of `sentinel/crates/sentinel-common/src/wire.rs`:
 
@@ -3808,7 +3810,7 @@ In `sentinel/crates/sentineld/src/resolve.rs` `tests`, add:
 Run: `cd sentinel && cargo test -p sentinel-common -p sentinel-sys -p sentineld`
 Expected: FAIL to compile — ``cannot find function `bpf_guard_key` ``, ``no field `bpffs_dev` ``, ``cannot find function `kernel_dev_of` ``, ``cannot find function `guard_keys` ``, ``struct `BpfPayload` has no field named `id` ``.
 
-- [ ] **Step 4: The ABI**
+- [x] **Step 4: The ABI**
 
 In `sentinel/crates/sentinel-common/src/wire.rs`, replace `BpfPayload` with:
 
@@ -3854,7 +3856,7 @@ pub const fn bpf_guard_key(kind: u32, id: u32) -> u64 {
 }
 ```
 
-- [ ] **Step 5: The kernel side**
+- [x] **Step 5: The kernel side**
 
 In `sentinel/crates/sentinel-ebpf/src/maps.rs`, add `MAX_GUARDED_BPF` to the `sentinel_common::wire` import and append:
 
@@ -4089,7 +4091,7 @@ and after `(*p).payload.bpf.prog_type = prog_type;` add:
 
 **If spike row e failed:** when `cmd30` was "NOT SEEN" by `security_bpf`, make the `BPF_LINK_GET_FD_BY_ID` arm unconditional (`BPF_LINK_GET_FD_BY_ID => Some(GuardReason::BpfFd),`). When `sb_umount`'s `s_dev` differed from `statx`, compare the filesystem type instead: add `int shim_mnt_sb_magic(const void *vfsmnt, unsigned long *magic) { const struct vfsmount *m = vfsmnt; return BPF_CORE_READ_INTO(magic, m, mnt_sb, s_magic); }` to `core.c` with its Rust wrapper `mnt_sb_magic(vfsmnt) -> Option<u64>`, and in `guard_umount` refuse when `shim::mnt_sb_magic(ctx.arg(0)) == Some(0xcafe4a11)` (BPF_FS_MAGIC) instead of the `bpffs_dev` test.
 
-- [ ] **Step 6: `kernel_dev_of`**
+- [x] **Step 6: `kernel_dev_of`**
 
 In `sentinel/crates/sentinel-sys/src/fileid.rs`, delete the `#[allow(dead_code)]` line and its comment above `cpath`, and add:
 
@@ -4103,7 +4105,7 @@ pub fn kernel_dev_of(path: &Path) -> io::Result<u32> {
 }
 ```
 
-- [ ] **Step 7: The loader holds its links and fills `GUARDED_BPF`**
+- [x] **Step 7: The loader holds its links and fills `GUARDED_BPF`**
 
 In `sentinel/crates/sentineld/src/loader.rs`:
 
@@ -4324,7 +4326,7 @@ In `sentinel/crates/sentineld/src/resolve.rs`, replace the `EventKind::Bpf` arm 
             }
 ```
 
-- [ ] **Step 8: The loadtest follows the ABI**
+- [x] **Step 8: The loadtest follows the ABI**
 
 In `sentinel/crates/ebpf-loadtest/src/main.rs`: `MAP_NAMES` becomes `[&str; 16]` with `"GUARDED_BPF"` appended; in the three `KConfig` literals replace `_reserved: 0,` with `bpffs_dev: 0,`; in `event_json`'s Bpf branch print the id:
 
@@ -4337,17 +4339,17 @@ In `sentinel/crates/ebpf-loadtest/src/main.rs`: `MAP_NAMES` becomes `[&str; 16]`
 
 (`guard_bpf.sh` greps `"bpf_cmd":5,"prog_type":2`, which this keeps.)
 
-- [ ] **Step 9: Run the unit tests and the suite**
+- [x] **Step 9: Run the unit tests and the suite**
 
 Run: `cd sentinel && cargo test -p sentinel-common -p sentinel-sys -p sentineld && cd .. && make sentinel-check`
 Expected: PASS.
 
-- [ ] **Step 10: Run the VM suite**
+- [x] **Step 10: Run the VM suite**
 
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest all`
 Expected: `32/32 scenarios passed`, with `guard_bpf_fd: PASS` and `restart_trusted: PASS` (now also asserting the impostor's refusal). `daemon`, `apply_generation` and `lockdown_report` restart or reuse pins and must stay green: the daemon is trusted, so its own `BPF_OBJ_GET`s pass.
 
-- [ ] **Step 11: Document and commit**
+- [x] **Step 11: Document and commit**
 
 Add to `sentinel/tests/vm/README.md`'s table:
 
@@ -4390,7 +4392,7 @@ MSG
 
 Spec §1.3 (closing G-new-2). `[sentinel] bpf_loaders` is parsed (`config.rs:17`) and diffed (`diff.rs:130`) but nothing consumes it. Each listed executable's `FileId` goes into `BPF_LOADERS`; `exec_commit` gives a matching image `MARK_LOADER`; the `bpf` guard lets a loader-marked process load kprobe, tracepoint, perf_event and raw_tracepoint programs only. A loader never gets fds to Sentinel's objects: it is not `MARK_DAEMON`, so Task 7's refusals apply to it unchanged. The manifest needs no new wiring: `aios-manifest` validates the section through `sentinel_rules::config::validate` (§17.10) and the renderer serialises the field the daemon now reads.
 
-- [ ] **Step 1: Write the failing scenario**
+- [x] **Step 1: Write the failing scenario**
 
 Create `sentinel/tests/vm/scenarios/bpf_loaders.sh`:
 
@@ -4464,7 +4466,7 @@ echo "bpf_loaders: PASS"
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest bpf_loaders`
 Expected: FAIL with `ASSERT FAIL: the loader was not recorded` (nothing reads `bpf_loaders`).
 
-- [ ] **Step 2: Write the failing unit tests**
+- [x] **Step 2: Write the failing unit tests**
 
 Append to `sentinel/crates/sentinel-rules/tests/config.rs`:
 
@@ -4501,7 +4503,7 @@ In `sentinel/crates/sentineld/src/loader.rs` `tests`, change the counts in `the_
 Run: `cd sentinel && cargo test -p sentinel-rules --test config && cargo test -p sentineld loader::tests`
 Expected: FAIL — `validate` accepts `"bpftool"`; `MAP_NAMES` has no `BPF_LOADERS`.
 
-- [ ] **Step 3: Validation**
+- [x] **Step 3: Validation**
 
 In `sentinel/crates/sentinel-common/src/wire.rs`, after `MAX_GUARDED_BPF`, add:
 
@@ -4531,7 +4533,7 @@ In `sentinel/crates/sentinel-rules/src/config.rs`, add `use sentinel_common::wir
     }
 ```
 
-- [ ] **Step 4: The kernel side**
+- [x] **Step 4: The kernel side**
 
 In `sentinel/crates/sentinel-ebpf/src/maps.rs`, add `MAX_BPF_LOADERS` to the wire import and append:
 
@@ -4573,7 +4575,7 @@ and in `bpf_refusal` replace the `BPF_PROG_LOAD` arm with:
         }
 ```
 
-- [ ] **Step 5: The daemon fills `BPF_LOADERS`**
+- [x] **Step 5: The daemon fills `BPF_LOADERS`**
 
 In `sentinel/crates/sentineld/src/loader.rs`, `MAP_NAMES` becomes `[&str; 17]` with `"BPF_LOADERS"` appended. Add after `reseed_bpf`:
 
@@ -4657,17 +4659,17 @@ In `sentinel/crates/sentineld/src/main.rs`, pass the config's list:
 
 In `sentinel/crates/ebpf-loadtest/src/main.rs`, `MAP_NAMES` becomes `[&str; 17]` with `"BPF_LOADERS"` appended.
 
-- [ ] **Step 6: Run the tests and the suite**
+- [x] **Step 6: Run the tests and the suite**
 
 Run: `cd sentinel && cargo test -p sentinel-rules -p sentineld && cd .. && make sentinel-check && (cd aios-cli && cargo test -p aios-manifest)`
 Expected: PASS. `aios-manifest` now reports an invalid `bpf_loaders` entry at plan time, through the same `validate`.
 
-- [ ] **Step 7: Run the VM suite**
+- [x] **Step 7: Run the VM suite**
 
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest all`
 Expected: `33/33 scenarios passed`, `bpf_loaders: PASS` among them.
 
-- [ ] **Step 8: Document and commit**
+- [x] **Step 8: Document and commit**
 
 Add to `sentinel/tests/vm/README.md`'s table:
 
@@ -4699,7 +4701,7 @@ MSG
 
 Spec §1.4: "the daemon does all its file I/O through the directory fds it holds (`openat`), so a mount over a guarded directory or one of its ancestors cannot redirect its writes". The store is the only writer in a guarded directory (contract reference). Every path operation becomes an `*at` call on an fd opened once in `Store::open`; names are plain file names, opened with `O_NOFOLLOW`. Pure user space, so it lands before the kernel change of Task 10 and is proven on the host: a test swaps the directory under the store's path, the way a mount would, and the store keeps writing to the original.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 Create `sentinel/crates/sentinel-sys/src/dirfd.rs` with only its tests:
 
@@ -4799,7 +4801,7 @@ Append to the `tests` module of `sentinel/crates/sentineld/src/alert.rs`:
 Run: `cd sentinel && cargo test -p sentinel-sys dirfd && cargo test -p sentineld alert::tests`
 Expected: FAIL — `dirfd` does not compile (``cannot find type `Dir` ``); the two store tests fail (the store writes through the path, and follows the symlink).
 
-- [ ] **Step 2: Implement `Dir`**
+- [x] **Step 2: Implement `Dir`**
 
 Put this above the `tests` module in `sentinel/crates/sentinel-sys/src/dirfd.rs`:
 
@@ -4956,7 +4958,7 @@ impl AsFd for Dir {
 }
 ```
 
-- [ ] **Step 3: The store on a `Dir`**
+- [x] **Step 3: The store on a `Dir`**
 
 In `sentinel/crates/sentineld/src/alert.rs`, replace the imports at line 125–127 with:
 
@@ -5259,17 +5261,17 @@ impl Store {
 }
 ```
 
-- [ ] **Step 4: Run the tests to verify they pass**
+- [x] **Step 4: Run the tests to verify they pass**
 
 Run: `cd sentinel && cargo test -p sentinel-sys dirfd && cargo test -p sentineld alert::tests`
 Expected: PASS — the 4 `dirfd` tests, the 2 new store tests, and every existing store test (rotation, torn tails, verification), which still inspect the files by path from outside.
 
-- [ ] **Step 5: Run the suite**
+- [x] **Step 5: Run the suite**
 
 Run: `make sentinel-check`
 Expected: PASS.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add sentinel/crates/sentinel-sys/src/dirfd.rs sentinel/crates/sentinel-sys/src/lib.rs \
@@ -5296,7 +5298,7 @@ MSG
 
 Spec §1.4, closing the last §17.10 known gap ("the file self-guard is keyed by mount"). Guard marks move from the `(mnt_id, ino)`-keyed `GUARDED_DIRS` hash to the inode-storage map `GUARD_MARKS`, set by the daemon through fd-keyed updates on O_PATH fds it keeps open (so the inodes, and the marks, live as long as it does). Marks: `GM_GUARD` on each guarded directory and on every entry up to two levels below it (pins are `maps/X`, `links/X`), `GM_ANCESTOR` on each ancestor. The path hooks and write-mode `file_open` walk the target and up to seven ancestors with typed CO-RE loads in the C shim; `path_link` checks the source as well as the destination. `sb_mount`/`move_mount` onto a guarded inode (or under one) or a `GM_ANCESTOR` inode raise a critical alert — reported, not refused, and only in the daemon's own mount namespace (every sandboxed systemd service mounts in a private one and cannot reach the daemon). The store marks each live file it creates. Spike row c proved the kernel side; `guard_collision` (S4) must keep passing unchanged.
 
-- [ ] **Step 1: Write the probe and the failing scenarios**
+- [x] **Step 1: Write the probe and the failing scenarios**
 
 Create `sentinel/tests/vm/payloads/handle_open.c`:
 
@@ -5487,12 +5489,12 @@ with the header comment:
 # no alert. Keyed by mount id, the old code refused nothing in a new ns.
 ```
 
-- [ ] **Step 2: Run them on the current code to watch them fail**
+- [x] **Step 2: Run them on the current code to watch them fail**
 
 Run: `cd sentinel && for s in guard_hardlink guard_bindmount guard_mountns; do cargo run -q -p xtask -- vmtest $s; done`
 Expected: each FAILS at its first `eperm` — `append through an old hardlink`, `append through a bind mount`, `append in a new mount namespace` — "was not refused with EPERM".
 
-- [ ] **Step 3: Write the failing unit tests**
+- [x] **Step 3: Write the failing unit tests**
 
 Append to the `tests` module of `sentinel/crates/sentinel-common/src/wire.rs` (and delete the three `guard_key_*` tests there):
 
@@ -5675,7 +5677,7 @@ In `sentinel/crates/sentineld/src/loader.rs` `tests`: delete `guard_key_uses_the
 Run: `cd sentinel && cargo test -p sentinel-common -p sentinel-sys -p sentineld`
 Expected: FAIL to compile — ``cannot find value `GM_GUARD` ``, ``no field `mnt_ns_inum` ``, ``cannot find function `guard_targets` ``, ``cannot find trait `FileMarker` ``.
 
-- [ ] **Step 4: The C side — marks, the typed walk, the mount namespace**
+- [x] **Step 4: The C side — marks, the typed walk, the mount namespace**
 
 Append to `sentinel/crates/sentinel-ebpf/c/core.c`:
 
@@ -5806,7 +5808,7 @@ static __always_inline __u32 marks_of(struct inode *inode)
 
 and in `walk_marks` read with `BPF_CORE_READ_INTO(&inode, d, d_inode)` and `BPF_CORE_READ_INTO(&p, d, d_parent)` (scalar reads suffice for a hash lookup). On the user side, `MAP_NAMES` names `GUARD_IDS`, and the `MarkSink` (Step 6) is implemented for `aya::maps::HashMap<T, FileIdKey, u32>` with `pub struct FileIdKey(pub FileId)` (`#[repr(transparent)]`, `unsafe impl aya::Pod`) keyed by `crate::fileid::of_fd(fd)?`; the held fds stay, so a guarded inode's number is never reused while the daemon runs.
 
-- [ ] **Step 5: The Rust kernel side**
+- [x] **Step 5: The Rust kernel side**
 
 In `sentinel/crates/sentinel-ebpf/src/maps.rs`, delete `GUARDED_DIRS` and `GuardKey` from the wire import.
 
@@ -6077,7 +6079,7 @@ In `sentinel/crates/sentinel-ebpf/src/observe.rs`, add `GM_GUARD` to a `use sent
     }
 ```
 
-- [ ] **Step 6: The ABI and `sentinel-sys`**
+- [x] **Step 6: The ABI and `sentinel-sys`**
 
 In `sentinel/crates/sentinel-common/src/wire.rs`: delete `GuardKey` with its `impl` and doc, `STATX_MNT_ID`, and the `GuardKey` lines of the compile-time block (`assert_copy::<GuardKey>()`, its size and align asserts). In `KConfig` replace `pub _pad: u32,` with:
 
@@ -6244,7 +6246,7 @@ pub fn apply(sink: &mut dyn MarkSink, targets: &[(PathBuf, u32)], held: &mut Hel
 }
 ```
 
-- [ ] **Step 7: The daemon marks, holds, and marks what it creates**
+- [x] **Step 7: The daemon marks, holds, and marks what it creates**
 
 In `sentinel/crates/sentineld/src/alert.rs`, after the `LIVE` constant add:
 
@@ -6416,7 +6418,7 @@ and replace `let store = Store::open(…)…?;` with:
     }
 ```
 
-- [ ] **Step 8: The loadtest marks `--guard-dir` the same way**
+- [x] **Step 8: The loadtest marks `--guard-dir` the same way**
 
 In `sentinel/crates/ebpf-loadtest/src/main.rs`: in `MAP_NAMES` replace `"GUARDED_DIRS"` with `"GUARD_MARKS"`; delete `PodGuardKey` and `guard_key`; change the `guard_dir` doc to `/// Mark this directory (and its contents and ancestors) for the file guard.`; in the two selftest `KConfig` literals replace `_pad: 0,` with `mnt_ns_inum: 0,` and in `load`'s with `mnt_ns_inum: sentinel_sys::fileid::mnt_ns_inum()?,`; and replace the `if let Some(dir) = guard_dir { … }` block with:
 
@@ -6437,17 +6439,17 @@ In `sentinel/crates/ebpf-loadtest/src/main.rs`: in `MAP_NAMES` replace `"GUARDED
 
 and make the function's last two lines `drop(held);` and `Ok(())`, so the marked inodes are held until the loader exits.
 
-- [ ] **Step 9: Run the unit tests and the suite**
+- [x] **Step 9: Run the unit tests and the suite**
 
 Run: `cd sentinel && cargo test -p sentinel-common -p sentinel-sys -p sentineld && cd .. && make sentinel-check`
 Expected: PASS.
 
-- [ ] **Step 10: Run the VM suite**
+- [x] **Step 10: Run the VM suite**
 
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest all`
 Expected: `36/36 scenarios passed`, with `guard_hardlink`, `guard_bindmount`, `guard_mountns` PASS and `guard_collision`, `guard_files` (loadtest, `--guard-dir`) unchanged and passing. A verifier error naming `shim_dentry_marks`/`marks_of` in a `guard_*` program means the typed walk did not survive linking: take the row-c fallback (Step 4).
 
-- [ ] **Step 11: Document and commit**
+- [x] **Step 11: Document and commit**
 
 Add to `sentinel/tests/vm/README.md`'s table, and replace the `guard_collision` row's "keys directories by `(mnt_id, ino)`" with "marks inodes":
 
@@ -6489,7 +6491,7 @@ MSG
 
 Spec §1.5. `cgroup.kill` signals from inside the kernel and never reaches `task_kill`, so the daemon marks its own cgroup directory `GM_CG_SELF` (every write under it refused to untrusted callers but PID 1) and each ancestor `GM_CG_ANCESTOR` (only `cgroup.kill` and `cgroup.freeze` directly in it refused). Spike row c confirmed inode-storage marks on cgroupfs hold across a second cgroup2 mount in a new cgroup namespace (kernfs shares one superblock). The `GM_CG_SELF` test rides on the walk Task 10 added to `file_open`; the ancestor test needs the file's name, read in the C shim.
 
-- [ ] **Step 1: Write the failing scenario**
+- [x] **Step 1: Write the failing scenario**
 
 Create `sentinel/tests/vm/scenarios/guard_cgroup.sh`:
 
@@ -6585,7 +6587,7 @@ echo "guard_cgroup: PASS"
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest guard_cgroup`
 Expected: FAIL with `ASSERT FAIL: cgroup.kill of the daemon's cgroup was not refused with EPERM (rc=0…)`.
 
-- [ ] **Step 2: Write the failing unit tests**
+- [x] **Step 2: Write the failing unit tests**
 
 Append to the `tests` module of `sentinel/crates/sentinel-sys/src/marks.rs`:
 
@@ -6615,7 +6617,7 @@ Append to the `tests` module of `sentinel/crates/sentinel-sys/src/marks.rs`:
 Run: `cd sentinel && cargo test -p sentinel-sys marks`
 Expected: FAIL to compile — ``cannot find function `cgroup_targets` ``.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 In `sentinel/crates/sentinel-sys/src/marks.rs`, extend the wire import with `GM_CG_ANCESTOR, GM_CG_SELF` and add after `collect`:
 
@@ -6739,17 +6741,17 @@ fn mark_guarded(
 
 and pass `own_cgroup().as_deref()` as the new third argument at both call sites (`mark_guarded(&mut st, guarded, own_cgroup().as_deref(), &mut held)?;` in the fresh path, `… &mut k.held)?;` in the reuse path).
 
-- [ ] **Step 4: Run the tests and the suite**
+- [x] **Step 4: Run the tests and the suite**
 
 Run: `cd sentinel && cargo test -p sentinel-sys -p sentineld && cd .. && make sentinel-check`
 Expected: PASS.
 
-- [ ] **Step 5: Run the VM suite**
+- [x] **Step 5: Run the VM suite**
 
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest all`
 Expected: `37/37 scenarios passed`, `guard_cgroup: PASS` among them. The other scenarios run the daemon in the root cgroup and print "the cgroup guard is off"; `freeze` still creates, freezes and releases quarantine cgroups (the daemon is exempt).
 
-- [ ] **Step 6: Document and commit**
+- [x] **Step 6: Document and commit**
 
 Add to `sentinel/tests/vm/README.md`'s table:
 
@@ -6780,7 +6782,7 @@ MSG
 
 Spec §1.6, kernel half. `RULES`, `RULE_COUNT`, `CIDRS`, `PORTS` and `UID_LITERALS` are doubled and `MOUNTS` is keyed by `(set, mnt_id)`; `ACTIVE_SET` names the set the hooks read. `fill_header` reads `ACTIVE_SET` once per event and records it in the header's spare byte; the lookup facts and the `bpf_loop` walk use that copy, so one event never mixes two sets. Set 0's slots and keys are exactly the single-set layout (`rule_slot(0, i) == i`, `mount_key(0, id) == id`), and `ACTIVE_SET` starts at 0, so with today's user space — which writes only set 0 — this commit changes nothing observable; Task 13 starts using set 1.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 Append to the `tests` module of `sentinel/crates/sentinel-common/src/rule.rs`:
 
@@ -6822,7 +6824,7 @@ In `sentinel/crates/sentineld/src/loader.rs` `tests`, set `MAP_NAMES.len() == 18
 Run: `cd sentinel && cargo test -p sentinel-common -p sentineld`
 Expected: FAIL to compile — ``cannot find function `rule_slot` ``, ``no field `set` on type `EventHeader` ``.
 
-- [ ] **Step 2: The ABI**
+- [x] **Step 2: The ABI**
 
 In `sentinel/crates/sentinel-common/src/rule.rs`, after `MAX_PORT_SETS`, add:
 
@@ -6871,7 +6873,7 @@ In `sentinel/crates/sentinel-common/src/wire.rs` `EventHeader`, replace `pub _pa
     pub set: u8,
 ```
 
-- [ ] **Step 3: The kernel side**
+- [x] **Step 3: The kernel side**
 
 In `sentinel/crates/sentinel-ebpf/src/maps.rs`, add `NSETS` to the `sentinel_common::rule` import and replace the six table maps with:
 
@@ -7054,21 +7056,21 @@ In `sentinel/crates/sentinel-ebpf/src/observe.rs`: replace every `crate::engine:
         }
 ```
 
-- [ ] **Step 4: Name the new map**
+- [x] **Step 4: Name the new map**
 
 In `sentinel/crates/sentineld/src/loader.rs`, `MAP_NAMES` becomes `[&str; 18]` with `"ACTIVE_SET"` appended; in `sentinel/crates/ebpf-loadtest/src/main.rs` the same. Neither writes `ACTIVE_SET` yet: it reads 0, and both write set 0's slots, whose indices and keys are unchanged.
 
-- [ ] **Step 5: Run the tests and the suite**
+- [x] **Step 5: Run the tests and the suite**
 
 Run: `cd sentinel && cargo test -p sentinel-common -p sentineld && cd .. && make sentinel-check`
 Expected: PASS.
 
-- [ ] **Step 6: Run the VM suite**
+- [x] **Step 6: Run the VM suite**
 
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest all`
 Expected: `37/37 scenarios passed` — every rule-driven scenario (`deny`, `exe_on`, `rules`, `connect`, `rule_swap_mounts`, `apply_generation`) behaves exactly as before on set 0.
 
-- [ ] **Step 7: Commit**
+- [x] **Step 7: Commit**
 
 ```bash
 git add sentinel/crates/sentinel-common sentinel/crates/sentinel-ebpf \
@@ -7093,7 +7095,7 @@ MSG
 
 Spec §1.6, user half. `apply_tables` reads `ACTIVE_SET`, plans against the other set's `MOUNTS` keys, waits for an RCU grace period (a reader from the flip before last may still walk the set about to be overwritten), writes every table of that set, flips `ACTIVE_SET` with one 4-byte update, and waits again so `LoadGeneration` returns only when no hook still reads the old set. The wait is a dummy update of a one-slot `ARRAY_OF_MAPS`, which the kernel returns from only after `synchronize_rcu()` (spike row d). A planning or write error leaves the old set active and untouched; a failed wait after the flip is logged, not failed — the new set is already in force and the next swap waits before reusing the old one. `FakeKernel` needs no change: the `Kernel` trait's `swap_rules` keeps its signature, and the swap's sequencing is unit-tested through `TableSink` in `plan.rs`, as today.
 
-- [ ] **Step 1: Write the payloads and the failing scenario**
+- [x] **Step 1: Write the payloads and the failing scenario**
 
 Create `sentinel/tests/vm/payloads/exec_loop.c`:
 
@@ -7297,7 +7299,7 @@ echo "swap_atomic: PASS"
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest swap_atomic`
 Expected: FAIL with `ASSERT FAIL: an exec from /dev/shm ran during a swap` or `… a connect got through during a swap` — today's swap zeroes `RULE_COUNT` while it writes. (If a run happens to pass on the old code, run it again: the window is a few hundred map writes per swap, and the connect loop makes tens of thousands of attempts; record the failing run's output in the task's PR description.)
 
-- [ ] **Step 2: Write the failing unit tests**
+- [x] **Step 2: Write the failing unit tests**
 
 In `sentinel/crates/sentineld/src/plan.rs` `tests`, replace everything from `#[derive(Default)] struct Log` to the end of the module (the `Log` sink, `one_rule_tables`, and the tests `apply_zeroes_the_count_first_and_publishes_it_last`, `a_failed_write_leaves_the_count_at_zero_and_says_rules_are_off`, `a_planning_failure_writes_nothing`) with the code below; the planner tests above it (`a_slot_shift_replaces_the_mount_bits_exactly` through `every_capacity_overflow_is_an_error_from_the_planner`) stay as they are:
 
@@ -7464,7 +7466,7 @@ Add to the `tests` module of `sentinel/crates/sentinel-sys/src/bpfsys.rs`:
 Run: `cd sentinel && cargo test -p sentineld plan::tests && cargo test -p sentinel-sys bpfsys`
 Expected: FAIL to compile — ``method `active_set` is not a member of trait `TableSink` ``, ``cannot find type `MapCreateAttr` ``.
 
-- [ ] **Step 3: The RCU barrier**
+- [x] **Step 3: The RCU barrier**
 
 In `sentinel/crates/sentinel-sys/src/bpfsys.rs`, add the import `use std::os::fd::AsFd;` and, after `task_storage_get`:
 
@@ -7539,7 +7541,7 @@ impl RcuBarrier {
 
 **If spike row d failed** (the update returned before the program ended), `wait` cannot be a grace period. Replace its body with `std::thread::sleep(std::time::Duration::from_millis(50)); Ok(())`, keep `new` (the maps are harmless), and record in §1.8 that the swap's drain is a 50 ms sleep (LSM programs run in microseconds; a preempted one could outlive it).
 
-- [ ] **Step 4: The swap in `plan.rs`**
+- [x] **Step 4: The swap in `plan.rs`**
 
 In `sentinel/crates/sentineld/src/plan.rs`, replace the module doc's last paragraph (from "A swap must replace the tables exactly" through "before the first write.") with:
 
@@ -7647,7 +7649,7 @@ In `sentinel/crates/sentineld/src/kernel.rs`, replace the doc comment of `swap_r
     /// leaves the old set active.
 ```
 
-- [ ] **Step 5: The sinks and the barrier in the loader**
+- [x] **Step 5: The sinks and the barrier in the loader**
 
 In `sentinel/crates/sentineld/src/loader.rs`, add `use sentinel_common::rule::{cidr_slot, mount_key, port_slot, rule_slot, uid_slot};` and the field
 
@@ -7844,17 +7846,17 @@ and in `impl Kernel for RealKernel` replace `swap_rules` with:
 
 The fresh path's first `write_tables` finds `ACTIVE_SET` at 0, writes set 1 and flips to it before anything is attached; the waits cost one grace period each and no hook is running yet.
 
-- [ ] **Step 6: Run the tests and the suite**
+- [x] **Step 6: Run the tests and the suite**
 
 Run: `cd sentinel && cargo test -p sentineld -p sentinel-sys && cd .. && make sentinel-check`
 Expected: PASS, the six rewritten `plan` tests included.
 
-- [ ] **Step 7: Run the VM suite**
+- [x] **Step 7: Run the VM suite**
 
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest all`
 Expected: `38/38 scenarios passed`: `swap_atomic` PASS (`ran=0 …`, `… other=0`, `swaps: 40`), and `rule_swap_mounts` and `apply_generation` still PASS (each swap now lands in the other set, with that set's `MOUNTS` keys replaced exactly).
 
-- [ ] **Step 8: Document and commit**
+- [x] **Step 8: Document and commit**
 
 Add to `sentinel/tests/vm/README.md`'s table:
 
@@ -7882,17 +7884,17 @@ MSG
 **Files:**
 - Modify: `sentinel/crates/sentinel-ebpf/README.md` (whole file), `docs/superpowers/specs/2026-12-02-sentinel-s5-design.md` (new §1.8 after §1.7)
 
-- [ ] **Step 1: The whole suite**
+- [x] **Step 1: The whole suite**
 
 Run: `make check`
 Expected: PASS — fmt, clippy `-D warnings` and tests for `aios-cli` (stable) and `sentinel` (nightly), the eBPF object build, bats (with `sentinel-pkgbuild.bats`), pytest.
 
-- [ ] **Step 2: Every VM scenario**
+- [x] **Step 2: Every VM scenario**
 
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest all 2>&1 | tail -45`
 Expected: `38/38 scenarios passed` — the 30 from S4 plus `restart_trusted`, `guard_bpf_fd`, `bpf_loaders`, `guard_hardlink`, `guard_bindmount`, `guard_mountns`, `guard_cgroup`, `swap_atomic`. `ls sentinel/tests/vm/scenarios/*.sh | wc -l` prints 38.
 
-- [ ] **Step 3: The kernel ABI notes**
+- [x] **Step 3: The kernel ABI notes**
 
 Replace `sentinel/crates/sentinel-ebpf/README.md` with:
 
@@ -7973,7 +7975,7 @@ Write `HEARTBEAT[0] = clock_gettime(CLOCK_MONOTONIC)` in ns every 500 ms. If `no
 See the core design §17.7–§17.10 and S5 §1.8 for the history.
 ````
 
-- [ ] **Step 4: Record the implementation notes in the spec**
+- [x] **Step 4: Record the implementation notes in the spec**
 
 In `docs/superpowers/specs/2026-12-02-sentinel-s5-design.md`, insert after §1.7 (before `## 2. Daemon lifecycle (S5a)`):
 
@@ -8012,7 +8014,7 @@ Then, for every row the spike notes' Decisions section lists as a FAIL, add one 
 - row e: "`BPF_LINK_GET_FD_BY_ID` is refused outright for untrusted callers" and/or "`sb_umount` refuses every bpffs (matched by `BPF_FS_MAGIC`), not only the pins' one" (spike notes, row e).
 - row f: "`sentineld` must run from a filesystem where the kernel's and `statx`'s `FileId` agree (btrfs `/usr` in production); spike row f failed on: <the filesystems the notes name>."
 
-- [ ] **Step 5: Re-run the suite and commit**
+- [x] **Step 5: Re-run the suite and commit**
 
 Run: `make check`
 Expected: PASS (documentation only).

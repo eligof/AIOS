@@ -20,17 +20,17 @@
 #      linked statically, so LD_PRELOAD, /etc/ld.so.preload and a program
 #      interpreter bind-mounted in a private mount namespace load nothing;
 #  (e) nothing reaches the kernel side but through the guard (S5 §1.2): an
-#      impostor (the same bytes at another inode) is refused the pins; the
-#      trusted binary in a private mount namespace does not start; nothing
-#      mounts on the pin directory (S5 §1.4: a guarded inode); shown a fresh
-#      bpffs where the pins were -- through a tmpfs over /sys/fs, an
+#      impostor (another sentineld build, at another inode) is refused the
+#      pins; the trusted binary in a private mount namespace does not start;
+#      nothing mounts on the pin directory (S5 §1.4: a guarded inode); shown a
+#      fresh bpffs where the pins were -- through a tmpfs over /sys/fs, an
 #      ancestor, which is reported, not refused -- it loads no second kernel
 #      side, and shown a forged pin set there it does not drive it; a decoy
-#      GUARDED_BPF,
-#      bound to an LSM program that is not Sentinel's, stops no restart
-#      and is reported;
+#      GUARDED_BPF, bound to an LSM program that is not Sentinel's, stops no
+#      restart and is reported;
 #  (c) the refusals, the one in (a) made while no daemon ran included, reach
-#      the new daemon's store as critical self-guard alerts.
+#      the new daemon's store as critical self-guard alerts; the F_SETSIG
+#      one names the daemon it was aimed at (plan amendment 13).
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 SENTINEL=$(cd "$HERE/../../.." && pwd)
@@ -387,8 +387,8 @@ for route in LD_PRELOAD /etc/ld.so.preload interpreter; do
     echo "(d) $route ran its payload in /usr/bin/true (its kill refused) and nothing in sentineld"
 done
 
-# (e) An impostor -- the same bytes at another inode -- is not the recorded
-# FileId, so it is not marked, and the guard keeps it off every pin.
+# (e) An impostor -- another sentineld build, at another inode -- is not the
+# recorded FileId, so it is not marked, and the guard keeps it off every pin.
 cp ./target/debug/sentineld $D/impostor
 rc=0
 timeout 20 $D/impostor --config $D/sentinel.toml --rules $D/rules --alerts $D/alerts-imp \

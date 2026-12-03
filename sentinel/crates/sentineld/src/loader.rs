@@ -7,6 +7,7 @@ use crate::kernel::{Kernel, KernelError, NHOOKS};
 use crate::plan::{apply_tables, TableSink};
 use sentinel_common::rule::KRule;
 use sentinel_common::wire::{CidrEntry, PortRange};
+use sentinel_sys::marks::FileIdKey;
 
 /// Where programs, links and maps are pinned (spec §8.1).
 pub const PIN_ROOT: &str = "/sys/fs/bpf/aios-sentinel";
@@ -24,7 +25,7 @@ pub const MAP_NAMES: [&str; 21] = [
     "PORTS",
     "UID_LITERALS",
     "QUARANTINE",
-    "GUARDED_DIRS",
+    "GUARD_IDS",
     "CONFIG",
     "TRUST",
     "SENTINEL_EXE",
@@ -43,7 +44,7 @@ pub const MAP_NAMES: [&str; 21] = [
 /// its own setup `bpf()` calls; the BPF-object and bpffs guards come just
 /// before it (S5 §1.2), and the check of what a `bpf_loaders` executable
 /// loads (S5 §1.3).
-pub const LSM_PROGRAMS: [(&str, &str); 30] = [
+pub const LSM_PROGRAMS: [(&str, &str); 31] = [
     ("exec_commit", "bprm_committed_creds"),
     ("task_alloc", "task_alloc"),
     ("exec", "bprm_check_security"),
@@ -62,6 +63,7 @@ pub const LSM_PROGRAMS: [(&str, &str); 30] = [
     ("guard_rmdir", "path_rmdir"),
     ("guard_rename", "path_rename"),
     ("guard_truncate", "path_truncate"),
+    ("guard_setattr", "inode_setattr"),
     ("guard_link", "path_link"),
     ("guard_mkdir", "path_mkdir"),
     ("guard_mknod", "path_mknod"),
@@ -85,7 +87,7 @@ pub const OTHER_PROGRAMS: [&str; 4] = ["fork", "exit", "write_refused", "memfd"]
 /// gives no `FdLink` for a `TracePointLink`, so there is nothing to pin. A
 /// restart that reuses the pins therefore re-attaches that one program —
 /// cheap, and the alternative is losing memfd events after every restart.
-pub const PINNED_LINKS: [&str; 33] = [
+pub const PINNED_LINKS: [&str; 34] = [
     "exec_commit",
     "task_alloc",
     "exec",
@@ -104,6 +106,7 @@ pub const PINNED_LINKS: [&str; 33] = [
     "guard_rmdir",
     "guard_rename",
     "guard_truncate",
+    "guard_setattr",
     "guard_link",
     "guard_mkdir",
     "guard_mknod",
@@ -172,12 +175,6 @@ fn chain(e: &dyn std::error::Error) -> String {
 struct PodConfig(sentinel_common::wire::KConfig);
 // SAFETY: KConfig is repr(C), Copy, fully initialised plain data.
 unsafe impl aya::Pod for PodConfig {}
-
-#[derive(Clone, Copy)]
-#[repr(transparent)]
-struct PodGuardKey(sentinel_common::wire::GuardKey);
-// SAFETY: GuardKey is repr(C), Copy, and has no padding (`_pad` is explicit).
-unsafe impl aya::Pod for PodGuardKey {}
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
@@ -306,8 +303,11 @@ pub struct RealKernel {
     /// A second handle on EVENTS, whose first the drain thread owns: what a
     /// re-pin pins.
     events: aya::maps::MapData,
-    /// The directories `GUARDED_DIRS` guards (the pin directory among them).
+    /// The directories the file guard marks (the pin directory among them).
     guarded: Vec<PathBuf>,
+    /// An fd per inode the file guard marks (S5 §1.4): a `FileId` names the
+    /// inode only while it lives, and these keep every marked one alive.
+    held: sentinel_sys::marks::HeldMarks,
     /// The directories whose own mounts are guarded (`own_mounts`).
     system_dirs: Vec<PathBuf>,
     /// The mounts the pins hang on, as last guarded: the bpffs mount first.
@@ -316,8 +316,8 @@ pub struct RealKernel {
 
 impl RealKernel {
     /// Load, configure, attach and pin. `enforce` and `selfguard` set the
-    /// `CONFIG` flags; `guarded` seeds `GUARDED_DIRS` (spec §8.2);
-    /// `loaders` fills `BPF_LOADERS` (S5 §1.3).
+    /// `CONFIG` flags; `guarded` are the directories the file guard marks
+    /// (spec §8.2, S5 §1.4); `loaders` fills `BPF_LOADERS` (S5 §1.3).
     pub fn load(
         lockdown_after_ns: u64,
         enforce: bool,
@@ -387,6 +387,18 @@ impl RealKernel {
             }
         }
 
+        // The guarded files (S5 §1.4): this executable, systemd-shutdown,
+        // the ELF interpreter and PID 1's code.
+        let files = guarded_files(
+            Path::new("/proc/self/exe"),
+            shutdown_exe,
+            Path::new(ELF_INTERP),
+            Path::new(INIT_PROC),
+        );
+        for l in &files.log {
+            eprintln!("sentineld: {l}");
+        }
+
         let data = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/sentinel-ebpf"));
         let start = Start {
             cfg,
@@ -401,6 +413,7 @@ impl RealKernel {
             on_overlayfs,
             tables,
             guarded,
+            files: files.files,
             loaders,
         };
         // A complete pin set means the previous instance is still attached.
@@ -496,6 +509,7 @@ impl RealKernel {
             links,
             events,
             guarded: st.guarded.to_vec(),
+            held: sentinel_sys::marks::HeldMarks::default(),
             system_dirs: st.system_dirs.clone(),
             mounts: Vec::new(),
         };
@@ -503,7 +517,12 @@ impl RealKernel {
         set_array(&mut k.bpf, "SHUTDOWN_EXE", 0, PodFileId(st.shutdown))?;
         reseed_sysfiles(&mut k.bpf, &st.sysfiles)?;
         k.swap_rules(st.tables)?;
-        k.seed_guarded()?;
+        // The file guard, read afresh: OR-ed into what the previous
+        // instance marked, which stays (S5 §1.4).
+        {
+            let mut ids = hash_map::<FileIdKey, u32>(&mut k.bpf, "GUARD_IDS")?;
+            mark_guarded(&mut ids, st.guarded, st.files, &mut k.held)?;
+        }
         reseed_loaders(&mut k.bpf, st.loaders)?;
         let btf = aya::Btf::from_sys_fs()
             .map_err(|e| eprintln!("sentineld: warning: cannot read the kernel's BTF: {e}"))
@@ -554,8 +573,13 @@ impl RealKernel {
         // 2. Rules and lookup tables.
         write_tables(&mut bpf, st.tables)?;
 
-        // 3. Guarded directories (the alert store and the pin directory).
-        seed_guarded_dirs(&mut bpf, st.guarded)?;
+        // 3. The file guard (S5 §1.4), before anything is attached: the
+        //    alert store and the pin directory, and the guarded files.
+        let mut held = sentinel_sys::marks::HeldMarks::default();
+        {
+            let mut ids = hash_map::<FileIdKey, u32>(&mut bpf, "GUARD_IDS")?;
+            mark_guarded(&mut ids, st.guarded, st.files, &mut held)?;
+        }
 
         // 3b. bpf_loaders (S5 §1.3), before exec_commit attaches, and the
         //     kfuncs no program may call (plan amendment 15).
@@ -683,6 +707,7 @@ impl RealKernel {
             links,
             events,
             guarded: st.guarded.to_vec(),
+            held,
             system_dirs: st.system_dirs.clone(),
             mounts,
         };
@@ -702,12 +727,34 @@ impl RealKernel {
         set_array(&mut self.bpf, "CONFIG", 0, PodConfig(cfg))
     }
 
-    /// Reseed `GUARDED_DIRS`: the pinned map outlives the previous daemon,
-    /// so its entries go -- a directory that moved or was recreated does
-    /// not stay guarded -- and a re-pin moves the pin directory.
-    fn seed_guarded(&mut self) -> Result<(), KernelError> {
-        let guarded = self.guarded.clone();
-        seed_guarded_dirs(&mut self.bpf, &guarded)
+    /// Mark the guarded directories again: a re-pin makes the pin
+    /// directory anew, on a fresh bpffs.
+    fn mark_dirs(&mut self) -> Result<(), KernelError> {
+        let mut ids = hash_map::<FileIdKey, u32>(&mut self.bpf, "GUARD_IDS")?;
+        mark_guarded(&mut ids, &self.guarded, Vec::new(), &mut self.held)
+    }
+
+    /// A marker for the alert store (S5 §1.4), on its own handle to this
+    /// instance's `GUARD_IDS`: every file the store creates is marked.
+    pub fn store_marker(&self) -> Result<Box<dyn crate::alert::FileMarker>, KernelError> {
+        use std::os::fd::AsFd;
+        let data = match self.bpf.map("GUARD_IDS") {
+            Some(aya::maps::Map::HashMap(d)) => d,
+            _ => return ke("GUARD_IDS is missing or not a hash map"),
+        };
+        let dup = data
+            .fd()
+            .as_fd()
+            .try_clone_to_owned()
+            .map_err(|e| KernelError(format!("GUARD_IDS: {e}")))?;
+        let data = aya::maps::MapData::from_fd(dup)
+            .map_err(|e| KernelError(format!("GUARD_IDS: {}", chain(&e))))?;
+        let ids = aya::maps::HashMap::try_from(aya::maps::Map::HashMap(data))
+            .map_err(|e| KernelError(format!("GUARD_IDS: {e}")))?;
+        Ok(Box::new(StoreMarker {
+            ids,
+            held: sentinel_sys::marks::HeldMarks::default(),
+        }))
     }
 
     /// Take the ring buffer for the drain thread.
@@ -861,7 +908,7 @@ impl RealKernel {
         }
         self._instance_lock = instance_lock(Path::new(PIN_ROOT))?;
         self.pin_all()?;
-        self.seed_guarded()?;
+        self.mark_dirs()?;
         self.guard_own_objects()?;
         Ok(format!(
             "the bpffs holding Sentinel's pins (mount {was}) was taken from the daemon's mount \
@@ -1053,6 +1100,7 @@ struct Start<'a> {
     on_overlayfs: bool,
     tables: &'a sentinel_rules::compile::Tables,
     guarded: &'a [PathBuf],
+    files: Vec<GuardedFile>,
     loaders: &'a [PathBuf],
     system_dirs: Vec<PathBuf>,
 }
@@ -1256,72 +1304,162 @@ fn set_array<T: aya::Pod>(
         .map_err(|e| KernelError(format!("{name}[{index}]: {e}")))
 }
 
-fn seed_guarded_dirs(bpf: &mut aya::Ebpf, guarded: &[PathBuf]) -> Result<(), KernelError> {
-    let mut m = hash_map::<PodGuardKey, u8>(bpf, "GUARDED_DIRS")?;
-    reseed_guarded(&mut m, guarded)
+/// PID 1's ELF interpreter: a dynamic systemd's next exec goes through it
+/// (S5 §1.2), so it is a guarded file whether or not PID 1 maps it now.
+pub const ELF_INTERP: &str = "/lib64/ld-linux-x86-64.so.2";
+
+/// Where PID 1's mappings are read.
+pub const INIT_PROC: &str = "/proc/1";
+
+/// `kind:dev:id:ino` -- a `FileId` as the logs show it, every field.
+pub fn show_file_id(id: &sentinel_common::wire::FileId) -> String {
+    format!("{}:{}:{}:{}", id.kind, id.dev, id.id, id.ino)
 }
 
-/// `GuardKey` of a directory as `statx` reports it: the id of the mount that
-/// holds it (the `mnt_id` of `/proc/self/mountinfo`, which is also what the
-/// kernel programs read) and its inode number on that mount.
-pub fn guard_key_of(path: &Path) -> Result<sentinel_common::wire::GuardKey, KernelError> {
-    use std::os::unix::ffi::OsStrExt;
-    let c = std::ffi::CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| KernelError(format!("{}: path contains NUL", path.display())))?;
-    // SAFETY: statx writes into `sx`, which is a plain zeroed C struct.
-    let mut sx: libc::statx = unsafe { std::mem::zeroed() };
-    let rc = unsafe {
-        libc::statx(
-            libc::AT_FDCWD,
-            c.as_ptr(),
-            0,
-            libc::STATX_INO | libc::STATX_MNT_ID,
-            &mut sx,
-        )
-    };
-    if rc != 0 {
-        return ke(format!(
-            "statx {}: {}",
-            path.display(),
-            std::io::Error::last_os_error()
-        ));
+/// A file the file guard marks `GM_GUARD` by its own identity (S5 §1.4).
+#[derive(Debug)]
+pub struct GuardedFile {
+    pub path: PathBuf,
+    pub id: sentinel_common::wire::FileId,
+    pub fd: std::os::fd::OwnedFd,
+}
+
+/// The guarded files, how many of them PID 1 maps, and what to log.
+#[derive(Debug, Default)]
+pub struct GuardedFiles {
+    pub files: Vec<GuardedFile>,
+    /// How many distinct regular files PID 1 maps.
+    pub pid1: usize,
+    /// One line each, `warning:` first for what could not be read.
+    pub log: Vec<String>,
+}
+
+impl GuardedFiles {
+    fn push(&mut self, path: PathBuf, id: sentinel_common::wire::FileId, fd: std::os::fd::OwnedFd) {
+        if !self.files.iter().any(|f| f.id == id) {
+            self.files.push(GuardedFile { path, id, fd });
+        }
     }
-    sentinel_common::wire::GuardKey::from_statx(sx.stx_mask, sx.stx_mnt_id, sx.stx_ino).ok_or_else(
-        || {
-            KernelError(format!(
-                "statx {}: no mount id (kernel too old?)",
-                path.display()
-            ))
-        },
-    )
 }
 
-/// Replace the contents of `GUARDED_DIRS` with the keys of `guarded`. Each
-/// directory is created if missing: an unguarded alert store on the first boot
-/// (the store opens it only after the kernel side is loaded) is exactly the gap
-/// the self-guard exists to close.
-fn reseed_guarded<T: std::borrow::BorrowMut<aya::maps::MapData>>(
-    m: &mut aya::maps::HashMap<T, PodGuardKey, u8>,
-    guarded: &[PathBuf],
+/// The files the file guard marks as guarded files (S5 §1.4), each once:
+/// sentineld's own executable (plan amendment 9), systemd-shutdown, the ELF
+/// interpreter -- each resolved -- and every regular file PID 1 maps (read
+/// from `init`, its /proc directory): its binary and libraries. With `/usr`
+/// remounted read-write or its btrfs read-only property flipped, none of
+/// them can be rewritten in place, removed, renamed over, linked, truncated
+/// or chmod'ed. A file that is not there is skipped; PID 1's mappings that
+/// cannot be read are a warning, not an error.
+pub fn guarded_files(exe: &Path, shutdown: &Path, interp: &Path, init: &Path) -> GuardedFiles {
+    use std::os::fd::AsFd;
+    let mut g = GuardedFiles::default();
+    for p in [exe, shutdown, interp] {
+        let identify = sentinel_sys::fileid::open_path(p)
+            .and_then(|fd| Ok((sentinel_sys::fileid::of_fd(fd.as_fd())?, fd)));
+        match identify {
+            Ok((id, fd)) => {
+                let shown = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+                g.log.push(format!(
+                    "file guard: {} is a guarded file ({})",
+                    shown.display(),
+                    show_file_id(&id)
+                ));
+                g.push(shown, id, fd);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => g.log.push(format!(
+                "warning: file guard: cannot identify {}: {e}",
+                p.display()
+            )),
+        }
+    }
+    match sentinel_sys::marks::mapped_files(init) {
+        Ok(files) if files.is_empty() => g.log.push(format!(
+            "warning: file guard: no file PID 1 maps could be read from {}",
+            init.display()
+        )),
+        Ok(files) => {
+            let n = files.len();
+            let ids: Vec<String> = files.iter().map(|(_, id, _)| show_file_id(id)).collect();
+            g.log.push(format!(
+                "file guard: {n} {} PID 1 maps {} guarded: {}",
+                if n == 1 { "file" } else { "files" },
+                if n == 1 { "is" } else { "are" },
+                ids.join(",")
+            ));
+            g.pid1 = n;
+            for (path, id, fd) in files {
+                g.push(path, id, fd);
+            }
+        }
+        Err(e) => g.log.push(format!(
+            "warning: file guard: cannot read the files PID 1 maps from {}: {e}",
+            init.display()
+        )),
+    }
+    g
+}
+
+/// The file guard (S5 §1.4): mark the guarded directories, everything up to
+/// two levels below them and their ancestors, and the guarded files, each
+/// OR-ed into what it carries -- a restart takes no mark off a file a
+/// previous instance marked -- and hold an fd to each. A target that cannot
+/// be marked is a warning.
+fn mark_guarded(
+    sink: &mut dyn sentinel_sys::marks::MarkSink,
+    dirs: &[PathBuf],
+    files: Vec<GuardedFile>,
+    held: &mut sentinel_sys::marks::HeldMarks,
 ) -> Result<(), KernelError> {
-    let stale: Vec<PodGuardKey> = m.keys().filter_map(Result::ok).collect();
-    for k in stale {
-        m.remove(&k)
-            .map_err(|e| KernelError(format!("GUARDED_DIRS: clear: {e}")))?;
+    let targets = sentinel_sys::marks::guard_targets(dirs)
+        .map_err(|e| KernelError(format!("file guard: {e}")))?;
+    for w in sentinel_sys::marks::apply(sink, &targets, held) {
+        eprintln!("sentineld: warning: file guard: {w}");
     }
-    for p in guarded {
-        if let Err(e) = std::fs::create_dir_all(p) {
-            eprintln!("sentineld: cannot create guarded dir {}: {e}", p.display());
-            continue;
-        }
-        match guard_key_of(p) {
-            Ok(k) => m
-                .insert(&PodGuardKey(k), &1u8, 0)
-                .map_err(|e| KernelError(format!("GUARDED_DIRS: {}: {e}", p.display())))?,
-            Err(e) => eprintln!("sentineld: not guarding {}: {e}", p.display()),
+    for f in files {
+        let shown = f.path.display().to_string();
+        let r = sentinel_sys::marks::mark_held(
+            sink,
+            f.path,
+            f.fd,
+            sentinel_common::wire::GM_GUARD,
+            held,
+        );
+        if let Err(e) = r {
+            eprintln!("sentineld: warning: file guard: cannot mark {shown}: {e}");
         }
     }
+    eprintln!("sentineld: file guard holds {} marked inodes", held.len());
     Ok(())
+}
+
+/// The alert store's marker (S5 §1.4): marks a file the store creates
+/// `GM_GUARD` in `GUARD_IDS`, and holds an fd to it.
+pub struct StoreMarker {
+    ids: aya::maps::HashMap<aya::maps::MapData, FileIdKey, u32>,
+    held: sentinel_sys::marks::HeldMarks,
+}
+
+impl std::fmt::Debug for StoreMarker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreMarker")
+            .field("held", &self.held.len())
+            .finish()
+    }
+}
+
+impl crate::alert::FileMarker for StoreMarker {
+    fn mark(&mut self, f: &std::fs::File) -> Result<(), String> {
+        let fd = f.try_clone().map_err(|e| e.to_string())?.into();
+        sentinel_sys::marks::mark_held(
+            &mut self.ids,
+            PathBuf::new(),
+            fd,
+            sentinel_common::wire::GM_GUARD,
+            &mut self.held,
+        )
+        .map_err(|e| e.to_string())
+    }
 }
 
 /// Make `BPF_LOADERS` the `FileId`s of `[sentinel] bpf_loaders` (S5 §1.3).
@@ -2073,26 +2211,100 @@ mod tests {
     }
 
     #[test]
-    fn guard_key_uses_the_statx_inode_and_a_mount_id() {
-        use std::os::unix::fs::MetadataExt;
-        let dir = tempfile::tempdir().unwrap();
-        let k = guard_key_of(dir.path()).unwrap();
-        assert_eq!(k.ino, std::fs::metadata(dir.path()).unwrap().ino());
-        assert_eq!(k._pad, 0);
-        // The mount id is the one /proc/self/mountinfo lists for the mount
-        // that holds the directory: a different mount, a different key.
-        let proc = guard_key_of(Path::new("/proc")).unwrap();
-        let root = guard_key_of(Path::new("/")).unwrap();
-        assert_ne!(proc.mnt_id, root.mnt_id);
-        let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
-        assert!(info
-            .lines()
-            .any(|l| l.split_whitespace().next() == Some(&proc.mnt_id.to_string())));
+    fn the_file_guard_is_keyed_by_file_id_and_the_mount_and_setattr_guards_are_attached() {
+        let by_prog: std::collections::HashMap<&str, &str> = LSM_PROGRAMS.iter().copied().collect();
+        assert_eq!(by_prog["guard_sb_mount"], "sb_mount");
+        assert_eq!(by_prog["guard_move_mount"], "move_mount");
+        assert_eq!(by_prog["guard_setattr"], "inode_setattr");
+        assert!(PINNED_LINKS.contains(&"guard_setattr"));
+        assert!(MAP_NAMES.contains(&"GUARD_IDS"));
+        assert!(!MAP_NAMES.contains(&"GUARDED_DIRS"));
     }
 
     #[test]
-    fn guard_key_of_a_missing_path_is_an_error() {
-        assert!(guard_key_of(Path::new("/nonexistent/sentinel-guard")).is_err());
+    fn a_file_id_is_shown_with_all_four_fields() {
+        use sentinel_common::wire::FileId;
+        assert_eq!(show_file_id(&FileId::btrfs(0, 45, 256, 9)), "1:45:256:9");
+        assert_eq!(
+            show_file_id(&FileId::dev(0, 26, 77)),
+            "2:26:26:77",
+            "kind, dev, id, ino"
+        );
+    }
+
+    #[test]
+    fn the_guarded_files_are_the_daemon_shutdown_the_interpreter_and_what_pid_1_maps() {
+        let d = tempfile::tempdir().unwrap();
+        let shutdown = d.path().join("systemd-shutdown");
+        std::fs::write(&shutdown, b"").unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let interp = d.path().join("ld.so");
+        std::fs::write(&interp, b"").unwrap();
+        // This test process stands in for PID 1: it maps its own executable.
+        let g = guarded_files(&exe, &shutdown, &interp, Path::new("/proc/self"));
+        let of = |p: &Path| sentinel_sys::fileid::of_path(p).unwrap();
+        let ids: Vec<_> = g.files.iter().map(|f| f.id).collect();
+        for p in [&exe, &shutdown, &interp] {
+            assert!(ids.contains(&of(p)), "{} is guarded", p.display());
+            let line = format!(
+                "{} is a guarded file ({})",
+                p.display(),
+                show_file_id(&of(p))
+            );
+            assert!(
+                g.log.iter().any(|l| l.contains(&line)),
+                "{line}: {:?}",
+                g.log
+            );
+        }
+        let mut uniq = ids.clone();
+        uniq.sort_by_key(|i| (i.kind, i.dev, i.id, i.ino));
+        uniq.dedup();
+        assert_eq!(
+            uniq.len(),
+            ids.len(),
+            "each file once, though PID 1 maps the executable too"
+        );
+        assert!(g.pid1 >= 1, "the stand-in maps at least its executable");
+        let n = g.pid1;
+        let summary = format!(
+            "{n} {} PID 1 maps {} guarded",
+            if n == 1 { "file" } else { "files" },
+            if n == 1 { "is" } else { "are" }
+        );
+        let line = g
+            .log
+            .iter()
+            .find(|l| l.contains(&summary))
+            .expect("a count of PID 1's files");
+        assert!(line.contains(&show_file_id(&of(&exe))), "{line}");
+        for f in &g.files {
+            assert_eq!(
+                sentinel_sys::fileid::of_fd(std::os::fd::AsFd::as_fd(&f.fd)).unwrap(),
+                f.id
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_shutdown_or_an_unreadable_pid_1_is_a_warning() {
+        let exe = std::env::current_exe().unwrap();
+        let nowhere = Path::new("/nonexistent/sentinel-guarded");
+        let g = guarded_files(
+            &exe,
+            nowhere,
+            nowhere,
+            Path::new("/proc/nonexistent-sentinel"),
+        );
+        assert_eq!(g.files.len(), 1, "only the executable");
+        assert_eq!(g.pid1, 0);
+        assert!(
+            g.log
+                .iter()
+                .any(|l| l.starts_with("warning:") && l.contains("PID 1")),
+            "{:?}",
+            g.log
+        );
     }
 
     #[test]
@@ -2111,7 +2323,7 @@ mod tests {
         assert_eq!(by_prog["guard_sigio"], "file_send_sigiotask");
         assert_eq!(by_prog["guard_rlimit"], "task_setrlimit");
         assert_eq!(by_prog["guard_pivotroot"], "sb_pivotroot");
-        assert_eq!(LSM_PROGRAMS.len(), 30);
+        assert_eq!(LSM_PROGRAMS.len(), 31);
         assert_eq!(by_prog["guard_perf"], "perf_event_alloc");
     }
 
@@ -2132,7 +2344,7 @@ mod tests {
         assert!(PINNED_LINKS.contains(&"guard_rlimit"));
         assert_eq!(MAP_NAMES.len(), 21);
         assert!(PINNED_LINKS.contains(&"guard_pivotroot"));
-        assert_eq!(PINNED_LINKS.len(), 33);
+        assert_eq!(PINNED_LINKS.len(), 34);
     }
 
     #[test]

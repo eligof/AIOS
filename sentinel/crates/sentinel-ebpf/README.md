@@ -17,7 +17,7 @@ This crate is the eBPF object (Aya, `no_std`, target `bpfel-unknown-none`) plus 
 | `PORTS` | Array<PortRange> | 32 | port ranges grouped by set `slot` |
 | `UID_LITERALS` | Array<u32> | 30 | uid literals; unused slots = `u32::MAX` (0 would match root) |
 | `QUARANTINE` | HashMap<u64, u8> | 1024 | cgroup ids whose connect/sendmsg are denied |
-| `GUARDED_DIRS` | HashMap<GuardKey, u8> | 16 | self-guarded directories, keyed `(mnt_id, ino)` (`GuardKey`, 16 bytes) |
+| `GUARD_IDS` | HashMap<FileId, u32> | 1024 (`MAX_GUARD_IDS`) | the file guard's `GM_*` marks by each inode's `FileId` (24 bytes); defined in `c/core.c`, `const` and exported to bpf-linker (S5 §1.4) |
 | `CONFIG` | Array<KConfig> | 1 | daemon configuration (below) |
 
 Map value types live in `sentinel-common` (`wire.rs`, `rule.rs`); both sides share them. Loader newtypes implement `aya::Pod` (orphan rule).
@@ -40,8 +40,8 @@ Note: Exec `exe`/`argv` are NOT filled by the kernel (only `mnt_id` and the fact
 
 1. `aya::Ebpf::load(include_bytes_aligned!(...))` the embedded object.
 2. `let btf = Btf::from_sys_fs()?;`
-3. Write `CONFIG`, seed `HEARTBEAT[0]` with the current monotonic ns, populate `RULES`/`RULE_COUNT`/`MOUNTS`/`CIDRS`/`PORTS`/`UID_LITERALS`, and `GUARDED_DIRS` (clear it first when reusing pins; key = `statx(STATX_INO|STATX_MNT_ID)` of the directory). Do this before attaching.
-4. LSM programs: `Lsm::load("<KERNEL HOOK NAME>", &btf)` then `attach()`. Pass the **hook name**, not the program name. Program -> hook: `exec`->`bprm_check_security`, `connect`->`socket_connect`, `sendmsg`->`socket_sendmsg`, `listen`->`socket_listen`, `open`->`file_open`, `ptrace`->`ptrace_access_check`, `module_read`->`kernel_read_file`, `module_data`->`kernel_load_data`, `signal`->`task_kill`, `guard_unlink`->`path_unlink`, `guard_rmdir`->`path_rmdir`, `guard_rename`->`path_rename`, `guard_truncate`->`path_truncate`, `guard_link`->`path_link`, `guard_mkdir`->`path_mkdir`, `guard_mknod`->`path_mknod`, `guard_symlink`->`path_symlink`, `bpf`->`bpf`.
+3. Write `CONFIG`, seed `HEARTBEAT[0]` with the current monotonic ns, populate `RULES`/`RULE_COUNT`/`MOUNTS`/`CIDRS`/`PORTS`/`UID_LITERALS`, and `GUARD_IDS` (`GM_GUARD` on each guarded directory, its entries two levels deep and each guarded file; `GM_ANCESTOR` on each ancestor; key = the inode's `FileId`, OR-ed into what a previous instance left; hold an fd to each marked inode). Do this before attaching.
+4. LSM programs: `Lsm::load("<KERNEL HOOK NAME>", &btf)` then `attach()`. Pass the **hook name**, not the program name. Program -> hook: `exec`->`bprm_check_security`, `connect`->`socket_connect`, `sendmsg`->`socket_sendmsg`, `listen`->`socket_listen`, `open`->`file_open`, `ptrace`->`ptrace_access_check`, `module_read`->`kernel_read_file`, `module_data`->`kernel_load_data`, `signal`->`task_kill`, `guard_unlink`->`path_unlink`, `guard_rmdir`->`path_rmdir`, `guard_rename`->`path_rename`, `guard_truncate`->`path_truncate`, `guard_setattr`->`inode_setattr`, `guard_link`->`path_link`, `guard_mkdir`->`path_mkdir`, `guard_mknod`->`path_mknod`, `guard_symlink`->`path_symlink`, `bpf`->`bpf`.
 5. BTF tracepoints: `BtfTracePoint::load(tp, &btf)` + `attach()`: `fork`->`sched_process_fork`, `exit`->`sched_process_exit`.
 6. fexit: `FExit::load("path_openat", &btf)` + `attach()` for `write_refused`.
 7. Plain tracepoint: `TracePoint` program `memfd` -> `attach("syscalls", "sys_enter_memfd_create")`.

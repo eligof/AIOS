@@ -80,7 +80,10 @@ const RECENT_CAP: usize = 256;
 /// What a self-guard event means, for its alert (S5 §1).
 pub fn guard_message(reason: GuardReason) -> &'static str {
     match reason {
-        GuardReason::File => "refused: a write, rename, link or unlink of Sentinel's files",
+        GuardReason::File => {
+            "refused: a write, rename, link, unlink, truncate or attribute change of Sentinel's \
+             files, its executable or PID 1's code"
+        }
         GuardReason::Signal => "refused: a signal to sentineld",
         GuardReason::Ptrace => "refused: ptrace attach of sentineld",
         GuardReason::BpfLoad => "refused: a BPF program able to observe or blind the system",

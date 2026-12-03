@@ -130,6 +130,13 @@ use sentinel_sys::dirfd::Dir;
 /// The live file's name in the store directory.
 const LIVE: &str = "alerts.jsonl";
 
+/// Marks a file the store creates, so the file guard protects it the way it
+/// protects the files that existed at start (S5 §1.4): an old hardlink, or
+/// `open_by_handle_at`, reaches a mark on the inode itself.
+pub trait FileMarker: Send + std::fmt::Debug {
+    fn mark(&mut self, f: &std::fs::File) -> Result<(), String>;
+}
+
 /// Rotation threshold (spec §9).
 pub const ROTATE_AT: u64 = 64 * 1024 * 1024;
 
@@ -165,6 +172,9 @@ pub struct Store {
     /// (spec §12: a store problem degrades the store, it does not stop
     /// alerting). `None` means the live file's tail was intact.
     pub recovered_tail: Option<String>,
+    /// Marks the live file the first time this instance writes it.
+    marker: Option<Box<dyn FileMarker>>,
+    live_marked: bool,
 }
 
 impl Store {
@@ -179,9 +189,18 @@ impl Store {
             last: GENESIS.to_string(),
             rotate_at: ROTATE_AT,
             recovered_tail: None,
+            marker: None,
+            live_marked: false,
         };
         s.last = s.recover_last_hash()?;
         Ok(s)
+    }
+
+    /// Mark every live file from now on (the daemon sets this once the
+    /// kernel side is loaded; tests and tools leave it unset).
+    pub fn set_marker(&mut self, m: Box<dyn FileMarker>) {
+        self.marker = Some(m);
+        self.live_marked = false;
     }
 
     /// The hash the next record will chain from.
@@ -370,6 +389,14 @@ impl Store {
             Ok(f) => f,
             Err(e) => return err(format!("cannot open {shown}: {e}")),
         };
+        if !self.live_marked {
+            if let Some(m) = self.marker.as_mut() {
+                match m.mark(&f) {
+                    Ok(()) => self.live_marked = true,
+                    Err(e) => eprintln!("sentineld: cannot mark {shown} for the file guard: {e}"),
+                }
+            }
+        }
         if let Err(e) = writeln!(f, "{line}").and_then(|()| f.sync_data()) {
             return err(format!("cannot write {shown}: {e}"));
         }
@@ -411,6 +438,8 @@ impl Store {
                 self.dir.display_of(&to)
             ));
         }
+        // The next append makes a new live file.
+        self.live_marked = false;
         Ok(())
     }
 
@@ -928,6 +957,58 @@ mod tests {
             e.contains("alerts.jsonl") && e.contains("not a regular file"),
             "{e}"
         );
+    }
+
+    #[derive(Debug, Default, Clone)]
+    struct CountingMarker(std::sync::Arc<std::sync::Mutex<Vec<u64>>>, bool);
+
+    impl FileMarker for CountingMarker {
+        fn mark(&mut self, f: &std::fs::File) -> Result<(), String> {
+            use std::os::unix::fs::MetadataExt;
+            if self.1 {
+                return Err("refused".to_string());
+            }
+            let ino = f.metadata().map_err(|e| e.to_string())?.ino();
+            self.0.lock().unwrap().push(ino);
+            Ok(())
+        }
+    }
+
+    // S5 §1.4: a file the store creates is marked the way the files that
+    // existed at start were, so an old hardlink or open_by_handle_at reaches
+    // a mark on the inode itself.
+    #[test]
+    fn the_store_marks_each_live_file_it_creates_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path()).unwrap();
+        let m = CountingMarker::default();
+        s.set_marker(Box::new(m.clone()));
+        s.append(store_alert("A1")).unwrap();
+        s.append(store_alert("A2")).unwrap();
+        assert_eq!(m.0.lock().unwrap().len(), 1, "one live file, one mark");
+        s.rotate_at = 1;
+        s.append(store_alert("A3")).unwrap(); // written, then rotated away
+        s.append(store_alert("A4")).unwrap(); // a new live file
+        let marked = m.0.lock().unwrap().clone();
+        assert_eq!(marked.len(), 2);
+        assert_ne!(
+            marked[0], marked[1],
+            "the second mark is on the new live file"
+        );
+    }
+
+    // A file the marker cannot mark is still written: the store degrades,
+    // it does not stop (spec §12), and it tries again on the next append.
+    #[test]
+    fn a_file_the_marker_refuses_is_still_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path()).unwrap();
+        let m = CountingMarker(Default::default(), true);
+        s.set_marker(Box::new(m.clone()));
+        s.append(store_alert("A1")).unwrap();
+        s.append(store_alert("A2")).unwrap();
+        assert_eq!(s.verify().unwrap(), 2);
+        assert!(m.0.lock().unwrap().is_empty());
     }
 
     // A device behind a symlink is never reached: O_NOFOLLOW refuses the link.

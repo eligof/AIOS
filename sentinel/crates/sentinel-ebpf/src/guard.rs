@@ -18,10 +18,10 @@ use aya_ebpf::{macros::lsm, programs::LsmContext};
 use core::ffi::c_void;
 use sentinel_common::event::EventKind;
 use sentinel_common::wire::{
-    all_kfuncs_refused, bpf_guard_key, loader_prog_type, prog_insn_refused, FileId, GuardKey,
-    GuardReason, KVerdict, RawEvent, BPF_CMD_MAP_FD_HOOK, BPF_CMD_PROG_FD_HOOK,
-    BPF_CMD_PROG_LOAD_HOOK, BPF_KIND_LINK, BPF_KIND_MAP, BPF_KIND_MOUNT, BPF_KIND_PROG,
-    CFG_SELFGUARD, DENY_KFUNCS_RESOLVED, MARK_DAEMON, MARK_LOADER, SYSFILE_KEEP,
+    all_kfuncs_refused, bpf_guard_key, loader_prog_type, prog_insn_refused, FileId, GuardReason,
+    KVerdict, RawEvent, BPF_CMD_MAP_FD_HOOK, BPF_CMD_PROG_FD_HOOK, BPF_CMD_PROG_LOAD_HOOK,
+    BPF_KIND_LINK, BPF_KIND_MAP, BPF_KIND_MOUNT, BPF_KIND_PROG, CFG_SELFGUARD,
+    DENY_KFUNCS_RESOLVED, GM_ANCESTOR, GM_GUARD, MARK_DAEMON, MARK_LOADER, SYSFILE_KEEP,
     SYSFILE_KILL_SWITCH, SYSFILE_LOADER, SYSFILE_USR,
 };
 
@@ -439,63 +439,6 @@ pub fn guard_rlimit(ctx: LsmContext) -> i32 {
     }
 }
 
-/// How many directory levels above a target are checked. Bounded for the
-/// verifier; nothing is nested deeper than this under a guarded directory.
-const MAX_WALK: usize = 8;
-
-/// True when `dentry` itself, or one of its ancestors on the same mount (up to
-/// `MAX_WALK` levels), is a guarded directory. `mnt` is the `vfsmount*` the
-/// dentry was reached through. The identity is `(mount id, inode number)`:
-/// an inode number alone also names files on every other filesystem and every
-/// other btrfs subvolume.
-unsafe fn under_guard(mnt: *const c_void, dentry: *const c_void) -> bool {
-    let Some(mnt_id) = shim::mount_id(mnt) else {
-        return false;
-    };
-    let mut d = dentry;
-    for _ in 0..MAX_WALK {
-        if d.is_null() {
-            return false;
-        }
-        let Some((ino, parent)) = shim::dentry_step(d) else {
-            return false;
-        };
-        let key = GuardKey::new(mnt_id, ino);
-        if crate::maps::GUARDED_DIRS.get(&key).is_some() {
-            return true;
-        }
-        d = parent;
-    }
-    false
-}
-
-/// True when `dentry` (reached through `mnt`) is itself a guarded directory.
-unsafe fn is_guarded_dir(mnt: *const c_void, dentry: *const c_void) -> bool {
-    let (Some(mnt_id), Some((ino, _))) = (shim::mount_id(mnt), shim::dentry_step(dentry)) else {
-        return false;
-    };
-    crate::maps::GUARDED_DIRS
-        .get(&GuardKey::new(mnt_id, ino))
-        .is_some()
-}
-
-/// True when `dentry`'s parent directory is, or is under, a guarded directory:
-/// i.e. `dentry` is something "under" the guarded tree.
-pub unsafe fn parent_under_guard(mnt: *const c_void, dentry: *const c_void) -> bool {
-    match shim::dentry_step(dentry) {
-        Some((_, parent)) => under_guard(mnt, parent),
-        None => false,
-    }
-}
-
-/// `struct path *` whose directory (or one of its ancestors) is guarded.
-unsafe fn path_in_guard(path: *const c_void) -> bool {
-    match shim::path_parts(path) {
-        Some((mnt, dentry)) => under_guard(mnt, dentry),
-        None => false,
-    }
-}
-
 /// A name `dentry` in the directory `dir_path` (a `struct path*`) that PID
 /// 1 would read or go through on a re-exec (S5 §1.2): made, removed,
 /// renamed or replaced, it would change what PID 1 runs. Fails closed where
@@ -517,15 +460,22 @@ unsafe fn refuse_loader_name(dir_path: *const c_void, dentry: *const c_void) -> 
     }
 }
 
-unsafe fn finish(hit: bool) -> i32 {
-    if hit && !exempt() {
+/// The file guard (S5 §1.4): refuse when `marks` -- the OR of the
+/// `GUARD_IDS` marks on a target and up to seven of its ancestors -- carry
+/// `GM_GUARD`, unless the caller is the daemon. The marks are keyed by each
+/// inode's filesystem identity, so every bind mount, mount namespace and
+/// hardlink reaches the same ones.
+unsafe fn file_guard(marks: u32) -> i32 {
+    if marks & GM_GUARD != 0 && !exempt() {
         refuse(GuardReason::File)
     } else {
         0
     }
 }
 
-/// path_unlink(const struct path *dir, struct dentry *dentry, ret@2).
+/// path_unlink(const struct path *dir, struct dentry *dentry, ret@2): a
+/// guarded file, through any of its names, or anything under a guarded
+/// directory.
 #[lsm(hook = "path_unlink")]
 pub fn guard_unlink(ctx: LsmContext) -> i32 {
     unsafe {
@@ -536,7 +486,10 @@ pub fn guard_unlink(ctx: LsmContext) -> i32 {
         if let Some(r) = refuse_loader_name(ctx.arg(0), ctx.arg(1)) {
             return r;
         }
-        finish(selfguard_on() && path_in_guard(ctx.arg::<*const c_void>(0)))
+        if !selfguard_on() {
+            return 0;
+        }
+        file_guard(shim::dentry_marks(ctx.arg(1)))
     }
 }
 
@@ -554,19 +507,13 @@ pub fn guard_rmdir(ctx: LsmContext) -> i32 {
         if !selfguard_on() {
             return 0;
         }
-        let dir: *const c_void = ctx.arg(0);
-        let hit = match shim::path_parts(dir) {
-            Some((mnt, d)) => {
-                under_guard(mnt, d) || is_guarded_dir(mnt, ctx.arg::<*const c_void>(1))
-            }
-            None => false,
-        };
-        finish(hit)
+        file_guard(shim::dentry_marks(ctx.arg(1)))
     }
 }
 
-/// path_rename(old_dir, old_dentry, new_dir, new_dentry, flags, ret@5): either
-/// side under guard, or a guarded directory itself being moved or replaced.
+/// path_rename(old_dir, old_dentry, new_dir, new_dentry, flags, ret@5):
+/// either name -- so a guarded entry can be neither moved out nor replaced,
+/// and nothing is moved into a guarded directory.
 #[lsm(hook = "path_rename")]
 pub fn guard_rename(ctx: LsmContext) -> i32 {
     unsafe {
@@ -577,11 +524,11 @@ pub fn guard_rename(ctx: LsmContext) -> i32 {
         if !selfguard_on() {
             return 0;
         }
+        let (old_d, new_d) = (ctx.arg::<*const c_void>(1), ctx.arg::<*const c_void>(3));
         // S5 §1.2: no loader file of PID 1 is renamed into /etc, and /etc
         // itself is neither moved nor replaced; no guarded name (an entry
         // of / PID 1's next exec goes through, a drop-in) moves out.
         if !exempt() {
-            let (old_d, new_d) = (ctx.arg::<*const c_void>(1), ctx.arg::<*const c_void>(3));
             let moves_etc = |d: *const c_void| match shim::dentry_file_id(d) {
                 Some(id) => sysfile_bits(&id) & (SYSFILE_KEEP | SYSFILE_LOADER) != 0,
                 None => false,
@@ -594,20 +541,12 @@ pub fn guard_rename(ctx: LsmContext) -> i32 {
                 return refuse(GuardReason::Loader);
             }
         }
-        let mut hit = false;
-        if let Some((mnt, d)) = shim::path_parts(ctx.arg::<*const c_void>(0)) {
-            hit = under_guard(mnt, d) || is_guarded_dir(mnt, ctx.arg::<*const c_void>(1));
-        }
-        if !hit {
-            if let Some((mnt, d)) = shim::path_parts(ctx.arg::<*const c_void>(2)) {
-                hit = under_guard(mnt, d) || is_guarded_dir(mnt, ctx.arg::<*const c_void>(3));
-            }
-        }
-        finish(hit)
+        file_guard(shim::dentry_marks(old_d) | shim::dentry_marks(new_d))
     }
 }
 
-/// path_truncate(const struct path *path, ret@1): the file lives under guard.
+/// path_truncate(const struct path *path, ret@1): truncate(2) of a guarded
+/// file, through any of its names.
 #[lsm(hook = "path_truncate")]
 pub fn guard_truncate(ctx: LsmContext) -> i32 {
     unsafe {
@@ -618,16 +557,33 @@ pub fn guard_truncate(ctx: LsmContext) -> i32 {
         if !selfguard_on() {
             return 0;
         }
-        let hit = match shim::path_parts(ctx.arg::<*const c_void>(0)) {
-            Some((mnt, d)) => parent_under_guard(mnt, d),
-            None => false,
-        };
-        finish(hit)
+        file_guard(shim::path_marks(ctx.arg(0)))
+    }
+}
+
+/// inode_setattr(idmap, dentry, attr, ret@3): every change to a guarded
+/// inode's attributes -- mode, owner, times and size. A truncate that
+/// path_truncate never sees comes this way: `ftruncate(2)` of an fd opened
+/// before the guard was up, and `open(O_RDONLY | O_TRUNC)`, whose open is
+/// not a write-open and which truncates afterwards (plan amendment 9:
+/// sentineld's executable cannot be chmod'ed or truncated).
+#[lsm(hook = "inode_setattr")]
+pub fn guard_setattr(ctx: LsmContext) -> i32 {
+    unsafe {
+        let ret: i64 = ctx.arg(3);
+        if ret != 0 {
+            return ret as i32;
+        }
+        if !selfguard_on() {
+            return 0;
+        }
+        file_guard(shim::dentry_marks(ctx.arg(1)))
     }
 }
 
 /// path_link(old_dentry, const struct path *new_dir, new_dentry, ret@3):
-/// no new name may appear in a guarded directory.
+/// the source as well as the destination, so no new name for a guarded
+/// file appears anywhere, and none appears in a guarded directory.
 #[lsm(hook = "path_link")]
 pub fn guard_link(ctx: LsmContext) -> i32 {
     unsafe {
@@ -638,7 +594,10 @@ pub fn guard_link(ctx: LsmContext) -> i32 {
         if let Some(r) = refuse_loader_name(ctx.arg(1), ctx.arg(2)) {
             return r;
         }
-        finish(selfguard_on() && path_in_guard(ctx.arg::<*const c_void>(1)))
+        if !selfguard_on() {
+            return 0;
+        }
+        file_guard(shim::dentry_marks(ctx.arg(0)) | shim::dentry_marks(ctx.arg(2)))
     }
 }
 
@@ -653,7 +612,10 @@ pub fn guard_mkdir(ctx: LsmContext) -> i32 {
         if let Some(r) = refuse_loader_name(ctx.arg(0), ctx.arg(1)) {
             return r;
         }
-        finish(selfguard_on() && path_in_guard(ctx.arg::<*const c_void>(0)))
+        if !selfguard_on() {
+            return 0;
+        }
+        file_guard(shim::dentry_marks(ctx.arg(1)))
     }
 }
 
@@ -668,7 +630,10 @@ pub fn guard_mknod(ctx: LsmContext) -> i32 {
         if let Some(r) = refuse_loader_name(ctx.arg(0), ctx.arg(1)) {
             return r;
         }
-        finish(selfguard_on() && path_in_guard(ctx.arg::<*const c_void>(0)))
+        if !selfguard_on() {
+            return 0;
+        }
+        file_guard(shim::dentry_marks(ctx.arg(1)))
     }
 }
 
@@ -683,7 +648,35 @@ pub fn guard_symlink(ctx: LsmContext) -> i32 {
         if let Some(r) = refuse_loader_name(ctx.arg(0), ctx.arg(1)) {
             return r;
         }
-        finish(selfguard_on() && path_in_guard(ctx.arg::<*const c_void>(0)))
+        if !selfguard_on() {
+            return 0;
+        }
+        file_guard(shim::dentry_marks(ctx.arg(1)))
+    }
+}
+
+/// Report -- never refuse -- a mount placed on a guarded inode or anything
+/// under a guarded directory (`GM_GUARD` on the target or an ancestor), or
+/// on an ancestor of one (`GM_ANCESTOR` on the target itself), where it
+/// reaches the daemon's mount namespace: made there, or on a shared mount
+/// whose peer carries it there (S5 §1.4). The daemon writes through the fds
+/// it holds, so such a mount redirects nothing, and mounts over `/var` or
+/// `/var/log` have legitimate uses; it is still worth a critical alert. A
+/// mount in any other namespace (every sandboxed service's) cannot reach
+/// the daemon. Called after every refusal of the mount hooks, so the
+/// daemon and PID 1 as systemd-shutdown are not reported either. An
+/// unreadable target is reported.
+unsafe fn note_mount(path: *const c_void) {
+    let Some((mnt, _)) = shim::path_parts(path) else {
+        report(GuardReason::Mount, false);
+        return;
+    };
+    if reaches_pid1(mnt) == Some(false) {
+        return;
+    }
+    let m = (shim::path_marks(path) & GM_GUARD) | (shim::path_own_marks(path) & GM_ANCESTOR);
+    if m != 0 {
+        report(GuardReason::Mount, false);
     }
 }
 
@@ -1119,7 +1112,10 @@ pub fn guard_move_mount(ctx: LsmContext) -> i32 {
             None => None,
         };
         match (from, to) {
-            (Some(false), Some(false)) => 0,
+            (Some(false), Some(false)) => {
+                note_mount(ctx.arg(1));
+                0
+            }
             _ => refuse(GuardReason::Umount),
         }
     }
@@ -1195,6 +1191,13 @@ pub fn guard_sb_mount(ctx: LsmContext) -> i32 {
         // PID 1, where it would reach PID 1.
         if flags & (MS_PROPAGATION | MS_REMOUNT) == 0 && mount_over_loader(ctx.arg(1)) != Some(false) {
             return refuse(GuardReason::Loader);
+        }
+        // A new mount or a bind over Sentinel's files or an ancestor:
+        // reported, not refused (S5 §1.4). A move in the daemon's
+        // namespace was refused above; one elsewhere lands there only
+        // through a shared parent, which `note_mount` reads.
+        if flags & (MS_PROPAGATION | MS_REMOUNT) == 0 {
+            note_mount(ctx.arg(1));
         }
         0
     }

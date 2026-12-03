@@ -178,44 +178,14 @@ pub struct KConfig {
     /// mnt_id of the read-only /usr mount (lockdown allows exec only from it).
     pub usr_mnt_id: u32,
     /// nsfs inode of the daemon's mount namespace -- PID 1's (S5 §1.2): a
-    /// mount moved within it may carry the pins' bpffs away. 0 = not set.
+    /// mount moved within it may carry the pins' bpffs away, and a mount
+    /// over Sentinel's files that reaches it is reported (S5 §1.4). 0 = not
+    /// set.
     pub mnt_ns_inum: u32,
 }
 
-/// Identity of a self-guarded directory: the id of the mount that holds it and
-/// its inode number there. An inode number alone names a different object on
-/// every filesystem (and every btrfs subvolume), so it cannot be the key.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct GuardKey {
-    pub mnt_id: u32,
-    pub _pad: u32,
-    pub ino: u64,
-}
-
-/// `statx` mask bits `GuardKey::from_statx` needs (stable kernel ABI values).
+/// `statx` mask bit for `stx_ino` (stable kernel ABI value).
 pub const STATX_INO: u32 = 0x0000_0100;
-pub const STATX_MNT_ID: u32 = 0x0000_1000;
-
-impl GuardKey {
-    pub const fn new(mnt_id: u32, ino: u64) -> GuardKey {
-        GuardKey {
-            mnt_id,
-            _pad: 0,
-            ino,
-        }
-    }
-
-    /// Build the key from the fields of a `statx` result. `None` when the
-    /// kernel did not report both the inode number and the mount id (an old
-    /// kernel clears the bit instead of failing).
-    pub const fn from_statx(stx_mask: u32, stx_mnt_id: u64, stx_ino: u64) -> Option<GuardKey> {
-        if stx_mask & (STATX_INO | STATX_MNT_ID) != (STATX_INO | STATX_MNT_ID) {
-            return None;
-        }
-        Some(GuardKey::new(stx_mnt_id as u32, stx_ino))
-    }
-}
 
 /// Filesystem identity of a file (S5 §1.1): stable across mount namespaces
 /// and bind mounts, which a mount id is not. `dev` is the device the inode
@@ -491,12 +461,27 @@ pub const fn bpf_guard_key(kind: u32, id: u64) -> u64 {
     ((kind as u64) << BPF_GUARD_ID_BITS) | (id & ((1 << BPF_GUARD_ID_BITS) - 1))
 }
 
+/// `GUARD_IDS` value bits (S5 §1.4, §1.5), by the inode's `FileId`.
+/// This inode and everything below it is Sentinel's: write-opens, creates,
+/// renames, links, truncates, attribute changes and unlinks are refused.
+pub const GM_GUARD: u32 = 1 << 0;
+/// An ancestor of a guarded directory: a mount over it raises an alert.
+pub const GM_ANCESTOR: u32 = 1 << 1;
+/// The daemon's own cgroup directory: every write under it is refused.
+pub const GM_CG_SELF: u32 = 1 << 2;
+/// An ancestor of the daemon's cgroup: `cgroup.kill` and `cgroup.freeze`
+/// directly in it are refused.
+pub const GM_CG_ANCESTOR: u32 = 1 << 3;
+/// Capacity of `GUARD_IDS` (`core.c` sizes the map with the same number).
+pub const MAX_GUARD_IDS: usize = 1024;
+
 /// Why the self-guard refused something — or, for `Mount`, reported it
 /// without refusing. Carried in `EventHeader.guard`; 0 is "not a guard event".
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuardReason {
-    /// A write, create, rename, link, truncate or unlink of Sentinel's files.
+    /// A write, create, rename, link, truncate, attribute change or unlink
+    /// of Sentinel's files, its executable or PID 1's code (S5 §1.4).
     File = 1,
     /// A signal aimed at the daemon.
     Signal = 2,
@@ -602,15 +587,12 @@ const _: () = {
     assert_copy::<CidrEntry>();
     assert_copy::<PortRange>();
     assert_copy::<KConfig>();
-    assert_copy::<GuardKey>();
     assert_copy::<FileId>();
 
     use core::mem::size_of;
     assert!(size_of::<EventHeader>() == 80);
     assert!(size_of::<RawEvent>() % 8 == 0);
     assert!(size_of::<KConfig>() == 24);
-    assert!(size_of::<GuardKey>() == 16);
-    assert!(core::mem::align_of::<GuardKey>() == 8);
     assert!(size_of::<FileId>() == 24);
     assert!(core::mem::align_of::<FileId>() == 8);
     let m = size_of::<ExecPayload>();
@@ -644,26 +626,38 @@ mod tests {
         assert!(size_of::<EventPayload>() <= m);
     }
     #[test]
-    fn guard_key_is_16_bytes_8_aligned_and_unpadded() {
-        assert_eq!(size_of::<GuardKey>(), 16);
-        assert_eq!(align_of::<GuardKey>(), 8);
-        // The map key is compared byte for byte, so the pad must be zero.
-        assert_eq!(GuardKey::new(7, 9)._pad, 0);
+    fn the_guard_marks_are_distinct_bits() {
+        let all = [GM_GUARD, GM_ANCESTOR, GM_CG_SELF, GM_CG_ANCESTOR];
+        for (i, a) in all.iter().enumerate() {
+            assert_eq!(a.count_ones(), 1);
+            for b in &all[i + 1..] {
+                assert_eq!(a & b, 0);
+            }
+        }
+        assert_eq!(core::mem::offset_of!(KConfig, mnt_ns_inum), 20);
     }
     #[test]
-    fn guard_key_from_statx_needs_both_fields() {
-        let both = STATX_INO | STATX_MNT_ID | 0x7ff;
+    fn the_c_shim_sizes_and_reads_guard_ids_as_the_abi_says() {
+        // GUARD_IDS is defined in core.c (S5 §1.4): its size and the bits
+        // its walk tests are this file's. 1024 holds the pins (two levels:
+        // ~55), the alert store (a file per 64 MiB rotation), their
+        // ancestors, PID 1's mapped files (~60 for a dynamic systemd) and
+        // the few guarded executables, with room left.
+        let c = include_str!("../../sentinel-ebpf/c/core.c");
+        let defined = |name: &str| {
+            c.lines().find_map(|l| {
+                let mut w = l.split_whitespace();
+                (w.next() == Some("#define") && w.next() == Some(name))
+                    .then(|| w.next()?.trim_end_matches('u').parse::<u32>().ok())
+                    .flatten()
+            })
+        };
         assert_eq!(
-            GuardKey::from_statx(both, 42, 267),
-            Some(GuardKey::new(42, 267))
+            defined("SENTINEL_MAX_GUARD_IDS"),
+            Some(MAX_GUARD_IDS as u32)
         );
-        assert_eq!(GuardKey::from_statx(STATX_INO, 42, 267), None);
-        assert_eq!(GuardKey::from_statx(STATX_MNT_ID, 42, 267), None);
-        assert_eq!(GuardKey::from_statx(0, 0, 0), None);
-    }
-    #[test]
-    fn guard_keys_on_different_mounts_differ() {
-        assert_ne!(GuardKey::new(1, 267), GuardKey::new(2, 267));
+        assert_eq!(defined("SENTINEL_GM_GUARD"), Some(GM_GUARD));
+        assert_eq!(defined("SENTINEL_GM_ANCESTOR"), Some(GM_ANCESTOR));
     }
     #[test]
     fn kverdict_discriminants_are_stable() {

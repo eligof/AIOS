@@ -253,6 +253,9 @@ fn main() -> Result<()> {
         eprintln!("sentineld: warning: {w}");
     }
     let ring = real.take_ring();
+    // The store's marker (S5 §1.4), taken before `real` becomes the shared
+    // Kernel.
+    let marker = real.store_marker();
 
     // 4. Report whatever the kernel did while nobody was watching (§8.3).
     //    Read it before the first heartbeat of this instance.
@@ -282,7 +285,13 @@ fn main() -> Result<()> {
         journald_pid,
         config.never_act_on.clone(),
     );
-    let store = Store::open(&cli.alerts).map_err(|e| anyhow::anyhow!("alert store: {e}"))?;
+    let mut store = Store::open(&cli.alerts).map_err(|e| anyhow::anyhow!("alert store: {e}"))?;
+    match marker {
+        Ok(m) => store.set_marker(m),
+        Err(e) => {
+            eprintln!("sentineld: warning: alert files created from now on are not marked: {e}")
+        }
+    }
 
     let mut daemon = Daemon::new(
         rules,

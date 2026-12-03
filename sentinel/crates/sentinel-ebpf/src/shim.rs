@@ -55,7 +55,6 @@ unsafe extern "C" {
     fn shim_current_core(task: *const c_void, out: *mut TaskCore) -> i32;
     fn shim_exec_info(bprm: *const c_void, out: *mut ExecInfo) -> i32;
     fn shim_file_dev(file: *const c_void, out: *mut FileDev) -> i32;
-    fn shim_mount_id(vfsmnt: *const c_void, mnt_id: *mut u32) -> i32;
     fn shim_path_parts(
         path: *const c_void,
         mnt: *mut *const c_void,
@@ -97,6 +96,9 @@ unsafe extern "C" {
     fn shim_dentry_file_id(dentry: *const c_void, out: *mut FileId) -> i32;
     fn shim_dentry_name_class(dentry: *const c_void) -> i32;
     fn shim_mount_group(vfsmnt: *const c_void, group: *mut u32) -> i32;
+    fn shim_dentry_marks(dentry: *const c_void) -> i32;
+    fn shim_path_marks(path: *const c_void) -> i32;
+    fn shim_path_own_marks(path: *const c_void) -> i32;
 }
 
 /// Core ids of the current task (pid/tid/ppid/uid/euid + cgroup id).
@@ -166,16 +168,6 @@ pub unsafe fn file_dev(file: *const c_void) -> Option<FileDev> {
     let mut o: FileDev = core::mem::zeroed();
     if shim_file_dev(file, &mut o) == 0 {
         Some(o)
-    } else {
-        None
-    }
-}
-
-/// Id of the mount behind a `struct vfsmount*` (the id `statx` reports).
-pub unsafe fn mount_id(vfsmnt: *const c_void) -> Option<u32> {
-    let mut id = 0u32;
-    if shim_mount_id(vfsmnt, &mut id) == 0 {
-        Some(id)
     } else {
         None
     }
@@ -465,4 +457,20 @@ pub unsafe fn mount_group(vfsmnt: *const c_void) -> Option<u32> {
     } else {
         None
     }
+}
+
+/// The file guard's marks (`GUARD_IDS`, S5 §1.4) on a `struct dentry*` and
+/// up to seven of its ancestors, OR-ed.
+pub unsafe fn dentry_marks(dentry: *const c_void) -> u32 {
+    shim_dentry_marks(dentry) as u32
+}
+
+/// The same from a `struct path*`'s dentry.
+pub unsafe fn path_marks(path: *const c_void) -> u32 {
+    shim_path_marks(path) as u32
+}
+
+/// The marks on a `struct path*`'s own inode only.
+pub unsafe fn path_own_marks(path: *const c_void) -> u32 {
+    shim_path_own_marks(path) as u32
 }

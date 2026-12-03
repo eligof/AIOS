@@ -24,10 +24,6 @@ static __always_inline int mount_id_of(const struct vfsmount *vfsmnt, unsigned i
     return e;
 }
 
-int shim_mount_id(const void *vfsmnt, unsigned int *mnt_id) {
-    return mount_id_of(vfsmnt, mnt_id);
-}
-
 /* bprm->file: nlink (deleted), dentry name (memfd:), f_path.mnt mount id */
 int shim_exec_info(const void *bprm, struct sentinel_exec_info *o) {
     const struct linux_binprm *b = bprm;
@@ -292,6 +288,95 @@ static __always_inline int file_id_of(const struct inode *inode, struct sentinel
 		o->kind = SENTINEL_FILE_ID_DEV;
 	}
 	return e;
+}
+
+/* ---- the file guard (S5 §1.4) ---- */
+
+/* sentinel_common::wire::GM_* and MAX_GUARD_IDS. */
+#define SENTINEL_GM_GUARD 1u
+#define SENTINEL_GM_ANCESTOR 2u
+#define SENTINEL_MAX_GUARD_IDS 1024
+/* How many dentries a walk looks at: the target and seven ancestors. */
+#define SENTINEL_GUARD_WALK 8
+
+/* Guard marks by the inode's FileId, which the daemon writes for the inodes
+ * it holds open (S5 §1.4). Keyed by filesystem identity rather than held in
+ * inode storage: the 7.3 verifier refuses bpf_inode_storage_get on the
+ * dentries a walk reaches (S5 §1 spike row c), while a FileId takes only
+ * scalar CO-RE reads. `const`, so bpf-linker puts it in the one `.maps`
+ * section aya reads, and exported by build.rs, so its relocations name it
+ * (spike toolchain finding 2). */
+const struct {
+	__uint(type, 1); /* BPF_MAP_TYPE_HASH */
+	__uint(max_entries, SENTINEL_MAX_GUARD_IDS);
+	__type(key, struct sentinel_file_id);
+	__type(value, __u32);
+} GUARD_IDS SEC(".maps");
+
+static __always_inline __u32 marks_of(const struct inode *inode)
+{
+	struct sentinel_file_id id;
+	__u32 *m;
+
+	if (!inode || file_id_of(inode, &id))
+		return 0;
+	m = bpf_map_lookup_elem((void *)&GUARD_IDS, &id);
+	return m ? *m : 0;
+}
+
+/* OR of the marks on `d` and up to seven ancestors on its filesystem. A
+ * negative dentry (a name being created) has no inode: its parent is
+ * checked. A dentry is the same object through every bind mount and mount
+ * namespace, and an inode's FileId is the same through every hardlink. */
+static __always_inline __u32 walk_marks(const struct dentry *d)
+{
+	__u32 acc = 0;
+
+	for (int i = 0; i < SENTINEL_GUARD_WALK; i++) {
+		const struct inode *inode = 0;
+		const struct dentry *p = 0;
+
+		if (!d)
+			break;
+		if (!BPF_CORE_READ_INTO(&inode, d, d_inode))
+			acc |= marks_of(inode);
+		if (BPF_CORE_READ_INTO(&p, d, d_parent) || p == d)
+			break;
+		d = p;
+	}
+	return acc;
+}
+
+/* The marks on a struct dentry* and its ancestors. */
+int shim_dentry_marks(const void *dentry)
+{
+	return walk_marks(dentry);
+}
+
+/* The same from a struct path*'s dentry. */
+int shim_path_marks(const void *path)
+{
+	const struct path *p = path;
+	const struct dentry *d = 0;
+
+	if (BPF_CORE_READ_INTO(&d, p, dentry))
+		return 0;
+	return walk_marks(d);
+}
+
+/* The marks on a struct path*'s own inode only (a mount point's
+ * GM_ANCESTOR). */
+int shim_path_own_marks(const void *path)
+{
+	const struct path *p = path;
+	const struct dentry *d = 0;
+	const struct inode *inode = 0;
+
+	if (BPF_CORE_READ_INTO(&d, p, dentry) || !d)
+		return 0;
+	if (BPF_CORE_READ_INTO(&inode, d, d_inode))
+		return 0;
+	return marks_of(inode);
 }
 
 /* For S5 §3 (exe_on, the lockdown /usr check) as much as for §1. */

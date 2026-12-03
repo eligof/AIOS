@@ -7,7 +7,7 @@ use sentinel_common::rule::{
     KRule, MAX_CIDRS, MAX_MOUNTS, MAX_PORT_SETS, MAX_RULES, MAX_UID_LITERALS,
 };
 use sentinel_common::wire::{
-    CidrEntry, FileId, GuardKey, KConfig, PortRange, MAX_BPF_LOADERS, MAX_DENY_KFUNCS,
+    CidrEntry, FileId, KConfig, PortRange, MAX_BPF_LOADERS, MAX_DENY_KFUNCS,
     MAX_GUARDED_BPF, MAX_GUARDED_SYSFILES,
 };
 
@@ -36,8 +36,6 @@ pub static PORTS: Array<PortRange> = Array::with_max_entries(MAX_PORT_SETS as u3
 pub static UID_LITERALS: Array<u32> = Array::with_max_entries(MAX_UID_LITERALS as u32, 0);
 #[map]
 pub static QUARANTINE: HashMap<u64, u8> = HashMap::with_max_entries(1024, 0);
-#[map]
-pub static GUARDED_DIRS: HashMap<GuardKey, u8> = HashMap::with_max_entries(16, 0);
 #[map]
 pub static CONFIG: Array<KConfig> = Array::with_max_entries(1, 0);
 
@@ -72,6 +70,8 @@ pub static GUARDED_BPF: HashMap<u64, u8> = HashMap::with_max_entries(MAX_GUARDED
 /// them, and unmounting it propagates to the daemon's.
 #[map]
 pub static GUARDED_MNTPTS: HashMap<FileId, u8> = HashMap::with_max_entries(8, 0);
+// GUARD_IDS, the file guard's marks by FileId (S5 §1.4), is defined in
+// c/core.c: the dentry walk that reads it is C.
 /// `[sentinel] bpf_loaders` by `FileId` (S5 §1.3): exec commit gives a
 /// matching image `MARK_LOADER`.
 #[map]

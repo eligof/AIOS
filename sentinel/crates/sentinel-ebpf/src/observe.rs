@@ -9,7 +9,7 @@ use aya_ebpf::bindings::task_struct;
 use core::ffi::c_void;
 use sentinel_common::event::EventKind;
 use sentinel_common::facts::*;
-use sentinel_common::wire::GuardReason;
+use sentinel_common::wire::{GuardReason, GM_GUARD};
 
 #[lsm(hook = "bprm_check_security")]
 pub fn exec(ctx: LsmContext) -> i32 {
@@ -256,13 +256,16 @@ unsafe fn try_open(ctx: &LsmContext) -> Result<i32, i32> {
                 }
             }
         }
-        if let Some((mnt, dentry, fmode)) = shim::file_path(file) {
+        if let Some((_, dentry, fmode)) = shim::file_path(file) {
             if fmode & 2 != 0 && !crate::guard::exempt() {
                 // A kernel kill switch, or a loader file of PID 1 (S5 §1.2).
                 if let Some(r) = crate::guard::sysfile_write_refusal(file, dentry) {
                     return Err(crate::guard::refuse(r));
                 }
-                if crate::guard::parent_under_guard(mnt, dentry) {
+                // The file guard (S5 §1.4): a guarded file, however it was
+                // reached -- an old hardlink, open_by_handle_at -- or
+                // anything under a guarded directory.
+                if shim::dentry_marks(dentry) & GM_GUARD != 0 {
                     return Err(crate::guard::refuse(GuardReason::File));
                 }
             }

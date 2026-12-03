@@ -93,7 +93,7 @@ unsafe extern "C" {
     fn shim_path_mount_root(path: *const c_void, mnt: *mut *const c_void) -> i32;
     fn shim_current_mnt_ns_inum(task: *const c_void, inum: *mut u32) -> i32;
     fn shim_current_exe_file_id(out: *mut FileId) -> i32;
-    fn shim_proc_oom_target(file: *const c_void, tgid: *mut u32) -> i32;
+    fn shim_proc_task_knob(file: *const c_void, tgid: *mut u32) -> i32;
     fn shim_perf_target_tgid(event: *const c_void, tgid: *mut u32) -> i32;
     fn shim_dentry_file_id(dentry: *const c_void, out: *mut FileId) -> i32;
     fn shim_dentry_name_class(dentry: *const c_void) -> i32;
@@ -431,16 +431,28 @@ pub unsafe fn current_exe_file_id() -> Option<FileId> {
     }
 }
 
-/// For a `/proc/<pid>/oom_score_adj` or `oom_adj` file: `Some(Some(tgid))`
-/// of its task; `Some(None)` for any other file; `None` when such a file's
-/// task cannot be read.
-pub unsafe fn proc_oom_target(file: *const c_void) -> Option<Option<u32>> {
+/// A `/proc/<pid>/` file whose write changes that task rather than its
+/// writer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ProcKnob {
+    /// `oom_score_adj`, `oom_adj`: the OOM killer's choice (S5 §1.2).
+    Oom,
+    /// `autogroup`, `timerslack_ns`: its scheduling (S5 §1.5).
+    Sched,
+}
+
+/// For one of those files: `Some((class, Some(tgid)))` of its task, or
+/// `Some((class, None))` when the task cannot be read; `None` for any other
+/// file.
+pub unsafe fn proc_task_knob(file: *const c_void) -> Option<(ProcKnob, Option<u32>)> {
     let mut v = 0u32;
-    match shim_proc_oom_target(file, &mut v) {
-        1 => Some(Some(v)),
-        0 => Some(None),
-        _ => None,
-    }
+    let r = shim_proc_task_knob(file, &mut v);
+    let class = match r.abs() {
+        1 => ProcKnob::Oom,
+        2 => ProcKnob::Sched,
+        _ => return None,
+    };
+    Some((class, (r > 0).then_some(v)))
 }
 
 /// A perf event's target task's tgid: `Some(None)` for an event with none,

@@ -246,15 +246,20 @@ unsafe fn try_open(ctx: &LsmContext) -> Result<i32, i32> {
     if crate::guard::selfguard_on() {
         // The daemon's oom_score_adj / oom_adj (S5 §1.2): raised, the OOM
         // killer takes the daemon with a SIGKILL that never passes
-        // task_kill. Decided before anything else; fails closed.
+        // task_kill. Its autogroup and timerslack_ns (§1.5): their writes
+        // judge the writer, never the target, and nice 19 or a huge slack
+        // starve it. Decided before anything else; fails closed.
         let want = crate::guard::daemon_tgid();
         if want != 0 && !crate::guard::current_is_daemon() {
             if let Some((_, _, fmode)) = shim::file_path(file) {
                 if fmode & 2 != 0 {
-                    match shim::proc_oom_target(file) {
-                        Some(None) => {}
-                        Some(Some(t)) if t != want => {}
-                        _ => return Err(crate::guard::refuse(GuardReason::OomAdj)),
+                    if let Some((class, task)) = shim::proc_task_knob(file) {
+                        if task.is_none_or(|t| t == want) {
+                            return Err(crate::guard::refuse(match class {
+                                shim::ProcKnob::Oom => GuardReason::OomAdj,
+                                shim::ProcKnob::Sched => GuardReason::Sched,
+                            }));
+                        }
                     }
                 }
             }

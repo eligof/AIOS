@@ -552,30 +552,27 @@ ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0  [vsyscall]
     fn the_daemon_s_own_slice_is_guarded_whole_and_only_its_own_parent() {
         use sentinel_common::wire::{DAEMON_SLICE, GM_CG_ANCESTOR, GM_CG_SELF};
         let root = Path::new("/sys/fs/cgroup");
-        assert_eq!(DAEMON_SLICE, "aios-sentinel-daemon.slice");
+        assert_eq!(DAEMON_SLICE, "aios_sentinel.slice");
         assert_eq!(
-            cgroup_targets(root, "/aios-sentinel-daemon.slice/aios-sentinel.service"),
+            cgroup_targets(root, "/aios_sentinel.slice/aios-sentinel.service"),
             vec![
                 (
-                    root.join("aios-sentinel-daemon.slice/aios-sentinel.service"),
+                    root.join("aios_sentinel.slice/aios-sentinel.service"),
                     GM_CG_SELF
                 ),
-                (root.join("aios-sentinel-daemon.slice"), GM_CG_SELF),
+                (root.join("aios_sentinel.slice"), GM_CG_SELF),
                 (root.to_path_buf(), GM_CG_ANCESTOR),
             ]
         );
         // Further up, or not the daemon's parent, it is an ancestor like any.
         assert_eq!(
-            cgroup_targets(
-                root,
-                "/aios-sentinel-daemon.slice/x.slice/aios-sentinel.service"
-            )[2],
-            (root.join("aios-sentinel-daemon.slice"), GM_CG_ANCESTOR)
+            cgroup_targets(root, "/aios_sentinel.slice/x.slice/aios-sentinel.service")[2],
+            (root.join("aios_sentinel.slice"), GM_CG_ANCESTOR)
         );
         // The name must be exact.
         assert_eq!(
-            cgroup_targets(root, "/aios-sentinel-daemon.slice.d/aios-sentinel.service")[1],
-            (root.join("aios-sentinel-daemon.slice.d"), GM_CG_ANCESTOR)
+            cgroup_targets(root, "/aios_sentinel.slice.d/aios-sentinel.service")[1],
+            (root.join("aios_sentinel.slice.d"), GM_CG_ANCESTOR)
         );
     }
 
@@ -634,14 +631,14 @@ ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0  [vsyscall]
         use sentinel_common::wire::{GM_CG_CTL, GM_CG_SELF};
         let d = tempfile::tempdir().unwrap();
         let root = d.path();
-        let slice = root.join("aios-sentinel-daemon.slice");
+        let slice = root.join("aios_sentinel.slice");
         let svc = slice.join("aios-sentinel.service");
         std::fs::create_dir_all(&svc).unwrap();
         for f in ["cgroup.kill", "memory.max", "cpu.max"] {
             std::fs::write(slice.join(f), b"").unwrap();
         }
         std::fs::write(svc.join("cgroup.procs"), b"").unwrap();
-        let dirs = cgroup_targets(root, "/aios-sentinel-daemon.slice/aios-sentinel.service");
+        let dirs = cgroup_targets(root, "/aios_sentinel.slice/aios-sentinel.service");
         let files: BTreeMap<PathBuf, u32> = cgroup_files(&dirs).unwrap().into_iter().collect();
         assert_eq!(files[&slice.join("cgroup.kill")], GM_CG_SELF | GM_CG_CTL);
         assert_eq!(files[&slice.join("memory.max")], GM_CG_SELF);

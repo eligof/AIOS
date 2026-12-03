@@ -1,27 +1,31 @@
 #!/bin/sh
 # Runs inside the VM as root. S5 §1.5: the daemon's cgroup, with production's
 # names (packaging/aios-sentinel: the daemon alone in aios-sentinel.service
-# under aios-sentinel-daemon.slice); the slice sits in vm.slice, which stands
-# for any parent above it (in production only the root, which has no
-# cgroup.kill or cgroup.freeze). Root is refused every write in the daemon's
-# cgroup -- cgroup.kill (which signals from inside the kernel and never
-# reaches task_kill), cgroup.freeze, memory.max, pids.max, cgroup.procs
-# (joining it), cgroup.subtree_control, cgroup.type -- by path or by handle;
-# a child cgroup under it; spawning into it with clone3(CLONE_INTO_CGROUP),
-# which opens no cgroup.procs. The slice, the daemon's own, is guarded whole:
-# its limits (memory.max, cpu.max, pids.max, io.max) are the daemon's. Above
-# it only cgroup.kill and cgroup.freeze are refused. Moving the daemon, or one
-# of its threads, out to another cgroup is refused (the destination's
-# cgroup.procs is nobody's: the kernel names the daemon's task to the write),
-# and so is changing its scheduling -- nice value, policy, CPU affinity, I/O
-# priority (plan amendment 12). No cgroup v1 hierarchy can be mounted, by
-# mount(2) or fsconfig(2), in any mount namespace; cgroup2 mounts can. A
-# move to a v1 hierarchy mounted before the guard was up reaches no hook
-# that could refuse it: it is a critical alert (S5 §1.8). The parent's other
-# files, a sibling of the slice and other processes' moves are untouched.
-# PID 1's own rule (no cgroup.kill/cgroup.freeze unless it runs
-# systemd-shutdown) cannot be driven here: virtme's init is PID 1. On the
-# old code the first cgroup.kill took the daemon down.
+# under aios_sentinel.slice, which has no dash, so systemd puts no implicit
+# parent slice above it); here the slice sits in vm.slice, standing in for
+# the root slice's place so the rule for higher parents runs too (the root
+# cgroup has no cgroup.kill or cgroup.freeze). Root is refused every write
+# in the daemon's cgroup -- cgroup.kill (which signals from inside the kernel
+# and never reaches task_kill), cgroup.freeze, memory.max, pids.max,
+# cgroup.procs (joining it), cgroup.subtree_control, cgroup.type -- by path
+# or by handle; a child cgroup under it; spawning into it with
+# clone3(CLONE_INTO_CGROUP), which opens no cgroup.procs. The slice, the
+# daemon's own, is guarded whole: its limits (memory.max, cpu.max, pids.max,
+# io.max) are the daemon's. Above it only cgroup.kill and cgroup.freeze are
+# refused. Moving the daemon, or one of its threads, out to another cgroup is
+# refused -- the destination's cgroup.procs is nobody's: the kernel names the
+# daemon's task to the write -- to PID 1 too (driven through ptrace, as
+# AttachProcessesToUnit would drive it); an unprivileged writer's move, which
+# DAC refuses first, leaves nothing behind that refuses its next mkdir. So is
+# changing its scheduling -- nice value, policy, CPU affinity, I/O priority
+# (plan amendment 12), autogroup nice, timer slack. No cgroup v1 hierarchy
+# can be mounted, by mount(2) or fsconfig(2), in any mount namespace; cgroup2
+# mounts can. A move to a v1 hierarchy mounted before the guard was up
+# reaches no hook that could refuse it: it is a critical alert (S5 §1.8). The
+# parent's other files, a sibling of the slice and other processes' moves
+# are untouched. PID 1's cgroup.kill/cgroup.freeze rule (only as
+# systemd-shutdown) is unit-tested: virtme's init does not write cgroups. On
+# the old code the first cgroup.kill took the daemon down.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 SENTINEL=$(cd "$HERE/../../.." && pwd)
@@ -52,6 +56,7 @@ TOML
 CC=$(command -v cc || command -v clang)
 "$CC" -o $D/handle_open tests/vm/payloads/handle_open.c
 "$CC" -o $D/clone_into tests/vm/payloads/clone_into.c
+"$CC" -o $D/pid1_inject tests/vm/payloads/pid1_inject.c
 BIN=$D/bin/sentineld
 strip --strip-debug -o $BIN ./target/x86_64-unknown-linux-gnu/debug/sentineld
 
@@ -59,10 +64,14 @@ strip --strip-debug -o $BIN ./target/x86_64-unknown-linux-gnu/debug/sentineld
 # above the slice with a sibling in it, and a cgroup elsewhere.
 CG=/sys/fs/cgroup
 VM=$CG/vm.slice
-SLICE=$VM/aios-sentinel-daemon.slice
+SLICE=$VM/aios_sentinel.slice
 SVC=$SLICE/aios-sentinel.service
 for c in cpu memory pids io; do echo "+$c" >$CG/cgroup.subtree_control; done
-mkdir -p $SVC $VM/sibling.scope $CG/elsewhere.slice
+mkdir -p $SVC $VM/sibling.scope $CG/elsewhere.slice $CG/user.slice
+# A cgroup delegated to an unprivileged user, and a directory it can write.
+chown -R 65534:65534 $CG/user.slice
+mkdir -p $D/pub
+chmod 777 $D/pub
 for c in cpu memory pids io; do echo "+$c" >$VM/cgroup.subtree_control; done
 for c in memory pids; do echo "+$c" >$SLICE/cgroup.subtree_control; done
 for f in $SVC/cgroup.kill $SVC/cgroup.freeze $SVC/memory.max $SVC/pids.max $SLICE/memory.max \
@@ -72,18 +81,22 @@ done
 # A cgroup v1 freezer mounted before Sentinel starts (none is, on AIOS): once
 # the guard is up no other can be.
 mount -t cgroup -o freezer none $D/v1
+# PID 1 seized before the guard is up: an attach is judged only when made.
+$D/pid1_inject $D/go $D/inject.out &
+INJECT=$!
+i=0
+until grep -qx "seized pid 1" $D/inject.out 2>/dev/null; do
+    i=$((i + 1))
+    [ "$i" -le 50 ] || { echo "ASSERT FAIL: PID 1 not seized"; cat $D/inject.out; exit 1; }
+    sleep 0.1
+done
 
 sh -c "echo \$\$ >$SVC/cgroup.procs && exec $BIN --config /nonexistent/sentinel.toml \
     --rules $D/rules --alerts $D/alerts --socket $D/sock --state $D/state" >$D/stdout 2>$D/err &
 DAEMON=$!
-i=0
-until grep -qF "sentineld: ready" $D/err 2>/dev/null; do
-    i=$((i + 1))
-    [ "$i" -le 50 ] || { echo "ASSERT FAIL: never became ready"; cat $D/err; exit 1; }
-    sleep 0.2
-done
+wait_ready $D/err
 cat $D/err
-REL=/vm.slice/aios-sentinel-daemon.slice/aios-sentinel.service
+REL=/vm.slice/aios_sentinel.slice/aios-sentinel.service
 grep -qx "0::$REL" /proc/$DAEMON/cgroup || {
     echo "ASSERT FAIL: the daemon is not in $REL"; cat /proc/$DAEMON/cgroup; exit 1; }
 
@@ -171,7 +184,33 @@ for t in "/proc/$DAEMON/task"/*; do
 done
 [ -n "$TID" ] || { echo "ASSERT FAIL: the daemon has no second thread"; exit 1; }
 eperm "moving a daemon thread to another cgroup" sh -c "echo $TID > $CG/elsewhere.slice/cgroup.threads"
-sleep 600 &
+# PID 1 as the deputy: systemd's cg_attach for AttachProcessesToUnit.
+printf '%s\n%s\n' $CG/elsewhere.slice/cgroup.procs "$DAEMON" >$D/go.new
+mv $D/go.new $D/go
+wait $INJECT || true
+cat $D/inject.out
+grep -qxF "pid1 write(\"$DAEMON\") = -1 (EPERM)" $D/inject.out || {
+    echo "ASSERT FAIL: PID 1's move of the daemon was not refused with EPERM"; exit 1; }
+echo "denied: PID 1 moving the daemon to another cgroup"
+# An unprivileged writer: DAC refuses the move before the guard sees it, and
+# the same thread's next mkdir is its own business (no false refusal).
+out=$(setpriv --reuid=65534 --regid=65534 --clear-groups python3 -c "
+import os
+fd = os.open('$CG/user.slice/cgroup.procs', os.O_WRONLY)
+try:
+    os.write(fd, b'$DAEMON\n')
+    print('moved')
+except OSError as e:
+    print('write errno=%d' % e.errno)
+os.mkdir('$D/pub/after')
+print('mkdir ok')
+" 2>&1) || true
+[ "$out" = "$(printf 'write errno=13\nmkdir ok')" ] || {
+    echo "ASSERT FAIL: an unprivileged move and mkdir: $out"; exit 1; }
+echo "allowed: an unprivileged writer's mkdir after its move of the daemon (EACCES)"
+# In a session of its own, so its autogroup is not the daemon's (here the
+# daemon shares this shell's session; systemd gives a service its own).
+setsid sleep 600 &
 OTHER=$!
 allowed "moving another process to the sibling" sh -c "echo $OTHER > $VM/sibling.scope/cgroup.procs"
 allowed "moving it elsewhere" sh -c "echo $OTHER > $CG/elsewhere.slice/cgroup.procs"
@@ -184,6 +223,10 @@ eperm "pinning the daemon to one CPU" taskset -p 1 $DAEMON
 eperm "the idle I/O class for the daemon" ionice -c 3 -p $DAEMON
 allowed "renice of another process" renice -n 10 -p $OTHER
 allowed "SCHED_IDLE for another process" chrt -i -p 0 $OTHER
+[ -e /proc/$DAEMON/autogroup ] || { echo "ASSERT FAIL: no autogroup (CONFIG_SCHED_AUTOGROUP)"; exit 1; }
+eperm "the daemon's autogroup nice" sh -c "echo 19 > /proc/$DAEMON/autogroup"
+eperm "the daemon's timer slack" sh -c "echo 100000000 > /proc/$DAEMON/timerslack_ns"
+allowed "another process's autogroup nice" sh -c "echo 19 > /proc/$OTHER/autogroup"
 kill $OTHER
 
 # (f) No cgroup v1 hierarchy is mounted while the guard is up -- a new one
@@ -211,6 +254,7 @@ for f in $SVC/memory.max $SVC/pids.max $SLICE/memory.max $SLICE/pids.max; do
 done
 [ "$(cut -d' ' -f1 $SLICE/cpu.max)" = max ] || { echo "ASSERT FAIL: the slice's cpu.max changed"; exit 1; }
 [ "$(awk '{print $19}' /proc/$DAEMON/stat)" = 0 ] || { echo "ASSERT FAIL: the daemon was reniced"; exit 1; }
+grep -q " nice 0$" /proc/$DAEMON/autogroup || { echo "ASSERT FAIL: $(cat /proc/$DAEMON/autogroup)"; exit 1; }
 [ "$(cat $D/state)" = "ok" ] || { echo "ASSERT FAIL: state is $(cat $D/state)"; exit 1; }
 
 # (g) The v1 freezer mounted before the guard was up: its writes pass no LSM
@@ -234,13 +278,13 @@ for a in json.load(open(sys.argv[1])):
         seen[k] = seen.get(k, 0) + 1
 print("self-guard alerts:", seen, "critical:", critical)
 want = {
-    ("cgroup", "denied"): 26,
-    ("sched", "denied"): 4,
+    ("cgroup", "denied"): 27,
+    ("sched", "denied"): 6,
     ("cgroup-v1-mount", "denied"): 3,
     ("cgroup-v1", "alerted"): 1,
 }
-if seen != want or critical != 34:
-    print("ASSERT FAIL: want", want, "and 34 critical")
+if seen != want or critical != 37:
+    print("ASSERT FAIL: want", want, "and 37 critical")
     sys.exit(1)
 PY
 test -d "/proc/$DAEMON" || { echo "ASSERT FAIL: the daemon died"; cat $D/err; exit 1; }

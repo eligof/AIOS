@@ -15,13 +15,13 @@ use aya_ebpf::bindings::task_struct;
 use aya_ebpf::helpers::bpf_get_current_pid_tgid;
 use aya_ebpf::helpers::generated::bpf_get_current_task_btf;
 use aya_ebpf::{
-    macros::{fentry, fexit, lsm},
-    programs::{FEntryContext, FExitContext, LsmContext},
+    macros::{fexit, lsm},
+    programs::{FExitContext, LsmContext},
 };
 use core::ffi::c_void;
 use sentinel_common::event::EventKind;
 use sentinel_common::wire::{
-    all_kfuncs_refused, bpf_guard_key, cgroup_v1_superblock, ctx_write_refused, is_err_ptr,
+    all_kfuncs_refused, bpf_guard_key, cgroup_move_refused, cgroup_v1_superblock, ctx_write_refused, is_err_ptr,
     loader_prog_type, prog_insn_refused, struct_ops_refused, write_check_without_open, FileId,
     GuardReason, KVerdict, RawEvent, BPF_CMD_MAP_FD_HOOK, BPF_CMD_PROG_FD_HOOK,
     BPF_CMD_PROG_LOAD_HOOK, BPF_KIND_LINK, BPF_KIND_MAP, BPF_KIND_MOUNT, BPF_KIND_PROG,
@@ -545,20 +545,18 @@ pub fn guard_cgroup_v1(ctx: LsmContext) -> i32 {
 /// kernel resolved it -- from its own copy of the buffer, in the writer's
 /// pid namespace -- with `cgroup_mutex` held and before its permission
 /// check (S5 §1.5). When that is one of the daemon's tasks and the writer is
-/// neither the daemon nor PID 1, the writer is recorded in `CGROUP_MOVE`
-/// for `guard_cgroup_move` to refuse the check; any other write clears the
+/// not the daemon -- PID 1 included: systemd places a new process with
+/// clone3(CLONE_INTO_CGROUP) or attaches it before it execs, and moves a
+/// running one only when asked (`AttachProcessesToUnit`), which would make
+/// it the deputy -- the writer is recorded in `CGROUP_MOVE` for
+/// `guard_cgroup_move` to refuse the check; any other write clears the
 /// slot. The destination's files are nobody's: the move itself is judged.
 #[fexit(function = "cgroup_procs_write_start")]
 pub fn cgroup_move_start(ctx: FExitContext) -> i32 {
     unsafe {
         let task: *mut task_struct = ctx.arg(3);
-        let mover = if !task.is_null()
-            && !is_err_ptr(task as u64)
-            && selfguard_on()
-            && is_daemon(task)
-            && !current_is_daemon()
-            && current_tgid() != 1
-        {
+        let daemon_task = !task.is_null() && !is_err_ptr(task as u64) && is_daemon(task);
+        let mover = if selfguard_on() && cgroup_move_refused(daemon_task, current_is_daemon()) {
             bpf_get_current_pid_tgid()
         } else {
             0
@@ -605,23 +603,57 @@ pub fn guard_cgroup_move(ctx: LsmContext) -> i32 {
     }
 }
 
-/// fentry cgroup_procs_write_finish(task, lock_mode): the end of every write
-/// `cgroup_move_start` saw, `cgroup_mutex` still held. A slot nothing took
-/// is a move of the daemon that met no permission check: a cgroup v1
-/// hierarchy's `cgroup.procs` or `tasks`, whose writes make none -- no hook
-/// can refuse it, so it is reported. `guard_cgroup_v1` leaves only a
-/// hierarchy mounted before the guard was up (S5 §1.8). The slot is
-/// cleared.
-#[fentry(function = "cgroup_procs_write_finish")]
-pub fn cgroup_move_end(_ctx: FEntryContext) -> i32 {
-    unsafe {
-        if let Some(slot) = CGROUP_MOVE.get_ptr_mut(0) {
-            if *slot != 0 && *slot == bpf_get_current_pid_tgid() {
-                *slot = 0;
+/// The end of a `cgroup.procs`, `cgroup.threads` or v1 `tasks` write: take
+/// back a slot `cgroup_move_start` set for this thread and nothing took
+/// (S5 §1.5). Left set, it would refuse this thread's next write check
+/// without an open -- a mkdir -- as a move of the daemon. Only the thread's
+/// own slot is cleared: by now `cgroup_mutex` is released and another
+/// write's slot may be live. On cgroup2 such a slot is a move some other
+/// check refused first (DAC, for an unprivileged writer); on a v1 hierarchy
+/// it is a move no hook could refuse -- v1 writes make no permission check
+/// -- and it is reported. `guard_cgroup_v1` leaves only a hierarchy mounted
+/// before the guard was up (S5 §1.8).
+unsafe fn end_move(v1: bool) {
+    if let Some(slot) = CGROUP_MOVE.get_ptr_mut(0) {
+        if *slot != 0 && *slot == bpf_get_current_pid_tgid() {
+            *slot = 0;
+            if v1 {
                 report(GuardReason::CgroupV1, false);
             }
         }
     }
+}
+
+/// fexit cgroup_procs_write(of, buf, nbytes, off, ret@4): cgroup2's
+/// `cgroup.procs` (a kernfs write op, so never inlined; on 7.3
+/// cgroup_procs_write_finish is inlined into it).
+#[fexit(function = "cgroup_procs_write")]
+pub fn cgroup_move_procs(_ctx: FExitContext) -> i32 {
+    unsafe { end_move(false) };
+    0
+}
+
+/// fexit cgroup_threads_write(of, buf, nbytes, off, ret@4): cgroup2's
+/// `cgroup.threads`.
+#[fexit(function = "cgroup_threads_write")]
+pub fn cgroup_move_threads(_ctx: FExitContext) -> i32 {
+    unsafe { end_move(false) };
+    0
+}
+
+/// fexit cgroup1_procs_write(of, buf, nbytes, off, ret@4): a v1
+/// hierarchy's `cgroup.procs`.
+#[fexit(function = "cgroup1_procs_write")]
+pub fn cgroup_move_v1_procs(_ctx: FExitContext) -> i32 {
+    unsafe { end_move(true) };
+    0
+}
+
+/// fexit cgroup1_tasks_write(of, buf, nbytes, off, ret@4): a v1
+/// hierarchy's `tasks`.
+#[fexit(function = "cgroup1_tasks_write")]
+pub fn cgroup_move_v1_tasks(_ctx: FExitContext) -> i32 {
+    unsafe { end_move(true) };
     0
 }
 

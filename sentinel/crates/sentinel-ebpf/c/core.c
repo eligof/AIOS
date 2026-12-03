@@ -714,10 +714,31 @@ static __always_inline int pid_task_tgid(const struct pid *pid, unsigned int *tg
 	return 0;
 }
 
-/* For a write-open of /proc/<pid>/oom_score_adj or oom_adj (procfs, those
- * names): 1, with the tgid of the task it belongs to. 0 for every other
- * file; negative when such a file's task cannot be read. */
-int shim_proc_oom_target(const void *file, unsigned int *tgid)
+/* The class of a /proc/<pid>/ file whose write changes that task, not its
+ * writer (S5 §1.2, §1.5): 1 oom_score_adj or oom_adj (the OOM killer's
+ * choice), 2 autogroup or timerslack_ns (its scheduling: the kernel checks
+ * the writer's nice and CAP_SYS_NICE, never the target's guard); 0 none. */
+static __always_inline int proc_task_knob_class(const char *n)
+{
+	if (n[0] == 'o' && n[1] == 'o' && n[2] == 'm' && n[3] == '_' &&
+	    ((n[4] == 'a' && n[5] == 'd' && n[6] == 'j' && n[7] == 0) ||
+	     (n[4] == 's' && n[5] == 'c' && n[6] == 'o' && n[7] == 'r' && n[8] == 'e' &&
+	      n[9] == '_' && n[10] == 'a' && n[11] == 'd' && n[12] == 'j' && n[13] == 0)))
+		return 1;
+	if (n[0] == 'a' && n[1] == 'u' && n[2] == 't' && n[3] == 'o' && n[4] == 'g' &&
+	    n[5] == 'r' && n[6] == 'o' && n[7] == 'u' && n[8] == 'p' && n[9] == 0)
+		return 2;
+	if (n[0] == 't' && n[1] == 'i' && n[2] == 'm' && n[3] == 'e' && n[4] == 'r' &&
+	    n[5] == 's' && n[6] == 'l' && n[7] == 'a' && n[8] == 'c' && n[9] == 'k' &&
+	    n[10] == '_' && n[11] == 'n' && n[12] == 's' && n[13] == 0)
+		return 2;
+	return 0;
+}
+
+/* For a write-open of one of those /proc/<pid>/ files: its class (above),
+ * with the tgid of the task it belongs to; 0 for every other file; the
+ * class negated when such a file's task cannot be read. */
+int shim_proc_task_knob(const void *file, unsigned int *tgid)
 {
 	const struct file *f = file;
 	const struct inode *inode = 0;
@@ -729,6 +750,7 @@ int shim_proc_oom_target(const void *file, unsigned int *tgid)
 	unsigned long magic = 0;
 	unsigned long off = bpf_core_field_offset(((struct proc_inode *)0)->vfs_inode);
 	char n[16] = {};
+	int class;
 
 	if (BPF_CORE_READ_INTO(&inode, f, f_inode) || !inode)
 		return 0;
@@ -742,18 +764,15 @@ int shim_proc_oom_target(const void *file, unsigned int *tgid)
 		return 0;
 	if (bpf_probe_read_kernel_str(n, sizeof(n), name) < 0)
 		return 0;
-	if (!(n[0] == 'o' && n[1] == 'o' && n[2] == 'm' && n[3] == '_'))
-		return 0;
-	if (!((n[4] == 'a' && n[5] == 'd' && n[6] == 'j' && n[7] == 0) ||
-	      (n[4] == 's' && n[5] == 'c' && n[6] == 'o' && n[7] == 'r' && n[8] == 'e' &&
-	       n[9] == '_' && n[10] == 'a' && n[11] == 'd' && n[12] == 'j' && n[13] == 0)))
+	class = proc_task_knob_class(n);
+	if (!class)
 		return 0;
 	pi = (const void *)((const char *)inode - off);
 	if (BPF_CORE_READ_INTO(&pid, pi, pid) || !pid)
-		return -1;
+		return -class;
 	if (pid_task_tgid(pid, tgid))
-		return -1;
-	return 1;
+		return -class;
+	return class;
 }
 
 /* A perf event's target task (event->hw.target): 1 with its tgid, 0 for an

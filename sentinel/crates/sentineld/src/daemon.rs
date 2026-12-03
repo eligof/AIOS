@@ -130,7 +130,7 @@ pub fn guard_message(reason: GuardReason) -> &'static str {
         }
         GuardReason::Sched => {
             "refused: a change to sentineld's scheduling (policy, priority, CPU affinity, nice \
-             value or I/O priority)"
+             value, I/O priority, autogroup nice or timer slack)"
         }
         GuardReason::CgroupV1 => {
             "sentineld was moved to a cgroup v1 hierarchy mounted before the guard was up, whose \

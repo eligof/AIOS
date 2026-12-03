@@ -28,7 +28,7 @@ AssertPathIsMountPoint=/sys/fs/bpf
 
 [Service]
 Type=notify
-Slice=aios-sentinel-daemon.slice
+Slice=aios_sentinel.slice
 # Should a stop be asked for anyway, give up on it quickly: the signals the
 # manager would send are refused.
 TimeoutStopSec=5s

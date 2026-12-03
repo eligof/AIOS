@@ -92,23 +92,30 @@ pub const LSM_PROGRAMS: [(&str, &str); 39] = [
 
 /// The non-LSM programs: two BTF tracepoints, the fentry/fexit programs of
 /// `TRACING_PROGRAMS`, one tracepoint.
-pub const OTHER_PROGRAMS: [&str; 6] = [
+pub const OTHER_PROGRAMS: [&str; 9] = [
     "fork",
     "exit",
     "write_refused",
     "cgroup_move_start",
-    "cgroup_move_end",
+    "cgroup_move_procs",
+    "cgroup_move_threads",
+    "cgroup_move_v1_procs",
+    "cgroup_move_v1_tasks",
     "memfd",
 ];
 
 /// The fentry/fexit programs as `(program name, kernel function, fexit?)`.
-/// The pair on `cgroup_procs_write_*` learns which task a write to
-/// `cgroup.procs` or `cgroup.threads` moves, for `guard_cgroup_move` to
-/// refuse a move of the daemon (S5 §1.5).
-pub const TRACING_PROGRAMS: [(&str, &str, bool); 3] = [
+/// `cgroup_move_start` learns which task a write to `cgroup.procs` or
+/// `cgroup.threads` moves, for `guard_cgroup_move` to refuse a move of the
+/// daemon; the four on the write ops themselves end the move -- on 7.3
+/// `cgroup_procs_write_finish` is inlined into cgroup2's (S5 §1.5).
+pub const TRACING_PROGRAMS: [(&str, &str, bool); 6] = [
     ("write_refused", "path_openat", true),
     ("cgroup_move_start", "cgroup_procs_write_start", true),
-    ("cgroup_move_end", "cgroup_procs_write_finish", false),
+    ("cgroup_move_procs", "cgroup_procs_write", true),
+    ("cgroup_move_threads", "cgroup_threads_write", true),
+    ("cgroup_move_v1_procs", "cgroup1_procs_write", true),
+    ("cgroup_move_v1_tasks", "cgroup1_tasks_write", true),
 ];
 
 /// The programs whose links can be pinned, and so survive a restart.
@@ -117,7 +124,7 @@ pub const TRACING_PROGRAMS: [(&str, &str, bool); 3] = [
 /// gives no `FdLink` for a `TracePointLink`, so there is nothing to pin. A
 /// restart that reuses the pins therefore re-attaches that one program —
 /// cheap, and the alternative is losing memfd events after every restart.
-pub const PINNED_LINKS: [&str; 44] = [
+pub const PINNED_LINKS: [&str; 47] = [
     "exec_commit",
     "task_alloc",
     "exec",
@@ -161,7 +168,10 @@ pub const PINNED_LINKS: [&str; 44] = [
     "exit",
     "write_refused",
     "cgroup_move_start",
-    "cgroup_move_end",
+    "cgroup_move_procs",
+    "cgroup_move_threads",
+    "cgroup_move_v1_procs",
+    "cgroup_move_v1_tasks",
 ];
 
 pub fn map_pin_path(name: &str) -> PathBuf {
@@ -2589,7 +2599,7 @@ mod tests {
         assert_eq!(MAP_NAMES.len(), 25);
         assert!(MAP_NAMES.contains(&"ACTIVE_SET"));
         assert!(PINNED_LINKS.contains(&"guard_pivotroot"));
-        assert_eq!(PINNED_LINKS.len(), 44);
+        assert_eq!(PINNED_LINKS.len(), 47);
     }
 
     #[test]
@@ -2952,8 +2962,8 @@ mod tests {
     #[test]
     fn the_cgroup_guard_marks_the_daemon_s_own_cgroup_unless_it_is_the_root() {
         assert_eq!(
-            own_cgroup_of("0::/aios-sentinel-daemon.slice/aios-sentinel.service\n"),
-            Some("/aios-sentinel-daemon.slice/aios-sentinel.service".to_string())
+            own_cgroup_of("0::/aios_sentinel.slice/aios-sentinel.service\n"),
+            Some("/aios_sentinel.slice/aios-sentinel.service".to_string())
         );
         assert_eq!(own_cgroup_of("0::/\n"), None);
         assert_eq!(own_cgroup_of(""), None);
@@ -2981,10 +2991,23 @@ mod tests {
             tracing["cgroup_move_start"],
             ("cgroup_procs_write_start", true)
         );
+        assert_eq!(tracing["cgroup_move_procs"], ("cgroup_procs_write", true));
         assert_eq!(
-            tracing["cgroup_move_end"],
-            ("cgroup_procs_write_finish", false)
+            tracing["cgroup_move_threads"],
+            ("cgroup_threads_write", true)
         );
+        assert_eq!(
+            tracing["cgroup_move_v1_procs"],
+            ("cgroup1_procs_write", true)
+        );
+        assert_eq!(
+            tracing["cgroup_move_v1_tasks"],
+            ("cgroup1_tasks_write", true)
+        );
+        // Not cgroup_procs_write_finish: inlined into cgroup2's write on 7.3.
+        assert!(!tracing
+            .values()
+            .any(|(f, _)| *f == "cgroup_procs_write_finish"));
         assert_eq!(tracing["write_refused"], ("path_openat", true));
         for p in [
             "guard_sched",

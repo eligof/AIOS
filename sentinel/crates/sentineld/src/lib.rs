@@ -19,6 +19,7 @@ pub mod resolve;
 pub mod sockdestroy;
 pub mod status;
 pub mod table;
+pub mod threads;
 pub mod varlink;
 
 /// Drain the `EVENTS` ring until `stop`. Blocks in `poll` on the ring fd, so

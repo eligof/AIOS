@@ -536,8 +536,11 @@ pub const GM_CG: u32 = GM_CG_SELF | GM_CG_ANCESTOR | GM_CG_CTL;
 /// The slice the daemon runs in (packaging/aios-sentinel), which holds
 /// nothing else: as the daemon's parent it is guarded whole (S5 §1.5), so
 /// its limits (`memory.max`, `cpu.max`, `pids.max`, `io.max`) are the
-/// daemon's own.
-pub const DAEMON_SLICE: &str = "aios-sentinel-daemon.slice";
+/// daemon's own. No dash: systemd reads each dash of a slice name as a
+/// level of the tree, which would put implicit parent slices -- stopped at
+/// shutdown, with limits of their own -- above it; this one sits directly
+/// under `-.slice`.
+pub const DAEMON_SLICE: &str = "aios_sentinel.slice";
 
 /// The cgroup guard's verdict on a write in a cgroup that met the marks
 /// `marks` (S5 §1.5): refused under `GM_CG_SELF` -- to PID 1 only for
@@ -551,6 +554,16 @@ pub const fn cgroup_write_refused(marks: u32, pid1: bool, pid1_shutting_down: bo
         return true;
     }
     marks & GM_CG_CTL != 0 && !pid1_shutting_down
+}
+
+/// Is a write to `cgroup.procs` or `cgroup.threads` that names a task a
+/// move the cgroup guard refuses (S5 §1.5)? Every move of one of the
+/// daemon's tasks by anyone but the daemon -- PID 1 included: systemd places
+/// a new process before it execs (clone3 `CLONE_INTO_CGROUP`, else
+/// `cg_attach`) and moves a running one only when asked
+/// (`AttachProcessesToUnit`), into a cgroup the guard does not cover.
+pub const fn cgroup_move_refused(target_is_daemon: bool, writer_is_daemon: bool) -> bool {
+    target_is_daemon && !writer_is_daemon
 }
 
 /// `CGROUP_SUPER_MAGIC` (`include/uapi/linux/magic.h`): a cgroup v1
@@ -621,8 +634,9 @@ pub enum GuardReason {
     PivotRoot = 14,
     /// A change to the daemon's scheduling by anyone but the daemon: its
     /// policy or priority, CPU affinity, nice value or I/O priority (plan
-    /// amendment 12) -- `SCHED_IDLE` or one CPU starve it as surely as a
-    /// signal stops it.
+    /// amendment 12), or a write-open of its `/proc/<pid>/autogroup` or
+    /// `timerslack_ns` -- `SCHED_IDLE`, one CPU or autogroup nice 19 starve
+    /// it as surely as a signal stops it.
     Sched = 15,
     /// The daemon moved to a cgroup v1 hierarchy: that write passes no LSM
     /// hook, so it is reported, not refused. With `CgroupV1Mount` only a
@@ -1243,6 +1257,28 @@ mod tests {
         assert!(!cgroup_write_refused(GM_GUARD, false, false));
         assert!(!cgroup_write_refused(0, false, false));
         assert_eq!(GM_CG, GM_CG_SELF | GM_CG_ANCESTOR | GM_CG_CTL);
+    }
+
+    #[test]
+    fn every_move_of_the_daemon_but_its_own_is_refused_pid_1_s_too() {
+        // (the task is the daemon's, the writer is the daemon); PID 1 has
+        // no say of its own: AttachProcessesToUnit would make it a deputy.
+        assert!(cgroup_move_refused(true, false));
+        assert!(!cgroup_move_refused(true, true));
+        assert!(!cgroup_move_refused(false, false));
+        assert!(!cgroup_move_refused(false, true));
+    }
+
+    #[test]
+    fn the_daemon_s_slice_is_the_unit_s_and_sits_under_the_root_slice() {
+        let unit = include_str!("../../../../packaging/aios-sentinel/aios-sentinel.service");
+        let slice = unit
+            .lines()
+            .find_map(|l| l.strip_prefix("Slice="))
+            .expect("Slice= in the unit");
+        assert_eq!(slice, DAEMON_SLICE);
+        assert!(!DAEMON_SLICE.contains('-'), "a dash makes a parent slice");
+        assert!(DAEMON_SLICE.ends_with(".slice"));
     }
 
     #[test]

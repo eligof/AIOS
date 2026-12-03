@@ -74,6 +74,6 @@ package() {
   install -Dm755 "$out/sentinel" "$pkgdir/usr/bin/sentinel"
   install -Dm644 "$_root/packaging/aios-sentinel/aios-sentinel.service" \
     "$pkgdir/usr/lib/systemd/system/aios-sentinel.service"
-  install -Dm644 "$_root/packaging/aios-sentinel/aios-sentinel-daemon.slice" \
-    "$pkgdir/usr/lib/systemd/system/aios-sentinel-daemon.slice"
+  install -Dm644 "$_root/packaging/aios-sentinel/aios_sentinel.slice" \
+    "$pkgdir/usr/lib/systemd/system/aios_sentinel.slice"
 }

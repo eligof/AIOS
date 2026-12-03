@@ -232,18 +232,18 @@ fn main() -> Result<()> {
     .map_err(|e| anyhow::anyhow!("cannot start the kernel side: {e}"))?;
     {
         let shutdown = real.shutdown_exe;
-        std::thread::spawn(move || take_sigterm(sigterm, shutdown));
+        sentineld::threads::start("sigterm", move || take_sigterm(sigterm, shutdown))?;
     }
     #[cfg(debug_assertions)]
     if let Some(path) = cli.test_crash_on.clone() {
-        std::thread::spawn(move || loop {
+        sentineld::threads::start("test-crash", move || loop {
             if path.exists() {
                 eprintln!("sentineld: test crash ({} appeared)", path.display());
                 // SAFETY: _exit ends the process at once, as a crash would.
                 unsafe { libc::_exit(137) };
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
-        });
+        })?;
     }
     let degraded = real.mode == Mode::Degraded;
     let rules_at = real.rules_at;
@@ -385,7 +385,7 @@ fn main() -> Result<()> {
         let daemon = daemon.clone();
         let stop = stop.clone();
         let dns_connected = dns_connected.clone();
-        std::thread::spawn(move || {
+        sentineld::threads::start("heartbeat", move || {
             while !stop.load(Ordering::Relaxed) {
                 // Lock order is daemon then kernel, everywhere: the drain and
                 // the varlink methods both need the daemon first, so taking
@@ -405,7 +405,7 @@ fn main() -> Result<()> {
                 }
                 std::thread::sleep(HEARTBEAT_INTERVAL);
             }
-        })
+        })?
     };
 
     // The pins' mount watch (S5 §1.2).
@@ -413,17 +413,19 @@ fn main() -> Result<()> {
         let daemon = daemon.clone();
         let kernel = kernel.clone();
         let stop = stop.clone();
-        std::thread::spawn(move || sentineld::pinwatch::run(daemon, kernel, stop))
+        sentineld::threads::start("pinwatch", move || {
+            sentineld::pinwatch::run(daemon, kernel, stop)
+        })?
     };
 
     let drain = {
         let daemon = daemon.clone();
         let kernel = kernel.clone();
         let stop = stop.clone();
-        std::thread::spawn(move || {
+        sentineld::threads::start("drain", move || {
             let Some(mut ring) = ring else { return };
             sentineld::drain(&mut ring, daemon, kernel, stop);
-        })
+        })?
     };
 
     let listener = sentineld::varlink::bind(&cli.socket)
@@ -440,7 +442,9 @@ fn main() -> Result<()> {
         let kernel = kernel.clone();
         let connected = dns_connected.clone();
         let stop = stop.clone();
-        std::thread::spawn(move || sentineld::dns::run(daemon, kernel, connected, stop))
+        sentineld::threads::start("dns", move || {
+            sentineld::dns::run(daemon, kernel, connected, stop)
+        })?
     };
 
     // 8. Ready.
@@ -457,8 +461,13 @@ fn main() -> Result<()> {
         }
         match conn {
             Ok(c) => {
+                // A thread per client; none to be had (a pids.max reached)
+                // drops this client, never the daemon (S5 §1.5, review).
                 let svc = svc.clone();
-                std::thread::spawn(move || sentineld::varlink::serve_conn(c, svc));
+                sentineld::threads::serve_or_drop(
+                    Box::new(move || sentineld::varlink::serve_conn(c, svc)),
+                    sentineld::threads::connection_thread,
+                );
             }
             Err(e) => eprintln!("sentineld: accept failed: {e}"),
         }

@@ -30,7 +30,7 @@ setup() {
     ROOT=$(readlink -f "$BATS_TEST_DIRNAME/../..")
     PKGBUILD=$ROOT/packaging/aios-sentinel/PKGBUILD
     UNIT=$ROOT/packaging/aios-sentinel/aios-sentinel.service
-    SLICE=$ROOT/packaging/aios-sentinel/aios-sentinel-daemon.slice
+    SLICE=$ROOT/packaging/aios-sentinel/aios_sentinel.slice
     SRCDIR=$BATS_TEST_TMPDIR/src
     BIN=$SRCDIR/target/x86_64-unknown-linux-gnu/release
     mkdir -p "$BIN"
@@ -114,7 +114,7 @@ namespace_lines() {
 }
 
 @test "aios-sentinel.service runs in its own slice, is not isolated away and gives up a stop quickly" {
-    grep -Eqx 'Slice=aios-sentinel-daemon.slice' "$UNIT"
+    grep -Eqx 'Slice=aios_sentinel.slice' "$UNIT"
     grep -Eqx 'IgnoreOnIsolate=yes' "$UNIT"
     grep -Eqx 'TimeoutStopSec=5s' "$UNIT"
     grep -Eqx 'OOMScoreAdjust=-1000' "$UNIT"
@@ -122,6 +122,15 @@ namespace_lines() {
 
 @test "aios-sentinel.service starts after the ld.so.cache rebuild it would refuse" {
     grep -Eq '^After=.*\bldconfig\.service\b' "$UNIT"
+}
+
+@test "the daemon's slice sits directly under the root slice" {
+    # systemd reads every dash of a slice name as a level of the tree: a
+    # dash would make implicit parent slices, with default dependencies
+    # (stopped at shutdown) and limits of their own the guard cannot see.
+    slice=$(sed -n 's/^Slice=//p' "$UNIT")
+    [ "$slice" = "$(basename "$SLICE")" ]
+    [[ "$slice" != *-* ]] || { echo "dash in $slice"; return 1; }
 }
 
 @test "the daemon's slice is not stopped at shutdown" {
@@ -132,6 +141,6 @@ namespace_lines() {
 }
 
 @test "package() installs the daemon's slice next to its unit" {
-    grep -Fq 'packaging/aios-sentinel/aios-sentinel-daemon.slice' "$PKGBUILD"
-    grep -Fq '/usr/lib/systemd/system/aios-sentinel-daemon.slice' "$PKGBUILD"
+    grep -Fq 'packaging/aios-sentinel/aios_sentinel.slice' "$PKGBUILD"
+    grep -Fq '/usr/lib/systemd/system/aios_sentinel.slice' "$PKGBUILD"
 }

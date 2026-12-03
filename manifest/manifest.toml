@@ -34,7 +34,11 @@ enable = [
   "usbguard", "fwupd-refresh.timer", "apparmor",
 ]
 disable = []
-mask    = []
+# A soft reboot keeps the kernel and Sentinel's pins but starts the next
+# generation's sentineld, which they do not trust, and never runs
+# systemd-shutdown, the only process the kernel lets stop the old one
+# (S5 §2.2). A generation needs a full reboot anyway: each has its own UKI.
+mask    = ["systemd-soft-reboot.service"]
 
 [files]
 # Only paths under /etc. mode defaults to "0644", owner/group to "root".

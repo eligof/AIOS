@@ -101,3 +101,9 @@ pub static BPF_LOADERS: HashMap<FileId, u8> = HashMap::with_max_entries(MAX_BPF_
 /// is refused to all but the daemon and PID 1.
 #[map]
 pub static DENY_KFUNCS: HashMap<u32, u8> = HashMap::with_max_entries(MAX_DENY_KFUNCS as u32, 0);
+/// The thread whose write to a `cgroup.procs` or `cgroup.threads` names one
+/// of the daemon's tasks, by `pid_tgid`, from the kernel's parse of the
+/// write to its permission check (S5 §1.5); 0 for none. One slot: the
+/// kernel holds `cgroup_mutex` across both, so no two such writes overlap.
+#[map]
+pub static CGROUP_MOVE: Array<u64> = Array::with_max_entries(1, 0);

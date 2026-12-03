@@ -268,8 +268,14 @@ unsafe fn try_open(ctx: &LsmContext) -> Result<i32, i32> {
                 // The file guard (S5 §1.4): a guarded file, however it was
                 // reached -- an old hardlink, open_by_handle_at -- or
                 // anything under a guarded directory.
-                if shim::dentry_marks(dentry) & GM_GUARD != 0 {
+                let m = shim::open_marks(dentry);
+                if m & GM_GUARD != 0 {
                     return Err(crate::guard::refuse(GuardReason::File));
+                }
+                // The cgroup guard (S5 §1.5): any file in the daemon's
+                // cgroup, and cgroup.kill/cgroup.freeze of a parent of it.
+                if crate::guard::cgroup_write_refused(m) {
+                    return Err(crate::guard::refuse(GuardReason::Cgroup));
                 }
             }
         }

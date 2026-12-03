@@ -295,6 +295,8 @@ static __always_inline int file_id_of(const struct inode *inode, struct sentinel
 /* sentinel_common::wire::GM_* and MAX_GUARD_IDS. */
 #define SENTINEL_GM_GUARD 1u
 #define SENTINEL_GM_ANCESTOR 2u
+#define SENTINEL_GM_CG_SELF 4u
+#define SENTINEL_GM_CG_ANCESTOR 8u
 #define SENTINEL_MAX_GUARD_IDS 1024
 /* How many dentries a walk looks at: the target and seven ancestors. */
 #define SENTINEL_GUARD_WALK 8
@@ -327,19 +329,24 @@ static __always_inline __u32 marks_of(const struct inode *inode)
 /* OR of the marks on `d` and up to seven ancestors on its filesystem. A
  * negative dentry (a name being created) has no inode: its parent is
  * checked. A dentry is the same object through every bind mount and mount
- * namespace, and an inode's FileId is the same through every hardlink. */
-static __always_inline __u32 walk_marks(const struct dentry *d)
+ * namespace, and an inode's FileId is the same through every hardlink.
+ * `parent`, when not NULL, gets the marks of the parent alone. */
+static __always_inline __u32 walk_marks(const struct dentry *d, __u32 *parent)
 {
 	__u32 acc = 0;
 
 	for (int i = 0; i < SENTINEL_GUARD_WALK; i++) {
 		const struct inode *inode = 0;
 		const struct dentry *p = 0;
+		__u32 m = 0;
 
 		if (!d)
 			break;
 		if (!BPF_CORE_READ_INTO(&inode, d, d_inode))
-			acc |= marks_of(inode);
+			m = marks_of(inode);
+		acc |= m;
+		if (parent && i == 1)
+			*parent = m;
 		if (BPF_CORE_READ_INTO(&p, d, d_parent) || p == d)
 			break;
 		d = p;
@@ -350,7 +357,63 @@ static __always_inline __u32 walk_marks(const struct dentry *d)
 /* The marks on a struct dentry* and its ancestors. */
 int shim_dentry_marks(const void *dentry)
 {
-	return walk_marks(dentry);
+	return walk_marks(dentry, 0);
+}
+
+/* ---- the daemon's cgroup (S5 §1.5) ---- */
+
+/* Is the dentry's name cgroup.kill or cgroup.freeze? 1 also when the name
+ * cannot be read: asked only in a parent of the daemon's cgroup, it fails
+ * closed. */
+static __always_inline int cg_kill_or_freeze(const struct dentry *d)
+{
+	const unsigned char *name = 0;
+	char n[16] = {};
+
+	if (BPF_CORE_READ_INTO(&name, d, d_name.name) || !name)
+		return 1;
+	if (bpf_probe_read_kernel_str(n, sizeof(n), name) < 0)
+		return 1;
+	if (!(n[0] == 'c' && n[1] == 'g' && n[2] == 'r' && n[3] == 'o' && n[4] == 'u' &&
+	      n[5] == 'p' && n[6] == '.'))
+		return 0;
+	if (n[7] == 'k' && n[8] == 'i' && n[9] == 'l' && n[10] == 'l' && n[11] == 0)
+		return 1;
+	return n[7] == 'f' && n[8] == 'r' && n[9] == 'e' && n[10] == 'e' && n[11] == 'z' &&
+	       n[12] == 'e' && n[13] == 0;
+}
+
+/* The marks a write-open of a struct dentry* meets: the walk's (S5 §1.4),
+ * with GM_CG_SELF added for cgroup.kill or cgroup.freeze directly in a
+ * directory marked GM_CG_ANCESTOR -- either would take the daemon down with
+ * every other cgroup below that parent (S5 §1.5). One walk, one lookup per
+ * level, as for every other write-open; the name is read only in such a
+ * parent. */
+int shim_open_marks(const void *dentry)
+{
+	__u32 parent = 0;
+	__u32 m = walk_marks(dentry, &parent);
+
+	if ((parent & SENTINEL_GM_CG_ANCESTOR) && cg_kill_or_freeze(dentry))
+		m |= SENTINEL_GM_CG_SELF;
+	return m;
+}
+
+/* 1 when a struct inode* is a regular file carrying GM_CG_SELF itself: one
+ * of the daemon's cgroup's files -- its cgroup.procs, as the permission
+ * check of clone3(CLONE_INTO_CGROUP) names it, with no path -- else 0.
+ * Directories are left alone: creating and removing names in them is not
+ * a write the cgroup guard refuses. */
+int shim_inode_cg_self(const void *inode)
+{
+	const struct inode *i = inode;
+	unsigned short mode = 0;
+
+	if (!i || BPF_CORE_READ_INTO(&mode, i, i_mode))
+		return 0;
+	if ((mode & 0170000) != 0100000)
+		return 0;
+	return (marks_of(i) & SENTINEL_GM_CG_SELF) != 0;
 }
 
 /* The same from a struct path*'s dentry. */
@@ -361,7 +424,7 @@ int shim_path_marks(const void *path)
 
 	if (BPF_CORE_READ_INTO(&d, p, dentry))
 		return 0;
-	return walk_marks(d);
+	return walk_marks(d, 0);
 }
 
 /* The marks on a struct path*'s own inode only (a mount point's GM_GUARD,

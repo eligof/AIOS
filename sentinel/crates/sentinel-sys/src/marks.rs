@@ -7,7 +7,8 @@
 //! namespace reaches the same inode, and so the same entry. A `FileId`
 //! names an inode only while the inode lives -- a freed inode number goes
 //! to the next new file -- so every marked inode is held open (`HeldMarks`)
-//! for as long as the daemon runs.
+//! for as long as the daemon runs. The cgroup guard (S5 §1.5) marks the
+//! daemon's cgroup the same way.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -15,7 +16,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use sentinel_common::wire::{GM_ANCESTOR, GM_GUARD};
+use sentinel_common::wire::{GM_ANCESTOR, GM_CG, GM_CG_ANCESTOR, GM_CG_SELF, GM_GUARD};
 
 pub use sentinel_common::wire::FileId;
 
@@ -64,6 +65,80 @@ fn collect(p: &Path, depth: usize, out: &mut BTreeMap<PathBuf, u32>) -> io::Resu
         }
     }
     Ok(())
+}
+
+/// The cgroup directories the cgroup guard marks (S5 §1.5): the daemon's
+/// own (`rel`, its cgroup v2 path as `/proc/self/cgroup` gives it) gets
+/// `GM_CG_SELF`, each ancestor up to and including `root` (the cgroup2
+/// mount) `GM_CG_ANCESTOR`. Empty in the root cgroup, whose files every
+/// service writes, and for a path that is not plainly below the root (a
+/// cgroup namespace shows a cgroup outside it as `/../x`): joined to the
+/// root it would name a directory that is no cgroup at all.
+pub fn cgroup_targets(root: &Path, rel: &str) -> Vec<(PathBuf, u32)> {
+    let rel = rel.trim_matches('/');
+    if rel.is_empty()
+        || rel
+            .split('/')
+            .any(|c| c.is_empty() || c == "." || c == "..")
+    {
+        return Vec::new();
+    }
+    let own = root.join(rel);
+    let mut out = vec![(own.clone(), GM_CG_SELF)];
+    let mut cur = own.parent();
+    while let Some(p) = cur {
+        out.push((p.to_path_buf(), GM_CG_ANCESTOR));
+        if p == root {
+            break;
+        }
+        cur = p.parent();
+    }
+    out
+}
+
+/// The files the cgroup guard marks by their own identity (S5 §1.5), for
+/// the directories `cgroup_targets` gave: every file in the daemon's
+/// cgroup, and `cgroup.kill` and `cgroup.freeze` of each ancestor that has
+/// them, each `GM_CG_SELF`. Reached by a handle, a file is no name under a
+/// marked directory; and clone3(`CLONE_INTO_CGROUP`)'s permission check
+/// names the daemon's `cgroup.procs` by its inode alone. Child cgroups are
+/// left to the directory's mark. An error when the daemon's cgroup cannot
+/// be listed.
+pub fn cgroup_files(dirs: &[(PathBuf, u32)]) -> io::Result<Vec<(PathBuf, u32)>> {
+    let mut out = Vec::new();
+    for (dir, bits) in dirs {
+        if bits & GM_CG_SELF != 0 {
+            let mut files = Vec::new();
+            for ent in std::fs::read_dir(dir)? {
+                let ent = ent?;
+                if ent.file_type()?.is_file() {
+                    files.push(ent.path());
+                }
+            }
+            files.sort();
+            out.extend(files.into_iter().map(|p| (p, GM_CG_SELF)));
+        } else if bits & GM_CG_ANCESTOR != 0 {
+            for name in ["cgroup.kill", "cgroup.freeze"] {
+                let p = dir.join(name);
+                if p.is_file() {
+                    out.push((p, GM_CG_SELF));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The `GUARD_IDS` updates that take the cgroup guard's bits off every
+/// inode no longer among `keep` (S5 §1.5): a restarted daemon's cgroup is a
+/// new directory with new files, and the previous one's entries would fill
+/// the map. Each such entry keeps its other bits; `0` means remove it.
+pub fn stale_cgroup_marks(entries: &[(FileId, u32)], keep: &[FileId]) -> Vec<(FileId, u32)> {
+    entries
+        .iter()
+        .filter(|(id, m)| m & GM_CG != 0 && !keep.contains(id))
+        .map(|(id, m)| (*id, m & !GM_CG))
+        .collect()
 }
 
 /// Where marks go, keyed by an fd to the inode.
@@ -441,5 +516,94 @@ ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0  [vsyscall]
     #[test]
     fn a_process_that_is_not_there_maps_nothing() {
         assert!(mapped_files(Path::new("/proc/nonexistent-sentinel")).is_err());
+    }
+
+    #[test]
+    fn the_daemon_cgroup_is_self_and_every_ancestor_up_to_the_root_is_an_ancestor() {
+        use sentinel_common::wire::{GM_CG_ANCESTOR, GM_CG_SELF};
+        let root = Path::new("/sys/fs/cgroup");
+        assert_eq!(
+            cgroup_targets(root, "/system.slice/aios-sentinel.service"),
+            vec![
+                (root.join("system.slice/aios-sentinel.service"), GM_CG_SELF),
+                (root.join("system.slice"), GM_CG_ANCESTOR),
+                (root.to_path_buf(), GM_CG_ANCESTOR),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_root_cgroup_is_not_guarded() {
+        let root = Path::new("/sys/fs/cgroup");
+        assert!(cgroup_targets(root, "/").is_empty());
+        assert!(cgroup_targets(root, "").is_empty());
+    }
+
+    #[test]
+    fn a_cgroup_path_that_leaves_the_root_marks_nothing() {
+        // A cgroup namespace shows a cgroup outside it as "/../x": joined to
+        // the root it would name a directory that is no cgroup at all.
+        let root = Path::new("/sys/fs/cgroup");
+        assert!(cgroup_targets(root, "/../../x.service").is_empty());
+        assert!(cgroup_targets(root, "/a.slice/../b.service").is_empty());
+        assert!(cgroup_targets(root, "/a.slice/./b.service").is_empty());
+    }
+
+    #[test]
+    fn every_file_of_the_daemon_cgroup_and_kill_and_freeze_of_each_ancestor_are_marked() {
+        use sentinel_common::wire::GM_CG_SELF;
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let slice = root.join("a.slice");
+        let svc = slice.join("b.service");
+        std::fs::create_dir_all(svc.join("child")).unwrap();
+        for f in ["cgroup.procs", "cgroup.kill", "cgroup.freeze", "memory.max"] {
+            std::fs::write(svc.join(f), b"").unwrap();
+            std::fs::write(slice.join(f), b"").unwrap();
+        }
+        // The root cgroup has neither cgroup.kill nor cgroup.freeze.
+        std::fs::write(root.join("cgroup.procs"), b"").unwrap();
+        let dirs = cgroup_targets(root, "/a.slice/b.service");
+        let files: BTreeMap<PathBuf, u32> = cgroup_files(&dirs).unwrap().into_iter().collect();
+        let want: BTreeMap<PathBuf, u32> = [
+            svc.join("cgroup.freeze"),
+            svc.join("cgroup.kill"),
+            svc.join("cgroup.procs"),
+            svc.join("memory.max"),
+            slice.join("cgroup.freeze"),
+            slice.join("cgroup.kill"),
+        ]
+        .into_iter()
+        .map(|p| (p, GM_CG_SELF))
+        .collect();
+        assert_eq!(
+            files, want,
+            "no child cgroup, no other file of an ancestor, nothing of the root"
+        );
+    }
+
+    #[test]
+    fn a_daemon_cgroup_that_cannot_be_read_is_an_error() {
+        let d = tempfile::tempdir().unwrap();
+        let dirs = cgroup_targets(d.path(), "/gone.service");
+        assert!(cgroup_files(&dirs).is_err());
+    }
+
+    #[test]
+    fn a_previous_cgroup_loses_its_marks_and_nothing_else_does() {
+        use sentinel_common::wire::{GM_CG_ANCESTOR, GM_CG_SELF};
+        let id = |ino| FileId::dev(0, 40, ino);
+        let entries = [
+            (id(1), GM_CG_SELF),                   // a previous daemon's cgroup
+            (id(2), GM_CG_ANCESTOR),               // a parent, still marked
+            (id(3), GM_GUARD),                     // the file guard's
+            (id(4), GM_GUARD | GM_CG_SELF),        // both: the file guard's stays
+            (id(5), GM_CG_SELF),                   // this daemon's cgroup
+            (id(6), GM_ANCESTOR | GM_CG_ANCESTOR), // a previous parent
+        ];
+        assert_eq!(
+            stale_cgroup_marks(&entries, &[id(2), id(5)]),
+            vec![(id(1), 0), (id(4), GM_GUARD), (id(6), GM_ANCESTOR)]
+        );
     }
 }

@@ -7,23 +7,26 @@
 //! A tgid is never trusted: it outlives the process that owned it.
 
 use crate::maps::{
-    BPF_LOADERS, CONFIG, DENY_KFUNCS, GUARDED_BPF, GUARDED_MNTPTS, GUARDED_SYSFILES, SENTINEL_EXE,
-    SHUTDOWN_EXE, TRUST,
+    BPF_LOADERS, CGROUP_MOVE, CONFIG, DENY_KFUNCS, GUARDED_BPF, GUARDED_MNTPTS, GUARDED_SYSFILES,
+    SENTINEL_EXE, SHUTDOWN_EXE, TRUST,
 };
 use crate::{emit, facts_kern, shim};
 use aya_ebpf::bindings::task_struct;
 use aya_ebpf::helpers::bpf_get_current_pid_tgid;
 use aya_ebpf::helpers::generated::bpf_get_current_task_btf;
-use aya_ebpf::{macros::lsm, programs::LsmContext};
+use aya_ebpf::{
+    macros::{fentry, fexit, lsm},
+    programs::{FEntryContext, FExitContext, LsmContext},
+};
 use core::ffi::c_void;
 use sentinel_common::event::EventKind;
 use sentinel_common::wire::{
-    all_kfuncs_refused, bpf_guard_key, ctx_write_refused, loader_prog_type, prog_insn_refused,
-    struct_ops_refused, FileId, GuardReason, KVerdict, RawEvent, BPF_CMD_MAP_FD_HOOK,
-    BPF_CMD_PROG_FD_HOOK, BPF_CMD_PROG_LOAD_HOOK, BPF_KIND_LINK, BPF_KIND_MAP, BPF_KIND_MOUNT,
-    BPF_KIND_PROG, BPF_PROG_TYPE_STRUCT_OPS, CFG_SELFGUARD, DENY_KFUNCS_RESOLVED, GM_ANCESTOR,
-    GM_GUARD, MARK_DAEMON, MARK_LOADER, SYSFILE_KEEP, SYSFILE_KILL_SWITCH, SYSFILE_LOADER,
-    SYSFILE_USR,
+    all_kfuncs_refused, bpf_guard_key, ctx_write_refused, is_err_ptr, loader_prog_type,
+    prog_insn_refused, struct_ops_refused, write_check_without_open, FileId, GuardReason, KVerdict,
+    RawEvent, BPF_CMD_MAP_FD_HOOK, BPF_CMD_PROG_FD_HOOK, BPF_CMD_PROG_LOAD_HOOK, BPF_KIND_LINK,
+    BPF_KIND_MAP, BPF_KIND_MOUNT, BPF_KIND_PROG, BPF_PROG_TYPE_STRUCT_OPS, CFG_SELFGUARD,
+    DENY_KFUNCS_RESOLVED, GM_ANCESTOR, GM_CG_SELF, GM_GUARD, MARK_DAEMON, MARK_LOADER,
+    SYSFILE_KEEP, SYSFILE_KILL_SWITCH, SYSFILE_LOADER, SYSFILE_USR,
 };
 
 pub fn selfguard_on() -> bool {
@@ -440,6 +443,151 @@ pub fn guard_rlimit(ctx: LsmContext) -> i32 {
     }
 }
 
+/// The daemon's scheduling (plan amendment 12): only the daemon changes
+/// it. `SCHED_IDLE`, one CPU, the highest nice value or the idle I/O class
+/// starve the daemon as surely as a signal stops it, and none of them
+/// passes task_kill. Decided before anything is reported, as `guard_rlimit`.
+unsafe fn sched_refusal(p: *mut task_struct) -> i32 {
+    if selfguard_on() && is_daemon(p) && !current_is_daemon() {
+        refuse(GuardReason::Sched)
+    } else {
+        0
+    }
+}
+
+/// task_setscheduler(p, ret@1): `sched_setscheduler(2)`, `sched_setattr(2)`,
+/// `sched_setparam(2)` and `sched_setaffinity(2)` of one of the daemon's
+/// threads.
+#[lsm(hook = "task_setscheduler")]
+pub fn guard_sched(ctx: LsmContext) -> i32 {
+    unsafe {
+        let ret: i64 = ctx.arg(1);
+        if ret != 0 {
+            return ret as i32;
+        }
+        sched_refusal(ctx.arg(0))
+    }
+}
+
+/// task_setnice(p, nice, ret@2): `setpriority(2)` of one of the daemon's
+/// threads.
+#[lsm(hook = "task_setnice")]
+pub fn guard_nice(ctx: LsmContext) -> i32 {
+    unsafe {
+        let ret: i64 = ctx.arg(2);
+        if ret != 0 {
+            return ret as i32;
+        }
+        sched_refusal(ctx.arg(0))
+    }
+}
+
+/// task_setioprio(p, ioprio, ret@2): `ioprio_set(2)` of one of the daemon's
+/// threads.
+#[lsm(hook = "task_setioprio")]
+pub fn guard_ioprio(ctx: LsmContext) -> i32 {
+    unsafe {
+        let ret: i64 = ctx.arg(2);
+        if ret != 0 {
+            return ret as i32;
+        }
+        sched_refusal(ctx.arg(0))
+    }
+}
+
+/// The cgroup guard (S5 §1.5) on a write-open that met the marks `m`
+/// (`shim::open_marks`): anything in the daemon's cgroup, and `cgroup.kill`
+/// or `cgroup.freeze` of a parent of it, is refused to everyone but the
+/// daemon -- let through before this is asked -- and PID 1, which manages
+/// the unit's cgroup (it creates, limits, freezes and removes it).
+#[inline(always)]
+pub fn cgroup_write_refused(m: u32) -> bool {
+    m & GM_CG_SELF != 0 && current_tgid() != 1
+}
+
+/// fexit cgroup_procs_write_start(buf, threadgroup, lock_mode) -> task@3:
+/// the task a write to `cgroup.procs` or `cgroup.threads` names, as the
+/// kernel resolved it -- from its own copy of the buffer, in the writer's
+/// pid namespace -- with `cgroup_mutex` held and before its permission
+/// check (S5 §1.5). When that is one of the daemon's tasks and the writer is
+/// neither the daemon nor PID 1, the writer is recorded in `CGROUP_MOVE`
+/// for `guard_cgroup_move` to refuse the check; any other write clears the
+/// slot. The destination's files are nobody's: the move itself is judged.
+#[fexit(function = "cgroup_procs_write_start")]
+pub fn cgroup_move_start(ctx: FExitContext) -> i32 {
+    unsafe {
+        let task: *mut task_struct = ctx.arg(3);
+        let mover = if !task.is_null()
+            && !is_err_ptr(task as u64)
+            && selfguard_on()
+            && is_daemon(task)
+            && !current_is_daemon()
+            && current_tgid() != 1
+        {
+            bpf_get_current_pid_tgid()
+        } else {
+            0
+        };
+        if let Some(slot) = CGROUP_MOVE.get_ptr_mut(0) {
+            *slot = mover;
+        }
+    }
+    0
+}
+
+/// inode_permission(inode, mask, ret@2), for the write check the kernel
+/// makes without an open -- `cgroup_may_write`, of a migration's common
+/// ancestor and of the destination of clone3(`CLONE_INTO_CGROUP`) (S5
+/// §1.5). Refused: the check of a write `cgroup_move_start` found to name
+/// one of the daemon's tasks -- a move of the daemon or of one of its
+/// threads, to any cgroup -- and, for everyone but the daemon and PID 1,
+/// spawning into the daemon's cgroup, whose `cgroup.procs` carries
+/// `GM_CG_SELF` itself. Every other check returns at the mask test.
+#[lsm(hook = "inode_permission")]
+pub fn guard_cgroup_move(ctx: LsmContext) -> i32 {
+    unsafe {
+        let ret: i64 = ctx.arg(2);
+        if ret != 0 {
+            return ret as i32;
+        }
+        let mask: u32 = ctx.arg(1);
+        if !write_check_without_open(mask) {
+            return 0;
+        }
+        if let Some(slot) = CGROUP_MOVE.get_ptr_mut(0) {
+            if *slot != 0 && *slot == bpf_get_current_pid_tgid() {
+                *slot = 0;
+                return refuse(GuardReason::Cgroup);
+            }
+        }
+        if !selfguard_on() || current_is_daemon() || current_tgid() == 1 {
+            return 0;
+        }
+        if shim::inode_cg_self(ctx.arg(0)) {
+            return refuse(GuardReason::Cgroup);
+        }
+        0
+    }
+}
+
+/// fentry cgroup_procs_write_finish(task, lock_mode): the end of every write
+/// `cgroup_move_start` saw, `cgroup_mutex` still held. A slot nothing took
+/// is a move of the daemon that met no permission check: a cgroup v1
+/// hierarchy's `cgroup.procs` or `tasks`, whose writes make none -- no hook
+/// can refuse it, so it is reported (S5 §1.8). The slot is cleared.
+#[fentry(function = "cgroup_procs_write_finish")]
+pub fn cgroup_move_end(_ctx: FEntryContext) -> i32 {
+    unsafe {
+        if let Some(slot) = CGROUP_MOVE.get_ptr_mut(0) {
+            if *slot != 0 && *slot == bpf_get_current_pid_tgid() {
+                *slot = 0;
+                report(GuardReason::CgroupV1, false);
+            }
+        }
+    }
+    0
+}
+
 /// A name `dentry` in the directory `dir_path` (a `struct path*`) that PID
 /// 1 would read or go through on a re-exec (S5 §1.2): made, removed,
 /// renamed or replaced, it would change what PID 1 runs. Fails closed where
@@ -654,7 +802,10 @@ pub fn guard_link(ctx: LsmContext) -> i32 {
     }
 }
 
-/// path_mkdir(dir, dentry, mode, ret@3).
+/// path_mkdir(dir, dentry, mode, ret@3). Also a child cgroup under the
+/// daemon's (S5 §1.5), for everyone but the daemon and PID 1:
+/// clone3(`CLONE_INTO_CGROUP`) into one would spawn processes charged to
+/// the daemon's limits through no file the guard marked.
 #[lsm(hook = "path_mkdir")]
 pub fn guard_mkdir(ctx: LsmContext) -> i32 {
     unsafe {
@@ -668,7 +819,11 @@ pub fn guard_mkdir(ctx: LsmContext) -> i32 {
         if !selfguard_on() {
             return 0;
         }
-        file_guard(shim::dentry_marks(ctx.arg(1)))
+        let m = shim::dentry_marks(ctx.arg(1));
+        if !exempt() && cgroup_write_refused(m) {
+            return refuse(GuardReason::Cgroup);
+        }
+        file_guard(m)
     }
 }
 

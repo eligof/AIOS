@@ -99,7 +99,11 @@ pub fn guard_message(reason: GuardReason) -> &'static str {
             "refused: taking away the bpffs that holds Sentinel's pins (an unmount, a move or a \
              propagation change of it or a mount it hangs under)"
         }
-        GuardReason::Cgroup => "refused: a write to sentineld's cgroup",
+        GuardReason::Cgroup => {
+            "refused: a write in sentineld's cgroup (cgroup.kill, cgroup.freeze, a limit, \
+             cgroup.procs), cgroup.kill or cgroup.freeze of a parent cgroup, spawning into it, \
+             or moving sentineld to another cgroup"
+        }
         GuardReason::Mount => {
             "a mount on Sentinel's files (refused) or over one of their parent directories \
              (reported)"
@@ -123,6 +127,14 @@ pub fn guard_message(reason: GuardReason) -> &'static str {
         GuardReason::PivotRoot => {
             "refused: pivot_root in PID 1's mount namespace (it would re-root PID 1 and \
              sentineld onto another /)"
+        }
+        GuardReason::Sched => {
+            "refused: a change to sentineld's scheduling (policy, priority, CPU affinity, nice \
+             value or I/O priority)"
+        }
+        GuardReason::CgroupV1 => {
+            "sentineld was moved to a cgroup v1 hierarchy, whose writes pass no hook that could \
+             refuse it (a v1 freezer there stops it; the heartbeat lockdown answers that)"
         }
     }
 }
@@ -971,9 +983,29 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
 
     #[test]
     fn every_guard_reason_has_a_message() {
-        for v in 1..=9u8 {
+        for v in 1..=16u8 {
             assert!(!guard_message(GuardReason::from_u8(v).unwrap()).is_empty());
         }
+        // A refusal says so; what could not be refused does not.
+        assert!(guard_message(GuardReason::Sched).starts_with("refused: "));
+        assert!(guard_message(GuardReason::Cgroup).starts_with("refused: "));
+        assert!(!guard_message(GuardReason::CgroupV1).starts_with("refused"));
+    }
+
+    #[test]
+    fn a_move_to_a_cgroup_v1_hierarchy_is_alerted_not_denied() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        d.on_event(
+            &guard_event(EventKind::Open, 200, GuardReason::CgroupV1, false),
+            k.as_mut(),
+        );
+        let alerts = d.read_view().alerts;
+        let a = alerts.iter().find(|a| a.rule == "self-guard").unwrap();
+        assert_eq!(a.severity, "critical");
+        assert_eq!(a.outcome, "alerted");
+        assert_eq!(a.event["guard"], "cgroup-v1");
+        assert_eq!(a.message, guard_message(GuardReason::CgroupV1));
     }
 
     #[test]

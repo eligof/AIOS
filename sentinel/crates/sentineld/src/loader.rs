@@ -13,7 +13,7 @@ use sentinel_sys::marks::FileIdKey;
 pub const PIN_ROOT: &str = "/sys/fs/bpf/aios-sentinel";
 
 /// Every map the daemon binds, from the S2 ABI and S5 §1.
-pub const MAP_NAMES: [&str; 24] = [
+pub const MAP_NAMES: [&str; 25] = [
     "EVENTS",
     "DROPS",
     "HEARTBEAT",
@@ -38,6 +38,7 @@ pub const MAP_NAMES: [&str; 24] = [
     "ACTIVE_SET",
     "RCU_BARRIER",
     "RCU_INNER",
+    "CGROUP_MOVE",
 ];
 
 /// LSM programs as `(program name, kernel hook name)`. `Lsm::load` takes the
@@ -47,7 +48,7 @@ pub const MAP_NAMES: [&str; 24] = [
 /// its own setup `bpf()` calls; the BPF-object and bpffs guards come just
 /// before it (S5 §1.2), and the check of what a `bpf_loaders` executable
 /// loads (S5 §1.3).
-pub const LSM_PROGRAMS: [(&str, &str); 34] = [
+pub const LSM_PROGRAMS: [(&str, &str); 38] = [
     ("exec_commit", "bprm_committed_creds"),
     ("task_alloc", "task_alloc"),
     ("exec", "bprm_check_security"),
@@ -61,6 +62,9 @@ pub const LSM_PROGRAMS: [(&str, &str); 34] = [
     ("signal", "task_kill"),
     ("guard_sigio", "file_send_sigiotask"),
     ("guard_rlimit", "task_setrlimit"),
+    ("guard_sched", "task_setscheduler"),
+    ("guard_nice", "task_setnice"),
+    ("guard_ioprio", "task_setioprio"),
     ("guard_perf", "perf_event_alloc"),
     ("guard_unlink", "path_unlink"),
     ("guard_rmdir", "path_rmdir"),
@@ -81,11 +85,30 @@ pub const LSM_PROGRAMS: [(&str, &str); 34] = [
     ("guard_sb_mount", "sb_mount"),
     ("guard_prog_load", "bpf_prog_load"),
     ("guard_pivotroot", "sb_pivotroot"),
+    ("guard_cgroup_move", "inode_permission"),
     ("bpf", "bpf"),
 ];
 
-/// The non-LSM programs: two BTF tracepoints, one fexit, one tracepoint.
-pub const OTHER_PROGRAMS: [&str; 4] = ["fork", "exit", "write_refused", "memfd"];
+/// The non-LSM programs: two BTF tracepoints, the fentry/fexit programs of
+/// `TRACING_PROGRAMS`, one tracepoint.
+pub const OTHER_PROGRAMS: [&str; 6] = [
+    "fork",
+    "exit",
+    "write_refused",
+    "cgroup_move_start",
+    "cgroup_move_end",
+    "memfd",
+];
+
+/// The fentry/fexit programs as `(program name, kernel function, fexit?)`.
+/// The pair on `cgroup_procs_write_*` learns which task a write to
+/// `cgroup.procs` or `cgroup.threads` moves, for `guard_cgroup_move` to
+/// refuse a move of the daemon (S5 §1.5).
+pub const TRACING_PROGRAMS: [(&str, &str, bool); 3] = [
+    ("write_refused", "path_openat", true),
+    ("cgroup_move_start", "cgroup_procs_write_start", true),
+    ("cgroup_move_end", "cgroup_procs_write_finish", false),
+];
 
 /// The programs whose links can be pinned, and so survive a restart.
 ///
@@ -93,7 +116,7 @@ pub const OTHER_PROGRAMS: [&str; 4] = ["fork", "exit", "write_refused", "memfd"]
 /// gives no `FdLink` for a `TracePointLink`, so there is nothing to pin. A
 /// restart that reuses the pins therefore re-attaches that one program —
 /// cheap, and the alternative is losing memfd events after every restart.
-pub const PINNED_LINKS: [&str; 37] = [
+pub const PINNED_LINKS: [&str; 43] = [
     "exec_commit",
     "task_alloc",
     "exec",
@@ -107,6 +130,9 @@ pub const PINNED_LINKS: [&str; 37] = [
     "signal",
     "guard_sigio",
     "guard_rlimit",
+    "guard_sched",
+    "guard_nice",
+    "guard_ioprio",
     "guard_perf",
     "guard_unlink",
     "guard_rmdir",
@@ -127,10 +153,13 @@ pub const PINNED_LINKS: [&str; 37] = [
     "guard_sb_mount",
     "guard_prog_load",
     "guard_pivotroot",
+    "guard_cgroup_move",
     "bpf",
     "fork",
     "exit",
     "write_refused",
+    "cgroup_move_start",
+    "cgroup_move_end",
 ];
 
 pub fn map_pin_path(name: &str) -> PathBuf {
@@ -150,15 +179,33 @@ pub fn pins_complete(root: &Path) -> bool {
             .all(|p| root.join("links").join(p).exists())
 }
 
-/// The cgroup v2 path out of a `/proc/<pid>/cgroup` body.
+/// The cgroup v2 path out of a `/proc/<pid>/cgroup` body: its `0::` line
+/// (a cgroup v1 hierarchy, when one is mounted, is listed before it).
 pub fn cgroup_rel(body: &str) -> String {
     body.lines()
-        .next()
-        .and_then(|l| l.rsplit("::").next())
+        .find_map(|l| l.strip_prefix("0::"))
         .filter(|s| !s.is_empty())
         .unwrap_or("/")
         .to_string()
 }
+
+/// The daemon's own cgroup v2 path, from its `/proc/self/cgroup` body;
+/// `None` in the root cgroup, which the cgroup guard does not mark (S5
+/// §1.5): it has no `cgroup.kill` or `cgroup.freeze`, and every service
+/// writes its other files.
+pub fn own_cgroup_of(body: &str) -> Option<String> {
+    let rel = cgroup_rel(body);
+    (rel != "/").then_some(rel)
+}
+
+/// The daemon's own cgroup (`own_cgroup_of`), read now: a restart may run
+/// in a new cgroup of the same unit.
+fn own_cgroup() -> Option<String> {
+    own_cgroup_of(&std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default())
+}
+
+/// The cgroup2 mount the cgroup guard marks under (S5 §1.5).
+const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
 fn ke<T>(msg: impl Into<String>) -> Result<T, KernelError> {
     Err(KernelError(msg.into()))
@@ -532,10 +579,13 @@ impl RealKernel {
         reseed_sysfiles(&mut k.bpf, &st.sysfiles)?;
         k.rules_at = k.swap_rules(st.tables)?;
         // The file guard, read afresh: OR-ed into what the previous
-        // instance marked, which stays (S5 §1.4).
+        // instance marked, which stays (S5 §1.4). The cgroup guard marks
+        // this instance's cgroup -- a restart may run in a new one -- and
+        // takes the previous one's marks off (S5 §1.5).
         {
             let mut ids = hash_map::<FileIdKey, u32>(&mut k.bpf, "GUARD_IDS")?;
             mark_guarded(&mut ids, st.guarded, st.files, &mut k.held)?;
+            mark_cgroup(&mut ids, own_cgroup().as_deref(), &mut k.held);
         }
         reseed_loaders(&mut k.bpf, st.loaders)?;
         let btf = aya::Btf::from_sys_fs()
@@ -550,7 +600,7 @@ impl RealKernel {
     /// The first start: load, configure and attach; guard every object the
     /// moment it exists, and pin only once the guard is up (S5 §1.2).
     fn first_start(data: &[u8], st: Start<'_>) -> Result<RealKernel, KernelError> {
-        use aya::programs::{BtfTracePoint, FExit, Lsm};
+        use aya::programs::{BtfTracePoint, FEntry, FExit, Lsm};
 
         // A trusted exec whose bpffs does not hold the live pins must not
         // load a second kernel side next to the live one (S5 §1.2).
@@ -590,11 +640,13 @@ impl RealKernel {
         let rules_at = write_tables(&mut bpf, st.tables)?;
 
         // 3. The file guard (S5 §1.4), before anything is attached: the
-        //    alert store and the pin directory, and the guarded files.
+        //    alert store and the pin directory, and the guarded files; and
+        //    the cgroup guard, the daemon's cgroup (S5 §1.5).
         let mut held = sentinel_sys::marks::HeldMarks::default();
         {
             let mut ids = hash_map::<FileIdKey, u32>(&mut bpf, "GUARD_IDS")?;
             mark_guarded(&mut ids, st.guarded, st.files, &mut held)?;
+            mark_cgroup(&mut ids, own_cgroup().as_deref(), &mut held);
         }
 
         // 3b. bpf_loaders (S5 §1.3), before exec_commit attaches, and the
@@ -647,26 +699,29 @@ impl RealKernel {
             links.push((name, link));
             attached.push(name.to_string());
         }
-        {
-            let prog: &mut FExit = match bpf
-                .program_mut("write_refused")
-                .and_then(|p| p.try_into().ok())
-            {
-                Some(p) => p,
-                None => return ke("program write_refused missing"),
+        for (name, func, exit) in TRACING_PROGRAMS {
+            let err = |e: &dyn std::fmt::Display| KernelError(format!("{name} ({func}): {e}"));
+            let link: aya::programs::links::FdLink = if exit {
+                let prog: &mut FExit = match bpf.program_mut(name).and_then(|p| p.try_into().ok()) {
+                    Some(p) => p,
+                    None => return ke(format!("program {name} missing")),
+                };
+                prog.load(func, &btf).map_err(|e| err(&e))?;
+                let id = prog.attach().map_err(|e| err(&e))?;
+                prog.take_link(id).map_err(|e| err(&e))?.into()
+            } else {
+                let prog: &mut FEntry = match bpf.program_mut(name).and_then(|p| p.try_into().ok())
+                {
+                    Some(p) => p,
+                    None => return ke(format!("program {name} missing")),
+                };
+                prog.load(func, &btf).map_err(|e| err(&e))?;
+                let id = prog.attach().map_err(|e| err(&e))?;
+                prog.take_link(id).map_err(|e| err(&e))?.into()
             };
-            prog.load("path_openat", &btf)
-                .map_err(|e| KernelError(format!("write_refused: {e}")))?;
-            let id = prog
-                .attach()
-                .map_err(|e| KernelError(format!("write_refused: {e}")))?;
-            let link = prog
-                .take_link(id)
-                .map_err(|e| KernelError(format!("write_refused: {e}")))?;
-            let link = aya::programs::links::FdLink::from(link);
             guard_link(&mut bpf, &link)?;
-            links.push(("write_refused", link));
-            attached.push("write_refused".to_string());
+            links.push((name, link));
+            attached.push(name.to_string());
         }
         attach_memfd_on(&mut bpf)?;
         guard_memfd(&mut bpf)?;
@@ -1456,6 +1511,70 @@ fn mark_guarded(
     }
     eprintln!("sentineld: file guard holds {} marked inodes", held.len());
     Ok(())
+}
+
+/// The cgroup guard (S5 §1.5): mark the daemon's cgroup `rel` and every
+/// file in it, its parents and their `cgroup.kill` and `cgroup.freeze`,
+/// holding an fd to each, then take the guard's bits off every other inode
+/// that carries them -- what a previous instance's cgroup left, gone with
+/// it. `None` (the root cgroup) marks nothing. A cgroup whose files cannot
+/// be listed, or a mark that cannot be made or taken off, is a warning:
+/// the directory's mark still covers every name under it.
+fn mark_cgroup(
+    ids: &mut aya::maps::HashMap<&mut aya::maps::MapData, FileIdKey, u32>,
+    rel: Option<&str>,
+    held: &mut sentinel_sys::marks::HeldMarks,
+) {
+    use sentinel_sys::marks::{apply, cgroup_files, cgroup_targets, stale_cgroup_marks};
+    let dirs = rel.map_or_else(Vec::new, |r| cgroup_targets(Path::new(CGROUP_ROOT), r));
+    let files = cgroup_files(&dirs).unwrap_or_else(|e| {
+        eprintln!("sentineld: warning: cgroup guard: cannot list sentineld's cgroup: {e}");
+        Vec::new()
+    });
+    let targets: Vec<(PathBuf, u32)> = dirs.iter().chain(files.iter()).cloned().collect();
+    for w in apply(ids, &targets, held) {
+        eprintln!("sentineld: warning: cgroup guard: {w}");
+    }
+    let keep: Vec<sentinel_common::wire::FileId> = targets
+        .iter()
+        .filter_map(|(p, _)| sentinel_sys::fileid::of_path(p).ok())
+        .collect();
+    let entries: Vec<(sentinel_common::wire::FileId, u32)> = ids
+        .iter()
+        .filter_map(Result::ok)
+        .map(|(k, v)| (k.0, v))
+        .collect();
+    for (id, m) in stale_cgroup_marks(&entries, &keep) {
+        let r = if m == 0 {
+            ids.remove(&FileIdKey(id))
+        } else {
+            ids.insert(&FileIdKey(id), &m, 0)
+        };
+        if let Err(e) = r {
+            eprintln!(
+                "sentineld: warning: cgroup guard: cannot unmark {}: {e}",
+                show_file_id(&id)
+            );
+        }
+    }
+    match (rel, dirs.first()) {
+        (Some(r), Some((own, _))) => {
+            let n = files
+                .iter()
+                .filter(|(p, _)| p.parent() == Some(own.as_path()))
+                .count();
+            eprintln!(
+                "sentineld: cgroup guard: {r} ({n} files) and {} parents",
+                dirs.len() - 1
+            );
+        }
+        (Some(r), None) => {
+            eprintln!("sentineld: warning: cgroup guard: {r} is not under {CGROUP_ROOT}; nothing is marked")
+        }
+        (None, _) => eprintln!(
+            "sentineld: cgroup guard: sentineld runs in the root cgroup; nothing is marked"
+        ),
+    }
 }
 
 /// The alert store's marker (S5 §1.4): marks a file the store creates
@@ -2439,7 +2558,7 @@ mod tests {
         assert_eq!(by_prog["guard_sigio"], "file_send_sigiotask");
         assert_eq!(by_prog["guard_rlimit"], "task_setrlimit");
         assert_eq!(by_prog["guard_pivotroot"], "sb_pivotroot");
-        assert_eq!(LSM_PROGRAMS.len(), 34);
+        assert_eq!(LSM_PROGRAMS.len(), 38);
         assert_eq!(by_prog["guard_perf"], "perf_event_alloc");
     }
 
@@ -2458,10 +2577,10 @@ mod tests {
         assert!(PINNED_LINKS.contains(&"task_alloc"));
         assert!(PINNED_LINKS.contains(&"guard_sigio"));
         assert!(PINNED_LINKS.contains(&"guard_rlimit"));
-        assert_eq!(MAP_NAMES.len(), 24);
+        assert_eq!(MAP_NAMES.len(), 25);
         assert!(MAP_NAMES.contains(&"ACTIVE_SET"));
         assert!(PINNED_LINKS.contains(&"guard_pivotroot"));
-        assert_eq!(PINNED_LINKS.len(), 37);
+        assert_eq!(PINNED_LINKS.len(), 43);
     }
 
     #[test]
@@ -2813,5 +2932,65 @@ mod tests {
         );
         assert_eq!(cgroup_rel("0::/\n"), "/");
         assert_eq!(cgroup_rel(""), "/");
+        // A cgroup v1 hierarchy is listed first; the v2 line is the one.
+        assert_eq!(
+            cgroup_rel("1:freezer:/x\n0::/a.slice/b.service\n"),
+            "/a.slice/b.service"
+        );
+        assert_eq!(cgroup_rel("1:freezer:/x\n"), "/");
+    }
+
+    #[test]
+    fn the_cgroup_guard_marks_the_daemon_s_own_cgroup_unless_it_is_the_root() {
+        assert_eq!(
+            own_cgroup_of("0::/aios-sentinel-daemon.slice/aios-sentinel.service\n"),
+            Some("/aios-sentinel-daemon.slice/aios-sentinel.service".to_string())
+        );
+        assert_eq!(own_cgroup_of("0::/\n"), None);
+        assert_eq!(own_cgroup_of(""), None);
+    }
+
+    #[test]
+    fn the_cgroup_and_scheduling_guards_are_attached_and_pinned() {
+        let by_prog: std::collections::HashMap<&str, &str> = LSM_PROGRAMS.iter().copied().collect();
+        // Plan amendment 12: the daemon's scheduling, as its rlimits.
+        assert_eq!(by_prog["guard_sched"], "task_setscheduler");
+        assert_eq!(by_prog["guard_nice"], "task_setnice");
+        assert_eq!(by_prog["guard_ioprio"], "task_setioprio");
+        // S5 §1.5: the permission check of a migration and of
+        // clone3(CLONE_INTO_CGROUP).
+        assert_eq!(by_prog["guard_cgroup_move"], "inode_permission");
+        // The task a cgroup.procs write names, from the kernel's own parse.
+        let tracing: std::collections::HashMap<&str, (&str, bool)> = TRACING_PROGRAMS
+            .iter()
+            .map(|(p, f, exit)| (*p, (*f, *exit)))
+            .collect();
+        assert_eq!(
+            tracing["cgroup_move_start"],
+            ("cgroup_procs_write_start", true)
+        );
+        assert_eq!(
+            tracing["cgroup_move_end"],
+            ("cgroup_procs_write_finish", false)
+        );
+        assert_eq!(tracing["write_refused"], ("path_openat", true));
+        for p in [
+            "guard_sched",
+            "guard_nice",
+            "guard_ioprio",
+            "guard_cgroup_move",
+        ] {
+            assert!(PINNED_LINKS.contains(&p), "{p}");
+        }
+        for (p, _, _) in TRACING_PROGRAMS {
+            assert!(PINNED_LINKS.contains(&p), "{p}");
+            assert!(OTHER_PROGRAMS.contains(&p), "{p}");
+        }
+        assert!(MAP_NAMES.contains(&"CGROUP_MOVE"));
+        assert_eq!(
+            PINNED_LINKS.len(),
+            LSM_PROGRAMS.len() + OTHER_PROGRAMS.len() - 1,
+            "every program's link but memfd's"
+        );
     }
 }

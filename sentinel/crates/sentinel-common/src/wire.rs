@@ -510,11 +510,21 @@ pub const fn bpf_guard_key(kind: u32, id: u64) -> u64 {
 pub const GM_GUARD: u32 = 1 << 0;
 /// An ancestor of a guarded directory: a mount over it raises an alert.
 pub const GM_ANCESTOR: u32 = 1 << 1;
-/// The daemon's own cgroup directory: every write under it is refused.
+/// What no one but the daemon and PID 1 writes (S5 §1.5): the daemon's own
+/// cgroup directory -- every write-open under it is refused -- and, by
+/// their own identity, every file in it and `cgroup.kill` and
+/// `cgroup.freeze` of each ancestor, so a handle or clone3's
+/// `CLONE_INTO_CGROUP`, which walk no path, find it too. PID 1 is exempt:
+/// systemd manages the unit's cgroup. Besides a write-open, only `mkdir`
+/// is refused under it -- a child cgroup would take processes spawned into
+/// it, charged to the daemon's limits; unlike `GM_GUARD`, nothing else
+/// (unlink, rename, setattr) is.
 pub const GM_CG_SELF: u32 = 1 << 2;
 /// An ancestor of the daemon's cgroup: `cgroup.kill` and `cgroup.freeze`
-/// directly in it are refused.
+/// directly in it are refused, by name; its other files stay writable.
 pub const GM_CG_ANCESTOR: u32 = 1 << 3;
+/// Every cgroup guard bit.
+pub const GM_CG: u32 = GM_CG_SELF | GM_CG_ANCESTOR;
 /// Capacity of `GUARD_IDS` (`core.c` sizes the map with the same number).
 pub const MAX_GUARD_IDS: usize = 1024;
 
@@ -540,7 +550,10 @@ pub enum GuardReason {
     /// mount it hangs under, or a peer of either; moving one of them; or
     /// changing their propagation.
     Umount = 6,
-    /// A write to the daemon's cgroup, or `cgroup.kill`/`cgroup.freeze` of an ancestor.
+    /// A write in the daemon's cgroup or a child cgroup made under it,
+    /// `cgroup.kill`/`cgroup.freeze` of an ancestor, spawning into it
+    /// (`CLONE_INTO_CGROUP`), or a move of the daemon to another cgroup (S5
+    /// §1.5).
     Cgroup = 7,
     /// A mount where it reaches the daemon's mount namespace (S5 §1.4):
     /// directly on a guarded inode -- refused -- or on anything else under a
@@ -568,6 +581,14 @@ pub enum GuardReason {
     /// and PID 1 as systemd-shutdown: it re-roots PID 1 and the daemon onto
     /// a tree its caller built (another `/etc`, `lib64` or `nextroot`).
     PivotRoot = 14,
+    /// A change to the daemon's scheduling by anyone but the daemon: its
+    /// policy or priority, CPU affinity, nice value or I/O priority (plan
+    /// amendment 12) -- `SCHED_IDLE` or one CPU starve it as surely as a
+    /// signal stops it.
+    Sched = 15,
+    /// The daemon moved to a cgroup v1 hierarchy: that write passes no LSM
+    /// hook, so it is reported, not refused (S5 §1.8).
+    CgroupV1 = 16,
 }
 
 impl GuardReason {
@@ -587,6 +608,8 @@ impl GuardReason {
             12 => Some(GuardReason::Loader),
             13 => Some(GuardReason::KillSwitch),
             14 => Some(GuardReason::PivotRoot),
+            15 => Some(GuardReason::Sched),
+            16 => Some(GuardReason::CgroupV1),
             _ => None,
         }
     }
@@ -608,8 +631,30 @@ impl GuardReason {
             GuardReason::Loader => "loader",
             GuardReason::KillSwitch => "kill-switch",
             GuardReason::PivotRoot => "pivot-root",
+            GuardReason::Sched => "sched",
+            GuardReason::CgroupV1 => "cgroup-v1",
         }
     }
+}
+
+/// `MAY_*` bits of an inode permission check (`include/linux/fs.h`).
+pub const MAY_WRITE: u32 = 0x2;
+pub const MAY_ACCESS: u32 = 0x10;
+pub const MAY_OPEN: u32 = 0x20;
+
+/// Is an `inode_permission` mask a write check the kernel makes without an
+/// open: the one `cgroup_may_write` makes of a migration's common ancestor
+/// and of clone3(`CLONE_INTO_CGROUP`)'s destination (S5 §1.5)? An open --
+/// which `file_open` judges, with the name -- and access(2) carry
+/// `MAY_OPEN` and `MAY_ACCESS`.
+pub const fn write_check_without_open(mask: u32) -> bool {
+    mask & MAY_WRITE != 0 && mask & (MAY_OPEN | MAY_ACCESS) == 0
+}
+
+/// Is a pointer a kernel function returned an `ERR_PTR` (the top 4095
+/// addresses)? Never a task, whatever its type says.
+pub const fn is_err_ptr(p: u64) -> bool {
+    p >= (-4095i64) as u64
 }
 
 pub const CFG_ENFORCE: u32 = 1 << 0;
@@ -695,8 +740,11 @@ mod tests {
         // GUARD_IDS is defined in core.c (S5 §1.4): its size and the bits
         // its walk tests are this file's. 1024 holds the pins (two levels:
         // ~55), the alert store (a file per 64 MiB rotation), their
-        // ancestors, PID 1's mapped files (~60 for a dynamic systemd) and
-        // the few guarded executables, with room left.
+        // ancestors, PID 1's mapped files (~60 for a dynamic systemd), the
+        // few guarded executables and the daemon's cgroup (S5 §1.5: ~70
+        // files with every controller on, its parents, their cgroup.kill
+        // and cgroup.freeze; a restart takes the previous cgroup's off),
+        // with room left.
         let c = include_str!("../../sentinel-ebpf/c/core.c");
         let defined = |name: &str| {
             c.lines().find_map(|l| {
@@ -712,6 +760,8 @@ mod tests {
         );
         assert_eq!(defined("SENTINEL_GM_GUARD"), Some(GM_GUARD));
         assert_eq!(defined("SENTINEL_GM_ANCESTOR"), Some(GM_ANCESTOR));
+        assert_eq!(defined("SENTINEL_GM_CG_SELF"), Some(GM_CG_SELF));
+        assert_eq!(defined("SENTINEL_GM_CG_ANCESTOR"), Some(GM_CG_ANCESTOR));
     }
     #[test]
     fn kverdict_discriminants_are_stable() {
@@ -808,13 +858,16 @@ mod tests {
 
     #[test]
     fn guard_reasons_round_trip_and_are_named() {
-        for v in 1..=14u8 {
+        for v in 1..=16u8 {
             let r = GuardReason::from_u8(v).expect("a reason");
             assert_eq!(r as u8, v);
             assert!(!r.name().is_empty());
         }
         assert_eq!(GuardReason::from_u8(0), None);
-        assert_eq!(GuardReason::from_u8(15), None);
+        assert_eq!(GuardReason::from_u8(17), None);
+        assert_eq!(GuardReason::Cgroup.name(), "cgroup");
+        assert_eq!(GuardReason::Sched.name(), "sched");
+        assert_eq!(GuardReason::CgroupV1.name(), "cgroup-v1");
         assert_eq!(GuardReason::PivotRoot.name(), "pivot-root");
         assert_eq!(GuardReason::Loader.name(), "loader");
         assert_eq!(GuardReason::KillSwitch.name(), "kill-switch");
@@ -1108,5 +1161,31 @@ mod tests {
         assert!(!DENY_STRUCT_OPS_NAMES.contains(&"tcp_congestion_ops"));
         assert!(DENY_KFUNC_NAMES.len() + DENY_STRUCT_OPS_NAMES.len() < MAX_DENY_KFUNCS);
         assert_eq!(BPF_PROG_TYPE_STRUCT_OPS, 27);
+    }
+
+    #[test]
+    fn only_a_write_check_made_without_an_open_is_the_cgroup_permission_check() {
+        // cgroup_may_write(): a migration's common ancestor, and the
+        // destination of clone3(CLONE_INTO_CGROUP).
+        assert!(write_check_without_open(MAY_WRITE));
+        // may_create()/may_delete() on a directory pass MAY_EXEC too.
+        assert!(write_check_without_open(MAY_WRITE | 1));
+        // An open (file_open judges it, with the name) and access(2) do not.
+        assert!(!write_check_without_open(MAY_WRITE | MAY_OPEN));
+        assert!(!write_check_without_open(MAY_WRITE | MAY_OPEN | 8));
+        assert!(!write_check_without_open(MAY_WRITE | MAY_ACCESS));
+        // Not a write at all.
+        assert!(!write_check_without_open(4));
+        assert!(!write_check_without_open(1));
+    }
+
+    #[test]
+    fn an_error_pointer_is_never_taken_for_a_task() {
+        assert!(is_err_ptr(-1i64 as u64));
+        assert!(is_err_ptr(-4095i64 as u64));
+        assert!(!is_err_ptr(-4096i64 as u64));
+        assert!(!is_err_ptr(0xffff_8880_0000_0000));
+        // NULL is not an error pointer; the caller checks it on its own.
+        assert!(!is_err_ptr(0));
     }
 }

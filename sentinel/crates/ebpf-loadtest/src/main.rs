@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
-const MAP_NAMES: [&str; 24] = [
+const MAP_NAMES: [&str; 25] = [
     "EVENTS",
     "DROPS",
     "HEARTBEAT",
@@ -26,6 +26,7 @@ const MAP_NAMES: [&str; 24] = [
     "ACTIVE_SET",
     "RCU_BARRIER",
     "RCU_INNER",
+    "CGROUP_MOVE",
 ];
 
 #[derive(Parser)]
@@ -716,6 +717,9 @@ fn load(enforce: bool, selfguard: bool, guard_dir: Option<std::path::PathBuf>) -
     for (prog, hook) in [
         ("guard_sigio", "file_send_sigiotask"),
         ("guard_rlimit", "task_setrlimit"),
+        ("guard_sched", "task_setscheduler"),
+        ("guard_nice", "task_setnice"),
+        ("guard_ioprio", "task_setioprio"),
         ("guard_unlink", "path_unlink"),
         ("guard_rmdir", "path_rmdir"),
         ("guard_rename", "path_rename"),

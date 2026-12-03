@@ -99,6 +99,8 @@ unsafe extern "C" {
     fn shim_dentry_name_class(dentry: *const c_void) -> i32;
     fn shim_mount_group(vfsmnt: *const c_void, group: *mut u32) -> i32;
     fn shim_dentry_marks(dentry: *const c_void) -> i32;
+    fn shim_open_marks(dentry: *const c_void) -> i32;
+    fn shim_inode_cg_self(inode: *const c_void) -> i32;
     fn shim_path_marks(path: *const c_void) -> i32;
     fn shim_path_own_marks(path: *const c_void) -> i32;
 }
@@ -484,6 +486,19 @@ pub unsafe fn mount_group(vfsmnt: *const c_void) -> Option<u32> {
 /// up to seven of its ancestors, OR-ed.
 pub unsafe fn dentry_marks(dentry: *const c_void) -> u32 {
     shim_dentry_marks(dentry) as u32
+}
+
+/// The marks a write-open of a `struct dentry*` meets: `dentry_marks`, with
+/// `GM_CG_SELF` added for `cgroup.kill` or `cgroup.freeze` directly in a
+/// parent of the daemon's cgroup (`GM_CG_ANCESTOR`, S5 §1.5).
+pub unsafe fn open_marks(dentry: *const c_void) -> u32 {
+    shim_open_marks(dentry) as u32
+}
+
+/// Is a `struct inode*` a regular file that itself carries `GM_CG_SELF` --
+/// one of the daemon's cgroup's files (S5 §1.5)?
+pub unsafe fn inode_cg_self(inode: *const c_void) -> bool {
+    shim_inode_cg_self(inode) == 1
 }
 
 /// The same from a `struct path*`'s dentry.

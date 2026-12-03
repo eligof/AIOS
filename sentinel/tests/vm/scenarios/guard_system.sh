@@ -15,8 +15,14 @@
 #    renaming a file into system.conf.d, making run/systemd/system.conf.d
 #    (as a directory or a symlink), moving either systemd directory or
 #    system.conf.d, and mounting over run;
+#  - what PID 1 runs when it starts again: a bind over systemd (or another
+#    /usr file) or a tmpfs on /usr/lib or on /usr itself, through the new
+#    mount API and mount(2); unmounting /usr when it is a mount of its own;
+#    making run/nextroot (directory, symlink, file or rename) for a
+#    soft-reboot;
 #  - write-opens of /proc/sysrq-trigger, hard_offline_page and
 #    soft_offline_page.
+# A tmpfs on a fresh directory under /tmp mounts and unmounts as ever.
 # Writing other files in those directories is allowed, and the daemon lives.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -124,6 +130,44 @@ refused "mount over run" mount -t tmpfs none $RUN
 echo journal >$ETC/systemd/journald.conf || { echo "ASSERT FAIL: etc/systemd/journald.conf could not be made"; exit 1; }
 echo x >$RUN/systemd/other || { echo "ASSERT FAIL: run/systemd/other could not be made"; exit 1; }
 
+# What PID 1 runs when it starts again: nothing goes on or under /usr.
+mnt() { python3 tests/vm/payloads/mount_ops.py "$@"; }
+SYSD=/usr/lib/systemd/systemd
+[ -e $SYSD ] || SYSD=/usr/bin/true
+UNDER=/usr/lib
+echo evil >$D/fs/other/evil
+mkdir $D/fs/other/evil-dir
+mounts_before=$(wc -l </proc/self/mountinfo)
+refused "bind a file over $SYSD" mount --bind $D/fs/other/evil $SYSD
+refused "bind a file over $SYSD with mount(2)" mnt rbind-old $D/fs/other/evil $SYSD
+refused "mount a tmpfs on $UNDER" mount -t tmpfs none $UNDER
+refused "mount a tmpfs on $UNDER with mount(2)" mnt tmpfs-old $UNDER
+refused "mount a tmpfs on /usr" mount -t tmpfs none /usr
+USR_MNT=$(findmnt -n -o TARGET -T /usr)
+if [ "$USR_MNT" = /usr ]; then
+    refused "lazily unmount /usr" umount -l /usr
+    n_usr_umount=1
+else
+    # /usr is a directory of the root mount here; the root mount is guarded
+    # like the mounts the pins hang on (loader unit test
+    # usr_is_guarded_as_a_mount_only_when_it_is_one).
+    echo "skipped: /usr is no mount of its own here (it is on $USR_MNT)"
+    n_usr_umount=0
+fi
+[ "$(wc -l </proc/self/mountinfo)" = "$mounts_before" ] || {
+    echo "ASSERT FAIL: a mount landed on or under /usr"; grep " /usr" /proc/self/mountinfo; exit 1; }
+! cmp -s $D/fs/other/evil $SYSD || { echo "ASSERT FAIL: $SYSD is the bound file"; exit 1; }
+mkdir $D/ok
+mount -t tmpfs none $D/ok || { echo "ASSERT FAIL: a tmpfs under /tmp could not be mounted"; exit 1; }
+umount $D/ok || { echo "ASSERT FAIL: a tmpfs under /tmp could not be unmounted"; exit 1; }
+echo "allowed: a tmpfs on a fresh directory under /tmp, mounted and unmounted"
+# A soft-reboot switches to /run/nextroot: nothing unmarked makes it.
+refused "make run/nextroot" mkdir $RUN/nextroot
+refused "symlink run/nextroot" ln -s / $RUN/nextroot
+refused "create a file run/nextroot" touch $RUN/nextroot
+refused "rename a directory to run/nextroot" mv $D/fs/other/evil-dir $RUN/nextroot
+[ ! -e $RUN/nextroot ] || { echo "ASSERT FAIL: run/nextroot exists"; exit 1; }
+
 [ ! -e $ETC/ld.so.preload ] || { echo "ASSERT FAIL: ld.so.preload exists"; exit 1; }
 [ "$(cat $ETC/ld.so.cache)" = cache ] || { echo "ASSERT FAIL: ld.so.cache changed"; exit 1; }
 echo more >>$ETC/other.conf || { echo "ASSERT FAIL: another file in the directory could not be written"; exit 1; }
@@ -145,7 +189,7 @@ test -d "/proc/$DAEMON" || { echo "ASSERT FAIL: the daemon died"; cat $D/err; ex
 [ "$(cat $D/state)" = "ok" ] || { echo "ASSERT FAIL: state is $(cat $D/state)"; exit 1; }
 sleep 1
 $CLI alerts --json >$D/alerts.json 2>&1 || { echo "ASSERT FAIL: alerts failed"; cat $D/alerts.json; exit 1; }
-python3 - $D/alerts.json "$n_ks" <<'PY'
+python3 - $D/alerts.json "$n_ks" "$n_usr_umount" <<'PY'
 import json, sys
 seen = {}
 for a in json.load(open(sys.argv[1])):
@@ -154,7 +198,7 @@ for a in json.load(open(sys.argv[1])):
         g = (a.get("event") or {}).get("guard")
         seen[g] = seen.get(g, 0) + 1
 print("critical self-guard refusals:", seen)
-want = {"ptrace": 2, "loader": 19, "kill-switch": int(sys.argv[2])}
+want = {"ptrace": 2, "loader": 28, "kill-switch": int(sys.argv[2]), "umount": int(sys.argv[3])}
 short = {g: n for g, n in want.items() if seen.get(g, 0) < n}
 if short:
     print("ASSERT FAIL: too few refusals for", short)

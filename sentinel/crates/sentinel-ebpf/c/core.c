@@ -573,8 +573,8 @@ int shim_dentry_file_id(const void *dentry, struct sentinel_file_id *o)
 }
 
 /* The guarded name classes of a dentry's name (S5 §1.2): 1 ld.so.preload or
- * ld.so.cache, 2 system.conf or system.conf.d, 4 systemd, 0 none; negative
- * when unreadable. */
+ * ld.so.cache, 2 system.conf or system.conf.d, 4 systemd, 8 nextroot, 0
+ * none; negative when unreadable. */
 int shim_dentry_name_class(const void *dentry)
 {
 	const struct dentry *d = dentry;
@@ -594,6 +594,9 @@ int shim_dentry_name_class(const void *dentry)
 			return 1;
 		return 0;
 	}
+	if (n[0] == 'n' && n[1] == 'e' && n[2] == 'x' && n[3] == 't' && n[4] == 'r' && n[5] == 'o' &&
+	    n[6] == 'o' && n[7] == 't' && n[8] == 0)
+		return 8;
 	if (!(n[0] == 's' && n[1] == 'y' && n[2] == 's' && n[3] == 't' && n[4] == 'e' && n[5] == 'm'))
 		return 0;
 	if (n[6] == 'd' && n[7] == 0)

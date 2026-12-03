@@ -19,7 +19,7 @@ use sentinel_common::event::EventKind;
 use sentinel_common::wire::{
     bpf_guard_key, FileId, GuardKey, GuardReason, KVerdict, RawEvent, BPF_CMD_MAP_FD_HOOK,
     BPF_CMD_PROG_FD_HOOK, BPF_KIND_LINK, BPF_KIND_MAP, BPF_KIND_MOUNT, BPF_KIND_PROG,
-    CFG_SELFGUARD, MARK_DAEMON, SYSFILE_KEEP, SYSFILE_KILL_SWITCH, SYSFILE_LOADER,
+    CFG_SELFGUARD, MARK_DAEMON, SYSFILE_KEEP, SYSFILE_KILL_SWITCH, SYSFILE_LOADER, SYSFILE_USR,
 };
 
 pub fn selfguard_on() -> bool {
@@ -158,18 +158,91 @@ pub unsafe fn sysfile_write_refusal(file: *const c_void, dentry: *const c_void) 
     }
 }
 
-/// A mount placed over `path` (a `struct path*`) that would put another
-/// `/etc`, or another loader file, in front of PID 1: refused in the
-/// daemon's (PID 1's) mount namespace, and wherever the mount underneath is
-/// shared -- a peer would carry it into PID 1's. `None` when unreadable.
-pub unsafe fn mount_over_loader(path: *const c_void) -> Option<bool> {
-    let (mnt, dentry) = shim::path_parts(path)?;
-    if !loader_target(dentry)? {
-        return Some(false);
+/// How many directory levels the walk up from a mount target climbs before
+/// it gives up (and the guard refuses).
+const MAX_DENTRY_WALK: u32 = 64;
+
+struct UsrWalkCtx {
+    /// The `struct dentry *` to examine next.
+    d: u64,
+    /// 0 walking, 1 not under /usr, 2 under /usr, 3 unreadable.
+    verdict: u32,
+}
+
+/// `bpf_loop` callback: one directory level on the way up.
+unsafe extern "C" fn usr_walk_one(_i: u64, ctx: *mut c_void) -> i64 {
+    let c = &mut *(ctx as *mut UsrWalkCtx);
+    let d = c.d as *const c_void;
+    match shim::dentry_file_id(d) {
+        Some(id) if sysfile_bits(&id) & SYSFILE_USR != 0 => {
+            c.verdict = 2;
+            return 1;
+        }
+        Some(_) => {}
+        None => {
+            c.verdict = 3;
+            return 1;
+        }
     }
+    match shim::dentry_step(d) {
+        Some((_, parent)) if !parent.is_null() => {
+            c.d = parent as u64;
+            0
+        }
+        Some(_) => {
+            c.verdict = 1;
+            1
+        }
+        None => {
+            c.verdict = 3;
+            1
+        }
+    }
+}
+
+/// Is `dentry` `/usr`, or anywhere under it (S5 §1.2)? Decided by walking
+/// the dentries up to the filesystem's root and comparing each identity
+/// with `/usr`'s -- `/usr` need not be a mount of its own, and a bind of
+/// part of it elsewhere still leads up to it. `None` when unreadable or
+/// deeper than the walk.
+pub unsafe fn under_usr(dentry: *const c_void) -> Option<bool> {
+    let mut c = UsrWalkCtx {
+        d: dentry as u64,
+        verdict: 0,
+    };
+    aya_ebpf::helpers::bpf_loop(
+        MAX_DENTRY_WALK,
+        usr_walk_one as *mut c_void,
+        &mut c as *mut UsrWalkCtx as *mut c_void,
+        0,
+    );
+    match c.verdict {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+/// Would a mount on the mount `mnt` reach PID 1: in its (the daemon's)
+/// mount namespace, or on a shared mount whose peer would carry it there?
+/// `None` when unreadable.
+unsafe fn reaches_pid1(mnt: *const c_void) -> Option<bool> {
     let want = CONFIG.get(0).map(|c| c.mnt_ns_inum).unwrap_or(0);
     let here = want != 0 && shim::current_mnt_ns_inum() == Some(want);
     Some(here || shim::mount_group(mnt)? != 0)
+}
+
+/// A mount placed over `path` (a `struct path*`) that would put something
+/// else in front of what PID 1 reads or runs when it starts again: another
+/// `/etc`, `/run/systemd` or loader file, or anything on or under `/usr`
+/// (its own binary, libraries and systemd-shutdown). Refused where it would
+/// reach PID 1. `None` when unreadable.
+pub unsafe fn mount_over_loader(path: *const c_void) -> Option<bool> {
+    let (mnt, dentry) = shim::path_parts(path)?;
+    if !reaches_pid1(mnt)? {
+        return Some(false);
+    }
+    Some(loader_target(dentry)? || under_usr(dentry)?)
 }
 
 /// The daemon's tgid (`CONFIG.daemon_tgid`), for protection only; 0 unset.
@@ -662,16 +735,23 @@ pub fn bpf_refusal(cmd: u32, prog_type: u32, id: Option<u32>) -> Option<GuardRea
     if !selfguard_on() || exempt() {
         return None;
     }
-    // PID 1 loads its own LSM program (systemd's restrict-fs, with libbpf's
-    // feature probes) and opens pins for BPFProgram=; it never needs an fd
-    // to one of Sentinel's objects by id (S5 §1.2).
+    // PID 1 opens pins for BPFProgram= (S5 §1.2). It loads no program of a
+    // hostile type once the guard is up: code run as PID 1 could kill the
+    // daemon with bpf_send_signal. The per-unit programs systemd (262)
+    // loads at runtime are cgroup ones -- cgroup_skb (IPAddress*=,
+    // RestrictNetworkInterfaces=), cgroup_device (DeviceAllow=), cgroup_sock
+    // and cgroup_sock_addr (SocketBind*=) -- none hostile; its LSM programs
+    // load at boot, before the guard. RestrictFileSystemAccess= hands its
+    // links across a re-exec. The accepted cost: after a manual
+    // daemon-reexec, RestrictFileSystems='s LSM program cannot load again
+    // (nor libbpf's tracepoint/kprobe feature probes, each a refusal).
     let pid1 = current_tgid() == 1;
     let by_id = |kind: u32| match id {
         Some(id) if !bpf_guarded(kind, id as u64) => None,
         _ => Some(GuardReason::BpfFd),
     };
     match cmd {
-        BPF_PROG_LOAD if !pid1 && is_hostile_prog_type(prog_type) => Some(GuardReason::BpfLoad),
+        BPF_PROG_LOAD if is_hostile_prog_type(prog_type) => Some(GuardReason::BpfLoad),
         // Nothing but PID 1 and the daemon needs to open a pin, and a pinned
         // link reaches no LSM hook of its own: refuse every BPF_OBJ_GET.
         BPF_OBJ_GET if !pid1 => Some(GuardReason::BpfFd),

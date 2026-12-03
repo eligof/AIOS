@@ -92,8 +92,9 @@ pub fn guard_message(reason: GuardReason) -> &'static str {
         GuardReason::Cgroup => "refused: a write to sentineld's cgroup",
         GuardReason::Mount => "a mount over Sentinel's files or one of their parent directories",
         GuardReason::Loader => {
-            "refused: a change to what PID 1 reads on a re-exec (ld.so.preload, ld.so.cache, \
-             systemd's system.conf and system.conf.d, in /etc or /run) or their directories"
+            "refused: a change to what PID 1 reads or runs when it starts again (ld.so.preload, \
+             ld.so.cache, systemd's system.conf and system.conf.d, /run/nextroot, a mount on or \
+             under /usr) or their directories"
         }
         GuardReason::KillSwitch => {
             "refused: a write to a kernel kill switch (sysrq-trigger, hard/soft_offline_page)"

@@ -5,6 +5,7 @@ picks between the old and the new mount API, these do not. Prints "ok", or
     mount_ops.py move-old SRC DST         mount(SRC, DST, MS_MOVE)
     mount_ops.py move-new SRC DST         open_tree(SRC) + move_mount(-> DST)
     mount_ops.py rbind-old SRC DST        mount(SRC, DST, MS_BIND | MS_REC)
+    mount_ops.py tmpfs-old PATH           mount("none", PATH, "tmpfs", 0)
     mount_ops.py private-old PATH         mount(PATH, MS_PRIVATE)
     mount_ops.py private-setattr PATH     mount_setattr(PATH, propagation = MS_PRIVATE)
     mount_ops.py shared-setattr PATH      mount_setattr(PATH, propagation = MS_SHARED)
@@ -50,6 +51,8 @@ elif op == "move-new":
                       ctypes.c_ulong(MOVE_MOUNT_F_EMPTY_PATH)))
 elif op == "rbind-old":
     done(mount(a[0], a[1], MS_BIND | MS_REC))
+elif op == "tmpfs-old":
+    done(libc.mount(b"none", a[0], b"tmpfs", ctypes.c_ulong(0), None))
 elif op == "private-old":
     done(mount(None, a[0], MS_PRIVATE))
 elif op == "private-setattr":

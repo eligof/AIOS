@@ -333,6 +333,10 @@ pub const SYSFILE_CONFD: u32 = 1 << 4;
 pub const SYSFILE_RUN: u32 = 1 << 5;
 /// A directory above: itself not renamed, replaced or mounted over.
 pub const SYSFILE_KEEP: u32 = 1 << 6;
+/// `/usr`: nothing mounted on it or anywhere under it where PID 1 would see
+/// it -- `/usr/lib/systemd/systemd`, its libraries and systemd-shutdown are
+/// what PID 1 runs when it starts again.
+pub const SYSFILE_USR: u32 = 1 << 7;
 /// Capacity of `GUARDED_SYSFILES`.
 pub const MAX_GUARDED_SYSFILES: usize = 128;
 /// Name classes the guard reads from a dentry: `ld.so.preload` or
@@ -340,6 +344,8 @@ pub const MAX_GUARDED_SYSFILES: usize = 128;
 pub const NAME_LD: u32 = 1 << 0;
 pub const NAME_SYSCONF: u32 = 1 << 1;
 pub const NAME_SYSTEMD: u32 = 1 << 2;
+/// `nextroot`: `/run/nextroot` is the root a soft-reboot switches to.
+pub const NAME_NEXTROOT: u32 = 1 << 3;
 
 /// Is a name of class `class` (`NAME_*`) in a directory with `SYSFILE_*`
 /// bits `dir` one of PID 1's loader or manager files?
@@ -347,7 +353,7 @@ pub const fn guarded_name(dir: u32, class: u32) -> bool {
     dir & SYSFILE_CONFD != 0
         || (dir & SYSFILE_ETC != 0 && class & (NAME_LD | NAME_SYSTEMD) != 0)
         || (dir & SYSFILE_SYSTEMD != 0 && class & NAME_SYSCONF != 0)
-        || (dir & SYSFILE_RUN != 0 && class & NAME_SYSTEMD != 0)
+        || (dir & SYSFILE_RUN != 0 && class & (NAME_SYSTEMD | NAME_NEXTROOT) != 0)
 }
 
 /// `GUARDED_BPF` key kinds (S5 §1.2): each kind is its own id space.
@@ -668,6 +674,8 @@ mod tests {
         assert!(guarded_name(SYSFILE_SYSTEMD, NAME_SYSCONF));
         assert!(!guarded_name(SYSFILE_SYSTEMD, NAME_LD));
         assert!(guarded_name(SYSFILE_RUN, NAME_SYSTEMD));
+        assert!(guarded_name(SYSFILE_RUN, NAME_NEXTROOT));
+        assert!(!guarded_name(SYSFILE_ETC, NAME_NEXTROOT));
         assert!(!guarded_name(SYSFILE_RUN, NAME_LD));
         // Every entry of a system.conf.d, whatever its name.
         assert!(guarded_name(SYSFILE_CONFD, 0));

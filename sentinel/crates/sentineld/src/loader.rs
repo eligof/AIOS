@@ -539,8 +539,14 @@ impl RealKernel {
             maps.push(map_id(&bpf, name)?);
         }
         let mounts = guarded_chain()?;
-        guard_insert(&mut bpf, &guard_keys(&maps, &[], &[], &mounts)?)?;
-        reseed_mountpoints(&mut bpf, &guarded_mountpoints(&mounts)?)?;
+        let usr = usr_mounts()?;
+        guard_insert(
+            &mut bpf,
+            &guard_keys(&maps, &[], &[], &with_usr(&mounts, &usr))?,
+        )?;
+        let mut mountpoints = guarded_mountpoints(&mounts)?;
+        mountpoints.extend(mountpoints_of(&usr)?);
+        reseed_mountpoints(&mut bpf, &mountpoints)?;
 
         // 5. Attach. The tracing programs first: if LSM fails we still observe.
         let mut attached = Vec::new();
@@ -733,8 +739,10 @@ impl RealKernel {
             progs.push(info.id());
         }
         let mounts = guarded_chain()?;
-        let mountpoints = guarded_mountpoints(&mounts)?;
-        let keys = guard_keys(&maps, &progs, &links, &mounts)?;
+        let usr = usr_mounts()?;
+        let mut mountpoints = guarded_mountpoints(&mounts)?;
+        mountpoints.extend(mountpoints_of(&usr)?);
+        let keys = guard_keys(&maps, &progs, &links, &with_usr(&mounts, &usr))?;
         reseed_bpf(
             &mut hash_map::<u64, u8>(&mut self.bpf, "GUARDED_BPF")?,
             &keys,
@@ -877,6 +885,11 @@ pub const KILL_SWITCHES: [&str; 3] = [
     "/sys/devices/system/memory/soft_offline_page",
 ];
 
+/// `/usr`: what PID 1 runs when it starts again -- systemd, its libraries,
+/// systemd-shutdown -- lives here, so nothing is mounted on or under it
+/// where PID 1 would see it (S5 §1.2).
+pub const USR_DIR: &str = "/usr";
+
 /// The loader files of PID 1 (S5 §1.2): a dynamic systemd, started again,
 /// loads what `ld.so.preload` names, and where `ld.so.cache` says its
 /// libraries are.
@@ -895,7 +908,7 @@ fn guarded_sysfiles(
 ) -> Result<Vec<(sentinel_common::wire::FileId, u32)>, KernelError> {
     use sentinel_common::wire::{
         FileId, MAX_GUARDED_SYSFILES, SYSFILE_CONFD, SYSFILE_ETC, SYSFILE_KEEP,
-        SYSFILE_KILL_SWITCH, SYSFILE_LOADER, SYSFILE_RUN, SYSFILE_SYSTEMD,
+        SYSFILE_KILL_SWITCH, SYSFILE_LOADER, SYSFILE_RUN, SYSFILE_SYSTEMD, SYSFILE_USR,
     };
     let id = |p: &Path| match sentinel_sys::fileid::of_path(p) {
         Ok(id) => Ok(Some(id)),
@@ -911,6 +924,10 @@ fn guarded_sysfiles(
         if let Some(f) = id(Path::new(k))? {
             add(f, SYSFILE_KILL_SWITCH);
         }
+    }
+    match id(Path::new(USR_DIR))? {
+        Some(f) => add(f, SYSFILE_USR),
+        None => return ke(format!("{USR_DIR} is missing")),
     }
     for (dir, own) in [(etc_dir, SYSFILE_ETC), (run_dir, SYSFILE_RUN)] {
         match id(dir)? {
@@ -1343,6 +1360,55 @@ fn guarded_chain() -> Result<Vec<sentinel_sys::mounts::MountFacts>, KernelError>
 fn guarded_mountpoints(
     chain: &[sentinel_sys::mounts::MountFacts],
 ) -> Result<Vec<sentinel_common::wire::FileId>, KernelError> {
+    let out = mountpoints_of(chain)?;
+    if out.is_empty() {
+        return ke("no mountpoint of the mounts the pins hang on is visible");
+    }
+    Ok(out)
+}
+
+/// `/usr`'s mount and the mount it hangs on, when `/usr` is a mount of its
+/// own (S5 §1.2) -- on AIOS it is the generation's read-only snapshot.
+/// Unmounted, it would bare the root filesystem's own `/usr` directory for
+/// anyone to fill with PID 1's next binary; so it is guarded like the
+/// mounts the pins hang on (by unique id, and its mountpoint against a
+/// peer's unmount). Empty when `/usr` is a directory of the root mount:
+/// the root mount is guarded already.
+fn usr_mounts() -> Result<Vec<sentinel_sys::mounts::MountFacts>, KernelError> {
+    let id = |p: &str| {
+        sentinel_sys::mounts::mount_id_of(Path::new(p))
+            .map_err(|e| KernelError(format!("statx {p}: {e}")))
+    };
+    let (usr, root) = (id(USR_DIR)?, id("/")?);
+    if !separate_mount(usr, root) {
+        return Ok(Vec::new());
+    }
+    let stat = |m: u64| {
+        sentinel_sys::mounts::statmount(m).map_err(|e| KernelError(format!("statmount {m}: {e}")))
+    };
+    let m = stat(usr)?;
+    Ok(vec![m, stat(m.parent)?])
+}
+
+/// `/usr` is a mount of its own: the mount it resolves on is not `/`'s.
+pub fn separate_mount(usr: u64, root: u64) -> bool {
+    usr != root
+}
+
+/// `chain` and `/usr`'s mount, for `GUARDED_BPF`.
+fn with_usr(
+    chain: &[sentinel_sys::mounts::MountFacts],
+    usr: &[sentinel_sys::mounts::MountFacts],
+) -> Vec<sentinel_sys::mounts::MountFacts> {
+    chain.iter().chain(usr.first()).copied().collect()
+}
+
+/// The inodes the mounts of `chain` are mounted on, each over the next
+/// (see `guarded_mountpoints`); those whose parent this process does not
+/// see are left out.
+fn mountpoints_of(
+    chain: &[sentinel_sys::mounts::MountFacts],
+) -> Result<Vec<sentinel_common::wire::FileId>, KernelError> {
     let info = std::fs::read_to_string("/proc/self/mountinfo")
         .map_err(|e| KernelError(format!("mountinfo: {e}")))?;
     let points = mount_points(&info);
@@ -1358,9 +1424,6 @@ fn guarded_mountpoints(
         let id = sentinel_sys::mounts::mountpoint_id(Path::new(pp), parent.id, Path::new(&rel))
             .map_err(|e| KernelError(format!("the mountpoint of {cp}: {e}")))?;
         out.push(id);
-    }
-    if out.is_empty() {
-        return ke("no mountpoint of the mounts the pins hang on is visible");
     }
     Ok(out)
 }
@@ -2033,9 +2096,20 @@ mod tests {
             .iter()
             .filter(|k| Path::new(k).exists())
             .count();
-        assert_eq!(s.len(), 8 + switches);
+        let usr = of(Path::new(USR_DIR));
+        assert!(s.contains(&(usr, sentinel_common::wire::SYSFILE_USR)));
+        assert_eq!(s.len(), 9 + switches);
         assert!(guarded_sysfiles(Path::new("/nonexistent/sentinel-etc"), &run).is_err());
         assert!(guarded_sysfiles(&etc, Path::new("/nonexistent/sentinel-run")).is_err());
+    }
+
+    #[test]
+    fn usr_is_guarded_as_a_mount_only_when_it_is_one() {
+        assert!(separate_mount(1 << 31 | 40, 1 << 31 | 28));
+        assert!(!separate_mount(1 << 31 | 28, 1 << 31 | 28));
+        // Here, as everywhere: /usr's own mount and its parent, or nothing.
+        let u = usr_mounts().unwrap();
+        assert!(u.is_empty() || (u.len() == 2 && u[0].parent == u[1].id));
     }
 
     #[test]

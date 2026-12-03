@@ -9,7 +9,7 @@ cd "$SENTINEL"
 echo "scenario pid=$$"
 ./target/debug/ebpf-loadtest load --enforce --selfguard >/tmp/ev.jsonl 2>/tmp/ev.err &
 LPID=$!
-sleep 1
+wait_attached /tmp/ev.err
 # child shell: pid != 1 and != daemon
 rc=0
 sh -c 'echo "sender pid=$$"; kill -TERM '"$LPID" || rc=$?

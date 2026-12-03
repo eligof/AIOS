@@ -8,7 +8,7 @@ SENTINEL=$(cd "$HERE/../../.." && pwd)
 cd "$SENTINEL"
 ./target/debug/ebpf-loadtest load --enforce >/tmp/ev.jsonl 2>/tmp/ev.err &
 LOADER=$!
-sleep 1
+wait_attached /tmp/ev.err
 cp /bin/true /dev/shm/t
 RC=0
 /dev/shm/t || RC=$?

@@ -38,7 +38,7 @@ echo "guarded dir ino=$GINO"
 
 ./target/debug/ebpf-loadtest load --enforce --selfguard --guard-dir "$A/g" >"$W/ev.jsonl" 2>"$W/ev.err" &
 # Do NOT kill/wait the loader: selfguard denies our signals; VM teardown reaps it.
-sleep 2
+wait_attached "$W/ev.err"
 cat "$W/ev.err"
 
 eperm() {

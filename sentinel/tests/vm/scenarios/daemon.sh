@@ -24,7 +24,7 @@ printf 'id = 7\nparent = 6\ncreated = "2026-11-03T21:14:05Z"\n' >/tmp/sd/generat
     --generation-file /tmp/sd/generation.toml \
     >/tmp/sd/out 2>/tmp/sd/err &
 DAEMON=$!
-sleep 3
+wait_ready /tmp/sd/err
 
 cat /tmp/sd/err
 grep -qF "sentineld: ready" /tmp/sd/err || { echo "ASSERT FAIL: never became ready"; exit 1; }

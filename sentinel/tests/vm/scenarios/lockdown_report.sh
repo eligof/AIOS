@@ -44,7 +44,7 @@ start() { # n [flags]
 }
 
 D1=$(start 1)
-sleep 3
+wait_ready /tmp/lk/err1
 grep -qF "sentineld: ready" /tmp/lk/err1 || { echo "ASSERT FAIL: first daemon not ready"; cat /tmp/lk/err1; exit 1; }
 
 # SIGTERM from anyone while PID 1 is not systemd-shutdown: ignored.
@@ -69,7 +69,7 @@ echo "lockdown refused the /tmp exec"
 # PID 1's own executable through its magic link (a path to it may resolve
 # through another mount in this VM): it stands in for systemd-shutdown.
 D2=$(start 2 --shutdown-exe /proc/1/exe)
-sleep 3
+wait_ready /tmp/lk/err2
 grep -qF "sentineld: ready" /tmp/lk/err2 || { echo "ASSERT FAIL: second daemon not ready"; cat /tmp/lk/err2; exit 1; }
 
 "$CLI" --socket /tmp/lk/sock2 alerts --json >/tmp/lk/alerts.json 2>&1

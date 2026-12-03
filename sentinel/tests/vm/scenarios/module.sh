@@ -8,7 +8,7 @@ SENTINEL=$(cd "$HERE/../../.." && pwd)
 cd "$SENTINEL"
 ./target/debug/ebpf-loadtest load >/tmp/ev.jsonl 2>/tmp/ev.err &
 LOADER=$!
-sleep 1
+wait_attached /tmp/ev.err
 # The LSM hook fires on the load ATTEMPT, so success is not required.
 timeout 20 modprobe dummy 2>&1 || echo "modprobe dummy failed"
 timeout 10 rmmod dummy 2>/dev/null || true

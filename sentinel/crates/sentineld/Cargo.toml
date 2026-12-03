@@ -20,6 +20,7 @@ sentinel-rules.workspace = true
 sentinel-detect.workspace = true
 sentinel-sys.workspace = true
 aya.workspace = true
+aya-obj.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 libc.workspace = true

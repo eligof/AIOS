@@ -7,8 +7,8 @@ use sentinel_common::rule::{
     KRule, MAX_CIDRS, MAX_MOUNTS, MAX_PORT_SETS, MAX_RULES, MAX_UID_LITERALS,
 };
 use sentinel_common::wire::{
-    CidrEntry, FileId, GuardKey, KConfig, PortRange, MAX_BPF_LOADERS, MAX_GUARDED_BPF,
-    MAX_GUARDED_SYSFILES,
+    CidrEntry, FileId, GuardKey, KConfig, PortRange, MAX_BPF_LOADERS, MAX_DENY_KFUNCS,
+    MAX_GUARDED_BPF, MAX_GUARDED_SYSFILES,
 };
 
 pub const RING_BYTES: u32 = 8 * 1024 * 1024;
@@ -76,3 +76,9 @@ pub static GUARDED_MNTPTS: HashMap<FileId, u8> = HashMap::with_max_entries(8, 0)
 /// matching image `MARK_LOADER`.
 #[map]
 pub static BPF_LOADERS: HashMap<FileId, u8> = HashMap::with_max_entries(MAX_BPF_LOADERS as u32, 0);
+/// vmlinux BTF ids of the kfuncs no program but the daemon's may call
+/// (`DENY_KFUNC_NAMES`, plan amendment 15), resolved by the daemon at
+/// start; `DENY_KFUNCS_RESOLVED` says it did. Until then every kfunc call
+/// is refused to all but the daemon and PID 1.
+#[map]
+pub static DENY_KFUNCS: HashMap<u32, u8> = HashMap::with_max_entries(MAX_DENY_KFUNCS as u32, 0);

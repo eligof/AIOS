@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
-const MAP_NAMES: [&str; 20] = [
+const MAP_NAMES: [&str; 21] = [
     "EVENTS",
     "DROPS",
     "HEARTBEAT",
@@ -22,6 +22,7 @@ const MAP_NAMES: [&str; 20] = [
     "SHUTDOWN_EXE",
     "GUARDED_SYSFILES",
     "BPF_LOADERS",
+    "DENY_KFUNCS",
 ];
 
 #[derive(Parser)]

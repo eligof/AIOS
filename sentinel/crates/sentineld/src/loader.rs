@@ -12,7 +12,7 @@ use sentinel_common::wire::{CidrEntry, PortRange};
 pub const PIN_ROOT: &str = "/sys/fs/bpf/aios-sentinel";
 
 /// Every map the daemon binds, from the S2 ABI and S5 §1.
-pub const MAP_NAMES: [&str; 20] = [
+pub const MAP_NAMES: [&str; 21] = [
     "EVENTS",
     "DROPS",
     "HEARTBEAT",
@@ -33,6 +33,7 @@ pub const MAP_NAMES: [&str; 20] = [
     "SHUTDOWN_EXE",
     "GUARDED_SYSFILES",
     "BPF_LOADERS",
+    "DENY_KFUNCS",
 ];
 
 /// LSM programs as `(program name, kernel hook name)`. `Lsm::load` takes the
@@ -490,6 +491,10 @@ impl RealKernel {
         k.swap_rules(st.tables)?;
         k.seed_guarded()?;
         reseed_loaders(&mut k.bpf, st.loaders)?;
+        let btf = aya::Btf::from_sys_fs()
+            .map_err(|e| eprintln!("sentineld: warning: cannot read the kernel's BTF: {e}"))
+            .ok();
+        reseed_deny_kfuncs(&mut k.bpf, btf.as_ref())?;
         k.attach_memfd()?;
         k.guard_own_objects()?;
         Ok(k)
@@ -538,8 +543,10 @@ impl RealKernel {
         // 3. Guarded directories (the alert store and the pin directory).
         seed_guarded_dirs(&mut bpf, st.guarded)?;
 
-        // 3b. bpf_loaders (S5 §1.3), before exec_commit attaches.
+        // 3b. bpf_loaders (S5 §1.3), before exec_commit attaches, and the
+        //     kfuncs no program may call (plan amendment 15).
         reseed_loaders(&mut bpf, st.loaders)?;
+        reseed_deny_kfuncs(&mut bpf, Some(&btf))?;
 
         // 4. GUARDED_BPF: this object's maps (by its own ids, not by what a
         //    stale pin names) and the mounts the pins will hang on, before
@@ -1329,6 +1336,74 @@ fn reseed_loaders(bpf: &mut aya::Ebpf, loaders: &[PathBuf]) -> Result<(), Kernel
     Ok(())
 }
 
+/// The vmlinux BTF id of the function `name`, if the kernel has one.
+fn btf_func_id(btf: &aya::Btf, name: &str) -> Option<u32> {
+    btf.id_by_type_name_kind(name, aya_obj::btf::BtfKind::Func)
+        .ok()
+}
+
+/// `DENY_KFUNC_NAMES` resolved through `lookup` (plan amendment 15): the
+/// `(name, BTF id)` of each the kernel has, and the names it lacks.
+fn deny_kfunc_ids(
+    lookup: impl Fn(&str) -> Option<u32>,
+) -> (Vec<(&'static str, u32)>, Vec<&'static str>) {
+    let (mut found, mut missing) = (Vec::new(), Vec::new());
+    for name in sentinel_common::wire::DENY_KFUNC_NAMES {
+        match lookup(name) {
+            Some(id) => found.push((name, id)),
+            None => missing.push(name),
+        }
+    }
+    (found, missing)
+}
+
+/// Make `DENY_KFUNCS` the BTF ids of `DENY_KFUNC_NAMES` in `btf`, the
+/// kernel's, and mark the set resolved (plan amendment 15). A name the
+/// kernel lacks is skipped: nothing can call it. Without the kernel's BTF
+/// the set is left unresolved -- the marker goes first -- and the guard
+/// refuses every kfunc call to all but the daemon and PID 1.
+fn reseed_deny_kfuncs(bpf: &mut aya::Ebpf, btf: Option<&aya::Btf>) -> Result<(), KernelError> {
+    use sentinel_common::wire::DENY_KFUNCS_RESOLVED as RESOLVED;
+    let ids: Option<Vec<u32>> = btf.map(|btf| {
+        let (found, missing) = deny_kfunc_ids(|n| btf_func_id(btf, n));
+        for (name, id) in &found {
+            eprintln!("sentineld: kfunc {name} refused to every program (btf id {id})");
+        }
+        for name in &missing {
+            eprintln!("sentineld: kfunc {name} is not in the kernel's BTF: nothing to refuse");
+        }
+        found.into_iter().map(|(_, id)| id).collect()
+    });
+    let mut m = hash_map::<u32, u8>(bpf, "DENY_KFUNCS")?;
+    let keys: Vec<u32> = m.keys().filter_map(Result::ok).collect();
+    if ids.is_none() {
+        eprintln!(
+            "sentineld: warning: the kfunc deny set is unknown: every kfunc call is refused \
+             but the daemon's and PID 1's"
+        );
+        if keys.contains(&RESOLVED) {
+            m.remove(&RESOLVED)
+                .map_err(|e| KernelError(format!("DENY_KFUNCS: clear: {}", chain(&e))))?;
+        }
+    }
+    let keep = ids.clone().unwrap_or_default();
+    for k in keys {
+        if k != RESOLVED && !keep.contains(&k) {
+            m.remove(&k)
+                .map_err(|e| KernelError(format!("DENY_KFUNCS: clear: {}", chain(&e))))?;
+        }
+    }
+    for id in keep {
+        m.insert(&id, &1u8, 0)
+            .map_err(|e| KernelError(format!("DENY_KFUNCS: {}", chain(&e))))?;
+    }
+    if ids.is_some() {
+        m.insert(&RESOLVED, &1u8, 0)
+            .map_err(|e| KernelError(format!("DENY_KFUNCS: {}", chain(&e))))?;
+    }
+    Ok(())
+}
+
 /// `GUARDED_BPF` keys for Sentinel's maps, programs and links and the mounts
 /// its pins hang on (S5 §1.2), sorted and without duplicates; an error when
 /// they would not fit. `mounts` is the pins' bpffs mount and every mount
@@ -2014,13 +2089,46 @@ mod tests {
         assert!(PINNED_LINKS.contains(&"task_alloc"));
         assert!(PINNED_LINKS.contains(&"guard_sigio"));
         assert!(PINNED_LINKS.contains(&"guard_rlimit"));
-        assert_eq!(MAP_NAMES.len(), 20);
+        assert_eq!(MAP_NAMES.len(), 21);
         assert_eq!(PINNED_LINKS.len(), 32);
     }
 
     #[test]
     fn the_loader_list_is_a_pinned_map() {
         assert!(MAP_NAMES.contains(&"BPF_LOADERS"));
+    }
+
+    #[test]
+    fn the_kfunc_deny_set_is_a_pinned_map() {
+        assert!(MAP_NAMES.contains(&"DENY_KFUNCS"));
+    }
+
+    #[test]
+    fn a_denied_kfunc_the_kernel_lacks_is_skipped() {
+        let (found, missing) = deny_kfunc_ids(|n| (n == "bpf_send_signal_task").then_some(80767));
+        assert_eq!(found, vec![("bpf_send_signal_task", 80767)]);
+        assert_eq!(
+            missing.len(),
+            sentinel_common::wire::DENY_KFUNC_NAMES.len() - 1
+        );
+        assert!(!missing.contains(&"bpf_send_signal_task"));
+    }
+
+    #[test]
+    fn the_running_kernel_names_bpf_send_signal_task() {
+        // The host runs the kernel the VM boots; skip where its BTF is
+        // unreadable. The VM scenario checks the id against bpftool's.
+        let Ok(btf) = aya::Btf::from_sys_fs() else {
+            return;
+        };
+        let (found, _) = deny_kfunc_ids(|n| btf_func_id(&btf, n));
+        let id = found
+            .iter()
+            .find(|(n, _)| *n == "bpf_send_signal_task")
+            .map(|(_, id)| *id)
+            .expect("bpf_send_signal_task is a function in the running kernel's BTF");
+        assert_ne!(id, sentinel_common::wire::DENY_KFUNCS_RESOLVED);
+        assert_eq!(btf_func_id(&btf, "no_such_kfunc_in_any_kernel"), None);
     }
 
     #[test]

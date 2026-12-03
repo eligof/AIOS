@@ -378,52 +378,100 @@ pub const fn loader_prog_type(t: u32) -> bool {
     matches!(t, 2 | 5 | 7 | 17)
 }
 
-/// Helpers no program a loader loads may call (plan amendment 15), each
+/// Helpers no program but the daemon's may call (plan amendment 15), each
 /// able to kill, fail or blind the daemon without passing task_kill:
 /// `bpf_probe_write_user` (36, also refused by `lockdown=integrity`),
 /// `bpf_override_return` (58, fails its system calls), `bpf_send_signal`
 /// (109) and `bpf_send_signal_thread` (117).
-pub const LOADER_REFUSED_HELPERS: [i32; 4] = [36, 58, 109, 117];
+pub const REFUSED_HELPERS: [i32; 4] = [36, 58, 109, 117];
+
+/// Capacity of `DENY_KFUNCS`: the ids of `DENY_KFUNC_NAMES` and the
+/// resolved marker.
+pub const MAX_DENY_KFUNCS: usize = 32;
+
+/// The `DENY_KFUNCS` key that says the daemon has resolved the deny set in
+/// the kernel's BTF. BTF id 0 is `void`, never a function. Until it is
+/// there, every kfunc call is refused to all but the daemon and PID 1.
+pub const DENY_KFUNCS_RESOLVED: u32 = 0;
+
+/// vmlinux kfuncs no program but the daemon's may call (plan amendment 15),
+/// by name; the daemon resolves their BTF ids at start. Each kills, stops
+/// or signals a task it names, runs code as that task, or changes what an
+/// exec runs -- the daemon's included -- none of it passing task_kill:
+/// - `bpf_send_signal_task`: any signal to any task;
+/// - `bpf_task_work_schedule_signal`, `bpf_task_work_schedule_resume`: a
+///   BPF callback run as any task (the first interrupts it to do so);
+/// - `crash_kexec`: the whole system, as SysRq-c would;
+/// - `bpf_binprm_set_interp`, `bpf_binprm_set_interp_arg`,
+///   `bpf_binprm_select_interp`, `bpf_binprm_set_flags`: a BPF binfmt_misc
+///   handler (struct_ops) choosing what any exec runs.
+///
+/// Reading kfuncs stay allowed: `lockdown=integrity` allows reads.
+pub const DENY_KFUNC_NAMES: [&str; 8] = [
+    "bpf_send_signal_task",
+    "bpf_task_work_schedule_signal",
+    "bpf_task_work_schedule_resume",
+    "crash_kexec",
+    "bpf_binprm_set_interp",
+    "bpf_binprm_set_interp_arg",
+    "bpf_binprm_select_interp",
+    "bpf_binprm_set_flags",
+];
 
 /// Is `raw` -- one `struct bpf_insn` as the kernel holds it, read as a
 /// little-endian u64 (code, dst_reg in the low nibble and src_reg in the
-/// high nibble of byte 1, off, imm) -- an instruction no program a loader
-/// loads may contain (plan amendment 15)? A call (the `BPF_CALL` op of the
-/// `BPF_JMP` or `BPF_JMP32` class) of a helper in `LOADER_REFUSED_HELPERS`,
-/// or of any kfunc (`BPF_PSEUDO_KFUNC_CALL`: `bpf_send_signal_task`
-/// signals any task), or with a source the verifier would reject. A
-/// bpf-to-bpf call (`BPF_PSEUDO_CALL`) and every other instruction pass.
-pub const fn loader_insn_refused(raw: u64) -> bool {
+/// high nibble of byte 1, off, imm) -- an instruction a program loaded by
+/// anyone but the daemon may not contain (plan amendment 15)? A call (the
+/// `BPF_CALL` op of the `BPF_JMP` or `BPF_JMP32` class) of:
+/// - a helper in `REFUSED_HELPERS`;
+/// - a kfunc (`BPF_PSEUDO_KFUNC_CALL`), when `all_kfuncs`;
+/// - a vmlinux kfunc (`off` 0; a module's is never one of the set) whose
+///   BTF id `kfunc_denied` holds;
+/// - anything with a source the verifier would reject.
+///
+/// A bpf-to-bpf call (`BPF_PSEUDO_CALL`) and every other instruction pass.
+pub fn prog_insn_refused(raw: u64, all_kfuncs: bool, kfunc_denied: impl Fn(u32) -> bool) -> bool {
     const BPF_JMP: u8 = 0x05;
     const BPF_JMP32: u8 = 0x06;
     const BPF_CALL: u8 = 0x80;
     const BPF_PSEUDO_CALL: u8 = 1;
+    const BPF_PSEUDO_KFUNC_CALL: u8 = 2;
     let code = (raw & 0xff) as u8;
     let class = code & 0x07;
     if !((class == BPF_JMP || class == BPF_JMP32) && code & 0xf0 == BPF_CALL) {
         return false;
     }
     let src = ((raw >> 12) & 0x0f) as u8;
-    let imm = (raw >> 32) as u32 as i32;
+    let off = (raw >> 16) as u16;
+    let imm = (raw >> 32) as u32;
     match src {
-        0 => {
-            let mut i = 0;
-            while i < LOADER_REFUSED_HELPERS.len() {
-                if LOADER_REFUSED_HELPERS[i] == imm {
-                    return true;
-                }
-                i += 1;
-            }
-            false
-        }
+        0 => REFUSED_HELPERS.contains(&(imm as i32)),
         BPF_PSEUDO_CALL => false,
+        BPF_PSEUDO_KFUNC_CALL => all_kfuncs || (off == 0 && kfunc_denied(imm)),
         _ => true,
     }
+}
+
+/// Is every kfunc call refused to this load, not only the deny set's? To a
+/// loader loading one of its own types (`loader_prog_type`: no kfunc at
+/// all, S5 §1.3), and -- failing closed -- to everyone but PID 1 while the
+/// deny set is not known.
+pub const fn all_kfuncs_refused(
+    loader_type_by_loader: bool,
+    deny_set_known: bool,
+    pid1: bool,
+) -> bool {
+    loader_type_by_loader || (!deny_set_known && !pid1)
 }
 /// `BpfPayload.cmd` of a refusal by the `bpf_map` / `bpf_prog` backstop
 /// hooks, which see an fd being made rather than a command.
 pub const BPF_CMD_MAP_FD_HOOK: u32 = 1000;
 pub const BPF_CMD_PROG_FD_HOOK: u32 = 1001;
+/// `BpfPayload.cmd` of a refusal by the `bpf_prog_load` scan (plan
+/// amendment 15), which sees a program's instructions rather than a
+/// command; `id` is the index of the first instruction it did not find
+/// clean.
+pub const BPF_CMD_PROG_LOAD_HOOK: u32 = 1002;
 
 /// Bits of a `GUARDED_BPF` key that carry the id; the kind is above them.
 pub const BPF_GUARD_ID_BITS: u32 = 56;
@@ -803,35 +851,82 @@ mod tests {
         }
     }
 
+    /// No kfunc denied: what a deny set without the id looks like.
+    fn none(_: u32) -> bool {
+        false
+    }
+    /// The deny set holding only `bpf_send_signal_task`'s id on 7.3.
+    fn send_task(id: u32) -> bool {
+        id == 80767
+    }
+
     #[test]
-    fn a_loader_program_calls_no_helper_that_kills_or_fails_the_daemon() {
+    fn no_program_calls_a_helper_that_kills_or_fails_the_daemon() {
         for helper in [36, 58, 109, 117] {
-            assert!(
-                loader_insn_refused(insn(JMP_CALL, 0, 0, 0, helper)),
-                "{helper}"
-            );
+            for all in [false, true] {
+                assert!(
+                    prog_insn_refused(insn(JMP_CALL, 0, 0, 0, helper), all, none),
+                    "{helper}"
+                );
+            }
         }
         // bpf_map_lookup_elem, ktime_get_ns, trace_printk, get_current_pid_tgid
         for helper in [1, 5, 6, 14] {
             assert!(
-                !loader_insn_refused(insn(JMP_CALL, 0, 0, 0, helper)),
+                !prog_insn_refused(insn(JMP_CALL, 0, 0, 0, helper), false, send_task),
                 "{helper}"
             );
         }
     }
 
     #[test]
-    fn a_loader_program_calls_no_kfunc_but_may_call_its_own_functions() {
-        // BPF_PSEUDO_KFUNC_CALL, whatever the BTF id (and module fd in off).
-        assert!(loader_insn_refused(insn(JMP_CALL, 0, 2, 0, 80767)));
-        assert!(loader_insn_refused(insn(JMP_CALL, 0, 2, 3, 12)));
+    fn a_kfunc_of_the_deny_set_is_refused_to_everyone() {
+        // A vmlinux kfunc (off 0) in the deny set; one that is not.
+        assert!(prog_insn_refused(
+            insn(JMP_CALL, 0, 2, 0, 80767),
+            false,
+            send_task
+        ));
+        assert!(!prog_insn_refused(
+            insn(JMP_CALL, 0, 2, 0, 78788),
+            false,
+            send_task
+        ));
+        // A module kfunc (off: its BTF's fd_array slot) is never vmlinux's
+        // bpf_send_signal_task, whatever its id.
+        assert!(!prog_insn_refused(
+            insn(JMP_CALL, 0, 2, 3, 80767),
+            false,
+            send_task
+        ));
+    }
+
+    #[test]
+    fn every_kfunc_is_refused_when_all_are() {
+        for (off, id) in [(0, 80767), (0, 78788), (3, 12)] {
+            assert!(prog_insn_refused(insn(JMP_CALL, 0, 2, off, id), true, none));
+        }
+    }
+
+    #[test]
+    fn a_program_may_call_its_own_functions_but_no_reserved_source() {
         // BPF_PSEUDO_CALL: a bpf-to-bpf call, by relative offset.
-        assert!(!loader_insn_refused(insn(JMP_CALL, 0, 1, 0, 109)));
-        assert!(!loader_insn_refused(insn(JMP_CALL, 0, 1, 0, -4)));
+        for all in [false, true] {
+            assert!(!prog_insn_refused(
+                insn(JMP_CALL, 0, 1, 0, 109),
+                all,
+                send_task
+            ));
+            assert!(!prog_insn_refused(
+                insn(JMP_CALL, 0, 1, 0, -4),
+                all,
+                send_task
+            ));
+        }
         // Any other source the verifier would reject is refused, not trusted.
         for src in 3..16 {
             assert!(
-                loader_insn_refused(insn(JMP_CALL, 0, src, 0, 5)),
+                prog_insn_refused(insn(JMP_CALL, 0, src, 0, 5), false, none),
                 "src {src}"
             );
         }
@@ -839,17 +934,58 @@ mod tests {
 
     #[test]
     fn only_calls_are_examined() {
+        let r = |raw| prog_insn_refused(raw, true, send_task);
         // A JMP32-class call is a reserved encoding: refused like a call.
-        assert!(loader_insn_refused(insn(JMP32_CALL, 0, 0, 0, 109)));
+        assert!(r(insn(JMP32_CALL, 0, 0, 0, 109)));
         // The same immediates elsewhere are data: mov r1, 109; exit; ja;
-        // jeq r1, 117; the second half of an ld_imm64 (code 0).
-        assert!(!loader_insn_refused(insn(0x07 | 0xb0, 1, 0, 0, 109)));
-        assert!(!loader_insn_refused(insn(0x05 | 0x90, 0, 0, 0, 109)));
-        assert!(!loader_insn_refused(insn(0x05, 0, 0, 2, 109)));
-        assert!(!loader_insn_refused(insn(0x05 | 0x10, 1, 0, 1, 117)));
-        assert!(!loader_insn_refused(insn(0x18, 1, 2, 0, 58)));
-        assert!(!loader_insn_refused(insn(0, 0, 0, 0, 36)));
+        // jeq r1, 117; ld_imm64 and its second half (code 0).
+        assert!(!r(insn(0x07 | 0xb0, 1, 0, 0, 109)));
+        assert!(!r(insn(0x05 | 0x90, 0, 0, 0, 109)));
+        assert!(!r(insn(0x05, 0, 0, 2, 109)));
+        assert!(!r(insn(0x05 | 0x10, 1, 0, 1, 117)));
+        assert!(!r(insn(0x18, 1, 2, 0, 80767)));
+        assert!(!r(insn(0, 0, 0, 0, 36)));
         // A call with the BPF_X source bit is still a call.
-        assert!(loader_insn_refused(insn(JMP_CALL | 0x08, 0, 0, 0, 109)));
+        assert!(r(insn(JMP_CALL | 0x08, 0, 0, 0, 109)));
+    }
+
+    #[test]
+    fn every_kfunc_is_refused_to_a_loader_and_before_the_deny_set_is_known() {
+        // (a loader loading a loader type, deny set known, PID 1)
+        assert!(all_kfuncs_refused(true, true, false));
+        assert!(all_kfuncs_refused(true, true, true));
+        assert!(all_kfuncs_refused(false, false, false));
+        // PID 1 keeps its kfuncs while the set is unknown; nobody else does.
+        assert!(!all_kfuncs_refused(false, false, true));
+        assert!(!all_kfuncs_refused(false, true, false));
+        assert!(!all_kfuncs_refused(false, true, true));
+    }
+
+    #[test]
+    fn each_hook_that_refuses_bpf_has_its_own_command_code() {
+        let codes = [
+            BPF_CMD_MAP_FD_HOOK,
+            BPF_CMD_PROG_FD_HOOK,
+            BPF_CMD_PROG_LOAD_HOOK,
+        ];
+        for (i, c) in codes.iter().enumerate() {
+            assert!(!codes[i + 1..].contains(c));
+            // Above every real `enum bpf_cmd` value.
+            assert!(*c >= 1000);
+        }
+    }
+
+    #[test]
+    fn the_deny_set_names_the_kfuncs_that_signal_or_hijack_a_task() {
+        assert!(DENY_KFUNC_NAMES.contains(&"bpf_send_signal_task"));
+        assert!(DENY_KFUNC_NAMES.contains(&"bpf_task_work_schedule_signal"));
+        assert!(DENY_KFUNC_NAMES.contains(&"bpf_binprm_set_interp"));
+        // Every name once, and room for the resolved marker.
+        for (i, a) in DENY_KFUNC_NAMES.iter().enumerate() {
+            assert!(!DENY_KFUNC_NAMES[i + 1..].contains(a), "{a} twice");
+        }
+        assert!(DENY_KFUNC_NAMES.len() < MAX_DENY_KFUNCS);
+        // BTF id 0 is void: never a function, so free for the marker.
+        assert_eq!(DENY_KFUNCS_RESOLVED, 0);
     }
 }

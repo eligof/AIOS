@@ -7,8 +7,8 @@
 //! A tgid is never trusted: it outlives the process that owned it.
 
 use crate::maps::{
-    BPF_LOADERS, CONFIG, GUARDED_BPF, GUARDED_MNTPTS, GUARDED_SYSFILES, SENTINEL_EXE, SHUTDOWN_EXE,
-    TRUST,
+    BPF_LOADERS, CONFIG, DENY_KFUNCS, GUARDED_BPF, GUARDED_MNTPTS, GUARDED_SYSFILES, SENTINEL_EXE,
+    SHUTDOWN_EXE, TRUST,
 };
 use crate::{emit, facts_kern, shim};
 use aya_ebpf::bindings::task_struct;
@@ -18,9 +18,10 @@ use aya_ebpf::{macros::lsm, programs::LsmContext};
 use core::ffi::c_void;
 use sentinel_common::event::EventKind;
 use sentinel_common::wire::{
-    bpf_guard_key, loader_insn_refused, loader_prog_type, FileId, GuardKey, GuardReason, KVerdict,
-    RawEvent, BPF_CMD_MAP_FD_HOOK, BPF_CMD_PROG_FD_HOOK, BPF_KIND_LINK, BPF_KIND_MAP,
-    BPF_KIND_MOUNT, BPF_KIND_PROG, CFG_SELFGUARD, MARK_DAEMON, MARK_LOADER, SYSFILE_KEEP,
+    all_kfuncs_refused, bpf_guard_key, loader_prog_type, prog_insn_refused, FileId, GuardKey,
+    GuardReason, KVerdict, RawEvent, BPF_CMD_MAP_FD_HOOK, BPF_CMD_PROG_FD_HOOK,
+    BPF_CMD_PROG_LOAD_HOOK, BPF_KIND_LINK, BPF_KIND_MAP, BPF_KIND_MOUNT, BPF_KIND_PROG,
+    CFG_SELFGUARD, DENY_KFUNCS_RESOLVED, MARK_DAEMON, MARK_LOADER, SYSFILE_KEEP,
     SYSFILE_KILL_SWITCH, SYSFILE_LOADER, SYSFILE_USR,
 };
 
@@ -807,28 +808,35 @@ unsafe fn refuse_bpf_as(cmd: u32, prog_type: u32, id: u32, reason: GuardReason) 
     -1 // -EPERM
 }
 
-/// The most instructions the walk over a loader's program visits:
+/// The most instructions the walk over a program being loaded visits:
 /// `bpf_loop`'s own limit (`BPF_MAX_LOOPS`), above the 1M instructions a
 /// privileged load may have. A longer program is refused.
 const MAX_INSN_WALK: u32 = 8 * 1024 * 1024;
 
+/// What the walk's callback sees. Nothing in it changes while the walk
+/// goes on clean -- no counter: the verifier checks a `bpf_loop` callback
+/// until its entry state repeats, and `bpf_loop`'s return value counts
+/// the instructions.
 struct InsnWalkCtx {
     /// The `struct bpf_prog *` being loaded.
     prog: u64,
-    /// Instructions examined and found clean.
-    clean: u32,
     /// 0 walking, 1 a refused instruction, 2 unreadable.
     verdict: u32,
+    /// Nonzero: every kfunc call is refused, not only the deny set's.
+    all_kfuncs: u32,
+}
+
+/// Is `id` the vmlinux BTF id of a kfunc in the deny set?
+#[inline(always)]
+fn kfunc_denied(id: u32) -> bool {
+    unsafe { DENY_KFUNCS.get(&id) }.is_some()
 }
 
 /// `bpf_loop` callback: instruction `i` of the program being loaded.
 unsafe extern "C" fn insn_one(i: u64, ctx: *mut c_void) -> i64 {
     let c = &mut *(ctx as *mut InsnWalkCtx);
     match shim::prog_insn(c.prog as *const c_void, i as u32) {
-        Some(raw) if !loader_insn_refused(raw) => {
-            c.clean += 1;
-            0
-        }
+        Some(raw) if !prog_insn_refused(raw, c.all_kfuncs != 0, kfunc_denied) => 0,
         Some(_) => {
             c.verdict = 1;
             1
@@ -840,21 +848,22 @@ unsafe extern "C" fn insn_one(i: u64, ctx: *mut c_void) -> i64 {
     }
 }
 
-/// Does `prog` hold an instruction no loader's program may
-/// (`loader_insn_refused`)? Every instruction is read from the kernel's
-/// copy. True as well when one cannot be read, or when the walk does not
-/// reach the last: fails closed.
-unsafe fn loader_insns_refused(prog: *const c_void) -> bool {
+/// Does `prog` hold an instruction it may not (`prog_insn_refused`, with
+/// every kfunc refused when `all_kfuncs`)? `Some(index)` of the first
+/// instruction not found clean. Every instruction is read from the
+/// kernel's copy; one that cannot be read, or a walk that does not reach
+/// the last, refuses as well: fails closed.
+unsafe fn prog_insns_refusal(prog: *const c_void, all_kfuncs: bool) -> Option<u32> {
     let Some(len) = shim::prog_len(prog) else {
-        return true;
+        return Some(0);
     };
     if len > MAX_INSN_WALK {
-        return true;
+        return Some(0);
     }
     let mut c = InsnWalkCtx {
         prog: prog as u64,
-        clean: 0,
         verdict: 0,
+        all_kfuncs: all_kfuncs as u32,
     };
     let n = aya_ebpf::helpers::bpf_loop(
         len,
@@ -862,17 +871,26 @@ unsafe fn loader_insns_refused(prog: *const c_void) -> bool {
         &mut c as *mut InsnWalkCtx as *mut c_void,
         0,
     );
-    !(c.verdict == 0 && c.clean == len && n == len as i64)
+    // bpf_loop returns how many times the callback ran -- the instruction
+    // that stopped the walk was the last -- or a negative error.
+    if c.verdict == 0 && n == len as i64 {
+        None
+    } else {
+        Some(if n > 0 { (n - 1) as u32 } else { 0 })
+    }
 }
 
 /// bpf_prog_load(prog, attr, token, kernel, ret@4): the program's
 /// instructions are in the kernel's copy, and the verifier -- which
 /// rewrites every call's immediate -- has not run (S5 §1.3, plan amendment
-/// 15). A program of a type a loader may load (`bpf_refusal` let it through
-/// the `bpf` hook) may call no helper that kills, fails or blinds the
-/// daemon past task_kill -- `bpf_send_signal`, `bpf_send_signal_thread`,
-/// `bpf_override_return`, `bpf_probe_write_user` -- and no kfunc
-/// (`bpf_send_signal_task` signals any task). Decided before any event is
+/// 15). Every load but the daemon's, of every type, is walked: no program
+/// may call a helper that kills, fails or blinds the daemon past task_kill
+/// (`bpf_send_signal`, `bpf_send_signal_thread`, `bpf_override_return`,
+/// `bpf_probe_write_user`) or a kfunc of the deny set
+/// (`bpf_send_signal_task` signals any task) -- a root SYSCALL program run
+/// through BPF_PROG_TEST_RUN would otherwise kill the daemon. A loader
+/// loading one of its own types may call no kfunc at all, and while the
+/// deny set is not known no one but PID 1 may. Decided before any event is
 /// built; fails closed.
 #[lsm(hook = "bpf_prog_load")]
 pub fn guard_prog_load(ctx: LsmContext) -> i32 {
@@ -881,21 +899,27 @@ pub fn guard_prog_load(ctx: LsmContext) -> i32 {
         if ret != 0 {
             return ret as i32;
         }
-        if !selfguard_on() || exempt() || current_marks() & MARK_LOADER == 0 {
+        if !selfguard_on() || exempt() {
             return 0;
         }
-        // attr is the kernel's copy, the one the bpf hook read.
-        let prog_type = match shim::bpf_prog_type(ctx.arg(1)) {
-            // Any other type is loaded as anyone else's: refused at the bpf
-            // hook if hostile, unchecked if not.
-            Some(t) if !loader_prog_type(t) => return 0,
-            Some(t) => t,
-            None => return refuse_bpf_as(BPF_PROG_LOAD, 0, 0, GuardReason::BpfLoad),
-        };
-        if loader_insns_refused(ctx.arg(0)) {
-            return refuse_bpf_as(BPF_PROG_LOAD, prog_type, 0, GuardReason::BpfLoad);
+        // attr is the kernel's copy, the one the bpf hook read; a type
+        // that cannot be read is taken for a loader type (the stricter).
+        let prog_type = shim::bpf_prog_type(ctx.arg(1));
+        let loader_type = prog_type.map(loader_prog_type).unwrap_or(true);
+        let all = all_kfuncs_refused(
+            current_marks() & MARK_LOADER != 0 && loader_type,
+            kfunc_denied(DENY_KFUNCS_RESOLVED),
+            current_tgid() == 1,
+        );
+        match prog_insns_refusal(ctx.arg(0), all) {
+            Some(at) => refuse_bpf_as(
+                BPF_CMD_PROG_LOAD_HOOK,
+                prog_type.unwrap_or(0),
+                at,
+                GuardReason::BpfLoad,
+            ),
+            None => 0,
         }
-        0
     }
 }
 

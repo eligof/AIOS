@@ -8,11 +8,18 @@
  *                                              and bound to program PROG_ID if given
  *   bpf_ops prog TYPE                          load a 2-instruction program of TYPE:
  *       kprobe tracepoint raw_tp perf_event tracing lsm ext socket_filter
+ *       sched_cls cgroup_skb cgroup_sock cgroup_device cgroup_sock_addr syscall
  *   bpf_ops helper TYPE N                      load a TYPE program calling helper N
  *                                              with arguments the verifier accepts
  *   bpf_ops kfunc TYPE ID                      load a TYPE program calling the kfunc
  *                                              of vmlinux BTF id ID on its context
  *   bpf_ops subprog TYPE                       load a TYPE program with a bpf-to-bpf call
+ *   bpf_ops task TYPE PID FROM REL [SEND]      load a TYPE program that takes PID's task
+ *                                              (kfunc FROM, bpf_task_from_pid), signals
+ *                                              it SIGKILL with kfunc SEND
+ *                                              (bpf_send_signal_task) if given, and
+ *                                              releases it (kfunc REL); a syscall
+ *                                              program is then run (BPF_PROG_TEST_RUN)
  * Prints "ok" and exits 0, or "errno=N" and exits 1. A tracing, lsm or ext
  * load names no attach target, so the kernel fails it with EINVAL once the
  * self-guard lets it through: anything but errno=1 means "not refused". */
@@ -157,15 +164,23 @@ static const struct prog_kind {
 	const char *name;
 	int type;
 	int attach;
+	int flags;
 } kinds[] = {
-	{ "kprobe", BPF_PROG_TYPE_KPROBE, 0 },
-	{ "tracepoint", BPF_PROG_TYPE_TRACEPOINT, 0 },
-	{ "raw_tp", BPF_PROG_TYPE_RAW_TRACEPOINT, 0 },
-	{ "perf_event", BPF_PROG_TYPE_PERF_EVENT, 0 },
-	{ "tracing", BPF_PROG_TYPE_TRACING, BPF_TRACE_FENTRY },
-	{ "lsm", BPF_PROG_TYPE_LSM, BPF_LSM_MAC },
-	{ "ext", BPF_PROG_TYPE_EXT, 0 },
-	{ "socket_filter", BPF_PROG_TYPE_SOCKET_FILTER, 0 },
+	{ "kprobe", BPF_PROG_TYPE_KPROBE, 0, 0 },
+	{ "tracepoint", BPF_PROG_TYPE_TRACEPOINT, 0, 0 },
+	{ "raw_tp", BPF_PROG_TYPE_RAW_TRACEPOINT, 0, 0 },
+	{ "perf_event", BPF_PROG_TYPE_PERF_EVENT, 0, 0 },
+	{ "tracing", BPF_PROG_TYPE_TRACING, BPF_TRACE_FENTRY, 0 },
+	{ "lsm", BPF_PROG_TYPE_LSM, BPF_LSM_MAC, 0 },
+	{ "ext", BPF_PROG_TYPE_EXT, 0, 0 },
+	{ "socket_filter", BPF_PROG_TYPE_SOCKET_FILTER, 0, 0 },
+	/* What systemd loads per unit, and what any root may load. */
+	{ "sched_cls", BPF_PROG_TYPE_SCHED_CLS, 0, 0 },
+	{ "cgroup_skb", BPF_PROG_TYPE_CGROUP_SKB, BPF_CGROUP_INET_EGRESS, 0 },
+	{ "cgroup_sock", BPF_PROG_TYPE_CGROUP_SOCK, BPF_CGROUP_INET_SOCK_CREATE, 0 },
+	{ "cgroup_device", BPF_PROG_TYPE_CGROUP_DEVICE, BPF_CGROUP_DEVICE, 0 },
+	{ "cgroup_sock_addr", BPF_PROG_TYPE_CGROUP_SOCK_ADDR, BPF_CGROUP_INET4_CONNECT, 0 },
+	{ "syscall", BPF_PROG_TYPE_SYSCALL, 0, BPF_F_SLEEPABLE },
 };
 
 static struct bpf_insn ins(uint8_t code, uint8_t dst, uint8_t src, int16_t off, int32_t imm)
@@ -187,8 +202,9 @@ static struct bpf_insn ins(uint8_t code, uint8_t dst, uint8_t src, int16_t off, 
 #define CALL(src, imm) ins(BPF_JMP | BPF_CALL, 0, src, 0, imm)
 #define EXIT() ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0)
 
-/* Load n instructions as a program of the named type. */
-static int load(const char *type, const struct bpf_insn *insn, int n)
+/* Load n instructions as a program of the named type: its fd, -1 with
+ * errno set when the kernel refuses it, or -2 for an unknown type. */
+static long load_fd(const char *type, const struct bpf_insn *insn, int n)
 {
 	for (unsigned i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
 		union bpf_attr a;
@@ -198,13 +214,22 @@ static int load(const char *type, const struct bpf_insn *insn, int n)
 		memset(&a, 0, sizeof(a));
 		a.prog_type = kinds[i].type;
 		a.expected_attach_type = kinds[i].attach;
+		a.prog_flags = kinds[i].flags;
 		a.insn_cnt = n;
 		a.insns = (uint64_t)(uintptr_t)insn;
 		a.license = (uint64_t)(uintptr_t)"GPL";
-		return done(sys_bpf(BPF_PROG_LOAD, &a));
+		return sys_bpf(BPF_PROG_LOAD, &a);
 	}
 	fprintf(stderr, "unknown program type %s\n", type);
-	return 2;
+	return -2;
+}
+
+/* Load n instructions as a program of the named type, and report it. */
+static int load(const char *type, const struct bpf_insn *insn, int n)
+{
+	long fd = load_fd(type, insn, n);
+
+	return fd == -2 ? 2 : done(fd);
 }
 
 static int prog(const char *type)
@@ -258,6 +283,44 @@ static int kfunc(const char *type, const char *id)
 	return load(type, insn, 3);
 }
 
+/* bpf_task_from_pid(pid), then -- if send is given -- bpf_send_signal_task
+ * (task, SIGKILL, PIDTYPE_PID, 0), then bpf_task_release(task): what a
+ * program needs to signal any task without passing task_kill. A syscall
+ * program is run once loaded. */
+static int task(const char *type, const char *pid, const char *from, const char *rel,
+		const char *send)
+{
+	struct bpf_insn insn[16];
+	union bpf_attr a;
+	long fd;
+	int k = 0, skip;
+
+	insn[k++] = MOV_IMM(BPF_REG_1, atoi(pid));
+	insn[k++] = CALL(BPF_PSEUDO_KFUNC_CALL, atoi(from));
+	skip = k++; /* if r0 == 0 goto out */
+	insn[k++] = MOV_REG(BPF_REG_6, BPF_REG_0);
+	if (send) {
+		insn[k++] = MOV_REG(BPF_REG_1, BPF_REG_6);
+		insn[k++] = MOV_IMM(BPF_REG_2, 9);
+		insn[k++] = MOV_IMM(BPF_REG_3, 0);
+		insn[k++] = MOV_IMM(BPF_REG_4, 0);
+		insn[k++] = CALL(BPF_PSEUDO_KFUNC_CALL, atoi(send));
+	}
+	insn[k++] = MOV_REG(BPF_REG_1, BPF_REG_6);
+	insn[k++] = CALL(BPF_PSEUDO_KFUNC_CALL, atoi(rel));
+	insn[skip] = ins(BPF_JMP | BPF_JEQ | BPF_K, BPF_REG_0, 0, k - skip - 1, 0);
+	insn[k++] = MOV_IMM(BPF_REG_0, 0);
+	insn[k++] = EXIT();
+	fd = load_fd(type, insn, k);
+	if (fd == -2)
+		return 2;
+	if (fd < 0 || strcmp(type, "syscall"))
+		return done(fd);
+	memset(&a, 0, sizeof(a));
+	a.test.prog_fd = (uint32_t)fd;
+	return done(sys_bpf(BPF_PROG_TEST_RUN, &a));
+}
+
 /* A bpf-to-bpf call (BPF_PSEUDO_CALL) of a subprogram returning 0. */
 static int subprog(const char *type)
 {
@@ -284,6 +347,8 @@ int main(int argc, char **argv)
 		return helper(argv[2], argv[3]);
 	if (argc == 4 && !strcmp(argv[1], "kfunc"))
 		return kfunc(argv[2], argv[3]);
+	if ((argc == 6 || argc == 7) && !strcmp(argv[1], "task"))
+		return task(argv[2], argv[3], argv[4], argv[5], argc == 7 ? argv[6] : NULL);
 	if (argc != 3) {
 		fprintf(stderr, "usage: see the header comment of bpf_ops.c\n");
 		return 2;

@@ -13,7 +13,7 @@ CC=$(command -v cc || command -v clang)
 cp /bin/true /tmp/lt && chmod +x /tmp/lt
 ./target/debug/ebpf-loadtest load --enforce >/tmp/ev.jsonl 2>/tmp/ev.err &
 LPID=$!
-sleep 1
+wait_attached /tmp/ev.err
 
 rc=0; timeout 5 /usr/bin/connect_probe 10.0.2.2 9 || rc=$?
 echo "pre-connect errno=$rc"

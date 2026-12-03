@@ -1,5 +1,6 @@
 use aya_ebpf::helpers::{bpf_get_current_cgroup_id, bpf_get_current_task};
 use core::ffi::c_void;
+use sentinel_common::wire::FileId;
 
 #[repr(C)]
 pub struct TaskCore {
@@ -28,6 +29,19 @@ pub struct FileDev {
     pub name: [u8; 64],
 }
 
+/// One step of a walk over a mount subtree (S5 §1.2).
+#[repr(C)]
+pub struct MountWalk {
+    /// The `struct mount *` to examine next; 0 once the walk is done.
+    pub cur: u64,
+    pub root: u64,
+    /// The examined mount's mountpoint inode.
+    pub mp: FileId,
+    /// Its parent is in a peer group.
+    pub parent_shared: u32,
+    pub _pad: u32,
+}
+
 #[repr(C)]
 pub struct SockAddr {
     pub family: u16,
@@ -41,7 +55,6 @@ unsafe extern "C" {
     fn shim_current_core(task: *const c_void, out: *mut TaskCore) -> i32;
     fn shim_exec_info(bprm: *const c_void, out: *mut ExecInfo) -> i32;
     fn shim_file_dev(file: *const c_void, out: *mut FileDev) -> i32;
-    fn shim_mount_id(vfsmnt: *const c_void, mnt_id: *mut u32) -> i32;
     fn shim_path_parts(
         path: *const c_void,
         mnt: *mut *const c_void,
@@ -63,7 +76,35 @@ unsafe extern "C" {
     fn shim_is_descendant(child: *const c_void, ancestor_tgid: u32) -> i32;
     fn shim_bpf_prog_type(attr: *const c_void, out: *mut u32) -> i32;
     fn shim_task_tgid(task: *const c_void, out: *mut u32) -> i32;
+    fn shim_task_cgroup_id(task: *const c_void, out: *mut u64) -> i32;
     fn shim_task_exit_code(task: *const c_void, out: *mut i32) -> i32;
+    fn shim_exec_file_id(bprm: *const c_void, out: *mut FileId) -> i32;
+    fn shim_file_id(file: *const c_void, out: *mut FileId) -> i32;
+    fn shim_inode_file_id(inode: *const c_void, out: *mut FileId) -> i32;
+    fn shim_exec_untrusted(bprm: *const c_void) -> i32;
+    fn shim_bpf_map_id(map: *const c_void, id: *mut u32) -> i32;
+    fn shim_bpf_prog_id(prog: *const c_void, id: *mut u32) -> i32;
+    fn shim_prog_len(prog: *const c_void, len: *mut u32) -> i32;
+    fn shim_bpf_attach_btf_id(attr: *const c_void, out: *mut u32) -> i32;
+    fn shim_prog_writes_ctx(prog: *const c_void) -> i32;
+    fn shim_prog_insn(prog: *const c_void, i: u32, raw: *mut u64) -> i32;
+    fn shim_mount_unique_id(vfsmnt: *const c_void, id: *mut u64) -> i32;
+    fn shim_mount_walk_start(vfsmnt: *const c_void, w: *mut MountWalk);
+    fn shim_mount_walk_step(w: *mut MountWalk) -> i32;
+    fn shim_path_mount_root(path: *const c_void, mnt: *mut *const c_void) -> i32;
+    fn shim_current_mnt_ns_inum(task: *const c_void, inum: *mut u32) -> i32;
+    fn shim_current_exe_file_id(out: *mut FileId) -> i32;
+    fn shim_proc_task_knob(file: *const c_void, tgid: *mut u32) -> i32;
+    fn shim_perf_target_tgid(event: *const c_void, tgid: *mut u32) -> i32;
+    fn shim_dentry_file_id(dentry: *const c_void, out: *mut FileId) -> i32;
+    fn shim_dentry_name_class(dentry: *const c_void) -> i32;
+    fn shim_mount_group(vfsmnt: *const c_void, group: *mut u32) -> i32;
+    fn shim_dentry_marks(dentry: *const c_void) -> i32;
+    fn shim_open_marks(dentry: *const c_void) -> i32;
+    fn shim_inode_cg_self(inode: *const c_void) -> i32;
+    fn shim_sb_magic(sb: *const c_void, magic: *mut u64) -> i32;
+    fn shim_path_marks(path: *const c_void) -> i32;
+    fn shim_path_own_marks(path: *const c_void) -> i32;
 }
 
 /// Core ids of the current task (pid/tid/ppid/uid/euid + cgroup id).
@@ -72,6 +113,17 @@ pub unsafe fn current_core() -> Option<TaskCore> {
     let mut o: TaskCore = core::mem::zeroed();
     if shim_current_core(task, &mut o) == 0 {
         o.cgroup_id = bpf_get_current_cgroup_id();
+        Some(o)
+    } else {
+        None
+    }
+}
+
+/// Core ids of an arbitrary `task_struct*`: a guard report about a task
+/// other than the current one (plan amendment 13).
+pub unsafe fn task_core(task: *const c_void) -> Option<TaskCore> {
+    let mut o: TaskCore = core::mem::zeroed();
+    if shim_current_core(task, &mut o) == 0 && shim_task_cgroup_id(task, &mut o.cgroup_id) == 0 {
         Some(o)
     } else {
         None
@@ -133,16 +185,6 @@ pub unsafe fn file_dev(file: *const c_void) -> Option<FileDev> {
     let mut o: FileDev = core::mem::zeroed();
     if shim_file_dev(file, &mut o) == 0 {
         Some(o)
-    } else {
-        None
-    }
-}
-
-/// Id of the mount behind a `struct vfsmount*` (the id `statx` reports).
-pub unsafe fn mount_id(vfsmnt: *const c_void) -> Option<u32> {
-    let mut id = 0u32;
-    if shim_mount_id(vfsmnt, &mut id) == 0 {
-        Some(id)
     } else {
         None
     }
@@ -250,4 +292,255 @@ pub unsafe fn open_flag(op: *const c_void) -> Option<i32> {
 /// Copy `nd->name->name` of a `struct nameidata*` into `out` (NUL-terminated).
 pub unsafe fn nd_filename(nd: *const c_void, out: *mut u8, cap: i32) -> bool {
     shim_nd_filename(nd, out, cap) == 0
+}
+
+/// Whether the exec now committing must earn no trust mark: traced, sharing
+/// its fs_struct, or under seccomp (S5 §1.1). True when unreadable.
+pub unsafe fn exec_untrusted(bprm: *const c_void) -> bool {
+    shim_exec_untrusted(bprm) != 0
+}
+
+/// `FileId` of the image an exec installs (`bprm->file`).
+pub unsafe fn exec_file_id(bprm: *const c_void) -> Option<FileId> {
+    let mut o = FileId::NONE;
+    if shim_exec_file_id(bprm, &mut o) == 0 && o.is_set() {
+        Some(o)
+    } else {
+        None
+    }
+}
+
+/// `FileId` of a `struct file*`.
+pub unsafe fn file_id(file: *const c_void) -> Option<FileId> {
+    let mut o = FileId::NONE;
+    if shim_file_id(file, &mut o) == 0 && o.is_set() {
+        Some(o)
+    } else {
+        None
+    }
+}
+
+/// `FileId` of a `struct inode*` (S5 §3).
+#[allow(dead_code)]
+pub unsafe fn inode_file_id(inode: *const c_void) -> Option<FileId> {
+    let mut o = FileId::NONE;
+    if shim_inode_file_id(inode, &mut o) == 0 && o.is_set() {
+        Some(o)
+    } else {
+        None
+    }
+}
+
+/// `map->id` of a `struct bpf_map*`.
+pub unsafe fn bpf_map_id(map: *const c_void) -> Option<u32> {
+    let mut v = 0u32;
+    if shim_bpf_map_id(map, &mut v) == 0 {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+/// `prog->aux->id` of a `struct bpf_prog*`.
+pub unsafe fn bpf_prog_id(prog: *const c_void) -> Option<u32> {
+    let mut v = 0u32;
+    if shim_bpf_prog_id(prog, &mut v) == 0 {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+/// `attr->attach_btf_id` of a kernel `union bpf_attr*` (BPF_PROG_LOAD).
+pub unsafe fn bpf_attach_btf_id(attr: *const c_void) -> Option<u32> {
+    let mut v = 0u32;
+    if shim_bpf_attach_btf_id(attr, &mut v) == 0 {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+/// `prog->aux->kprobe_write_ctx` of a `struct bpf_prog*`; `None` when the
+/// kernel has no such field or it cannot be read.
+pub unsafe fn prog_writes_ctx(prog: *const c_void) -> Option<bool> {
+    match shim_prog_writes_ctx(prog) {
+        r if r >= 0 => Some(r == 1),
+        _ => None,
+    }
+}
+
+/// `prog->len` of a `struct bpf_prog*` being loaded (S5 §1.3).
+pub unsafe fn prog_len(prog: *const c_void) -> Option<u32> {
+    let mut v = 0u32;
+    if shim_prog_len(prog, &mut v) == 0 {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+/// Instruction `i` of a `struct bpf_prog*` being loaded, as the raw 8 bytes
+/// of its `struct bpf_insn` (S5 §1.3).
+pub unsafe fn prog_insn(prog: *const c_void, i: u32) -> Option<u64> {
+    let mut v = 0u64;
+    if shim_prog_insn(prog, i, &mut v) == 0 {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+/// `mount.mnt_id_unique` of the mount behind a `struct vfsmount*`.
+pub unsafe fn mount_unique_id(vfsmnt: *const c_void) -> Option<u64> {
+    let mut v = 0u64;
+    if shim_mount_unique_id(vfsmnt, &mut v) == 0 {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+/// A walk over the subtree of the mount behind a `struct vfsmount*`.
+pub unsafe fn mount_walk_start(vfsmnt: *const c_void) -> MountWalk {
+    let mut w: MountWalk = core::mem::zeroed();
+    shim_mount_walk_start(vfsmnt, &mut w);
+    w
+}
+
+/// Examine `w.cur` and step to the next mount; false when unreadable.
+pub unsafe fn mount_walk_step(w: &mut MountWalk) -> bool {
+    shim_mount_walk_step(w) == 0
+}
+
+/// `(path->mnt, whether path is that mount's root)` of a `struct path*`.
+pub unsafe fn path_mount_root(path: *const c_void) -> Option<(*const c_void, bool)> {
+    let mut mnt: *const c_void = core::ptr::null();
+    match shim_path_mount_root(path, &mut mnt) {
+        r if r >= 0 && !mnt.is_null() => Some((mnt, r == 1)),
+        _ => None,
+    }
+}
+
+/// nsfs inode number of the current task's mount namespace.
+pub unsafe fn current_mnt_ns_inum() -> Option<u32> {
+    let task = bpf_get_current_task() as *const c_void;
+    let mut v = 0u32;
+    if shim_current_mnt_ns_inum(task, &mut v) == 0 {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+/// `FileId` of the current task's executable.
+pub unsafe fn current_exe_file_id() -> Option<FileId> {
+    let mut o = FileId::NONE;
+    if shim_current_exe_file_id(&mut o) == 0 && o.is_set() {
+        Some(o)
+    } else {
+        None
+    }
+}
+
+/// A `/proc/<pid>/` file whose write changes that task rather than its
+/// writer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ProcKnob {
+    /// `oom_score_adj`, `oom_adj`: the OOM killer's choice (S5 §1.2).
+    Oom,
+    /// `autogroup`, `timerslack_ns`: its scheduling (S5 §1.5).
+    Sched,
+}
+
+/// For one of those files: `Some((class, Some(tgid)))` of its task, or
+/// `Some((class, None))` when the task cannot be read; `None` for any other
+/// file.
+pub unsafe fn proc_task_knob(file: *const c_void) -> Option<(ProcKnob, Option<u32>)> {
+    let mut v = 0u32;
+    let r = shim_proc_task_knob(file, &mut v);
+    let class = match r.abs() {
+        1 => ProcKnob::Oom,
+        2 => ProcKnob::Sched,
+        _ => return None,
+    };
+    Some((class, (r > 0).then_some(v)))
+}
+
+/// A perf event's target task's tgid: `Some(None)` for an event with none,
+/// `None` when unreadable.
+pub unsafe fn perf_target_tgid(event: *const c_void) -> Option<Option<u32>> {
+    let mut v = 0u32;
+    match shim_perf_target_tgid(event, &mut v) {
+        1 => Some(Some(v)),
+        0 => Some(None),
+        _ => None,
+    }
+}
+
+/// `FileId` of a `struct dentry*`'s inode.
+pub unsafe fn dentry_file_id(dentry: *const c_void) -> Option<FileId> {
+    let mut o = FileId::NONE;
+    if shim_dentry_file_id(dentry, &mut o) == 0 && o.is_set() {
+        Some(o)
+    } else {
+        None
+    }
+}
+
+/// The `NAME_*` classes of a dentry's name; `None` when unreadable.
+pub unsafe fn dentry_name_class(dentry: *const c_void) -> Option<u32> {
+    match shim_dentry_name_class(dentry) {
+        c if c >= 0 => Some(c as u32),
+        _ => None,
+    }
+}
+
+/// The shared peer group of the mount behind a `struct vfsmount*`; 0 when
+/// it is not shared.
+pub unsafe fn mount_group(vfsmnt: *const c_void) -> Option<u32> {
+    let mut v = 0u32;
+    if shim_mount_group(vfsmnt, &mut v) == 0 {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+/// The file guard's marks (`GUARD_IDS`, S5 §1.4) on a `struct dentry*` and
+/// up to seven of its ancestors, OR-ed.
+pub unsafe fn dentry_marks(dentry: *const c_void) -> u32 {
+    shim_dentry_marks(dentry) as u32
+}
+
+/// The marks a write-open of a `struct dentry*` meets: `dentry_marks`, with
+/// `GM_CG_SELF | GM_CG_CTL` added for `cgroup.kill` or `cgroup.freeze`
+/// directly in a guarded cgroup or a parent of one (S5 §1.5).
+pub unsafe fn open_marks(dentry: *const c_void) -> u32 {
+    shim_open_marks(dentry) as u32
+}
+
+/// Is a `struct inode*` a regular file that itself carries `GM_CG_SELF` --
+/// one of the daemon's cgroup's files (S5 §1.5)?
+pub unsafe fn inode_cg_self(inode: *const c_void) -> bool {
+    shim_inode_cg_self(inode) == 1
+}
+
+/// `s_magic` of a `struct super_block*`; `None` when unreadable.
+pub unsafe fn sb_magic(sb: *const c_void) -> Option<u64> {
+    let mut m = 0u64;
+    (shim_sb_magic(sb, &mut m) == 0).then_some(m)
+}
+
+/// The same from a `struct path*`'s dentry.
+pub unsafe fn path_marks(path: *const c_void) -> u32 {
+    shim_path_marks(path) as u32
+}
+
+/// The marks on a `struct path*`'s own inode only; `None` when unreadable.
+pub unsafe fn path_own_marks(path: *const c_void) -> Option<u32> {
+    match shim_path_own_marks(path) {
+        m if m >= 0 => Some(m as u32),
+        _ => None,
+    }
 }

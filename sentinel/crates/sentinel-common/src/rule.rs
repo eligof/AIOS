@@ -10,6 +10,32 @@ pub const MAX_MOUNTS: usize = 32;
 pub const MAX_CIDRS: usize = 32;
 pub const MAX_PORT_SETS: usize = 32;
 
+/// The kernel holds two copies of every rule table; `ACTIVE_SET` names the
+/// one the hooks read, and a swap writes the other (S5 §1.6).
+pub const NSETS: usize = 2;
+
+/// Index of rule `i` of `set` in `RULES`.
+pub const fn rule_slot(set: u32, i: u32) -> u32 {
+    set * MAX_RULES as u32 + i
+}
+/// Index of entry `i` of `set` in `CIDRS`.
+pub const fn cidr_slot(set: u32, i: u32) -> u32 {
+    set * MAX_CIDRS as u32 + i
+}
+/// Index of range `i` of `set` in `PORTS`.
+pub const fn port_slot(set: u32, i: u32) -> u32 {
+    set * MAX_PORT_SETS as u32 + i
+}
+/// Index of literal `i` of `set` in `UID_LITERALS`.
+pub const fn uid_slot(set: u32, i: u32) -> u32 {
+    set * MAX_UID_LITERALS as u32 + i
+}
+/// `MOUNTS` key: the set in the high half, the mount id in the low half.
+/// Set 0's keys are plain mount ids, as before the tables were doubled.
+pub const fn mount_key(set: u32, mnt_id: u64) -> u64 {
+    ((set as u64) << 32) | (mnt_id & 0xffff_ffff)
+}
+
 /// A compiled kernel rule. `#[repr(C)]` so it sits in a BPF array map unchanged.
 ///
 /// Masks are over the `Facts` layout (`facts.rs`):
@@ -141,5 +167,41 @@ mod tests {
         assert!(eval(&r, &f)); // no except bit => fires
         f.set(G_UID, uid_literal_bit(3));
         assert!(!eval(&r, &f)); // except holds => suppressed
+    }
+
+    #[test]
+    fn set_0_is_the_single_set_layout() {
+        assert_eq!(rule_slot(0, 5), 5);
+        assert_eq!(cidr_slot(0, 5), 5);
+        assert_eq!(port_slot(0, 5), 5);
+        assert_eq!(uid_slot(0, 5), 5);
+        assert_eq!(mount_key(0, 77), 77);
+    }
+
+    #[test]
+    fn the_two_sets_never_share_a_slot() {
+        assert!(rule_slot(0, MAX_RULES as u32 - 1) < rule_slot(1, 0));
+        assert!(cidr_slot(0, MAX_CIDRS as u32 - 1) < cidr_slot(1, 0));
+        assert!(port_slot(0, MAX_PORT_SETS as u32 - 1) < port_slot(1, 0));
+        assert!(uid_slot(0, MAX_UID_LITERALS as u32 - 1) < uid_slot(1, 0));
+        assert_eq!(
+            rule_slot(1, MAX_RULES as u32 - 1),
+            (MAX_RULES * NSETS) as u32 - 1
+        );
+        assert_eq!(
+            cidr_slot(1, MAX_CIDRS as u32 - 1),
+            (MAX_CIDRS * NSETS) as u32 - 1
+        );
+        assert_eq!(
+            port_slot(1, MAX_PORT_SETS as u32 - 1),
+            (MAX_PORT_SETS * NSETS) as u32 - 1
+        );
+        assert_eq!(
+            uid_slot(1, MAX_UID_LITERALS as u32 - 1),
+            (MAX_UID_LITERALS * NSETS) as u32 - 1
+        );
+        assert_ne!(mount_key(1, 77), mount_key(0, 77));
+        assert_eq!(mount_key(1, 77) >> 32, 1);
+        assert_eq!(mount_key(1, 77) & 0xffff_ffff, 77);
     }
 }

@@ -22,8 +22,13 @@ pub enum KVerdict {
 pub struct EventHeader {
     pub kind: u8,     // EventKind discriminant
     pub kverdict: u8, // KVerdict
-    pub _pad0: [u8; 2],
-    pub matched_rule: i32, // index of the matched kernel rule, -1 if none
+    /// `GuardReason` when the self-guard refused this (or, for `Mount`,
+    /// reported it); 0 for every other event (S5 §1).
+    pub guard: u8,
+    /// The rule-table set (0 or 1) this event was evaluated against: the
+    /// hook reads `ACTIVE_SET` once, in `fill_header` (S5 §1.6).
+    pub set: u8,
+    pub matched_rule: i32, // position of the matched rule within `set`, -1 if none
     pub pid: u32,          // tgid (userspace pid)
     pub tid: u32,          // kernel pid (thread id)
     pub ppid: u32,
@@ -96,6 +101,10 @@ pub struct ModulePayload {
 pub struct BpfPayload {
     pub cmd: u32,
     pub prog_type: u32,
+    /// The object a `*_GET_FD_BY_ID` command, or a backstop hook, asked for
+    /// (S5 §1.2); 0 otherwise.
+    pub id: u32,
+    pub _pad: u32,
 }
 
 #[repr(C)]
@@ -161,46 +170,550 @@ pub struct PortRange {
 #[derive(Clone, Copy)]
 pub struct KConfig {
     pub lockdown_after_ns: u64,
-    pub sentineld_tgid: u32,
+    /// The daemon's tgid, for protection only -- never for trust, which is
+    /// the TRUST mark (S5 §1.1): writes to its `oom_score_adj`/`oom_adj` and
+    /// perf events aimed at its threads are refused to unmarked tasks. A
+    /// trust-mark lookup needs a trusted task pointer, and the task a procfs
+    /// inode or a perf event names is not one. 0 = not set.
+    pub daemon_tgid: u32,
     pub flags: u32,
     /// mnt_id of the read-only /usr mount (lockdown allows exec only from it).
     pub usr_mnt_id: u32,
-    pub _pad: u32,
+    /// nsfs inode of the daemon's mount namespace -- PID 1's (S5 §1.2): a
+    /// mount moved within it may carry the pins' bpffs away, and a mount
+    /// over Sentinel's files that reaches it is reported (S5 §1.4). 0 = not
+    /// set.
+    pub mnt_ns_inum: u32,
 }
 
-/// Identity of a self-guarded directory: the id of the mount that holds it and
-/// its inode number there. An inode number alone names a different object on
-/// every filesystem (and every btrfs subvolume), so it cannot be the key.
+/// `statx` mask bit for `stx_ino` (stable kernel ABI value).
+pub const STATX_INO: u32 = 0x0000_0100;
+
+/// Filesystem identity of a file (S5 §1.1): stable across mount namespaces
+/// and bind mounts, which a mount id is not. `dev` is the device the inode
+/// numbers belong to, in the kernel's `s_dev` encoding (`major << 20 |
+/// minor`): on btrfs the subvolume's anonymous device
+/// (`BTRFS_I(inode)->root->anon_dev`, what `statx` reports as `stx_dev`),
+/// elsewhere the superblock's `s_dev`. On btrfs `id` is the subvolume id
+/// (every subvolume restarts inode numbers); elsewhere it repeats `dev`. A
+/// subvolume id alone is no identity — every btrfs filesystem has subvolume 5
+/// and gives inode 257 to its first file — so equality takes every field. The
+/// struct has no padding: the kernel compares and hashes it byte for byte.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct GuardKey {
-    pub mnt_id: u32,
-    pub _pad: u32,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FileId {
+    pub kind: u32,
+    pub dev: u32,
+    pub id: u64,
     pub ino: u64,
 }
 
-/// `statx` mask bits `GuardKey::from_statx` needs (stable kernel ABI values).
-pub const STATX_INO: u32 = 0x0000_0100;
-pub const STATX_MNT_ID: u32 = 0x0000_1000;
+/// `FileId.kind`: `id` is a btrfs subvolume id (`BTRFS_I(inode)->root->root_key.objectid`,
+/// `statx` `stx_subvol`).
+pub const FILE_ID_BTRFS: u32 = 1;
+/// `FileId.kind`: `id` is `inode->i_sb->s_dev` (`statx` `MKDEV(stx_dev_major, stx_dev_minor)`).
+pub const FILE_ID_DEV: u32 = 2;
+/// `super_block.s_magic` / `statfs.f_type` of btrfs.
+pub const BTRFS_SUPER_MAGIC: u64 = 0x9123_683E;
+/// `statx` mask bit for `stx_subvol` (kernel 6.10 and later).
+pub const STATX_SUBVOL: u32 = 0x0000_8000;
 
-impl GuardKey {
-    pub const fn new(mnt_id: u32, ino: u64) -> GuardKey {
-        GuardKey {
-            mnt_id,
-            _pad: 0,
+impl FileId {
+    /// No identity: `kind == 0` never equals a real file's.
+    pub const NONE: FileId = FileId {
+        kind: 0,
+        dev: 0,
+        id: 0,
+        ino: 0,
+    };
+
+    /// A btrfs file: the subvolume's device (`stx_dev`), its id and the inode.
+    pub const fn btrfs(dev_major: u32, dev_minor: u32, subvol: u64, ino: u64) -> FileId {
+        FileId {
+            kind: FILE_ID_BTRFS,
+            dev: FileId::kernel_dev(dev_major, dev_minor) as u32,
+            id: subvol,
             ino,
         }
     }
 
-    /// Build the key from the fields of a `statx` result. `None` when the
-    /// kernel did not report both the inode number and the mount id (an old
-    /// kernel clears the bit instead of failing).
-    pub const fn from_statx(stx_mask: u32, stx_mnt_id: u64, stx_ino: u64) -> Option<GuardKey> {
-        if stx_mask & (STATX_INO | STATX_MNT_ID) != (STATX_INO | STATX_MNT_ID) {
+    pub const fn dev(major: u32, minor: u32, ino: u64) -> FileId {
+        FileId {
+            kind: FILE_ID_DEV,
+            dev: FileId::kernel_dev(major, minor) as u32,
+            id: FileId::kernel_dev(major, minor),
+            ino,
+        }
+    }
+
+    /// The kernel's `MKDEV(major, minor)`: `major << 20 | minor`.
+    pub const fn kernel_dev(major: u32, minor: u32) -> u64 {
+        ((major as u64) << 20) | minor as u64
+    }
+
+    /// The identity `statfs` and `statx` describe. `None` when `statx` did
+    /// not report what the kind needs (an inode number always; on btrfs the
+    /// subvolume id, which kernels before 6.10 do not return).
+    pub const fn from_statx(
+        fs_magic: u64,
+        stx_mask: u32,
+        stx_subvol: u64,
+        dev_major: u32,
+        dev_minor: u32,
+        stx_ino: u64,
+    ) -> Option<FileId> {
+        if stx_mask & STATX_INO == 0 {
             return None;
         }
-        Some(GuardKey::new(stx_mnt_id as u32, stx_ino))
+        if fs_magic == BTRFS_SUPER_MAGIC {
+            if stx_mask & STATX_SUBVOL == 0 {
+                return None;
+            }
+            return Some(FileId::btrfs(dev_major, dev_minor, stx_subvol, stx_ino));
+        }
+        Some(FileId::dev(dev_major, dev_minor, stx_ino))
     }
+
+    pub const fn is_set(&self) -> bool {
+        self.kind != 0
+    }
+}
+
+/// `TRUST` task-storage value bits (S5 §1.1, §1.3): set at exec commit for
+/// the image that earns them, copied to children, cleared by any other exec.
+pub const MARK_DAEMON: u32 = 1 << 0;
+pub const MARK_LOADER: u32 = 1 << 1;
+
+/// `GUARDED_SYSFILES` value bits (S5 §1.2), by the file's `FileId`.
+/// A kernel interface that kills processes outside task_kill: write-opens
+/// refused.
+pub const SYSFILE_KILL_SWITCH: u32 = 1 << 0;
+/// `/etc`: no `ld.so.preload`, `ld.so.cache` or `systemd` made, written,
+/// linked or renamed into it.
+pub const SYSFILE_ETC: u32 = 1 << 1;
+/// An existing file PID 1 reads on a re-exec -- `ld.so.preload`,
+/// `ld.so.cache`, `system.conf`, a `system.conf.d` entry -- through any
+/// hardlink: write-opens refused.
+pub const SYSFILE_LOADER: u32 = 1 << 2;
+/// `/etc/systemd` or `/run/systemd`: no `system.conf` or `system.conf.d`
+/// made, written, linked or renamed into it.
+pub const SYSFILE_SYSTEMD: u32 = 1 << 3;
+/// A `system.conf.d` directory: nothing made, written, linked or renamed
+/// into it (a drop-in can set `ManagerEnvironment=LD_PRELOAD=`).
+pub const SYSFILE_CONFD: u32 = 1 << 4;
+/// `/run`: no `systemd` made in it (before PID 1 makes its own).
+pub const SYSFILE_RUN: u32 = 1 << 5;
+/// A directory above: itself not renamed, replaced or mounted over.
+pub const SYSFILE_KEEP: u32 = 1 << 6;
+/// `/usr`: nothing mounted on it or anywhere under it where PID 1 would see
+/// it -- `/usr/lib/systemd/systemd`, its libraries and systemd-shutdown are
+/// what PID 1 runs when it starts again.
+pub const SYSFILE_USR: u32 = 1 << 7;
+/// `/`: the entries PID 1's next exec goes through (`NAME_ROOT`) are
+/// neither made, removed, renamed nor replaced.
+pub const SYSFILE_ROOT: u32 = 1 << 8;
+/// Capacity of `GUARDED_SYSFILES`.
+pub const MAX_GUARDED_SYSFILES: usize = 128;
+/// Name classes the guard reads from a dentry: `ld.so.preload` or
+/// `ld.so.cache`; `system.conf` or `system.conf.d`; `systemd`.
+pub const NAME_LD: u32 = 1 << 0;
+pub const NAME_SYSCONF: u32 = 1 << 1;
+pub const NAME_SYSTEMD: u32 = 1 << 2;
+/// `nextroot`: `/run/nextroot` is the root a soft-reboot switches to.
+pub const NAME_NEXTROOT: u32 = 1 << 3;
+/// `lib64`, `lib`, `bin`, `sbin`, `usr`, `etc` or `run`: in `/`, the path
+/// to PID 1's ELF interpreter (`/lib64/ld-linux-x86-64.so.2`; `lib64`,
+/// `lib`, `bin` and `sbin` are symlinks into `usr` on AIOS), its binary and
+/// what it reads when it starts again.
+pub const NAME_ROOT: u32 = 1 << 4;
+
+/// Is a name of class `class` (`NAME_*`) in a directory with `SYSFILE_*`
+/// bits `dir` one of PID 1's loader or manager files?
+pub const fn guarded_name(dir: u32, class: u32) -> bool {
+    dir & SYSFILE_CONFD != 0
+        || (dir & SYSFILE_ETC != 0 && class & (NAME_LD | NAME_SYSTEMD) != 0)
+        || (dir & SYSFILE_SYSTEMD != 0 && class & NAME_SYSCONF != 0)
+        || (dir & SYSFILE_RUN != 0 && class & (NAME_SYSTEMD | NAME_NEXTROOT) != 0)
+        || (dir & SYSFILE_ROOT != 0 && class & NAME_ROOT != 0)
+}
+
+/// `GUARDED_BPF` key kinds (S5 §1.2): each kind is its own id space.
+pub const BPF_KIND_MAP: u32 = 1;
+pub const BPF_KIND_PROG: u32 = 2;
+pub const BPF_KIND_LINK: u32 = 3;
+/// A mount (by its unique, never reused id) whose unmount or move would take
+/// the pins' bpffs with it: the bpffs mount and every mount it hangs under,
+/// in the daemon's mount namespace.
+pub const BPF_KIND_MOUNT: u32 = 4;
+
+/// Capacity of `GUARDED_BPF`.
+pub const MAX_GUARDED_BPF: usize = 256;
+/// Capacity of `BPF_LOADERS` (`[sentinel] bpf_loaders`, S5 §1.3).
+pub const MAX_BPF_LOADERS: usize = 16;
+
+/// The `bpf_prog_type`s a `bpf_loaders` executable may load (S5 §1.3):
+/// kprobe (2), tracepoint (5), perf event (7) and raw tracepoint (17).
+/// Never tracing (fentry, fexit and fmod_ret can override Sentinel's
+/// verdicts), LSM, extension, or writable raw tracepoints.
+pub const fn loader_prog_type(t: u32) -> bool {
+    matches!(t, 2 | 5 | 7 | 17)
+}
+
+/// Helpers no program but the daemon's may call (plan amendment 15), each
+/// able to kill, fail or blind the daemon without passing task_kill:
+/// `bpf_probe_write_user` (36, also refused by `lockdown=integrity`),
+/// `bpf_override_return` (58, fails its system calls), `bpf_send_signal`
+/// (109) and `bpf_send_signal_thread` (117).
+pub const REFUSED_HELPERS: [i32; 4] = [36, 58, 109, 117];
+
+/// Capacity of `DENY_KFUNCS`: the ids of `DENY_KFUNC_NAMES` and
+/// `DENY_STRUCT_OPS_NAMES`, and the resolved marker.
+pub const MAX_DENY_KFUNCS: usize = 32;
+
+/// The `DENY_KFUNCS` key that says the daemon has resolved the deny set in
+/// the kernel's BTF. BTF id 0 is `void`, never a function. Until it is
+/// there, every kfunc call is refused to all but the daemon and PID 1.
+pub const DENY_KFUNCS_RESOLVED: u32 = 0;
+
+/// vmlinux kfuncs no program but the daemon's may call (plan amendment 15),
+/// by name; the daemon resolves their BTF ids at start. Each kills, stops
+/// or signals a task it names, runs code as that task, or changes what an
+/// exec runs -- the daemon's included -- none of it passing task_kill:
+/// - `bpf_send_signal_task`: any signal to any task;
+/// - `bpf_task_work_schedule_signal`, `bpf_task_work_schedule_resume`: a
+///   BPF callback run as any task (the first interrupts it to do so);
+/// - `crash_kexec`: the whole system, as SysRq-c would;
+/// - `bpf_binprm_set_interp`, `bpf_binprm_set_interp_arg`,
+///   `bpf_binprm_select_interp`, `bpf_binprm_set_flags`: a BPF binfmt_misc
+///   handler (struct_ops) choosing what any exec runs.
+///
+/// Reading kfuncs stay allowed: `lockdown=integrity` allows reads.
+pub const DENY_KFUNC_NAMES: [&str; 8] = [
+    "bpf_send_signal_task",
+    "bpf_task_work_schedule_signal",
+    "bpf_task_work_schedule_resume",
+    "crash_kexec",
+    "bpf_binprm_set_interp",
+    "bpf_binprm_set_interp_arg",
+    "bpf_binprm_select_interp",
+    "bpf_binprm_set_flags",
+];
+
+/// `bpf_prog_type` of a struct_ops program.
+pub const BPF_PROG_TYPE_STRUCT_OPS: u32 = 27;
+
+/// vmlinux struct_ops types no program but the daemon's may be loaded for
+/// (plan amendment 15b), by name; the daemon resolves their BTF ids into
+/// `DENY_KFUNCS` with the kfuncs' (a struct's id is never a function's). A
+/// sched_ext scheduler -- either flavour -- can starve the daemon's threads
+/// while it stays under the 30 s watchdog. The accepted cost: no sched_ext
+/// scheduler while the guard is on (AIOS ships none). tcp_congestion_ops
+/// and every other struct_ops type stay allowed.
+pub const DENY_STRUCT_OPS_NAMES: [&str; 2] = ["sched_ext_ops", "sched_ext_ops_cid"];
+
+/// Is a load of a `prog_type` program attaching to the vmlinux BTF type
+/// `attach_btf_id` refused (plan amendment 15b)? A struct_ops program for a
+/// type `denied` holds; while the deny set is not known, every struct_ops
+/// program. The resolved marker is no type. Split (module) BTF ids never
+/// equal a vmlinux id, so naming the struct through a BTF fd changes nothing.
+pub fn struct_ops_refused(
+    prog_type: u32,
+    attach_btf_id: u32,
+    deny_set_known: bool,
+    denied: impl Fn(u32) -> bool,
+) -> bool {
+    prog_type == BPF_PROG_TYPE_STRUCT_OPS
+        && (!deny_set_known || (attach_btf_id != DENY_KFUNCS_RESOLVED && denied(attach_btf_id)))
+}
+
+/// Is a program the verifier let write its context refused (plan amendment
+/// 15b)? On 7.x a kprobe-type program attached as a uprobe may write its
+/// pt_regs (`bpf_prog_aux.kprobe_write_ctx`) -- zeroing ip and sp in the
+/// daemon's own functions crashes it. `writes` is that flag, `None` when
+/// the kernel has none or it cannot be read: then refused to a loader,
+/// which may load kprobe programs, and not to anyone else, whose every
+/// kprobe-type load the bpf hook refuses.
+pub const fn ctx_write_refused(writes: Option<bool>, loader: bool) -> bool {
+    match writes {
+        Some(w) => w,
+        None => loader,
+    }
+}
+
+/// Is `raw` -- one `struct bpf_insn` as the kernel holds it, read as a
+/// little-endian u64 (code, dst_reg in the low nibble and src_reg in the
+/// high nibble of byte 1, off, imm) -- an instruction a program loaded by
+/// anyone but the daemon may not contain (plan amendment 15)? A call (the
+/// `BPF_CALL` op of the `BPF_JMP` or `BPF_JMP32` class) of:
+/// - a helper in `REFUSED_HELPERS`;
+/// - a kfunc (`BPF_PSEUDO_KFUNC_CALL`), when `all_kfuncs`;
+/// - a vmlinux kfunc (`off` 0; a module's is never one of the set) whose
+///   BTF id `kfunc_denied` holds;
+/// - anything with a source the verifier would reject.
+///
+/// A bpf-to-bpf call (`BPF_PSEUDO_CALL`) and every other instruction pass.
+pub fn prog_insn_refused(raw: u64, all_kfuncs: bool, kfunc_denied: impl Fn(u32) -> bool) -> bool {
+    const BPF_JMP: u8 = 0x05;
+    const BPF_JMP32: u8 = 0x06;
+    const BPF_CALL: u8 = 0x80;
+    const BPF_PSEUDO_CALL: u8 = 1;
+    const BPF_PSEUDO_KFUNC_CALL: u8 = 2;
+    let code = (raw & 0xff) as u8;
+    let class = code & 0x07;
+    if !((class == BPF_JMP || class == BPF_JMP32) && code & 0xf0 == BPF_CALL) {
+        return false;
+    }
+    let src = ((raw >> 12) & 0x0f) as u8;
+    let off = (raw >> 16) as u16;
+    let imm = (raw >> 32) as u32;
+    match src {
+        0 => REFUSED_HELPERS.contains(&(imm as i32)),
+        BPF_PSEUDO_CALL => false,
+        BPF_PSEUDO_KFUNC_CALL => all_kfuncs || (off == 0 && kfunc_denied(imm)),
+        _ => true,
+    }
+}
+
+/// Is every kfunc call refused to this load, not only the deny set's? To a
+/// loader loading one of its own types (`loader_prog_type`: no kfunc at
+/// all, S5 §1.3), and -- failing closed -- to everyone but PID 1 while the
+/// deny set is not known.
+pub const fn all_kfuncs_refused(
+    loader_type_by_loader: bool,
+    deny_set_known: bool,
+    pid1: bool,
+) -> bool {
+    loader_type_by_loader || (!deny_set_known && !pid1)
+}
+/// `BpfPayload.cmd` of a refusal by the `bpf_map` / `bpf_prog` backstop
+/// hooks, which see an fd being made rather than a command.
+pub const BPF_CMD_MAP_FD_HOOK: u32 = 1000;
+pub const BPF_CMD_PROG_FD_HOOK: u32 = 1001;
+/// `BpfPayload.cmd` of a refusal by the `bpf_prog_load` scan (plan
+/// amendment 15), which sees a program's instructions rather than a
+/// command; `id` is the index of the first instruction it did not find
+/// clean.
+pub const BPF_CMD_PROG_LOAD_HOOK: u32 = 1002;
+
+/// Bits of a `GUARDED_BPF` key that carry the id; the kind is above them.
+pub const BPF_GUARD_ID_BITS: u32 = 56;
+
+/// The `GUARDED_BPF` key of one of Sentinel's objects. Unique mount ids are
+/// 64-bit counters well below 2^56.
+pub const fn bpf_guard_key(kind: u32, id: u64) -> u64 {
+    ((kind as u64) << BPF_GUARD_ID_BITS) | (id & ((1 << BPF_GUARD_ID_BITS) - 1))
+}
+
+/// `GUARD_IDS` value bits (S5 §1.4, §1.5), by the inode's `FileId`.
+/// This inode and everything below it is Sentinel's: write-opens, creates,
+/// renames, links, truncates, attribute changes and unlinks are refused.
+pub const GM_GUARD: u32 = 1 << 0;
+/// An ancestor of a guarded directory: a mount over it raises an alert.
+pub const GM_ANCESTOR: u32 = 1 << 1;
+/// What no one but the daemon and PID 1 writes (S5 §1.5): the daemon's own
+/// cgroup directory and, when it is the daemon's parent, its dedicated
+/// `DAEMON_SLICE` -- every write-open under them is refused -- and, by
+/// their own identity, every file in them and `cgroup.kill` and
+/// `cgroup.freeze` of each other ancestor, so a handle or clone3's
+/// `CLONE_INTO_CGROUP`, which walk no path, find it too. PID 1 keeps the
+/// writes systemd's realize and daemon-reload make (limits,
+/// `cgroup.procs`), not `GM_CG_CTL`. Besides a write-open, only `mkdir` is
+/// refused under it -- a child cgroup would take processes spawned into it,
+/// charged to the daemon's limits; unlike `GM_GUARD`, nothing else (unlink,
+/// rename, setattr) is.
+pub const GM_CG_SELF: u32 = 1 << 2;
+/// An ancestor of the daemon's cgroup: `cgroup.kill` and `cgroup.freeze`
+/// directly in it are refused, by name; its other files stay writable.
+pub const GM_CG_ANCESTOR: u32 = 1 << 3;
+/// `cgroup.kill` or `cgroup.freeze` of a guarded cgroup (with `GM_CG_SELF`):
+/// refused to PID 1 too unless it runs systemd-shutdown, as task_kill is --
+/// systemd writes them only when asked (`systemctl kill -s KILL`,
+/// `systemctl freeze`), which would make PID 1 the deputy that stops the
+/// daemon.
+pub const GM_CG_CTL: u32 = 1 << 4;
+/// Every cgroup guard bit.
+pub const GM_CG: u32 = GM_CG_SELF | GM_CG_ANCESTOR | GM_CG_CTL;
+/// The slice the daemon runs in (packaging/aios-sentinel), which holds
+/// nothing else: as the daemon's parent it is guarded whole (S5 §1.5), so
+/// its limits (`memory.max`, `cpu.max`, `pids.max`, `io.max`) are the
+/// daemon's own. No dash: systemd reads each dash of a slice name as a
+/// level of the tree, which would put implicit parent slices -- stopped at
+/// shutdown, with limits of their own -- above it; this one sits directly
+/// under `-.slice`.
+pub const DAEMON_SLICE: &str = "aios_sentinel.slice";
+
+/// The cgroup guard's verdict on a write in a cgroup that met the marks
+/// `marks` (S5 §1.5): refused under `GM_CG_SELF` -- to PID 1 only for
+/// `cgroup.kill` and `cgroup.freeze` (`GM_CG_CTL`), and not while it runs
+/// systemd-shutdown. The daemon is let through before this is asked.
+pub const fn cgroup_write_refused(marks: u32, pid1: bool, pid1_shutting_down: bool) -> bool {
+    if marks & GM_CG_SELF == 0 {
+        return false;
+    }
+    if !pid1 {
+        return true;
+    }
+    marks & GM_CG_CTL != 0 && !pid1_shutting_down
+}
+
+/// Is a write to `cgroup.procs` or `cgroup.threads` that names a task a
+/// move the cgroup guard refuses (S5 §1.5)? Every move of one of the
+/// daemon's tasks by anyone but the daemon -- PID 1 included: systemd places
+/// a new process before it execs (clone3 `CLONE_INTO_CGROUP`, else
+/// `cg_attach`) and moves a running one only when asked
+/// (`AttachProcessesToUnit`), into a cgroup the guard does not cover.
+pub const fn cgroup_move_refused(target_is_daemon: bool, writer_is_daemon: bool) -> bool {
+    target_is_daemon && !writer_is_daemon
+}
+
+/// `CGROUP_SUPER_MAGIC` (`include/uapi/linux/magic.h`): a cgroup v1
+/// hierarchy's superblock; cgroup2's is `CGROUP2_SUPER_MAGIC`.
+pub const CGROUP_SUPER_MAGIC: u64 = 0x27e0eb;
+
+/// Is a superblock's `s_magic` a cgroup v1 hierarchy's -- whose
+/// `cgroup.procs` and `tasks` writes pass no LSM hook, so the daemon could be
+/// moved there and frozen (S5 §1.5)?
+pub const fn cgroup_v1_superblock(magic: u64) -> bool {
+    magic == CGROUP_SUPER_MAGIC
+}
+/// Capacity of `GUARD_IDS` (`core.c` sizes the map with the same number).
+pub const MAX_GUARD_IDS: usize = 1024;
+
+/// Why the self-guard refused something — or, for `Mount`, reported it
+/// without refusing. Carried in `EventHeader.guard`; 0 is "not a guard event".
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardReason {
+    /// A write, create, rename, link, truncate, attribute change or unlink
+    /// of Sentinel's files, its executable or PID 1's code (S5 §1.4).
+    File = 1,
+    /// A signal aimed at the daemon.
+    Signal = 2,
+    /// An attach-mode ptrace access check of the daemon (`ptrace(2)`,
+    /// `/proc/<pid>/mem`, `process_vm_*`, `pidfd_getfd`); read-mode checks
+    /// (`/proc/<pid>/exe`, `cmdline`, `fd`) pass (plan amendment 14).
+    Ptrace = 3,
+    /// A BPF program load able to observe or blind the system.
+    BpfLoad = 4,
+    /// An fd to one of Sentinel's BPF objects, or any `BPF_OBJ_GET`.
+    BpfFd = 5,
+    /// Taking the bpffs that holds Sentinel's pins away: unmounting it, a
+    /// mount it hangs under, or a peer of either; moving one of them; or
+    /// changing their propagation.
+    Umount = 6,
+    /// A write in the daemon's cgroup or a child cgroup made under it,
+    /// `cgroup.kill`/`cgroup.freeze` of an ancestor, spawning into it
+    /// (`CLONE_INTO_CGROUP`), or a move of the daemon to another cgroup (S5
+    /// §1.5).
+    Cgroup = 7,
+    /// A mount where it reaches the daemon's mount namespace (S5 §1.4):
+    /// directly on a guarded inode -- refused -- or on anything else under a
+    /// guarded directory, or over an ancestor of one -- reported, not
+    /// refused.
+    Mount = 8,
+    /// A change to the daemon's resource limits by anyone but the daemon.
+    Rlimit = 9,
+    /// A write-open of the daemon's `/proc/<pid>/oom_score_adj` or
+    /// `oom_adj` by anyone but the daemon: raising it lets the OOM killer
+    /// take the daemon, whose SIGKILL never passes task_kill.
+    OomAdj = 10,
+    /// A perf event aimed at one of the daemon's threads by anyone but the
+    /// daemon: a `sigtrap` event's SIGTRAP never passes task_kill.
+    Perf = 11,
+    /// A write of `/etc/ld.so.preload` or `/etc/ld.so.cache` (or a name
+    /// made for one), a rename of or mount over `/etc`: code the dynamic
+    /// loader would run inside PID 1 on its next re-exec.
+    Loader = 12,
+    /// A write-open of a kernel interface that kills processes outside
+    /// task_kill: `/proc/sysrq-trigger`, `hard_offline_page`,
+    /// `soft_offline_page`.
+    KillSwitch = 13,
+    /// `pivot_root(2)` in PID 1's mount namespace by anyone but the daemon
+    /// and PID 1 as systemd-shutdown: it re-roots PID 1 and the daemon onto
+    /// a tree its caller built (another `/etc`, `lib64` or `nextroot`).
+    PivotRoot = 14,
+    /// A change to the daemon's scheduling by anyone but the daemon: its
+    /// policy or priority, CPU affinity, nice value or I/O priority (plan
+    /// amendment 12), or a write-open of its `/proc/<pid>/autogroup` or
+    /// `timerslack_ns` -- `SCHED_IDLE`, one CPU or autogroup nice 19 starve
+    /// it as surely as a signal stops it.
+    Sched = 15,
+    /// The daemon moved to a cgroup v1 hierarchy: that write passes no LSM
+    /// hook, so it is reported, not refused. With `CgroupV1Mount` only a
+    /// hierarchy mounted before the guard was up is left (S5 §1.8).
+    CgroupV1 = 16,
+    /// Mounting a cgroup v1 hierarchy (`mount(2)` or `fsconfig(2)`) while
+    /// the guard is up, in any mount namespace: a v1 freezer would stop
+    /// the daemon through writes no hook sees.
+    CgroupV1Mount = 17,
+}
+
+impl GuardReason {
+    pub const fn from_u8(v: u8) -> Option<GuardReason> {
+        match v {
+            1 => Some(GuardReason::File),
+            2 => Some(GuardReason::Signal),
+            3 => Some(GuardReason::Ptrace),
+            4 => Some(GuardReason::BpfLoad),
+            5 => Some(GuardReason::BpfFd),
+            6 => Some(GuardReason::Umount),
+            7 => Some(GuardReason::Cgroup),
+            8 => Some(GuardReason::Mount),
+            9 => Some(GuardReason::Rlimit),
+            10 => Some(GuardReason::OomAdj),
+            11 => Some(GuardReason::Perf),
+            12 => Some(GuardReason::Loader),
+            13 => Some(GuardReason::KillSwitch),
+            14 => Some(GuardReason::PivotRoot),
+            15 => Some(GuardReason::Sched),
+            16 => Some(GuardReason::CgroupV1),
+            17 => Some(GuardReason::CgroupV1Mount),
+            _ => None,
+        }
+    }
+
+    /// The name an alert's `event.guard` carries.
+    pub const fn name(self) -> &'static str {
+        match self {
+            GuardReason::File => "file",
+            GuardReason::Signal => "signal",
+            GuardReason::Ptrace => "ptrace",
+            GuardReason::BpfLoad => "bpf-load",
+            GuardReason::BpfFd => "bpf-fd",
+            GuardReason::Umount => "umount",
+            GuardReason::Cgroup => "cgroup",
+            GuardReason::Mount => "mount",
+            GuardReason::Rlimit => "rlimit",
+            GuardReason::OomAdj => "oom-adj",
+            GuardReason::Perf => "perf",
+            GuardReason::Loader => "loader",
+            GuardReason::KillSwitch => "kill-switch",
+            GuardReason::PivotRoot => "pivot-root",
+            GuardReason::Sched => "sched",
+            GuardReason::CgroupV1 => "cgroup-v1",
+            GuardReason::CgroupV1Mount => "cgroup-v1-mount",
+        }
+    }
+}
+
+/// `MAY_*` bits of an inode permission check (`include/linux/fs.h`).
+pub const MAY_WRITE: u32 = 0x2;
+pub const MAY_ACCESS: u32 = 0x10;
+pub const MAY_OPEN: u32 = 0x20;
+
+/// Is an `inode_permission` mask a write check the kernel makes without an
+/// open: the one `cgroup_may_write` makes of a migration's common ancestor
+/// and of clone3(`CLONE_INTO_CGROUP`)'s destination (S5 §1.5)? An open --
+/// which `file_open` judges, with the name -- and access(2) carry
+/// `MAY_OPEN` and `MAY_ACCESS`.
+pub const fn write_check_without_open(mask: u32) -> bool {
+    mask & MAY_WRITE != 0 && mask & (MAY_OPEN | MAY_ACCESS) == 0
+}
+
+/// Is a pointer a kernel function returned an `ERR_PTR` (the top 4095
+/// addresses)? Never a task, whatever its type says.
+pub const fn is_err_ptr(p: u64) -> bool {
+    p >= (-4095i64) as u64
 }
 
 pub const CFG_ENFORCE: u32 = 1 << 0;
@@ -224,14 +737,14 @@ const _: () = {
     assert_copy::<CidrEntry>();
     assert_copy::<PortRange>();
     assert_copy::<KConfig>();
-    assert_copy::<GuardKey>();
+    assert_copy::<FileId>();
 
     use core::mem::size_of;
     assert!(size_of::<EventHeader>() == 80);
     assert!(size_of::<RawEvent>() % 8 == 0);
     assert!(size_of::<KConfig>() == 24);
-    assert!(size_of::<GuardKey>() == 16);
-    assert!(core::mem::align_of::<GuardKey>() == 8);
+    assert!(size_of::<FileId>() == 24);
+    assert!(core::mem::align_of::<FileId>() == 8);
     let m = size_of::<ExecPayload>();
     assert!(size_of::<NetPayload>() <= m);
     assert!(size_of::<OpenPayload>() <= m);
@@ -255,6 +768,14 @@ mod tests {
         assert_eq!(size_of::<RawEvent>() % 8, 0);
         assert!(align_of::<RawEvent>() <= 8);
     }
+
+    #[test]
+    fn the_header_records_the_rule_set() {
+        assert_eq!(core::mem::offset_of!(EventHeader, guard), 2);
+        assert_eq!(core::mem::offset_of!(EventHeader, set), 3);
+        assert_eq!(core::mem::offset_of!(EventHeader, matched_rule), 4);
+        assert_eq!(size_of::<EventHeader>(), 80);
+    }
     #[test]
     fn exec_is_the_largest_payload() {
         let m = size_of::<ExecPayload>();
@@ -263,26 +784,44 @@ mod tests {
         assert!(size_of::<EventPayload>() <= m);
     }
     #[test]
-    fn guard_key_is_16_bytes_8_aligned_and_unpadded() {
-        assert_eq!(size_of::<GuardKey>(), 16);
-        assert_eq!(align_of::<GuardKey>(), 8);
-        // The map key is compared byte for byte, so the pad must be zero.
-        assert_eq!(GuardKey::new(7, 9)._pad, 0);
+    fn the_guard_marks_are_distinct_bits() {
+        let all = [GM_GUARD, GM_ANCESTOR, GM_CG_SELF, GM_CG_ANCESTOR, GM_CG_CTL];
+        for (i, a) in all.iter().enumerate() {
+            assert_eq!(a.count_ones(), 1);
+            for b in &all[i + 1..] {
+                assert_eq!(a & b, 0);
+            }
+        }
+        assert_eq!(core::mem::offset_of!(KConfig, mnt_ns_inum), 20);
     }
     #[test]
-    fn guard_key_from_statx_needs_both_fields() {
-        let both = STATX_INO | STATX_MNT_ID | 0x7ff;
+    fn the_c_shim_sizes_and_reads_guard_ids_as_the_abi_says() {
+        // GUARD_IDS is defined in core.c (S5 §1.4): its size and the bits
+        // its walk tests are this file's. 1024 holds the pins (two levels:
+        // ~55), the alert store (a file per 64 MiB rotation), their
+        // ancestors, PID 1's mapped files (~60 for a dynamic systemd), the
+        // few guarded executables and the daemon's cgroup (S5 §1.5: ~70
+        // files with every controller on, its parents, their cgroup.kill
+        // and cgroup.freeze; a restart takes the previous cgroup's off),
+        // with room left.
+        let c = include_str!("../../sentinel-ebpf/c/core.c");
+        let defined = |name: &str| {
+            c.lines().find_map(|l| {
+                let mut w = l.split_whitespace();
+                (w.next() == Some("#define") && w.next() == Some(name))
+                    .then(|| w.next()?.trim_end_matches('u').parse::<u32>().ok())
+                    .flatten()
+            })
+        };
         assert_eq!(
-            GuardKey::from_statx(both, 42, 267),
-            Some(GuardKey::new(42, 267))
+            defined("SENTINEL_MAX_GUARD_IDS"),
+            Some(MAX_GUARD_IDS as u32)
         );
-        assert_eq!(GuardKey::from_statx(STATX_INO, 42, 267), None);
-        assert_eq!(GuardKey::from_statx(STATX_MNT_ID, 42, 267), None);
-        assert_eq!(GuardKey::from_statx(0, 0, 0), None);
-    }
-    #[test]
-    fn guard_keys_on_different_mounts_differ() {
-        assert_ne!(GuardKey::new(1, 267), GuardKey::new(2, 267));
+        assert_eq!(defined("SENTINEL_GM_GUARD"), Some(GM_GUARD));
+        assert_eq!(defined("SENTINEL_GM_ANCESTOR"), Some(GM_ANCESTOR));
+        assert_eq!(defined("SENTINEL_GM_CG_SELF"), Some(GM_CG_SELF));
+        assert_eq!(defined("SENTINEL_GM_CG_ANCESTOR"), Some(GM_CG_ANCESTOR));
+        assert_eq!(defined("SENTINEL_GM_CG_CTL"), Some(GM_CG_CTL));
     }
     #[test]
     fn kverdict_discriminants_are_stable() {
@@ -294,5 +833,468 @@ mod tests {
     fn raw_event_is_pod_copy() {
         fn is_copy<T: Copy>() {}
         is_copy::<RawEvent>();
+    }
+
+    #[test]
+    fn file_id_is_24_bytes_8_aligned_and_unpadded() {
+        assert_eq!(size_of::<FileId>(), 24);
+        assert_eq!(align_of::<FileId>(), 8);
+        assert_eq!(core::mem::offset_of!(FileId, dev), 4);
+        assert_eq!(core::mem::offset_of!(FileId, id), 8);
+        assert_eq!(core::mem::offset_of!(FileId, ino), 16);
+    }
+
+    #[test]
+    fn the_device_is_in_the_kernel_encoding() {
+        assert_eq!(FileId::btrfs(0, 45, 256, 9).dev, 45);
+        let d = FileId::dev(8, 1, 9);
+        assert_eq!(d.dev, (8 << 20) | 1);
+        assert_eq!(d.id, d.dev as u64);
+    }
+
+    #[test]
+    fn on_btrfs_the_identity_is_the_subvolume_and_the_inode() {
+        assert_eq!(
+            FileId::from_statx(
+                BTRFS_SUPER_MAGIC,
+                STATX_INO | STATX_SUBVOL,
+                256,
+                0,
+                41,
+                1234
+            ),
+            Some(FileId {
+                kind: FILE_ID_BTRFS,
+                dev: 41,
+                id: 256,
+                ino: 1234
+            })
+        );
+        // Every subvolume restarts inode numbers.
+        assert_ne!(FileId::btrfs(0, 41, 256, 5), FileId::btrfs(0, 41, 257, 5));
+    }
+
+    #[test]
+    fn the_same_subvolume_and_inode_on_another_btrfs_is_another_file() {
+        // Every btrfs filesystem has subvolume 5 and hands out inode 257
+        // first; only the subvolume's device tells two of them apart.
+        assert_ne!(FileId::btrfs(0, 66, 5, 257), FileId::btrfs(0, 68, 5, 257));
+    }
+
+    #[test]
+    fn on_btrfs_the_subvolume_id_is_required() {
+        assert_eq!(
+            FileId::from_statx(BTRFS_SUPER_MAGIC, STATX_INO, 0, 0, 41, 1234),
+            None
+        );
+    }
+
+    #[test]
+    fn elsewhere_the_identity_is_the_kernel_device_and_the_inode() {
+        const TMPFS_MAGIC: u64 = 0x0102_1994;
+        assert_eq!(
+            FileId::from_statx(TMPFS_MAGIC, STATX_INO, 0, 8, 1, 77),
+            Some(FileId {
+                kind: FILE_ID_DEV,
+                dev: (8 << 20) | 1,
+                id: (8 << 20) | 1,
+                ino: 77
+            })
+        );
+        assert_eq!(FileId::kernel_dev(0, 45), 45);
+        assert_eq!(FileId::kernel_dev(259, 3), (259 << 20) | 3);
+    }
+
+    #[test]
+    fn the_inode_number_is_always_required() {
+        assert_eq!(FileId::from_statx(0x0102_1994, 0, 0, 8, 1, 77), None);
+    }
+
+    #[test]
+    fn an_unset_identity_matches_nothing_real() {
+        assert!(!FileId::NONE.is_set());
+        assert!(FileId::dev(0, 1, 2).is_set());
+    }
+
+    #[test]
+    fn guard_reasons_round_trip_and_are_named() {
+        for v in 1..=17u8 {
+            let r = GuardReason::from_u8(v).expect("a reason");
+            assert_eq!(r as u8, v);
+            assert!(!r.name().is_empty());
+        }
+        assert_eq!(GuardReason::from_u8(0), None);
+        assert_eq!(GuardReason::from_u8(18), None);
+        assert_eq!(GuardReason::CgroupV1Mount.name(), "cgroup-v1-mount");
+        assert_eq!(GuardReason::Cgroup.name(), "cgroup");
+        assert_eq!(GuardReason::Sched.name(), "sched");
+        assert_eq!(GuardReason::CgroupV1.name(), "cgroup-v1");
+        assert_eq!(GuardReason::PivotRoot.name(), "pivot-root");
+        assert_eq!(GuardReason::Loader.name(), "loader");
+        assert_eq!(GuardReason::KillSwitch.name(), "kill-switch");
+        assert_eq!(GuardReason::OomAdj.name(), "oom-adj");
+        assert_eq!(GuardReason::Perf.name(), "perf");
+        assert_eq!(GuardReason::Rlimit.name(), "rlimit");
+        assert_eq!(GuardReason::BpfFd.name(), "bpf-fd");
+        assert_eq!(GuardReason::Mount.name(), "mount");
+    }
+
+    #[test]
+    fn the_guard_byte_keeps_the_header_at_80_bytes() {
+        assert_eq!(size_of::<EventHeader>(), 80);
+        assert_eq!(core::mem::offset_of!(EventHeader, guard), 2);
+    }
+
+    #[test]
+    fn pid_1s_loader_and_manager_files_are_guarded_by_name_in_their_directory() {
+        assert!(guarded_name(SYSFILE_ETC, NAME_LD));
+        assert!(guarded_name(SYSFILE_ETC, NAME_SYSTEMD));
+        assert!(!guarded_name(SYSFILE_ETC, NAME_SYSCONF));
+        assert!(guarded_name(SYSFILE_SYSTEMD, NAME_SYSCONF));
+        assert!(!guarded_name(SYSFILE_SYSTEMD, NAME_LD));
+        assert!(guarded_name(SYSFILE_RUN, NAME_SYSTEMD));
+        assert!(guarded_name(SYSFILE_RUN, NAME_NEXTROOT));
+        assert!(!guarded_name(SYSFILE_ETC, NAME_NEXTROOT));
+        assert!(guarded_name(SYSFILE_ROOT, NAME_ROOT));
+        assert!(!guarded_name(SYSFILE_ROOT, NAME_SYSTEMD));
+        assert!(!guarded_name(SYSFILE_ETC | SYSFILE_RUN, NAME_ROOT));
+        assert!(!guarded_name(SYSFILE_RUN, NAME_LD));
+        // Every entry of a system.conf.d, whatever its name.
+        assert!(guarded_name(SYSFILE_CONFD, 0));
+        assert!(!guarded_name(
+            SYSFILE_KEEP,
+            NAME_LD | NAME_SYSCONF | NAME_SYSTEMD
+        ));
+        assert!(!guarded_name(0, NAME_LD));
+    }
+
+    #[test]
+    fn guarded_bpf_keys_keep_the_id_spaces_apart() {
+        assert_ne!(
+            bpf_guard_key(BPF_KIND_MAP, 7),
+            bpf_guard_key(BPF_KIND_PROG, 7)
+        );
+        assert_ne!(
+            bpf_guard_key(BPF_KIND_PROG, 7),
+            bpf_guard_key(BPF_KIND_LINK, 7)
+        );
+        assert_ne!(
+            bpf_guard_key(BPF_KIND_LINK, 7),
+            bpf_guard_key(BPF_KIND_MOUNT, 7)
+        );
+        assert_eq!(bpf_guard_key(BPF_KIND_LINK, 7) & 0xffff_ffff, 7);
+        assert_eq!(bpf_guard_key(BPF_KIND_LINK, 7) >> 56, BPF_KIND_LINK as u64);
+        // A unique mount id keeps all of its (sub-2^56) bits.
+        let unique = (1u64 << 31) + 12345;
+        assert_eq!(
+            bpf_guard_key(BPF_KIND_MOUNT, unique) & ((1 << 56) - 1),
+            unique
+        );
+    }
+
+    #[test]
+    fn the_bpf_payload_carries_an_id_and_still_fits() {
+        assert_eq!(size_of::<BpfPayload>(), 16);
+        assert!(size_of::<BpfPayload>() <= size_of::<ExecPayload>());
+        assert_eq!(core::mem::offset_of!(BpfPayload, id), 8);
+        assert_eq!(size_of::<KConfig>(), 24);
+        assert_eq!(core::mem::offset_of!(KConfig, mnt_ns_inum), 20);
+    }
+
+    #[test]
+    fn the_trust_marks_are_distinct_bits() {
+        assert_eq!(MARK_DAEMON & MARK_LOADER, 0);
+        assert_ne!(MARK_DAEMON, 0);
+        assert_ne!(MARK_LOADER, 0);
+    }
+
+    /// A `struct bpf_insn` as the kernel holds it, read as a little-endian
+    /// u64: code, dst_reg (low nibble) and src_reg (high nibble), off, imm.
+    fn insn(code: u8, dst: u8, src: u8, off: i16, imm: i32) -> u64 {
+        let mut b = [0u8; 8];
+        b[0] = code;
+        b[1] = (dst & 0xf) | (src << 4);
+        b[2..4].copy_from_slice(&off.to_le_bytes());
+        b[4..8].copy_from_slice(&imm.to_le_bytes());
+        u64::from_le_bytes(b)
+    }
+    const JMP_CALL: u8 = 0x05 | 0x80;
+    const JMP32_CALL: u8 = 0x06 | 0x80;
+
+    #[test]
+    fn a_loader_loads_kprobe_tracepoint_perf_event_and_raw_tracepoint_only() {
+        for t in [2, 5, 7, 17] {
+            assert!(loader_prog_type(t), "type {t}");
+        }
+        // socket filter, tracing (fentry), raw_tp writable, ext, lsm, syscall
+        for t in [0, 1, 24, 26, 28, 29, 31] {
+            assert!(!loader_prog_type(t), "type {t}");
+        }
+    }
+
+    /// No kfunc denied: what a deny set without the id looks like.
+    fn none(_: u32) -> bool {
+        false
+    }
+    /// The deny set holding only `bpf_send_signal_task`'s id on 7.3.
+    fn send_task(id: u32) -> bool {
+        id == 80767
+    }
+
+    #[test]
+    fn no_program_calls_a_helper_that_kills_or_fails_the_daemon() {
+        for helper in [36, 58, 109, 117] {
+            for all in [false, true] {
+                assert!(
+                    prog_insn_refused(insn(JMP_CALL, 0, 0, 0, helper), all, none),
+                    "{helper}"
+                );
+            }
+        }
+        // bpf_map_lookup_elem, ktime_get_ns, trace_printk, get_current_pid_tgid
+        for helper in [1, 5, 6, 14] {
+            assert!(
+                !prog_insn_refused(insn(JMP_CALL, 0, 0, 0, helper), false, send_task),
+                "{helper}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_kfunc_of_the_deny_set_is_refused_to_everyone() {
+        // A vmlinux kfunc (off 0) in the deny set; one that is not.
+        assert!(prog_insn_refused(
+            insn(JMP_CALL, 0, 2, 0, 80767),
+            false,
+            send_task
+        ));
+        assert!(!prog_insn_refused(
+            insn(JMP_CALL, 0, 2, 0, 78788),
+            false,
+            send_task
+        ));
+        // A module kfunc (off: its BTF's fd_array slot) is never vmlinux's
+        // bpf_send_signal_task, whatever its id.
+        assert!(!prog_insn_refused(
+            insn(JMP_CALL, 0, 2, 3, 80767),
+            false,
+            send_task
+        ));
+    }
+
+    #[test]
+    fn every_kfunc_is_refused_when_all_are() {
+        for (off, id) in [(0, 80767), (0, 78788), (3, 12)] {
+            assert!(prog_insn_refused(insn(JMP_CALL, 0, 2, off, id), true, none));
+        }
+    }
+
+    #[test]
+    fn a_program_may_call_its_own_functions_but_no_reserved_source() {
+        // BPF_PSEUDO_CALL: a bpf-to-bpf call, by relative offset.
+        for all in [false, true] {
+            assert!(!prog_insn_refused(
+                insn(JMP_CALL, 0, 1, 0, 109),
+                all,
+                send_task
+            ));
+            assert!(!prog_insn_refused(
+                insn(JMP_CALL, 0, 1, 0, -4),
+                all,
+                send_task
+            ));
+        }
+        // Any other source the verifier would reject is refused, not trusted.
+        for src in 3..16 {
+            assert!(
+                prog_insn_refused(insn(JMP_CALL, 0, src, 0, 5), false, none),
+                "src {src}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_calls_are_examined() {
+        let r = |raw| prog_insn_refused(raw, true, send_task);
+        // A JMP32-class call is a reserved encoding: refused like a call.
+        assert!(r(insn(JMP32_CALL, 0, 0, 0, 109)));
+        // The same immediates elsewhere are data: mov r1, 109; exit; ja;
+        // jeq r1, 117; ld_imm64 and its second half (code 0).
+        assert!(!r(insn(0x07 | 0xb0, 1, 0, 0, 109)));
+        assert!(!r(insn(0x05 | 0x90, 0, 0, 0, 109)));
+        assert!(!r(insn(0x05, 0, 0, 2, 109)));
+        assert!(!r(insn(0x05 | 0x10, 1, 0, 1, 117)));
+        assert!(!r(insn(0x18, 1, 2, 0, 80767)));
+        assert!(!r(insn(0, 0, 0, 0, 36)));
+        // A call with the BPF_X source bit is still a call.
+        assert!(r(insn(JMP_CALL | 0x08, 0, 0, 0, 109)));
+    }
+
+    #[test]
+    fn every_kfunc_is_refused_to_a_loader_and_before_the_deny_set_is_known() {
+        // (a loader loading a loader type, deny set known, PID 1)
+        assert!(all_kfuncs_refused(true, true, false));
+        assert!(all_kfuncs_refused(true, true, true));
+        assert!(all_kfuncs_refused(false, false, false));
+        // PID 1 keeps its kfuncs while the set is unknown; nobody else does.
+        assert!(!all_kfuncs_refused(false, false, true));
+        assert!(!all_kfuncs_refused(false, true, false));
+        assert!(!all_kfuncs_refused(false, true, true));
+    }
+
+    #[test]
+    fn each_hook_that_refuses_bpf_has_its_own_command_code() {
+        let codes = [
+            BPF_CMD_MAP_FD_HOOK,
+            BPF_CMD_PROG_FD_HOOK,
+            BPF_CMD_PROG_LOAD_HOOK,
+        ];
+        for (i, c) in codes.iter().enumerate() {
+            assert!(!codes[i + 1..].contains(c));
+            // Above every real `enum bpf_cmd` value.
+            assert!(*c >= 1000);
+        }
+    }
+
+    #[test]
+    fn the_deny_set_names_the_kfuncs_that_signal_or_hijack_a_task() {
+        assert!(DENY_KFUNC_NAMES.contains(&"bpf_send_signal_task"));
+        assert!(DENY_KFUNC_NAMES.contains(&"bpf_task_work_schedule_signal"));
+        assert!(DENY_KFUNC_NAMES.contains(&"bpf_binprm_set_interp"));
+        // Every name once, and room for the resolved marker.
+        for (i, a) in DENY_KFUNC_NAMES.iter().enumerate() {
+            assert!(!DENY_KFUNC_NAMES[i + 1..].contains(a), "{a} twice");
+        }
+        assert!(DENY_KFUNC_NAMES.len() < MAX_DENY_KFUNCS);
+        // BTF id 0 is void: never a function, so free for the marker.
+        assert_eq!(DENY_KFUNCS_RESOLVED, 0);
+    }
+
+    /// sched_ext_ops's id on 7.3, and tcp_congestion_ops's.
+    const SCX: u32 = 125828;
+    const TCP_CA: u32 = 132644;
+    fn scx(id: u32) -> bool {
+        id == DENY_KFUNCS_RESOLVED || id == SCX
+    }
+
+    #[test]
+    fn no_sched_ext_scheduler_is_loaded_but_other_struct_ops_are() {
+        assert!(struct_ops_refused(BPF_PROG_TYPE_STRUCT_OPS, SCX, true, scx));
+        assert!(!struct_ops_refused(
+            BPF_PROG_TYPE_STRUCT_OPS,
+            TCP_CA,
+            true,
+            scx
+        ));
+        // The marker key is no struct: an attach id of 0 is not "denied".
+        assert!(!struct_ops_refused(BPF_PROG_TYPE_STRUCT_OPS, 0, true, scx));
+        // Other types are not this rule's business, whatever their id.
+        for t in [1, 2, 26, 29, 31] {
+            assert!(!struct_ops_refused(t, SCX, true, scx), "type {t}");
+        }
+    }
+
+    #[test]
+    fn every_struct_ops_load_is_refused_while_the_deny_set_is_unknown() {
+        for id in [SCX, TCP_CA, 0] {
+            assert!(struct_ops_refused(BPF_PROG_TYPE_STRUCT_OPS, id, false, scx));
+        }
+        assert!(!struct_ops_refused(2, SCX, false, scx));
+    }
+
+    #[test]
+    fn a_program_that_writes_its_context_is_refused() {
+        // (writes: Some(flag) or None when unknown, loader-marked caller)
+        assert!(ctx_write_refused(Some(true), false));
+        assert!(ctx_write_refused(Some(true), true));
+        assert!(!ctx_write_refused(Some(false), true));
+        assert!(!ctx_write_refused(Some(false), false));
+        // Unknown: closed for a loader, which may load kprobes; open for
+        // the rest, refused every kprobe-type load at the bpf hook.
+        assert!(ctx_write_refused(None, true));
+        assert!(!ctx_write_refused(None, false));
+    }
+
+    #[test]
+    fn the_deny_set_holds_the_sched_ext_struct_ops_too() {
+        assert!(DENY_STRUCT_OPS_NAMES.contains(&"sched_ext_ops"));
+        assert!(DENY_STRUCT_OPS_NAMES.contains(&"sched_ext_ops_cid"));
+        assert!(!DENY_STRUCT_OPS_NAMES.contains(&"tcp_congestion_ops"));
+        assert!(DENY_KFUNC_NAMES.len() + DENY_STRUCT_OPS_NAMES.len() < MAX_DENY_KFUNCS);
+        assert_eq!(BPF_PROG_TYPE_STRUCT_OPS, 27);
+    }
+
+    #[test]
+    fn only_a_write_check_made_without_an_open_is_the_cgroup_permission_check() {
+        // cgroup_may_write(): a migration's common ancestor, and the
+        // destination of clone3(CLONE_INTO_CGROUP).
+        assert!(write_check_without_open(MAY_WRITE));
+        // may_create()/may_delete() on a directory pass MAY_EXEC too.
+        assert!(write_check_without_open(MAY_WRITE | 1));
+        // An open (file_open judges it, with the name) and access(2) do not.
+        assert!(!write_check_without_open(MAY_WRITE | MAY_OPEN));
+        assert!(!write_check_without_open(MAY_WRITE | MAY_OPEN | 8));
+        assert!(!write_check_without_open(MAY_WRITE | MAY_ACCESS));
+        // Not a write at all.
+        assert!(!write_check_without_open(4));
+        assert!(!write_check_without_open(1));
+    }
+
+    #[test]
+    fn pid_1_writes_the_daemon_s_cgroup_but_kills_or_freezes_it_only_as_systemd_shutdown() {
+        // (marks, PID 1, PID 1 runs systemd-shutdown)
+        let ctl = GM_CG_SELF | GM_CG_CTL;
+        // Anyone else: every write in a guarded cgroup.
+        assert!(cgroup_write_refused(GM_CG_SELF, false, false));
+        assert!(cgroup_write_refused(ctl, false, false));
+        // PID 1: limits and cgroup.procs (realize, daemon-reload) ...
+        assert!(!cgroup_write_refused(GM_CG_SELF, true, false));
+        // ... but cgroup.kill/cgroup.freeze only at the end of a shutdown.
+        assert!(cgroup_write_refused(ctl, true, false));
+        assert!(!cgroup_write_refused(ctl, true, true));
+        // Nothing guarded, nothing refused.
+        assert!(!cgroup_write_refused(GM_CG_ANCESTOR, false, false));
+        assert!(!cgroup_write_refused(GM_GUARD, false, false));
+        assert!(!cgroup_write_refused(0, false, false));
+        assert_eq!(GM_CG, GM_CG_SELF | GM_CG_ANCESTOR | GM_CG_CTL);
+    }
+
+    #[test]
+    fn every_move_of_the_daemon_but_its_own_is_refused_pid_1_s_too() {
+        // (the task is the daemon's, the writer is the daemon); PID 1 has
+        // no say of its own: AttachProcessesToUnit would make it a deputy.
+        assert!(cgroup_move_refused(true, false));
+        assert!(!cgroup_move_refused(true, true));
+        assert!(!cgroup_move_refused(false, false));
+        assert!(!cgroup_move_refused(false, true));
+    }
+
+    #[test]
+    fn the_daemon_s_slice_is_the_unit_s_and_sits_under_the_root_slice() {
+        let unit = include_str!("../../../../packaging/aios-sentinel/aios-sentinel.service");
+        let slice = unit
+            .lines()
+            .find_map(|l| l.strip_prefix("Slice="))
+            .expect("Slice= in the unit");
+        assert_eq!(slice, DAEMON_SLICE);
+        assert!(!DAEMON_SLICE.contains('-'), "a dash makes a parent slice");
+        assert!(DAEMON_SLICE.ends_with(".slice"));
+    }
+
+    #[test]
+    fn only_the_cgroup_v1_superblock_is_refused_a_mount() {
+        assert!(cgroup_v1_superblock(0x27e0eb));
+        assert!(!cgroup_v1_superblock(0x6367_7270)); // cgroup2
+        assert!(!cgroup_v1_superblock(0x0102_1994)); // tmpfs
+    }
+
+    #[test]
+    fn an_error_pointer_is_never_taken_for_a_task() {
+        assert!(is_err_ptr(-1i64 as u64));
+        assert!(is_err_ptr(-4095i64 as u64));
+        assert!(!is_err_ptr(-4096i64 as u64));
+        assert!(!is_err_ptr(0xffff_8880_0000_0000));
+        // NULL is not an error pointer; the caller checks it on its own.
+        assert!(!is_err_ptr(0));
     }
 }

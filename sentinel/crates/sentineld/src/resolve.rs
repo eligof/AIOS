@@ -95,6 +95,9 @@ pub struct Resolved {
     pub uid: u32,
     pub cgroup_id: u64,
     pub ts_ns: u64,
+    /// The kernel rule-table set the hook judged this by (S5 §1.6):
+    /// `matched_rule` is a position in it.
+    pub set: u8,
     pub matched_rule: i32,
     pub kverdict: KVerdict,
     pub exe: String,
@@ -289,6 +292,17 @@ impl Resolved {
                 let b = unsafe { ev.payload.bpf };
                 detail["cmd"] = b.cmd.into();
                 detail["prog_type"] = b.prog_type.into();
+                // S5 §1.2: the object a *_GET_FD_BY_ID (13, 14, 30) or a
+                // backstop hook asked for.
+                if matches!(
+                    b.cmd,
+                    13 | 14
+                        | 30
+                        | sentinel_common::wire::BPF_CMD_MAP_FD_HOOK
+                        | sentinel_common::wire::BPF_CMD_PROG_FD_HOOK
+                ) {
+                    detail["id"] = b.id.into();
+                }
             }
             EventKind::Signal => {
                 // SAFETY: the kernel wrote the signal variant for this kind.
@@ -318,6 +332,7 @@ impl Resolved {
             uid: h.uid,
             cgroup_id: h.cgroup_id,
             ts_ns: h.ts_ns,
+            set: h.set,
             matched_rule: h.matched_rule,
             kverdict: match h.kverdict {
                 1 => KVerdict::Denied,
@@ -440,6 +455,22 @@ mod tests {
         assert_eq!(r.detail["on"], "exec");
         assert_eq!(r.detail["mnt_id"], 42);
         assert_eq!(r.detail["memfd"], true);
+    }
+
+    #[test]
+    fn a_kernel_hit_keeps_the_rule_set_and_time_it_was_judged_by() {
+        // S5 §1.6: `matched_rule` is a position in the set the hook read, so
+        // the set (and the time, which tells two generations in one set
+        // apart) travels with it.
+        let (t, src) = fixture();
+        let mut ev = RawEvent {
+            hdr: hdr(EventKind::Exec, 200),
+            payload: exec_payload(42),
+        };
+        ev.hdr.set = 1;
+        ev.hdr.matched_rule = 3;
+        let r = Resolved::from_raw(&ev, &t, &src, &HomeBinds::default()).expect("a known kind");
+        assert_eq!((r.set, r.matched_rule, r.ts_ns), (1, 3, 5_000_000_000));
     }
 
     /// An exec payload carrying the path the kernel read out of `bprm`.
@@ -825,5 +856,32 @@ mod tests {
         assert!(r.detail.get("mnt_id").is_none(), "no payload was decoded");
         assert_eq!(r.path, "");
         assert_eq!(r.net, None);
+    }
+
+    #[test]
+    fn a_refused_fd_by_id_names_the_object() {
+        use sentinel_common::wire::{BpfPayload, BPF_CMD_MAP_FD_HOOK, BPF_CMD_PROG_FD_HOOK};
+        let bpf = |cmd: u32, id: u32| RawEvent {
+            hdr: hdr(EventKind::Bpf, 200),
+            payload: EventPayload {
+                bpf: BpfPayload {
+                    cmd,
+                    prog_type: 0,
+                    id,
+                    _pad: 0,
+                },
+            },
+        };
+        let (t, src) = fixture();
+        let b = HomeBinds::default();
+        for cmd in [13, 14, 30, BPF_CMD_MAP_FD_HOOK, BPF_CMD_PROG_FD_HOOK] {
+            let r = Resolved::from_raw(&bpf(cmd, 42), &t, &src, &b).unwrap();
+            assert_eq!(r.detail["id"], 42, "cmd {cmd}");
+        }
+        let r = Resolved::from_raw(&bpf(5, 0), &t, &src, &b).unwrap();
+        assert!(
+            r.detail.get("id").is_none(),
+            "a program load names no object"
+        );
     }
 }

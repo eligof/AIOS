@@ -10,4 +10,7 @@ cd "$SENTINEL"
 OUT=$(mktemp)
 ./target/debug/ebpf-loadtest maps | tee "$OUT"
 assert_contains "$OUT" 'map CONFIG: found'
+assert_contains "$OUT" 'map ACTIVE_SET: found'
+assert_contains "$OUT" 'map RCU_BARRIER: found'
+assert_contains "$OUT" 'map RCU_INNER: found'
 if grep -q MISSING "$OUT"; then echo 'FAIL: missing maps'; exit 1; fi

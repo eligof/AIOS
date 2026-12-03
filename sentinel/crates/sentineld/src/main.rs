@@ -56,9 +56,117 @@ struct Cli {
     /// instance dying, the same way `ebpf-loadtest` takes `--selfguard`.
     #[arg(long)]
     no_selfguard: bool,
+    /// Debug builds only, like the three below: systemd-shutdown, which as
+    /// PID 1 -- the end of a shutdown -- is the only process besides the
+    /// daemon that may signal it (S5 §1.2). A release build parses none of
+    /// them, so a unit drop-in cannot repoint the guards at a restart.
+    #[cfg(debug_assertions)]
+    #[arg(long, default_value = SHUTDOWN_EXE, hide = true)]
+    shutdown_exe: PathBuf,
+    /// The directory whose ld.so.preload and ld.so.cache PID 1's dynamic
+    /// loader reads (S5 §1.2). The VM scenarios name a stand-in: their /etc
+    /// is read-only.
+    #[cfg(debug_assertions)]
+    #[arg(long, default_value = ETC_DIR, hide = true)]
+    etc_dir: PathBuf,
+    /// The directory whose systemd/system.conf.d PID 1 reads (S5 §1.2); a
+    /// stand-in in the VM scenarios, like --etc-dir.
+    #[cfg(debug_assertions)]
+    #[arg(long, default_value = RUN_DIR, hide = true)]
+    run_dir: PathBuf,
+    /// The directory whose lib64, lib, bin, sbin, usr, etc and run PID 1's
+    /// next exec goes through (S5 §1.2); a stand-in in the VM scenarios,
+    /// like --etc-dir.
+    #[cfg(debug_assertions)]
+    #[arg(long, default_value = ROOT_DIR, hide = true)]
+    root_dir: PathBuf,
+    /// Debug builds only: exit at once, as a crash would, when this path
+    /// appears. The VM scenarios need the daemon dead with its guard on, and
+    /// nothing else may kill it.
+    #[cfg(debug_assertions)]
+    #[arg(long, hide = true)]
+    test_crash_on: Option<PathBuf>,
+}
+
+/// Where PID 1's files are on the system (S5 §1.2).
+const SHUTDOWN_EXE: &str = "/usr/lib/systemd/systemd-shutdown";
+const ETC_DIR: &str = "/etc";
+const RUN_DIR: &str = "/run";
+const ROOT_DIR: &str = "/";
+
+/// The paths `RealKernel::load` guards, owned.
+struct SystemFiles {
+    shutdown_exe: PathBuf,
+    etc_dir: PathBuf,
+    run_dir: PathBuf,
+    root_dir: PathBuf,
+}
+
+impl SystemFiles {
+    fn as_paths(&self) -> sentineld::loader::SystemPaths<'_> {
+        sentineld::loader::SystemPaths {
+            shutdown_exe: &self.shutdown_exe,
+            etc_dir: &self.etc_dir,
+            run_dir: &self.run_dir,
+            root_dir: &self.root_dir,
+        }
+    }
+}
+
+/// A debug build: what the flags name (the VM scenarios' stand-ins).
+#[cfg(debug_assertions)]
+fn system_paths(cli: &Cli) -> SystemFiles {
+    SystemFiles {
+        shutdown_exe: cli.shutdown_exe.clone(),
+        etc_dir: cli.etc_dir.clone(),
+        run_dir: cli.run_dir.clone(),
+        root_dir: cli.root_dir.clone(),
+    }
+}
+
+/// A release build: the system's own, always.
+#[cfg(not(debug_assertions))]
+fn system_paths(_cli: &Cli) -> SystemFiles {
+    SystemFiles {
+        shutdown_exe: PathBuf::from(SHUTDOWN_EXE),
+        etc_dir: PathBuf::from(ETC_DIR),
+        run_dir: PathBuf::from(RUN_DIR),
+        root_dir: PathBuf::from(ROOT_DIR),
+    }
+}
+
+/// SIGTERM, blocked in every thread and taken by one (S5 §1.2): the
+/// self-guard lets only PID 1 running systemd-shutdown send it, and the
+/// daemon exits for nothing else -- with `--no-selfguard` too.
+fn block_sigterm() -> libc::sigset_t {
+    // SAFETY: a zeroed sigset_t initialised by sigemptyset; plain libc calls.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        set
+    }
+}
+
+fn take_sigterm(set: libc::sigset_t, shutdown: Option<sentinel_common::wire::FileId>) {
+    loop {
+        let mut sig = 0;
+        // SAFETY: `set` is an initialised sigset_t; `sig` a valid out-pointer.
+        if unsafe { libc::sigwait(&set, &mut sig) } != 0 || sig != libc::SIGTERM {
+            continue;
+        }
+        if sentineld::loader::pid1_is_shutdown(shutdown) {
+            eprintln!("sentineld: SIGTERM from systemd-shutdown; exiting");
+            std::process::exit(0);
+        }
+        eprintln!("sentineld: SIGTERM ignored: PID 1 is not systemd-shutdown");
+    }
 }
 
 fn main() -> Result<()> {
+    // Before any thread exists, so every thread inherits the mask.
+    let sigterm = block_sigterm();
     let cli = Cli::parse();
 
     // 1. Configuration. An absent file means the documented defaults (§11.1).
@@ -111,17 +219,44 @@ fn main() -> Result<()> {
         cli.alerts.clone(),
         PathBuf::from(sentineld::loader::PIN_ROOT),
     ];
+    let loaders: Vec<PathBuf> = config.bpf_loaders.iter().map(PathBuf::from).collect();
     let mut real = RealKernel::load(
         lockdown_after_ns,
         !cli.no_enforce,
         !cli.no_selfguard,
         &rules.tables,
         &guarded,
+        &loaders,
+        &system_paths(&cli).as_paths(),
     )
     .map_err(|e| anyhow::anyhow!("cannot start the kernel side: {e}"))?;
+    {
+        let shutdown = real.shutdown_exe;
+        sentineld::threads::start("sigterm", move || take_sigterm(sigterm, shutdown))?;
+    }
+    #[cfg(debug_assertions)]
+    if let Some(path) = cli.test_crash_on.clone() {
+        sentineld::threads::start("test-crash", move || loop {
+            if path.exists() {
+                eprintln!("sentineld: test crash ({} appeared)", path.display());
+                // SAFETY: _exit ends the process at once, as a crash would.
+                unsafe { libc::_exit(137) };
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        })?;
+    }
     let degraded = real.mode == Mode::Degraded;
+    let rules_at = real.rules_at;
     let attached = real.attached.clone();
+    let trust_warning = real.trust_warning.clone();
+    let decoys = real.decoys.clone();
+    if let Some(w) = &trust_warning {
+        eprintln!("sentineld: warning: {w}");
+    }
     let ring = real.take_ring();
+    // The store's marker (S5 §1.4), taken before `real` becomes the shared
+    // Kernel.
+    let marker = real.store_marker();
 
     // 4. Report whatever the kernel did while nobody was watching (§8.3).
     //    Read it before the first heartbeat of this instance.
@@ -151,7 +286,13 @@ fn main() -> Result<()> {
         journald_pid,
         config.never_act_on.clone(),
     );
-    let store = Store::open(&cli.alerts).map_err(|e| anyhow::anyhow!("alert store: {e}"))?;
+    let mut store = Store::open(&cli.alerts).map_err(|e| anyhow::anyhow!("alert store: {e}"))?;
+    match marker {
+        Ok(m) => store.set_marker(m),
+        Err(e) => {
+            eprintln!("sentineld: warning: alert files created from now on are not marked: {e}")
+        }
+    }
 
     let mut daemon = Daemon::new(
         rules,
@@ -162,6 +303,8 @@ fn main() -> Result<()> {
         policy,
         binds,
     );
+    // Name kernel hits by the rules the kernel holds, and where (S5 §1.6).
+    daemon.kernel_loaded(rules_at);
     daemon.seed_table();
     match std::fs::read_to_string(&cli.generation_file)
         .map_err(|e| e.to_string())
@@ -191,6 +334,20 @@ fn main() -> Result<()> {
                 .to_string();
         daemon.raise(a);
     }
+    if let Some(w) = daemon.store.links_warning.clone() {
+        // Medium: the store keeps writing, and the file guard refuses
+        // writes through the other link; only reads through it remain.
+        let now = kernel.lock().map(|k| k.wall_ms()).unwrap_or(0);
+        let mut a = daemon.blank_alert("alert-store-links", "medium", "alerted");
+        a.ts = sentineld::daemon::format_ts_pub(now);
+        a.message = w;
+        daemon.raise(a);
+    }
+    {
+        let now = kernel.lock().map(|k| k.wall_ms()).unwrap_or(0);
+        daemon.raise_unguarded(cli.no_enforce, cli.no_selfguard, now);
+        daemon.raise_decoys(&decoys, now);
+    }
 
     // 6. The Status snapshot the varlink thread serves. Its live fields are
     //    kept current by the heartbeat thread from here on.
@@ -215,6 +372,7 @@ fn main() -> Result<()> {
         quarantines: 0,
         dns_monitor: false,
         store_error: None,
+        trust_warning,
     });
 
     let daemon = Arc::new(Mutex::new(daemon));
@@ -227,7 +385,7 @@ fn main() -> Result<()> {
         let daemon = daemon.clone();
         let stop = stop.clone();
         let dns_connected = dns_connected.clone();
-        std::thread::spawn(move || {
+        sentineld::threads::start("heartbeat", move || {
             while !stop.load(Ordering::Relaxed) {
                 // Lock order is daemon then kernel, everywhere: the drain and
                 // the varlink methods both need the daemon first, so taking
@@ -247,17 +405,27 @@ fn main() -> Result<()> {
                 }
                 std::thread::sleep(HEARTBEAT_INTERVAL);
             }
-        })
+        })?
+    };
+
+    // The pins' mount watch (S5 §1.2).
+    let pins = {
+        let daemon = daemon.clone();
+        let kernel = kernel.clone();
+        let stop = stop.clone();
+        sentineld::threads::start("pinwatch", move || {
+            sentineld::pinwatch::run(daemon, kernel, stop)
+        })?
     };
 
     let drain = {
         let daemon = daemon.clone();
         let kernel = kernel.clone();
         let stop = stop.clone();
-        std::thread::spawn(move || {
+        sentineld::threads::start("drain", move || {
             let Some(mut ring) = ring else { return };
             sentineld::drain(&mut ring, daemon, kernel, stop);
-        })
+        })?
     };
 
     let listener = sentineld::varlink::bind(&cli.socket)
@@ -274,7 +442,9 @@ fn main() -> Result<()> {
         let kernel = kernel.clone();
         let connected = dns_connected.clone();
         let stop = stop.clone();
-        std::thread::spawn(move || sentineld::dns::run(daemon, kernel, connected, stop))
+        sentineld::threads::start("dns", move || {
+            sentineld::dns::run(daemon, kernel, connected, stop)
+        })?
     };
 
     // 8. Ready.
@@ -291,8 +461,13 @@ fn main() -> Result<()> {
         }
         match conn {
             Ok(c) => {
+                // A thread per client; none to be had (a pids.max reached)
+                // drops this client, never the daemon (S5 §1.5, review).
                 let svc = svc.clone();
-                std::thread::spawn(move || sentineld::varlink::serve_conn(c, svc));
+                sentineld::threads::serve_or_drop(
+                    Box::new(move || sentineld::varlink::serve_conn(c, svc)),
+                    sentineld::threads::connection_thread,
+                );
             }
             Err(e) => eprintln!("sentineld: accept failed: {e}"),
         }
@@ -302,5 +477,25 @@ fn main() -> Result<()> {
     let _ = hb.join();
     let _ = drain.join();
     let _ = dns.join();
+    let _ = pins.join();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_system_path_flags_parse_only_in_debug_builds() {
+        for flag in ["--shutdown-exe", "--etc-dir", "--run-dir", "--root-dir"] {
+            let parsed = Cli::try_parse_from(["sentineld", flag, "/x"]);
+            assert_eq!(parsed.is_ok(), cfg!(debug_assertions), "{flag}");
+        }
+        // Without them: the system's own.
+        let p = system_paths(&Cli::try_parse_from(["sentineld"]).unwrap());
+        assert_eq!(p.shutdown_exe, PathBuf::from(SHUTDOWN_EXE));
+        assert_eq!(p.etc_dir, PathBuf::from("/etc"));
+        assert_eq!(p.run_dir, PathBuf::from("/run"));
+        assert_eq!(p.root_dir, PathBuf::from("/"));
+    }
 }

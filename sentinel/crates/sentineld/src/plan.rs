@@ -5,6 +5,8 @@
 //! set (a `MOUNTS` slot bit, a `used = 1` port entry) silently changes what the
 //! new rules match. So every map is described in full here -- unused tails
 //! included -- and every capacity check happens here, before the first write.
+//! The kernel holds two sets; a swap writes the one the hooks do not read and
+//! then flips `ACTIVE_SET` (S5 §1.6).
 
 use std::collections::BTreeMap;
 
@@ -15,16 +17,17 @@ use sentinel_common::rule::{
 use sentinel_common::wire::{CidrEntry, PortRange};
 use sentinel_rules::compile::Tables;
 
-use crate::kernel::KernelError;
+use crate::kernel::{ActiveSet, KernelError};
 
 /// Everything a rule swap writes, in the shape the maps hold it.
 #[derive(Debug, Clone)]
 pub struct TableWrites {
-    /// `RULES[0..rules.len()]`; the rest of the array is dead behind `RULE_COUNT`.
+    /// The set's rules `0..rules.len()`; the rest of the set is dead behind
+    /// its `RULE_COUNT`.
     pub rules: Vec<KRule>,
-    /// Final `MOUNTS` contents: mnt_id -> exact slot bitmask.
+    /// The set's final `MOUNTS` contents: mnt_id -> exact slot bitmask.
     pub mounts: BTreeMap<u64, u32>,
-    /// Existing `MOUNTS` keys that are not in the new set.
+    /// The set's existing mount ids that are not in the new rules.
     pub mounts_delete: Vec<u64>,
     /// All `MAX_CIDRS` entries; unused ones have `used == 0`.
     pub cidrs: Vec<CidrEntry>,
@@ -66,8 +69,9 @@ pub fn cidr_entry(net: &ipnet::IpNet, slot: usize) -> CidrEntry {
 /// Check every capacity, then build the full desired contents of every map.
 ///
 /// `mount_id_for` resolves an `exe_on` path to its mnt_id (`None`: not a mount
-/// point, so rules on it cannot match). `existing_mount_keys` are the keys
-/// `MOUNTS` holds now; those not in the new set come back in `mounts_delete`.
+/// point, so rules on it cannot match). `existing_mount_keys` are the mount
+/// ids `MOUNTS` holds now for the set being written; those not in the new
+/// rules come back in `mounts_delete`.
 pub fn plan_tables(
     t: &Tables,
     mount_id_for: impl Fn(&str) -> Option<u64>,
@@ -162,63 +166,102 @@ fn unused_port() -> PortRange {
     }
 }
 
-/// The maps a swap writes, behind one seam so the real map types (loaded
-/// object, or re-opened pins) share the sequencing in [`apply_tables`].
+/// The maps a swap writes, behind one seam so the sequencing in
+/// [`apply_tables`] is tested without a kernel. Every table method takes the
+/// set it writes; the sink turns `(set, i)` into the map's slot or key.
 pub trait TableSink {
-    fn set_rule_count(&mut self, n: u32) -> Result<(), KernelError>;
-    fn set_rule(&mut self, i: u32, r: &KRule) -> Result<(), KernelError>;
-    fn mount_keys(&mut self) -> Result<Vec<u64>, KernelError>;
-    fn mount_set(&mut self, id: u64, bits: u32) -> Result<(), KernelError>;
-    fn mount_del(&mut self, id: u64) -> Result<(), KernelError>;
-    fn set_cidr(&mut self, i: u32, e: &CidrEntry) -> Result<(), KernelError>;
-    fn set_port(&mut self, i: u32, p: &PortRange) -> Result<(), KernelError>;
-    fn set_uid(&mut self, i: u32, v: u32) -> Result<(), KernelError>;
+    /// `CLOCK_MONOTONIC` in ns: the clock `bpf_ktime_get_ns` reads, which
+    /// stamps every event.
+    fn monotonic_ns(&mut self) -> u64;
+    /// The set the hooks read now (`ACTIVE_SET[0]`).
+    fn active_set(&mut self) -> Result<u32, KernelError>;
+    /// Point the hooks at `set`: one 4-byte map update.
+    fn set_active(&mut self, set: u32) -> Result<(), KernelError>;
+    /// Return once every BPF program that was running at the call has
+    /// finished (an RCU grace period).
+    fn rcu_barrier(&mut self) -> Result<(), KernelError>;
+    fn set_rule_count(&mut self, set: u32, n: u32) -> Result<(), KernelError>;
+    fn set_rule(&mut self, set: u32, i: u32, r: &KRule) -> Result<(), KernelError>;
+    /// The mount ids `MOUNTS` holds for `set`.
+    fn mount_ids(&mut self, set: u32) -> Result<Vec<u64>, KernelError>;
+    fn mount_set(&mut self, set: u32, id: u64, bits: u32) -> Result<(), KernelError>;
+    fn mount_del(&mut self, set: u32, id: u64) -> Result<(), KernelError>;
+    fn set_cidr(&mut self, set: u32, i: u32, e: &CidrEntry) -> Result<(), KernelError>;
+    fn set_port(&mut self, set: u32, i: u32, p: &PortRange) -> Result<(), KernelError>;
+    fn set_uid(&mut self, set: u32, i: u32, v: u32) -> Result<(), KernelError>;
 }
 
-/// Plan, then write. All checks are done before the first write, so a planning
-/// error leaves the running set untouched.
-///
-/// Not double-buffered (out of scope): `RULE_COUNT` goes to 0 first, so the
-/// hooks see no rules while the tables change underneath them -- rule deny is
-/// fail-open by design (§8) -- and only the last write publishes the new count.
-/// If a write fails part-way the count stays 0: the kernel rules are OFF, and
-/// the error says so rather than pretending the old set still runs.
+/// Plan, then write the set the hooks do not read, flip `ACTIVE_SET`, and
+/// wait for the hooks still on the old set (S5 §1.6). Kernel rules are never
+/// off: until the flip every hook reads the old, complete set; after it, the
+/// new, complete one. All checks are done before the first write, and a
+/// planning, wait or write error leaves the old set active and in force.
+/// Returns the set made active and the time that separates its events from
+/// those of the generation it overwrote ([`ActiveSet`]).
 pub fn apply_tables(
     sink: &mut dyn TableSink,
     t: &Tables,
     mount_id_for: impl Fn(&str) -> Option<u64>,
-) -> Result<(), KernelError> {
-    let existing = sink.mount_keys()?;
+) -> Result<ActiveSet, KernelError> {
+    let active = sink.active_set()? & 1;
+    let next = 1 - active;
+    let existing = sink.mount_ids(next)?;
     let w = plan_tables(t, mount_id_for, &existing)?;
-    write_planned(sink, &w).map_err(|e| {
-        KernelError(format!(
-            "kernel rules are OFF until the next successful load or a reboot: {e}"
-        ))
+    // `next` was the active set before the previous flip: a hook that read
+    // ACTIVE_SET then may still be walking it, if that swap's own wait
+    // failed. Wait it out before writing over it.
+    sink.rcu_barrier()
+        .map_err(|e| KernelError(format!("no rule was changed: {e}")))?;
+    // Every hook on `next`'s previous generation has finished, and none
+    // reads `next` again until the flip: an event of `next` stamped before
+    // this time is the old generation's, one stamped after is the new one's.
+    let since_ns = sink.monotonic_ns();
+    write_planned(sink, next, &w)
+        .and_then(|()| sink.set_active(next))
+        .map_err(|e| {
+            KernelError(format!(
+                "the new rules were not loaded; the old ones stay active: {e}"
+            ))
+        })?;
+    eprintln!(
+        "sentineld: kernel rules: set {next} active ({} rules)",
+        w.rule_count()
+    );
+    // The new set is in force whatever happens here; the next swap waits
+    // again before it writes over the old one.
+    if let Err(e) = sink.rcu_barrier() {
+        eprintln!(
+            "sentineld: the new rules are active; waiting for hooks on the old set failed: {e}"
+        );
+    }
+    Ok(ActiveSet {
+        set: next as u8,
+        since_ns,
     })
 }
 
-fn write_planned(sink: &mut dyn TableSink, w: &TableWrites) -> Result<(), KernelError> {
-    sink.set_rule_count(0)?;
-    // Stale keys first: MOUNTS holds at most MAX_MOUNTS entries.
+fn write_planned(sink: &mut dyn TableSink, set: u32, w: &TableWrites) -> Result<(), KernelError> {
+    sink.set_rule_count(set, 0)?;
+    // Stale keys first: MOUNTS has room for MAX_MOUNTS keys per set.
     for id in &w.mounts_delete {
-        sink.mount_del(*id)?;
+        sink.mount_del(set, *id)?;
     }
     for (id, bits) in &w.mounts {
-        sink.mount_set(*id, *bits)?;
+        sink.mount_set(set, *id, *bits)?;
     }
     for (i, e) in w.cidrs.iter().enumerate() {
-        sink.set_cidr(i as u32, e)?;
+        sink.set_cidr(set, i as u32, e)?;
     }
     for (i, p) in w.ports.iter().enumerate() {
-        sink.set_port(i as u32, p)?;
+        sink.set_port(set, i as u32, p)?;
     }
     for (i, v) in w.uids.iter().enumerate() {
-        sink.set_uid(i as u32, *v)?;
+        sink.set_uid(set, i as u32, *v)?;
     }
     for (i, r) in w.rules.iter().enumerate() {
-        sink.set_rule(i as u32, r)?;
+        sink.set_rule(set, i as u32, r)?;
     }
-    sink.set_rule_count(w.rule_count())
+    sink.set_rule_count(set, w.rule_count())
 }
 
 #[cfg(test)]
@@ -367,6 +410,12 @@ mod tests {
     struct Log {
         ops: Vec<String>,
         fail_on: Option<&'static str>,
+        active: u32,
+        barriers: usize,
+        /// The n-th barrier (1-based) fails.
+        fail_barrier: Option<usize>,
+        /// Each clock read, as (barriers passed, ops done) at the time.
+        clock_reads: Vec<(usize, usize)>,
     }
 
     impl Log {
@@ -380,29 +429,50 @@ mod tests {
     }
 
     impl TableSink for Log {
-        fn set_rule_count(&mut self, n: u32) -> Result<(), KernelError> {
-            self.op("count", format!("count {n}"))
+        fn monotonic_ns(&mut self) -> u64 {
+            self.clock_reads.push((self.barriers, self.ops.len()));
+            1000 * self.clock_reads.len() as u64
         }
-        fn set_rule(&mut self, i: u32, _: &KRule) -> Result<(), KernelError> {
-            self.op("rule", format!("rule {i}"))
+        fn active_set(&mut self) -> Result<u32, KernelError> {
+            Ok(self.active)
         }
-        fn mount_keys(&mut self) -> Result<Vec<u64>, KernelError> {
+        fn set_active(&mut self, set: u32) -> Result<(), KernelError> {
+            self.op("active", format!("active {set}"))?;
+            self.active = set;
+            Ok(())
+        }
+        fn rcu_barrier(&mut self) -> Result<(), KernelError> {
+            self.barriers += 1;
+            if self.fail_barrier == Some(self.barriers) {
+                return Err(KernelError("barrier refused".to_string()));
+            }
+            self.ops.push("barrier".to_string());
+            Ok(())
+        }
+        fn set_rule_count(&mut self, set: u32, n: u32) -> Result<(), KernelError> {
+            self.op("count", format!("count {set} {n}"))
+        }
+        fn set_rule(&mut self, set: u32, i: u32, _: &KRule) -> Result<(), KernelError> {
+            self.op("rule", format!("rule {set} {i}"))
+        }
+        fn mount_ids(&mut self, set: u32) -> Result<Vec<u64>, KernelError> {
+            self.op("ids", format!("ids {set}"))?;
             Ok(vec![99])
         }
-        fn mount_set(&mut self, id: u64, bits: u32) -> Result<(), KernelError> {
-            self.op("mount", format!("mount {id} {bits}"))
+        fn mount_set(&mut self, set: u32, id: u64, bits: u32) -> Result<(), KernelError> {
+            self.op("mount", format!("mount {set} {id} {bits}"))
         }
-        fn mount_del(&mut self, id: u64) -> Result<(), KernelError> {
-            self.op("del", format!("del {id}"))
+        fn mount_del(&mut self, set: u32, id: u64) -> Result<(), KernelError> {
+            self.op("del", format!("del {set} {id}"))
         }
-        fn set_cidr(&mut self, _: u32, _: &CidrEntry) -> Result<(), KernelError> {
-            Ok(())
+        fn set_cidr(&mut self, set: u32, i: u32, _: &CidrEntry) -> Result<(), KernelError> {
+            self.op("cidr", format!("cidr {set} {i}"))
         }
-        fn set_port(&mut self, _: u32, _: &PortRange) -> Result<(), KernelError> {
-            Ok(())
+        fn set_port(&mut self, set: u32, i: u32, _: &PortRange) -> Result<(), KernelError> {
+            self.op("port", format!("port {set} {i}"))
         }
-        fn set_uid(&mut self, _: u32, _: u32) -> Result<(), KernelError> {
-            Ok(())
+        fn set_uid(&mut self, set: u32, i: u32, _: u32) -> Result<(), KernelError> {
+            self.op("uid", format!("uid {set} {i}"))
         }
     }
 
@@ -418,24 +488,114 @@ mod tests {
     }
 
     #[test]
-    fn apply_zeroes_the_count_first_and_publishes_it_last() {
-        let mut log = Log::default();
-        apply_tables(&mut log, &one_rule_tables(), resolver).unwrap();
-        assert_eq!(log.ops.first().unwrap(), "count 0");
-        assert_eq!(log.ops.last().unwrap(), "count 1");
-        assert!(log.ops.contains(&"del 99".to_string()));
+    fn a_swap_waits_writes_the_inactive_set_flips_and_waits_again() {
+        let mut log = Log::default(); // set 0 is active
+        let at = apply_tables(&mut log, &one_rule_tables(), resolver).unwrap();
+        assert_eq!(
+            at,
+            ActiveSet {
+                set: 1,
+                since_ns: 1000
+            }
+        );
+        // The boundary is read after the first wait and before any write:
+        // every hook on an older generation of set 1 stamped its event
+        // before it, every hook on this one after.
+        assert_eq!(log.clock_reads, vec![(1, 2)]);
+        let ops = &log.ops;
+        assert_eq!(
+            ops[0], "ids 1",
+            "the stale keys are those of the set written"
+        );
+        assert_eq!(
+            ops[1], "barrier",
+            "readers of set 1 from the flip before last"
+        );
+        assert_eq!(ops[2], "count 1 0");
+        let n = ops.len();
+        assert_eq!(ops[n - 3], "count 1 1", "the count is published last");
+        assert_eq!(ops[n - 2], "active 1");
+        assert_eq!(ops[n - 1], "barrier");
+        for o in &ops[2..n - 2] {
+            assert_eq!(o.split(' ').nth(1), Some("1"), "{o} touches the active set");
+        }
+        assert!(ops.contains(&"del 1 99".to_string()));
+        assert!(ops.contains(&"mount 1 20 1".to_string()));
+        // Every slot of the set is written: unused tails included.
+        for (what, max) in [
+            ("cidr", MAX_CIDRS),
+            ("port", MAX_PORT_SETS),
+            ("uid", MAX_UID_LITERALS),
+        ] {
+            assert_eq!(
+                ops.iter().filter(|o| o.starts_with(what)).count(),
+                max,
+                "{what}"
+            );
+        }
+        assert_eq!(log.active, 1);
     }
 
     #[test]
-    fn a_failed_write_leaves_the_count_at_zero_and_says_rules_are_off() {
+    fn swaps_alternate_between_the_two_sets() {
+        let mut log = Log::default();
+        apply_tables(&mut log, &one_rule_tables(), resolver).unwrap();
+        log.ops.clear();
+        let at = apply_tables(&mut log, &one_rule_tables(), resolver).unwrap();
+        assert_eq!(at.set, 0);
+        assert_eq!(log.ops[0], "ids 0");
+        assert!(log.ops.contains(&"count 0 1".to_string()));
+        assert!(log.ops.contains(&"active 0".to_string()));
+        assert!(!log.ops.iter().any(|o| o.split(' ').nth(1) == Some("1")));
+        assert_eq!(log.active, 0);
+    }
+
+    #[test]
+    fn a_failed_write_leaves_the_old_set_active() {
         let mut log = Log {
             fail_on: Some("rule"),
             ..Log::default()
         };
         let err = apply_tables(&mut log, &one_rule_tables(), resolver).unwrap_err();
-        assert!(err.0.contains("kernel rules are OFF"), "{}", err.0);
-        assert_eq!(log.ops.iter().filter(|o| o.starts_with("count")).count(), 1);
-        assert_eq!(log.ops[0], "count 0");
+        assert!(err.0.contains("the old ones stay active"), "{}", err.0);
+        assert_eq!(log.active, 0);
+        assert!(!log.ops.iter().any(|o| o.starts_with("active")));
+        assert!(!log.ops.iter().any(|o| o.split(' ').nth(1) == Some("0")));
+    }
+
+    #[test]
+    fn a_failed_flip_leaves_the_old_set_active() {
+        let mut log = Log {
+            fail_on: Some("active"),
+            ..Log::default()
+        };
+        let err = apply_tables(&mut log, &one_rule_tables(), resolver).unwrap_err();
+        assert!(err.0.contains("the old ones stay active"), "{}", err.0);
+        assert_eq!(log.active, 0);
+        assert_eq!(log.barriers, 1, "no wait after a flip that did not happen");
+    }
+
+    #[test]
+    fn a_failed_first_wait_changes_nothing() {
+        let mut log = Log {
+            fail_barrier: Some(1),
+            ..Log::default()
+        };
+        let err = apply_tables(&mut log, &one_rule_tables(), resolver).unwrap_err();
+        assert!(err.0.contains("no rule was changed"), "{}", err.0);
+        assert_eq!(log.ops, vec!["ids 1".to_string()]);
+        assert_eq!(log.active, 0);
+    }
+
+    #[test]
+    fn a_failed_wait_after_the_flip_is_not_a_failed_swap() {
+        let mut log = Log {
+            fail_barrier: Some(2),
+            ..Log::default()
+        };
+        let at = apply_tables(&mut log, &one_rule_tables(), resolver).unwrap();
+        assert_eq!(at.set, 1, "the new set is in force");
+        assert_eq!(log.active, 1);
     }
 
     #[test]
@@ -446,7 +606,8 @@ mod tests {
         };
         let mut log = Log::default();
         let err = apply_tables(&mut log, &t, resolver).unwrap_err();
-        assert!(!err.0.contains("OFF"));
-        assert!(log.ops.is_empty());
+        assert!(!err.0.contains("stay active"), "{}", err.0);
+        assert_eq!(log.ops, vec!["ids 1".to_string()]);
+        assert_eq!(log.barriers, 0);
     }
 }

@@ -10,7 +10,7 @@ mkdir -p /tmp/g
 : > /tmp/g/alerts.jsonl
 ./target/debug/ebpf-loadtest load --enforce --selfguard --guard-dir /tmp/g >/tmp/ev.jsonl 2>/tmp/ev.err &
 # Do NOT kill/wait the loader: selfguard denies our signals; VM teardown reaps it.
-sleep 1
+wait_attached /tmp/ev.err
 rc=0
 timeout 5 sh -c 'echo x > /tmp/g/alerts.jsonl' || rc=$?
 echo "write rc=$rc"

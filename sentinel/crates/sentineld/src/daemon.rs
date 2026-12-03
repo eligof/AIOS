@@ -2,12 +2,15 @@
 
 use sentinel_common::event::{Action, EventKind};
 use sentinel_common::facts::{F_DELETED, F_MEMFD, G_FLAGS};
-use sentinel_common::wire::RawEvent;
+use sentinel_common::wire::{GuardReason, KVerdict, RawEvent};
 use sentinel_rules::config::SentinelConfig;
 
 use crate::action::{self, Registry};
 use crate::alert::{Alert, ProcRef, Store};
-use crate::engine::{Decision, Detectors, Outcome, Policy, RuleSet, StormBrake};
+use crate::engine::{
+    Decision, Detectors, KernelGenerations, Outcome, Policy, RuleSet, StormBrake,
+    PREVIOUS_GENERATION,
+};
 use crate::kernel::Kernel;
 use crate::proc::ProcSource;
 use crate::report::Sink;
@@ -17,6 +20,10 @@ use crate::table::Table;
 /// Everything the daemon owns. The threads share one `Mutex<Daemon>`.
 pub struct Daemon {
     pub rules: RuleSet,
+    /// The kernel rule generations a kernel hit is named by (S5 §1.6): the
+    /// kernel judges an event by the set it read, which may be one `rules`
+    /// has since replaced.
+    pub kernel_rules: KernelGenerations,
     pub config: SentinelConfig,
     /// The `[sentinel]` config of the latest loaded generation. Config changes
     /// are NOT applied live in this version: `config` (what the daemon
@@ -77,6 +84,66 @@ pub enum RuleSource {
 /// How many alerts stay in memory for watchers.
 const RECENT_CAP: usize = 256;
 
+/// What a self-guard event means, for its alert (S5 §1).
+pub fn guard_message(reason: GuardReason) -> &'static str {
+    match reason {
+        GuardReason::File => {
+            "refused: a write, rename, link, unlink, truncate or attribute change of Sentinel's \
+             files, its executable or PID 1's code"
+        }
+        GuardReason::Signal => "refused: a signal to sentineld",
+        GuardReason::Ptrace => "refused: ptrace attach of sentineld",
+        GuardReason::BpfLoad => "refused: a BPF program able to observe or blind the system",
+        GuardReason::BpfFd => "refused: an fd to one of Sentinel's BPF objects",
+        GuardReason::Umount => {
+            "refused: taking away the bpffs that holds Sentinel's pins (an unmount, a move or a \
+             propagation change of it or a mount it hangs under)"
+        }
+        GuardReason::Cgroup => {
+            "refused: a write in sentineld's cgroup or its slice (cgroup.kill, cgroup.freeze, a \
+             limit, cgroup.procs), cgroup.kill or cgroup.freeze of a parent cgroup, spawning \
+             into it, or moving sentineld to another cgroup"
+        }
+        GuardReason::Mount => {
+            "a mount on Sentinel's files (refused) or over one of their parent directories \
+             (reported)"
+        }
+        GuardReason::Loader => {
+            "refused: a change to what PID 1 reads or runs when it starts again (ld.so.preload, \
+             ld.so.cache, systemd's system.conf and system.conf.d, /run/nextroot, a mount on or \
+             under /usr, the entries lib64, lib, bin, sbin, usr, etc and run of /) or their \
+             directories"
+        }
+        GuardReason::KillSwitch => {
+            "refused: a write to a kernel kill switch (sysrq-trigger, hard/soft_offline_page)"
+        }
+        GuardReason::OomAdj => {
+            "refused: raising sentineld's oom_score_adj (the OOM killer's SIGKILL passes no hook)"
+        }
+        GuardReason::Perf => {
+            "refused: a perf event aimed at sentineld (a sigtrap event's SIGTRAP passes no hook)"
+        }
+        GuardReason::Rlimit => "refused: a change to sentineld's resource limits",
+        GuardReason::PivotRoot => {
+            "refused: pivot_root in PID 1's mount namespace (it would re-root PID 1 and \
+             sentineld onto another /)"
+        }
+        GuardReason::Sched => {
+            "refused: a change to sentineld's scheduling (policy, priority, CPU affinity, nice \
+             value, I/O priority, autogroup nice or timer slack)"
+        }
+        GuardReason::CgroupV1 => {
+            "sentineld was moved to a cgroup v1 hierarchy mounted before the guard was up, whose \
+             writes pass no hook that could refuse it (a v1 freezer there stops it; the \
+             heartbeat lockdown answers that)"
+        }
+        GuardReason::CgroupV1Mount => {
+            "refused: mounting a cgroup v1 hierarchy (its cgroup.procs writes pass no hook: a v1 \
+             freezer would stop sentineld)"
+        }
+    }
+}
+
 impl Daemon {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -92,6 +159,7 @@ impl Daemon {
         let detectors = Detectors::new(&config.beacon, &config.dns_tunnel);
         Daemon {
             rules,
+            kernel_rules: KernelGenerations::default(),
             config_latest: config.clone(),
             config,
             table: Table::default(),
@@ -110,6 +178,12 @@ impl Daemon {
             status: None,
             last_wall_ms: 0,
         }
+    }
+
+    /// The kernel now holds `rules`' tables where `at` says (the boot load;
+    /// `load_generation` records every later swap itself).
+    pub fn kernel_loaded(&mut self, at: crate::kernel::ActiveSet) {
+        self.kernel_rules.loaded(at, &self.rules);
     }
 
     /// The snapshot the read methods answer from.
@@ -140,8 +214,8 @@ impl Daemon {
     /// optional. On success the change summary (rule diff, then `[sentinel]`
     /// config lines marked "after reboot") is returned, the generation is
     /// recorded, and a critical alert is raised only if something changed. On
-    /// failure the errors come back: a validation failure leaves everything as
-    /// it was; a kernel write failure says the kernel rules are off.
+    /// failure the errors come back, and everything stays as it was: a kernel
+    /// write failure leaves the old rules active in the kernel (S5 §1.6).
     pub fn load_generation(
         &mut self,
         generation: &str,
@@ -187,11 +261,12 @@ impl Daemon {
             );
         }
 
-        {
+        let at = {
             let mut k = kernel.lock().map_err(|_| vec!["kernel busy".to_string()])?;
             k.swap_rules(&next.tables)
-                .map_err(|e| vec![e.to_string()])?;
-        }
+                .map_err(|e| vec![e.to_string()])?
+        };
+        self.kernel_rules.loaded(at, &next);
         self.rules = next;
         if let Some(new) = new_config {
             self.config_latest = new;
@@ -370,6 +445,82 @@ impl Daemon {
         }
     }
 
+    /// A self-guard event (S5 §1): every refusal, and a mount over a guarded
+    /// directory, is a critical alert naming the actor and its ancestry.
+    fn raise_guard(&mut self, r: &Resolved, reason: GuardReason, refused: bool, now_ms: u64) {
+        let outcome = if refused { "denied" } else { "alerted" };
+        let mut a = self.blank_alert("self-guard", "critical", outcome);
+        a.ts = Self::format_ts(now_ms);
+        a.action = if refused { "deny" } else { "alert" }.to_string();
+        a.message = guard_message(reason).to_string();
+        let mut event = r.detail.clone();
+        event["guard"] = reason.name().into();
+        a.event = event;
+        a.process = self.proc_ref(r.pid);
+        a.ancestors = self.ancestor_refs(r);
+        a.context = self.table.context_for(r.pid, now_ms);
+        self.raise(a);
+    }
+
+    /// Starting with a guard switched off is itself a critical alert (S5
+    /// §1.1): the flags exist for VM tests, and nothing else should pass them.
+    pub fn raise_unguarded(&mut self, no_enforce: bool, no_selfguard: bool, now_ms: u64) {
+        let mut off = Vec::new();
+        if no_enforce {
+            off.push("--no-enforce (kernel deny rules only report)");
+        }
+        if no_selfguard {
+            off.push(
+                "--no-selfguard (nothing refuses signals, ptrace, BPF access or writes aimed at Sentinel)",
+            );
+        }
+        if off.is_empty() {
+            return;
+        }
+        let mut a = self.blank_alert("unguarded-start", "critical", "alerted");
+        a.ts = Self::format_ts(now_ms);
+        a.message = format!("sentineld started with {}", off.join(" and "));
+        a.event = serde_json::json!({
+            "on": "start",
+            "no_enforce": no_enforce,
+            "no_selfguard": no_selfguard,
+        });
+        self.raise(a);
+    }
+
+    /// The pins' mount watch found Sentinel's bpffs taken, or the mounts it
+    /// hangs on changed (S5 §1.2): critical, as every self-guard event.
+    pub fn raise_bpffs(&mut self, what: &str, now_ms: u64) {
+        let mut a = self.blank_alert("bpffs-tamper", "critical", "alerted");
+        a.ts = Self::format_ts(now_ms);
+        a.message = what.to_string();
+        a.event = serde_json::json!({ "on": "mount", "guard": "umount" });
+        self.raise(a);
+    }
+
+    /// `GUARDED_BPF`-shaped maps that hold objects but that no Sentinel
+    /// program uses were seen at start (S5 §1.2): a decoy that would have
+    /// blocked a start had the daemon trusted a name. Medium: it blocked
+    /// nothing.
+    pub fn raise_decoys(&mut self, ids: &[u32], now_ms: u64) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut a = self.blank_alert("guard-decoy", "medium", "alerted");
+        a.ts = Self::format_ts(now_ms);
+        let list = ids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        a.message = format!(
+            "BPF map(s) {list} look like Sentinel's GUARDED_BPF but no Sentinel program uses \
+             them: a decoy, ignored"
+        );
+        a.event = serde_json::json!({ "on": "start", "map_ids": ids });
+        self.raise(a);
+    }
+
     /// Report an increase in the kernel's dropped-event counter (spec §4, §12).
     pub fn check_drops(&mut self, k: &mut dyn Kernel) {
         let Ok(now) = k.drops() else { return };
@@ -490,6 +641,14 @@ impl Daemon {
         // 3. Context ring.
         self.table.record_context(r.pid, r.detail.clone(), now_ms);
 
+        // 3b. Self-guard (S5 §1). The kernel marks a refusal (and a reported
+        //     mount) with a reason; that is an alert of its own, whatever the
+        //     rules say about the event.
+        if let Some(reason) = GuardReason::from_u8(ev.hdr.guard) {
+            let refused = ev.hdr.kverdict == KVerdict::Denied as u8;
+            self.raise_guard(&r, reason, refused, now_ms);
+        }
+
         // 4. Detectors.
         if r.kind == EventKind::Connect {
             if let Some((dest, port)) = r.net.clone() {
@@ -499,8 +658,16 @@ impl Daemon {
             }
         }
 
-        // 5. Decisions.
-        let decisions = self.rules.decide(&r, &self.policy, now_ms);
+        // 5. Decisions: the kernel's own match first, named by the rules
+        //    that judged it (S5 §1.6), then the user rules.
+        let protected = self.policy.is_protected_event(&r);
+        let mut decisions: Vec<Decision> = self
+            .kernel_rules
+            .decide(&r, protected)
+            .into_iter()
+            .collect();
+        decisions.extend(self.rules.decide(&r, &self.policy, now_ms));
+        self.kernel_rules.drained(r.ts_ns);
         for d in decisions {
             self.apply(&r, d, now_ms, k);
         }
@@ -564,6 +731,10 @@ impl Daemon {
 
         let mut a = self.alert_for(r, &d, outcome, now_ms);
         a.message = message;
+        if d.rule_id == PREVIOUS_GENERATION && a.message.is_empty() {
+            // No rule to look up: say which set and position the kernel named.
+            a.message = d.desc.clone();
+        }
         if quarantine.is_some() {
             // Keep the alert id and the cgroup name in step.
             a.id = id;
@@ -740,6 +911,140 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
         }
     }
 
+    /// An event the kernel marked as a self-guard event. The zeroed exec
+    /// payload reads as an empty open/signal/bpf payload.
+    fn guard_event(kind: EventKind, pid: u32, reason: GuardReason, refused: bool) -> RawEvent {
+        let mut ev = exec_event(pid);
+        ev.hdr.kind = kind as u8;
+        ev.hdr.guard = reason as u8;
+        ev.hdr.kverdict = if refused { 1 } else { 0 };
+        ev
+    }
+
+    #[test]
+    fn a_guard_refusal_is_a_critical_self_guard_alert_naming_the_actor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        d.on_event(
+            &guard_event(EventKind::Open, 200, GuardReason::File, true),
+            k.as_mut(),
+        );
+        let alerts = d.read_view().alerts;
+        let a = alerts
+            .iter()
+            .find(|a| a.rule == "self-guard")
+            .expect("a self-guard alert");
+        assert_eq!(a.severity, "critical");
+        assert_eq!(a.outcome, "denied");
+        assert_eq!(a.action, "deny");
+        assert_eq!(a.event["guard"], "file");
+        assert_eq!(a.message, guard_message(GuardReason::File));
+        assert_eq!(a.process.as_ref().unwrap().pid, 200);
+    }
+
+    #[test]
+    fn a_reported_mount_is_alerted_not_denied() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        d.on_event(
+            &guard_event(EventKind::Open, 200, GuardReason::Mount, false),
+            k.as_mut(),
+        );
+        let alerts = d.read_view().alerts;
+        let a = alerts.iter().find(|a| a.rule == "self-guard").unwrap();
+        assert_eq!(a.severity, "critical");
+        assert_eq!(a.outcome, "alerted");
+        assert_eq!(a.action, "alert");
+        assert_eq!(a.event["guard"], "mount");
+    }
+
+    #[test]
+    fn an_event_without_a_guard_reason_raises_no_self_guard_alert() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        d.on_event(&exec_event(200), k.as_mut());
+        assert!(!d.read_view().alerts.iter().any(|a| a.rule == "self-guard"));
+    }
+
+    #[test]
+    fn a_taken_bpffs_is_a_critical_alert_and_a_decoy_a_medium_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(dir.path());
+        d.raise_bpffs("the bpffs was taken", 1000);
+        d.raise_decoys(&[], 1000);
+        d.raise_decoys(&[7, 9], 1000);
+        let all = d.read_view().alerts;
+        let t = all
+            .iter()
+            .find(|a| a.rule == "bpffs-tamper")
+            .expect("a tamper alert");
+        assert_eq!(t.severity, "critical");
+        assert_eq!(t.message, "the bpffs was taken");
+        let decoys: Vec<_> = all.iter().filter(|a| a.rule == "guard-decoy").collect();
+        assert_eq!(decoys.len(), 1, "no alert for no decoy");
+        assert_eq!(decoys[0].severity, "medium");
+        assert!(decoys[0].message.contains("7, 9"), "{}", decoys[0].message);
+    }
+
+    #[test]
+    fn every_guard_reason_has_a_message() {
+        for v in 1..=17u8 {
+            assert!(!guard_message(GuardReason::from_u8(v).unwrap()).is_empty());
+        }
+        assert!(guard_message(GuardReason::CgroupV1Mount).starts_with("refused: "));
+        // A refusal says so; what could not be refused does not.
+        assert!(guard_message(GuardReason::Sched).starts_with("refused: "));
+        assert!(guard_message(GuardReason::Cgroup).starts_with("refused: "));
+        assert!(!guard_message(GuardReason::CgroupV1).starts_with("refused"));
+    }
+
+    #[test]
+    fn a_move_to_a_cgroup_v1_hierarchy_is_alerted_not_denied() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        d.on_event(
+            &guard_event(EventKind::Open, 200, GuardReason::CgroupV1, false),
+            k.as_mut(),
+        );
+        let alerts = d.read_view().alerts;
+        let a = alerts.iter().find(|a| a.rule == "self-guard").unwrap();
+        assert_eq!(a.severity, "critical");
+        assert_eq!(a.outcome, "alerted");
+        assert_eq!(a.event["guard"], "cgroup-v1");
+        assert_eq!(a.message, guard_message(GuardReason::CgroupV1));
+    }
+
+    #[test]
+    fn starting_with_a_guard_off_is_one_critical_alert_naming_the_flags() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        d.raise_unguarded(false, false, 1000);
+        assert!(!d
+            .read_view()
+            .alerts
+            .iter()
+            .any(|a| a.rule == "unguarded-start"));
+        d.raise_unguarded(true, true, 1000);
+        let alerts = d.read_view().alerts;
+        let hits: Vec<_> = alerts
+            .iter()
+            .filter(|a| a.rule == "unguarded-start")
+            .collect();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].severity, "critical");
+        assert!(
+            hits[0].message.contains("--no-enforce"),
+            "{}",
+            hits[0].message
+        );
+        assert!(
+            hits[0].message.contains("--no-selfguard"),
+            "{}",
+            hits[0].message
+        );
+        assert_eq!(hits[0].event["no_selfguard"], true);
+    }
+
     fn kernel_arc() -> std::sync::Arc<std::sync::Mutex<Box<dyn Kernel>>> {
         std::sync::Arc::new(std::sync::Mutex::new(Box::new(FakeKernel::default())))
     }
@@ -793,6 +1098,182 @@ match = { env_ld = true }
         assert_eq!(d.generation, "gen-0002");
         let alerts = d.read_view().alerts;
         assert!(alerts.iter().any(|a| a.rule == "config-changed"));
+    }
+
+    /// swap_atomic's two packs (S5 §1.6): the same denials, at kernel
+    /// positions 0 and 1 in A and 2 and 3 in B, behind two alert rules.
+    const KPACK_A: &str = r#"
+[[rule]]
+id = "deny-shm"
+on = "exec"
+severity = "low"
+action = "deny"
+match = { exe_on = ["/dev/shm"] }
+
+[[rule]]
+id = "deny-net"
+on = "connect"
+severity = "low"
+action = "deny"
+match = { dest = ["10.0.2.99/32"], port = [9] }
+"#;
+
+    const KPACK_B: &str = r#"
+[[rule]]
+id = "shift-mount"
+on = "exec"
+severity = "low"
+action = "alert"
+match = { exe_on = ["/tmp"] }
+
+[[rule]]
+id = "shift-net"
+on = "connect"
+severity = "low"
+action = "alert"
+match = { dest = ["192.0.2.0/24"], port = [1, 2, 3] }
+
+[[rule]]
+id = "deny-shm"
+on = "exec"
+severity = "low"
+action = "deny"
+match = { exe_on = ["/dev/shm"] }
+
+[[rule]]
+id = "deny-net"
+on = "connect"
+severity = "low"
+action = "deny"
+match = { dest = ["10.0.2.99/32"], port = [9] }
+"#;
+
+    /// A daemon booted on KPACK_A, which the kernel holds in set 1 since
+    /// t = 100 ns; and a kernel whose next swap lands in set 0 at t = 5 ms.
+    fn kdaemon(
+        dir: &std::path::Path,
+    ) -> (Daemon, std::sync::Arc<std::sync::Mutex<Box<dyn Kernel>>>) {
+        let (mut d, _) = daemon(dir);
+        d.rules = crate::engine::RuleSet::compile(
+            sentinel_rules::load_files(&[("a.toml".to_string(), KPACK_A.to_string())].into())
+                .unwrap(),
+        )
+        .unwrap();
+        d.kernel_loaded(crate::kernel::ActiveSet {
+            set: 1,
+            since_ns: 100,
+        });
+        let mut k = FakeKernel::default();
+        k.rules_set = 1;
+        k.advance_ms(5);
+        (d, std::sync::Arc::new(std::sync::Mutex::new(Box::new(k))))
+    }
+
+    /// A denied exec of pid 200, judged by `set` at kernel position `pos`.
+    fn kernel_denial(set: u8, pos: i32, ts_ns: u64) -> RawEvent {
+        let mut ev = exec_event(200);
+        ev.hdr.set = set;
+        ev.hdr.matched_rule = pos;
+        ev.hdr.ts_ns = ts_ns;
+        ev.hdr.kverdict = KVerdict::Denied as u8;
+        ev
+    }
+
+    fn rule_alerts(d: &Daemon) -> Vec<(String, String, String)> {
+        d.read_view()
+            .alerts
+            .into_iter()
+            .filter(|a| a.rule != "config-changed")
+            .map(|a| (a.rule, a.severity, a.outcome))
+            .collect()
+    }
+
+    #[test]
+    fn a_denial_judged_by_the_old_set_after_a_swap_names_the_old_rule() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, kernel) = kdaemon(tmp.path());
+        d.load_generation(
+            "gen-b",
+            &files("b.toml", KPACK_B),
+            None,
+            None,
+            kernel.clone(),
+        )
+        .unwrap();
+        // B's kernel positions: the alert rules come first.
+        assert_eq!(d.rules.tables.rules.len(), 4);
+        let mut k = kernel.lock().unwrap();
+        // Judged by A (set 1, position 0: deny-shm) before the swap, drained
+        // after it. B's position 0 is shift-mount: the alert must not say so.
+        d.on_event(&kernel_denial(1, 0, 1_000), k.as_mut());
+        // Judged by B (set 0, position 2: deny-shm).
+        d.on_event(&kernel_denial(0, 2, 6_000_000), k.as_mut());
+        let deny = (
+            "deny-shm".to_string(),
+            "low".to_string(),
+            "denied".to_string(),
+        );
+        assert_eq!(rule_alerts(&d), vec![deny.clone(), deny]);
+    }
+
+    #[test]
+    fn a_denial_whose_position_the_old_set_had_but_the_new_one_lacks_is_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, kernel) = kdaemon(tmp.path());
+        // Boot on B this time: deny-shm at position 2, then swap to A, which
+        // has no position 2.
+        d.rules = crate::engine::RuleSet::compile(
+            sentinel_rules::load_files(&[("b.toml".to_string(), KPACK_B.to_string())].into())
+                .unwrap(),
+        )
+        .unwrap();
+        d.kernel_rules = crate::engine::KernelGenerations::default();
+        d.kernel_loaded(crate::kernel::ActiveSet {
+            set: 1,
+            since_ns: 100,
+        });
+        d.load_generation(
+            "gen-a",
+            &files("a.toml", KPACK_A),
+            None,
+            None,
+            kernel.clone(),
+        )
+        .unwrap();
+        let mut k = kernel.lock().unwrap();
+        d.on_event(&kernel_denial(1, 2, 1_000), k.as_mut());
+        assert_eq!(
+            rule_alerts(&d),
+            vec![(
+                "deny-shm".to_string(),
+                "low".to_string(),
+                "denied".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_denial_from_a_set_with_no_known_rules_is_a_critical_alert() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, kernel) = kdaemon(tmp.path());
+        let mut k = kernel.lock().unwrap();
+        // Set 0 was a previous instance's (a restart): never loaded here.
+        d.on_event(&kernel_denial(0, 0, 1_000), k.as_mut());
+        // Set 1, but a position A never had.
+        d.on_event(&kernel_denial(1, 7, 1_000), k.as_mut());
+        let prev = (
+            crate::engine::PREVIOUS_GENERATION.to_string(),
+            "critical".to_string(),
+            "denied".to_string(),
+        );
+        assert_eq!(rule_alerts(&d), vec![prev.clone(), prev]);
+        let alerts = d.read_view().alerts;
+        assert!(
+            alerts[0].message.contains("set 0, position 0"),
+            "{}",
+            alerts[0].message
+        );
+        assert_eq!(alerts[0].action, "deny");
     }
 
     fn config_alerts(d: &Daemon) -> Vec<Alert> {

@@ -11,7 +11,7 @@ mkdir -p /tmp/ro
 mount -t tmpfs -o ro,size=1m tmpfs /tmp/ro
 ./target/debug/ebpf-loadtest load >/tmp/ev.jsonl 2>/tmp/ev.err &
 LOADER=$!
-sleep 1
+wait_attached /tmp/ev.err
 cat /dev/null > /tmp/ro/x 2>/dev/null || true
 touch /tmp/ro/y 2>/dev/null || true
 sleep 1

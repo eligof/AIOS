@@ -11,6 +11,7 @@ pub mod engine;
 pub mod kernel;
 pub mod loader;
 pub mod lockdown;
+pub mod pinwatch;
 pub mod plan;
 pub mod proc;
 pub mod report;
@@ -18,6 +19,7 @@ pub mod resolve;
 pub mod sockdestroy;
 pub mod status;
 pub mod table;
+pub mod threads;
 pub mod varlink;
 
 /// Drain the `EVENTS` ring until `stop`. Blocks in `poll` on the ring fd, so

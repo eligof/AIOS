@@ -1,5 +1,5 @@
 #!/bin/sh
-# Runs inside the VM as root. A signal to the loader (sentineld_tgid) is reported; one to an unrelated pid is not.
+# Runs inside the VM as root. A signal to the loader (trust-marked as the daemon) is reported; one to an unrelated pid is not.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 SENTINEL=$(cd "$HERE/../../.." && pwd)
@@ -8,7 +8,7 @@ SENTINEL=$(cd "$HERE/../../.." && pwd)
 cd "$SENTINEL"
 ./target/debug/ebpf-loadtest load >/tmp/ev.jsonl 2>/tmp/ev.err &
 LPID=$!
-sleep 1
+wait_attached /tmp/ev.err
 sleep 30 &
 UPID=$!
 kill -WINCH "$LPID"

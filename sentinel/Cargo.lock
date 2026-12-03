@@ -330,6 +330,7 @@ dependencies = [
  "libc",
  "sentinel-common",
  "sentinel-rules",
+ "sentinel-sys",
 ]
 
 [[package]]
@@ -694,12 +695,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "sentinel-sys"
+version = "0.1.0"
+dependencies = [
+ "aya",
+ "libc",
+ "sentinel-common",
+ "tempfile",
+]
+
+[[package]]
 name = "sentineld"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "aya",
  "aya-build",
+ "aya-obj",
  "cargo_metadata 0.18.1",
  "clap",
  "globset",
@@ -708,6 +720,7 @@ dependencies = [
  "sentinel-common",
  "sentinel-detect",
  "sentinel-rules",
+ "sentinel-sys",
  "serde",
  "serde_json",
  "sha2",

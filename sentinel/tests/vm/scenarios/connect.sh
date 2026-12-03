@@ -10,7 +10,7 @@ CC=$(command -v cc || command -v clang)
 "$CC" -o /tmp/connect_probe tests/vm/payloads/connect_probe.c
 ./target/debug/ebpf-loadtest load >/tmp/ev.jsonl 2>/tmp/ev.err &
 LOADER=$!
-sleep 1
+wait_attached /tmp/ev.err
 /tmp/connect_probe 10.0.2.2 9 || true
 /tmp/connect_probe 127.0.0.1 9 || true
 sleep 1

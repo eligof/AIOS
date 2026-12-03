@@ -388,43 +388,125 @@ f).
 
 ## 2. Daemon lifecycle (S5a)
 
-**Carried from §1.8 (binding).** Three §1 limits are this section's to close: a restart
-must not lower the pinned `CONFIG` (a unit drop-in plus a crash); a full ring must not let
-a kernel rule's deny or the lockdown through (decide before the reservation, as the
-self-guards do); and the drain must not hold the daemon's lock across a flood while
-`LoadGeneration` and the heartbeat wait.
+**Council (2026-12-02).** All three external voices found that the draft's disarm
+(`lockdown_after_ns = 0`) *arms* the lockdown: the kernel tests `now - hb > after`. The
+Critic showed "system is stopping" can be faked by root, and that after
+`systemctl --force reboot` no manager answers. The Skeptic replaced the disarm with a
+kernel exemption; the Pragmatist and Skeptic showed the join block can hang and the
+quarantine registry is lost on restart; the Critic asked that live config only tighten.
 
-### 2.1 SIGTERM
+**Council re-run after §1 (2026-12-03).** §1 already delivered the unit's own slice
+(`aios_sentinel.slice`, dash-free, `IgnoreOnIsolate=yes`, `TimeoutStopSec=5s`), a SIGTERM
+thread that exits only when PID 1 is `systemd-shutdown`, and a kernel that refuses every
+signal to the daemon (PID 1 included) unless PID 1 is `systemd-shutdown` — so "the manager
+never stops `sentineld`" and the "ignore and alert" SIGTERM path are done or moot. Three
+§1.8 items are this section's to close: (A) a restart overwrites the pinned `CONFIG`
+wholesale, so a unit drop-in plus a crash lowers protection; (B) a full ring lets a
+kernel rule's deny and the lockdown through; (C) the drain holds the daemon's lock per
+event, so a flood delays `LoadGeneration` and the heartbeat. All voices agreed a full ring
+must cost only the record, never cause a deny (an unprivileged flood would otherwise
+block every exec, boot included). Strongest dissent (Critic), adopted: "stricter of old
+and new" cannot order rule sets or the daemon-only settings, so a restart re-runs from a
+snapshot instead of merging.
 
-`sentineld` handles SIGTERM. If systemd reports the system `stopping` (a real shutdown;
-the S4 logs show the manager stopping the unit ~2.5 s before `systemd-shutdown` takes
-over): kill every quarantine with an alert each, disarm the lockdown
-(`lockdown_after_ns = 0` in `CONFIG`), write `stopped` to `/run/aios-sentinel/state`,
-exit 0. Otherwise (e.g. `systemctl kill -s TERM`): ignore the signal and raise a critical
-alert — this closes the SIGTERM half of follow-up 5; SIGKILL stays covered by the
-lockdown. The system state is read through a trait; unit tests use a fake, and S5b's
-reboot covers the real path (the VM harness has no systemd).
+### 2.1 The lockdown exempts `systemd-shutdown`
 
-### 2.2 Frozen system services
+The lockdown's exec and connect checks skip the caller when it is PID 1 **and** PID 1's
+executable is `systemd-shutdown` (§1's `SHUTDOWN_EXE` `FileId`, already used by the
+signal guard). The exitrd's `/run/initramfs/shutdown` and the NFS/iSCSI unmounts
+`systemd-shutdown` performs therefore work however long ago the daemon stopped, with no
+daemon cooperation and no IPC. PID 1 as the manager gets no exemption.
 
-A quarantine whose tree contains a process under `system.slice` gets a deadline, new
-config `system_freeze_timeout` (default `60s`). On expiry the quarantine is killed and an
-alert records it. User-session freezes stay until an operator releases or kills them.
-Reason: systemd may be waiting on that process (a oneshot has no start timeout) and
-nobody is at the keyboard during boot or shutdown; the worst case becomes a 60 s stall.
+### 2.2 Shutdown, soft-reboot and unclean restarts
 
-### 2.3 Live config
+- On SIGTERM from `systemd-shutdown` (the only SIGTERM the kernel lets through) the
+  daemon kills every quarantine with `cgroup.kill` (frozen tasks ignore SIGTERM, so
+  `systemd-shutdown` would otherwise wait for them), writes `stopped` to
+  `/run/aios-sentinel/state` and `_exit(0)` without joining threads.
+- Base masks `systemd-soft-reboot.service`: a soft reboot keeps the kernel and the pins
+  but starts the next generation's `sentineld`, a different executable identity with no
+  trust mark (§1.1), and the kernel now refuses the old daemon's stop. AIOS generations
+  need a full reboot (one UKI each).
+- At start, a non-zero `HEARTBEAT` in reused pins means the previous instance died in
+  this boot: critical `unclean-restart` alert, even when it came back within
+  `lockdown_after`.
 
-`LoadGeneration` applies every config field except `enable` immediately:
-`lockdown_after` is written to the kernel; the storm brake, `never_act_on`,
-`bpf_loaders` and `system_freeze_timeout` are rebuilt; the beacon and DNS detectors keep
-their history and use the new thresholds from their next evaluation. `enable` stays
-boot-only. The plan and the daemon's alert drop "(after reboot)" except on the `enable`
-line, through one shared wording function.
+### 2.3 Quarantines survive restarts; services get a deadline
 
-### 2.4 Shutdown path
+- Each freeze writes a record `/run/aios-sentinel/quarantine/<alert-id>.json` (origin
+  cgroup per process, freeze time and deadline in `CLOCK_BOOTTIME`), through the run
+  directory's held fd; `/run/aios-sentinel` is a guarded directory (§1.4). At start the
+  daemon adopts every existing quarantine cgroup from its record; a cgroup without a
+  record gets a deadline of now + timeout.
+- A quarantine holding any process that came from a `.service` cgroup (system or user
+  manager, transient `systemd-run` units included) gets a deadline, new config
+  `service_freeze_timeout` (default `30s`, range 5 s–10 min). On expiry it is killed and
+  an alert records it. Processes from session scopes stay frozen until an operator
+  releases or kills them.
 
-The unreachable join block in `main.rs` becomes the real shutdown path.
+### 2.4 Live config only tightens; a restart re-runs from its snapshot
+
+- `LoadGeneration` applies a config change at once only when it can only make Sentinel
+  stricter; anything else takes effect after a reboot:
+
+| Field | Applied now | After reboot |
+|---|---|---|
+| `lockdown_after` | decrease (written to `CONFIG`, never below 1 s) | increase |
+| `never_act_on` | entries removed | entries added |
+| `bpf_loaders` | entries removed (a `LOADER_GEN` counter revokes existing loader marks) | entries added |
+| `service_freeze_timeout` | decrease | increase |
+| rules | per §1.6 (the designed update path, `config-changed` alert) | — |
+| `storm_brake`, `beacon`, `dns_tunnel`, `enable` | — | any change |
+
+  The plan and the daemon word each line "(now)" or "(after reboot)" through one shared
+  function, so `aios plan` shows exactly what the daemon will do.
+- **(A) Restart snapshot.** The first start of a boot (no pins) writes a snapshot of its
+  effective settings — command-line flags (`--no-selfguard`, `--no-enforce`, every path),
+  the parsed config and the rule generation — to `/run/aios-sentinel/live/` through the
+  held run-directory fd. A restart (pins present) ignores its command line and `/etc`
+  for every one of those settings and re-runs from the snapshot; `LoadGeneration` updates
+  the snapshot with what it applied. A restart whose own arguments or config differ from
+  the snapshot raises a critical `restart-config-ignored` alert naming the fields. A
+  restart that reads `enable = false` from the snapshot cannot happen (the first start
+  would not have loaded); `enable = false` in `/etc` on a restart is ignored with that
+  alert, so `RestartPreventExitStatus` can no longer leave the unit off in lockdown.
+  Loosening any of these takes a reboot.
+
+### 2.5 Decide before the ring (B)
+
+Every kernel hook that can deny decides before it reserves ring space: (1) the lockdown
+check (it needs only the mount id or the socket address), (2) the rule facts — 28 bytes,
+built on the BPF stack from the hook's arguments, the one `ACTIVE_SET` read and the task
+core — and the rule walk, then (3) the reservation, which only records. A failed
+reservation increments `DROPS` and leaves the verdict standing; a header that cannot be
+filled still applies the verdict computed from what was readable. No per-CPU scratch: a
+non-sleepable LSM program can be preempted on a fully preemptible kernel, and another
+task on the same CPU would overwrite it mid-evaluation.
+
+### 2.6 A flood delays nothing that matters (C)
+
+- The heartbeat thread owns its own handle to the pinned `HEARTBEAT` map and takes no
+  daemon or kernel lock. It beats only while the drain loop shows progress (an iteration
+  counter that moved since the last tick), so a wedged daemon still lets the lockdown arm.
+- The drain takes the daemon lock once per bounded batch (at most 256 events or 10 ms)
+  and hands it over fairly, so `LoadGeneration` and the status refresh (`try_lock`, a
+  tick skipped when busy) are never starved.
+
+### 2.7 Tests
+
+- Unit tests (FakeKernel, a fake PID-1 identity): SIGTERM from `systemd-shutdown`,
+  registry adoption from records and orphans, deadline expiry, tighten/loosen per field
+  and its wording, the restart snapshot (ignored flags, `restart-config-ignored`), the
+  heartbeat's progress gate, the drain batch bound.
+- VM scenarios (no systemd in the harness; the PID-1 identity is a command-line override
+  in debug builds): `sigterm_final`, `lockdown_pid1` (exempt only as `systemd-shutdown`,
+  exec and connect), `quarantine_adopt`, `live_config`, `restart_snapshot` (a restart
+  with `--no-selfguard` keeps the guard and alerts), `ring_full` (an unpaced flood fills
+  the ring; every denied exec and connect stays denied, drops counted, no spurious
+  deny), `flood_heartbeat` (a flood does not arm the lockdown; `LoadGeneration` returns
+  within its bound).
+- S5b re-checks on the installed system: clean reboot through the exitrd, no stall with a
+  frozen service, `systemctl kill -s TERM` refused.
 
 ## 3. Detection accuracy, build, cleanup (S5a)
 

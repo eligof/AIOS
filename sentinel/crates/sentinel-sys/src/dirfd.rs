@@ -4,7 +4,7 @@ use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 /// A directory held open. Every operation resolves its name relative to the
@@ -43,14 +43,35 @@ fn owned(fd: libc::c_int) -> io::Result<OwnedFd> {
 }
 
 impl Dir {
-    /// Create `path` if missing, and open it. This is the only time `path`
-    /// is resolved; a symlink there is followed, once.
+    /// Create `path` if missing (mode 0750), and open it. This is the only
+    /// time `path` is resolved; a symlink there is followed, once. The
+    /// directory must be the caller's (its euid) and writable by no one else,
+    /// or anyone in its group or beyond could plant, swap or remove the
+    /// files in it: `PermissionDenied` otherwise.
     pub fn open(path: &Path) -> io::Result<Dir> {
-        std::fs::create_dir_all(path)?;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o750)
+            .create(path)?;
         let f = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
             .open(path)?;
+        let m = f.metadata()?;
+        // SAFETY: geteuid cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        if !m.is_dir() || m.uid() != euid || m.mode() & 0o022 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{}: must be a directory of uid {euid} that no one else can write \
+                     (it has uid {}, mode {:o})",
+                    path.display(),
+                    m.uid(),
+                    m.mode() & 0o7777
+                ),
+            ));
+        }
         Ok(Dir {
             fd: f.into(),
             path: path.to_path_buf(),
@@ -70,10 +91,13 @@ impl Dir {
 
     /// `openat` a regular file in the directory, with `O_CLOEXEC |
     /// O_NOFOLLOW` added: a symlink in the final component fails with
-    /// `ELOOP`. The open is non-blocking, so a FIFO planted under `name`
-    /// cannot hang it, and anything but a regular file (a FIFO, a device, a
-    /// directory) is refused with `InvalidData`. The returned file blocks
-    /// unless the caller asked for `O_NONBLOCK`.
+    /// `ELOOP`. Anything but a regular file (a FIFO, a device, a directory)
+    /// is refused with `InvalidData`, by type before the open and again on
+    /// the opened fd, and a file opened for writing must have exactly one
+    /// link (a hardlink planted under `name` would carry the writes to
+    /// another file). The open cannot block on a FIFO or take a tty as the
+    /// controlling terminal; the returned file blocks unless the caller
+    /// asked for `O_NONBLOCK`.
     pub fn open_file(
         &self,
         name: &str,
@@ -81,21 +105,39 @@ impl Dir {
         mode: libc::mode_t,
     ) -> io::Result<File> {
         let c = plain_name(name)?;
-        // SAFETY: a live dirfd and a NUL-terminated name that outlives the
-        // call; `mode` is passed as the variadic `unsigned int` openat reads.
-        let fd = owned(unsafe {
-            libc::openat(
-                self.fd.as_raw_fd(),
-                c.as_ptr(),
-                flags | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-                mode as libc::c_uint,
-            )
-        })?;
-        let f = File::from(fd);
-        if !f.metadata()?.file_type().is_file() {
-            return Err(io::Error::new(
+        let refuse = |what: String| {
+            Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("{} is not a regular file", self.display_of(name)),
+                format!("{} {what}", self.display_of(name)),
+            ))
+        };
+        // A cheap filter so a planted device is never opened at all. A
+        // symlink goes on to the open, which refuses it with ELOOP; a
+        // missing name to the open, which creates it or reports ENOENT.
+        match crate::fileid::statx_at(
+            self.fd.as_raw_fd(),
+            &c,
+            libc::AT_SYMLINK_NOFOLLOW,
+            libc::STATX_TYPE,
+        ) {
+            Ok(sx) => {
+                let t = libc::mode_t::from(sx.stx_mode) & libc::S_IFMT;
+                if t != libc::S_IFREG && t != libc::S_IFLNK {
+                    return refuse("is not a regular file".to_string());
+                }
+            }
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
+            Err(e) => return Err(e),
+        }
+        let f = File::from(self.open_raw(&c, flags, mode)?);
+        let m = f.metadata()?;
+        if !m.file_type().is_file() {
+            return refuse("is not a regular file".to_string());
+        }
+        if flags & libc::O_ACCMODE != libc::O_RDONLY && m.nlink() != 1 {
+            return refuse(format!(
+                "has {} links; a file written here must have one",
+                m.nlink()
             ));
         }
         if flags & libc::O_NONBLOCK == 0 {
@@ -108,6 +150,32 @@ impl Dir {
             }
         }
         Ok(f)
+    }
+
+    /// The `openat` itself: non-blocking, so a FIFO cannot hang it, and with
+    /// `O_NOCTTY`, so a tty cannot become the caller's controlling terminal
+    /// (whose hangup would signal it from inside the kernel).
+    fn open_raw(&self, c: &CStr, flags: libc::c_int, mode: libc::mode_t) -> io::Result<OwnedFd> {
+        // SAFETY: a live dirfd and a NUL-terminated name that outlives the
+        // call; `mode` is passed as the variadic `unsigned int` openat reads.
+        owned(unsafe {
+            libc::openat(
+                self.fd.as_raw_fd(),
+                c.as_ptr(),
+                flags | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY,
+                mode as libc::c_uint,
+            )
+        })
+    }
+
+    /// `fsync` the directory: an `fsync` of a file does not persist its
+    /// name, so entries created or renamed here need this to survive a crash.
+    pub fn sync(&self) -> io::Result<()> {
+        // SAFETY: fsync on a live fd.
+        if unsafe { libc::fsync(self.fd.as_raw_fd()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     /// Whether `name` exists in the directory (a symlink counts as itself).
@@ -125,12 +193,15 @@ impl Dir {
         .is_ok()
     }
 
-    /// `renameat` within the directory.
+    /// `renameat2(RENAME_NOREPLACE)` within the directory: an existing `to`
+    /// is never replaced (`EEXIST`).
     pub fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         let (f, t) = (plain_name(from)?, plain_name(to)?);
         let dfd = self.fd.as_raw_fd();
         // SAFETY: a live dirfd and NUL-terminated names that outlive the call.
-        if unsafe { libc::renameat(dfd, f.as_ptr(), dfd, t.as_ptr()) } != 0 {
+        let rc =
+            unsafe { libc::renameat2(dfd, f.as_ptr(), dfd, t.as_ptr(), libc::RENAME_NOREPLACE) };
+        if rc != 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
@@ -204,6 +275,7 @@ mod tests {
             .open_file("a", libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND, 0o644)
             .unwrap();
         writeln!(f, "x").unwrap();
+        dir.sync().unwrap();
         assert!(dir.exists("a"));
         assert!(!dir.exists("b"));
         dir.rename("a", "b").unwrap();
@@ -234,6 +306,47 @@ mod tests {
         assert!(!path.join("y").exists());
     }
 
+    /// Set in a child the test binary runs of itself (see `rerun`).
+    const CHILD: &str = "SENTINEL_DIRFD_CHILD";
+
+    /// Re-run test `name` alone in a child process, under the command prefix
+    /// `wrap` (empty: none), with `CHILD` set to `arg`. A failed child fails
+    /// the test; `false` means the wrapper is missing or refused (a skip).
+    fn rerun(name: &str, wrap: &[&str], arg: &Path) -> bool {
+        let exe = std::env::current_exe().unwrap();
+        let mut cmd = match wrap.split_first() {
+            Some((w, rest)) => {
+                let mut c = std::process::Command::new(w);
+                c.args(rest).arg(&exe);
+                c
+            }
+            None => std::process::Command::new(&exe),
+        };
+        let out = cmd
+            .args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env(CHILD, arg)
+            .output();
+        let out = match out {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("skipped: cannot run {wrap:?}: {e}");
+                return false;
+            }
+        };
+        let log = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // 101 is a failed test; anything else non-zero is the wrapper refusing.
+        assert!(wrap.is_empty() || out.status.code() != Some(101), "{log}");
+        assert!(!wrap.is_empty() || out.status.success(), "{log}");
+        if !out.status.success() {
+            eprintln!("skipped: {wrap:?} failed: {log}");
+        }
+        out.status.success()
+    }
+
     /// The same with a real mount, where the host lets an unprivileged user
     /// make one: the test re-runs itself under `unshare -rm`, mounts a tmpfs
     /// over the held directory's path and works through the fd. Skipped
@@ -241,7 +354,6 @@ mod tests {
     #[test]
     fn a_mount_over_the_path_redirects_nothing() {
         const NAME: &str = "dirfd::tests::a_mount_over_the_path_redirects_nothing";
-        const CHILD: &str = "SENTINEL_DIRFD_MOUNT_CHILD";
         if let Some(p) = std::env::var_os(CHILD) {
             let path = Path::new(&p);
             let dir = Dir::open(path).unwrap();
@@ -268,35 +380,134 @@ mod tests {
         }
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("store");
-        std::fs::create_dir(&path).unwrap();
-        let out = std::process::Command::new("unshare")
-            .args(["-rm", "--"])
-            .arg(std::env::current_exe().unwrap())
-            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
-            .env(CHILD, &path)
-            .output();
-        let out = match out {
-            Ok(o) => o,
-            Err(e) => {
-                eprintln!("skipped: cannot run unshare: {e}");
-                return;
-            }
-        };
-        let log = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        // 101 is a failed test; anything else non-zero is unshare refusing.
-        assert_ne!(out.status.code(), Some(101), "{log}");
-        if !out.status.success() {
-            eprintln!("skipped: unshare -rm failed: {log}");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
+        if !rerun(NAME, &["unshare", "-rm", "--"], &path) {
             return;
         }
         // The child's mount is gone with its namespace; what it wrote
         // through the fd is in the directory it held.
-        assert!(path.join("y").exists(), "the child did not run: {log}");
+        assert!(path.join("y").exists(), "the child did not run");
         assert!(!path.join("over").exists());
+    }
+
+    /// A tty planted under a name is refused, and even the open itself
+    /// never makes it the controlling terminal: the child is a session
+    /// leader with none, the case where an open without `O_NOCTTY` would.
+    #[test]
+    fn a_planted_tty_is_refused_and_never_becomes_the_controlling_terminal() {
+        const NAME: &str =
+            "dirfd::tests::a_planted_tty_is_refused_and_never_becomes_the_controlling_terminal";
+        if let Some(p) = std::env::var_os(CHILD) {
+            // SAFETY: plain libc calls on fds this test owns; `buf` is a
+            // valid out-buffer of the length passed.
+            unsafe {
+                assert!(
+                    libc::setsid() >= 0,
+                    "setsid: {}",
+                    io::Error::last_os_error()
+                );
+                let m = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
+                if m < 0 || libc::grantpt(m) != 0 || libc::unlockpt(m) != 0 {
+                    eprintln!("skipped: no pty: {}", io::Error::last_os_error());
+                    return;
+                }
+                let mut buf = [0 as libc::c_char; 64];
+                assert_eq!(libc::ptsname_r(m, buf.as_mut_ptr(), buf.len()), 0);
+                let pts = CStr::from_ptr(buf.as_ptr()).to_str().unwrap().to_string();
+                let (parent, name) = pts.rsplit_once('/').unwrap();
+                // /dev/pts is not ours: hold it without Dir::open's checks.
+                let dir = Dir {
+                    fd: std::fs::File::open(parent).unwrap().into(),
+                    path: parent.into(),
+                };
+                let e = dir.open_file(name, libc::O_RDWR, 0).unwrap_err();
+                assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+                // Past the type filter, the open itself takes no terminal.
+                let _held = dir
+                    .open_raw(&CString::new(name).unwrap(), libc::O_RDWR, 0)
+                    .unwrap();
+                let tty = libc::open(c"/dev/tty".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
+                assert!(tty < 0, "the planted tty became the controlling terminal");
+            }
+            std::fs::write(Path::new(&p).join("ran"), b"").unwrap();
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        assert!(rerun(NAME, &[], d.path()));
+        if !d.path().join("ran").exists() {
+            eprintln!("skipped: the child found no pty");
+        }
+    }
+
+    #[test]
+    fn a_file_opened_for_writing_has_one_link() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = Dir::open(d.path()).unwrap();
+        std::fs::write(d.path().join("target"), b"keep").unwrap();
+        std::fs::hard_link(d.path().join("target"), d.path().join("live")).unwrap();
+        for flags in [libc::O_WRONLY | libc::O_APPEND, libc::O_RDWR] {
+            let e = dir.open_file("live", flags, 0).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+            assert!(e.to_string().contains("live"), "names the file: {e}");
+        }
+        dir.open_file("live", libc::O_RDONLY, 0).unwrap();
+        assert_eq!(std::fs::read(d.path().join("target")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn a_rename_never_replaces() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = Dir::open(d.path()).unwrap();
+        std::fs::write(d.path().join("a"), b"a").unwrap();
+        std::fs::write(d.path().join("b"), b"b").unwrap();
+        let e = dir.rename("a", "b").unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::EEXIST));
+        assert_eq!(std::fs::read(d.path().join("a")).unwrap(), b"a");
+        assert_eq!(std::fs::read(d.path().join("b")).unwrap(), b"b");
+    }
+
+    /// The store directory must be a directory of the caller's own that no
+    /// one else can write: a group member or a stranger could otherwise
+    /// plant, swap or remove its files.
+    #[test]
+    fn the_directory_must_be_the_callers_and_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        for (mode, ok) in [
+            (0o700, true),
+            (0o750, true),
+            (0o755, true),
+            (0o770, false),
+            (0o702, false),
+            (0o1777, false),
+        ] {
+            std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+            let r = Dir::open(d.path());
+            assert_eq!(r.is_ok(), ok, "{mode:o}: {r:?}");
+            if let Err(e) = r {
+                assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+                assert!(
+                    e.to_string().contains(&d.path().display().to_string()),
+                    "{e}"
+                );
+            }
+        }
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        // SAFETY: geteuid cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            let e = Dir::open(Path::new("/")).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+        }
+        // A directory Dir::open creates is private even under a lax umask.
+        let made = d.path().join("made/store");
+        Dir::open(&made).unwrap();
+        assert_eq!(
+            std::fs::metadata(&made).unwrap().permissions().mode() & 0o022,
+            0
+        );
     }
 
     #[test]
@@ -343,7 +554,8 @@ mod tests {
             ("fifo", libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT),
             ("sub", libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT),
         ] {
-            assert!(open_within_5s(d.path(), name, flags).is_err(), "{name}");
+            let e = open_within_5s(d.path(), name, flags).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{name}: {e}");
         }
         // With a reader present a FIFO opens for writing; the type check
         // still refuses it.

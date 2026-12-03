@@ -157,6 +157,16 @@ fn err<T>(msg: impl Into<String>) -> Result<T, StoreError> {
     Err(StoreError(msg.into()))
 }
 
+/// Write one record to `f` and make it durable. Tests can make it fail.
+fn write_and_sync(f: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(fault) = tests::WRITE_FAULT.take() {
+        return fault(f, bytes);
+    }
+    f.write_all(bytes)?;
+    f.sync_data()
+}
+
 /// The hash-chained alert log (spec §9).
 #[derive(Debug)]
 pub struct Store {
@@ -193,6 +203,7 @@ impl Store {
             live_marked: false,
         };
         s.last = s.recover_last_hash()?;
+        s.create_live()?;
         Ok(s)
     }
 
@@ -201,6 +212,27 @@ impl Store {
     pub fn set_marker(&mut self, m: Box<dyn FileMarker>) {
         self.marker = Some(m);
         self.live_marked = false;
+    }
+
+    /// Create the live file if it is missing, and make its name durable: a
+    /// file's own fsync does not persist the directory entry. Called by
+    /// `open`, and by `append` only when the live file is gone (after a
+    /// rotation, or an admin's cleanup).
+    fn create_live(&self) -> Result<(), StoreError> {
+        let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL;
+        match self.dir.open_file(LIVE, flags, 0o666) {
+            Ok(_) => self.sync_dir(),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => err(format!("cannot create {}: {e}", self.dir.display_of(LIVE))),
+        }
+    }
+
+    /// `fsync` the store directory after an entry in it was created or
+    /// renamed.
+    fn sync_dir(&self) -> Result<(), StoreError> {
+        self.dir
+            .sync()
+            .or_else(|e| err(format!("cannot sync {}: {e}", self.dir.path().display())))
     }
 
     /// The hash the next record will chain from.
@@ -293,7 +325,7 @@ impl Store {
                                 ));
                             }
                         };
-                        if let Err(e) = f.set_len(line_start as u64) {
+                        if let Err(e) = f.set_len(line_start as u64).and_then(|()| f.sync_all()) {
                             return err(format!("cannot truncate {shown}: {e}"));
                         }
                         self.recovered_tail = Some(format!(
@@ -376,7 +408,10 @@ impl Store {
     }
 
     /// Seal `a` onto the chain, write it, rotate if the live file is now over
-    /// the threshold. Returns the record's hash.
+    /// the threshold. Returns the record's hash. An `Err` means the record
+    /// is not stored: a failed write is cut back to the last complete record.
+    /// A failed rotation is not an `Err` (the record is stored and chained);
+    /// it goes to stderr, and the next append retries it.
     pub fn append(&mut self, mut a: Alert) -> Result<String, StoreError> {
         a.seal(&self.last);
         let line = match serde_json::to_string(&a) {
@@ -384,8 +419,15 @@ impl Store {
             Err(e) => return err(format!("cannot serialise alert {}: {e}", a.id)),
         };
         let shown = self.dir.display_of(LIVE);
-        let append = libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT;
-        let mut f = match self.dir.open_file(LIVE, append, 0o666) {
+        // Append only; the live file is created at `open`, or here after a
+        // rotation (or a deletion) took it away.
+        let append = libc::O_WRONLY | libc::O_APPEND;
+        let mut opened = self.dir.open_file(LIVE, append, 0);
+        if matches!(&opened, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+            self.create_live()?;
+            opened = self.dir.open_file(LIVE, append, 0);
+        }
+        let mut f = match opened {
             Ok(f) => f,
             Err(e) => return err(format!("cannot open {shown}: {e}")),
         };
@@ -397,20 +439,27 @@ impl Store {
                 }
             }
         }
-        if let Err(e) = writeln!(f, "{line}").and_then(|()| f.sync_data()) {
-            return err(format!("cannot write {shown}: {e}"));
-        }
-        self.last = a.hash.clone();
-        // Propagated rather than defaulted to 0: defaulting would make
-        // `size >= rotate_at` silently and permanently false after one
-        // failed `fstat`, disabling rotation forever with no error for
-        // `Status` to report.
-        let size = match f.metadata() {
+        // The known-good length. A write that fails part-way (or whose sync
+        // fails) is cut back to it: a torn line left under the next record
+        // would read as tampering to `open` and `verify`.
+        let good = match f.metadata() {
             Ok(m) => m.len(),
             Err(e) => return err(format!("cannot stat {shown}: {e}")),
         };
-        if size >= self.rotate_at {
-            self.rotate()?;
+        let bytes = format!("{line}\n").into_bytes();
+        if let Err(e) = write_and_sync(&mut f, &bytes) {
+            return match f.set_len(good).and_then(|()| f.sync_all()) {
+                Ok(()) => err(format!("cannot write {shown}: {e}")),
+                Err(cut) => err(format!(
+                    "cannot write {shown}: {e}; cannot cut it back to {good} bytes: {cut}"
+                )),
+            };
+        }
+        self.last = a.hash.clone();
+        if good + bytes.len() as u64 >= self.rotate_at {
+            if let Err(e) = self.rotate() {
+                eprintln!("sentineld: alert store: {e} (retried at the next alert)");
+            }
         }
         Ok(a.hash)
     }
@@ -440,7 +489,7 @@ impl Store {
         }
         // The next append makes a new live file.
         self.live_marked = false;
-        Ok(())
+        self.sync_dir()
     }
 
     /// Walk the whole chain. Returns the number of records, or an error
@@ -479,6 +528,13 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A one-shot replacement for the next `write_and_sync` on this thread.
+    type WriteFault = fn(&mut std::fs::File, &[u8]) -> std::io::Result<()>;
+    thread_local! {
+        pub(super) static WRITE_FAULT: std::cell::Cell<Option<WriteFault>> =
+            const { std::cell::Cell::new(None) };
+    }
 
     pub(super) fn sample() -> Alert {
         Alert {
@@ -917,6 +973,8 @@ mod tests {
         let mut s = Store::open(&store).unwrap();
         let outside = d.path().join("outside");
         std::fs::write(&outside, b"").unwrap();
+        // `open` created the live file; the symlink replaces it.
+        std::fs::remove_file(store.join("alerts.jsonl")).unwrap();
         std::os::unix::fs::symlink(&outside, store.join("alerts.jsonl")).unwrap();
         assert!(s.append(store_alert("a1")).is_err());
         assert_eq!(std::fs::read(&outside).unwrap(), b"");
@@ -1022,5 +1080,101 @@ mod tests {
             e.contains(&std::io::Error::from_raw_os_error(libc::ELOOP).to_string()),
             "{e}"
         );
+    }
+
+    // The live file exists from `open`, so its name is made durable once
+    // (with a directory fsync) rather than on some later append.
+    #[test]
+    fn open_creates_the_live_file() {
+        let d = tempfile::tempdir().unwrap();
+        Store::open(d.path()).unwrap();
+        assert!(d.path().join("alerts.jsonl").is_file());
+        assert_eq!(Store::open(d.path()).unwrap().verify().unwrap(), 0);
+    }
+
+    // A write that fails part-way, or whose sync fails, is cut back to the
+    // last complete record: otherwise the next record would sit after a torn
+    // line, and `open` and `verify` would read that as tampering.
+    #[test]
+    fn a_failed_write_leaves_no_torn_record() {
+        let faults: [WriteFault; 2] = [
+            |f, b| {
+                f.write_all(&b[..b.len() / 2])?;
+                Err(std::io::Error::other("disk full"))
+            },
+            |f, b| {
+                f.write_all(b)?;
+                Err(std::io::Error::other("sync failed"))
+            },
+        ];
+        for fault in faults {
+            let d = tempfile::tempdir().unwrap();
+            let live = d.path().join("alerts.jsonl");
+            let mut s = Store::open(d.path()).unwrap();
+            let h1 = s.append(store_alert("a1")).unwrap();
+            let good = std::fs::metadata(&live).unwrap().len();
+            WRITE_FAULT.set(Some(fault));
+            assert!(s.append(store_alert("a2")).is_err());
+            assert_eq!(std::fs::metadata(&live).unwrap().len(), good);
+            assert_eq!(s.head(), h1, "a failed record is not chained onto");
+            s.append(store_alert("a3")).unwrap();
+            assert_eq!(s.verify().unwrap(), 2);
+            let s = Store::open(d.path()).unwrap();
+            assert!(s.recovered_tail.is_none());
+            assert_eq!(s.verify().unwrap(), 2);
+        }
+    }
+
+    // A rotation that fails leaves the record stored and chained, so the
+    // append succeeds (the next one retries the rotation).
+    #[test]
+    fn a_failed_rotation_still_stores_the_record() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: root writes to a read-only directory");
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let mut s = Store::open(d.path()).unwrap();
+        s.append(store_alert("a1")).unwrap();
+        s.rotate_at = 1;
+        let mode = |m| std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(m));
+        mode(0o500).unwrap();
+        let h2 = s.append(store_alert("a2"));
+        mode(0o700).unwrap();
+        let h2 = h2.expect("the record is stored though the rotation failed");
+        assert_eq!(s.head(), h2);
+        assert!(!d.path().join("alerts.1.jsonl").exists());
+        s.append(store_alert("a3")).unwrap();
+        assert!(
+            d.path().join("alerts.1.jsonl").exists(),
+            "rotation is retried"
+        );
+        assert_eq!(s.verify().unwrap(), 3);
+    }
+
+    // A hardlink planted under the live name would carry the appends into
+    // whatever file it shares an inode with.
+    #[test]
+    fn a_planted_hardlink_takes_no_appends() {
+        let d = tempfile::tempdir().unwrap();
+        let store = d.path().join("store");
+        let mut s = Store::open(&store).unwrap();
+        let target = d.path().join("target");
+        std::fs::write(&target, b"").unwrap();
+        let _ = std::fs::remove_file(store.join("alerts.jsonl"));
+        std::fs::hard_link(&target, store.join("alerts.jsonl")).unwrap();
+        let e = s.append(store_alert("a1")).unwrap_err().0;
+        assert!(e.contains("alerts.jsonl"), "{e}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"");
+    }
+
+    #[test]
+    fn a_store_directory_others_can_write_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(Store::open(d.path()).is_err());
     }
 }

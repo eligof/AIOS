@@ -182,6 +182,11 @@ pub struct Store {
     /// (spec §12: a store problem degrades the store, it does not stop
     /// alerting). `None` means the live file's tail was intact.
     pub recovered_tail: Option<String>,
+    /// Set by `open` when the live file has more than one link (one made
+    /// before the daemon started: the file guard refuses new ones, and
+    /// writes through any other link). The store keeps writing to it; this
+    /// names the count for stderr and a start-up alert.
+    pub links_warning: Option<String>,
     /// Marks the live file the first time this instance writes it.
     marker: Option<Box<dyn FileMarker>>,
     live_marked: bool,
@@ -199,12 +204,38 @@ impl Store {
             last: GENESIS.to_string(),
             rotate_at: ROTATE_AT,
             recovered_tail: None,
+            links_warning: None,
             marker: None,
             live_marked: false,
         };
         s.last = s.recover_last_hash()?;
         s.create_live()?;
+        s.links_warning = s.live_links_warning()?;
+        if let Some(w) = &s.links_warning {
+            eprintln!("sentineld: warning: alert store: {w}");
+        }
         Ok(s)
+    }
+
+    /// A warning when the live file has more than one link. It is not
+    /// refused: a link made before the daemon started would otherwise deny
+    /// the store, and the file guard refuses writes through the other link.
+    fn live_links_warning(&self) -> Result<Option<String>, StoreError> {
+        let shown = self.dir.display_of(LIVE);
+        let links = match self
+            .dir
+            .open_file(LIVE, libc::O_RDONLY, 0)
+            .and_then(|f| f.metadata())
+        {
+            Ok(m) => std::os::unix::fs::MetadataExt::nlink(&m),
+            Err(e) => return err(format!("cannot stat {shown}: {e}")),
+        };
+        Ok((links > 1).then(|| {
+            format!(
+                "{shown} has {links} links: another name reaches the live file \
+                 (its writes are refused by the file guard, its reads are not)"
+            )
+        }))
     }
 
     /// Mark every live file from now on (the daemon sets this once the
@@ -1154,20 +1185,26 @@ mod tests {
         assert_eq!(s.verify().unwrap(), 3);
     }
 
-    // A hardlink planted under the live name would carry the appends into
-    // whatever file it shares an inode with.
+    // A live file with another link (made before the daemon started) is
+    // not refused: that would turn a stray link into a denial of the alert
+    // store. The file guard refuses writes through the other link (S5 §1.4);
+    // `open` warns, naming the count, and the store keeps appending.
     #[test]
-    fn a_planted_hardlink_takes_no_appends() {
+    fn a_hardlinked_live_file_opens_warns_and_appends() {
         let d = tempfile::tempdir().unwrap();
         let store = d.path().join("store");
+        Store::open(&store).unwrap();
+        let other = d.path().join("old-link");
+        std::fs::hard_link(store.join("alerts.jsonl"), &other).unwrap();
         let mut s = Store::open(&store).unwrap();
-        let target = d.path().join("target");
-        std::fs::write(&target, b"").unwrap();
-        let _ = std::fs::remove_file(store.join("alerts.jsonl"));
-        std::fs::hard_link(&target, store.join("alerts.jsonl")).unwrap();
-        let e = s.append(store_alert("a1")).unwrap_err().0;
-        assert!(e.contains("alerts.jsonl"), "{e}");
-        assert_eq!(std::fs::read(&target).unwrap(), b"");
+        let w = s.links_warning.clone().expect("a warning");
+        assert!(w.contains("alerts.jsonl") && w.contains("2 links"), "{w}");
+        s.append(store_alert("a1")).unwrap();
+        assert_eq!(s.verify().unwrap(), 1);
+        assert_eq!(std::fs::read_to_string(&other).unwrap().lines().count(), 1);
+        // One link: no warning.
+        std::fs::remove_file(&other).unwrap();
+        assert!(Store::open(&store).unwrap().links_warning.is_none());
     }
 
     #[test]

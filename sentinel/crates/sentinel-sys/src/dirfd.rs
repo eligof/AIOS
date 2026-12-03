@@ -93,11 +93,10 @@ impl Dir {
     /// O_NOFOLLOW` added: a symlink in the final component fails with
     /// `ELOOP`. Anything but a regular file (a FIFO, a device, a directory)
     /// is refused with `InvalidData`, by type before the open and again on
-    /// the opened fd, and a file opened for writing must have exactly one
-    /// link (a hardlink planted under `name` would carry the writes to
-    /// another file). The open cannot block on a FIFO or take a tty as the
-    /// controlling terminal; the returned file blocks unless the caller
-    /// asked for `O_NONBLOCK`.
+    /// the opened fd. Links are not policed here (the file guard refuses
+    /// writes through any other link). The open cannot block on a FIFO or
+    /// take a tty as the controlling terminal; the returned file blocks
+    /// unless the caller asked for `O_NONBLOCK`.
     pub fn open_file(
         &self,
         name: &str,
@@ -133,12 +132,6 @@ impl Dir {
         let m = f.metadata()?;
         if !m.file_type().is_file() {
             return refuse("is not a regular file".to_string());
-        }
-        if flags & libc::O_ACCMODE != libc::O_RDONLY && m.nlink() != 1 {
-            return refuse(format!(
-                "has {} links; a file written here must have one",
-                m.nlink()
-            ));
         }
         if flags & libc::O_NONBLOCK == 0 {
             // SAFETY: F_GETFL/F_SETFL on a live fd we own.
@@ -442,19 +435,17 @@ mod tests {
         }
     }
 
+    // Links are not Dir's to police: a file with another link opens for
+    // writing (the file guard refuses writes through the other link).
     #[test]
-    fn a_file_opened_for_writing_has_one_link() {
+    fn a_hardlinked_file_opens_for_writing() {
         let d = tempfile::tempdir().unwrap();
         let dir = Dir::open(d.path()).unwrap();
-        std::fs::write(d.path().join("target"), b"keep").unwrap();
+        std::fs::write(d.path().join("target"), b"").unwrap();
         std::fs::hard_link(d.path().join("target"), d.path().join("live")).unwrap();
         for flags in [libc::O_WRONLY | libc::O_APPEND, libc::O_RDWR] {
-            let e = dir.open_file("live", flags, 0).unwrap_err();
-            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
-            assert!(e.to_string().contains("live"), "names the file: {e}");
+            dir.open_file("live", flags, 0).unwrap();
         }
-        dir.open_file("live", libc::O_RDONLY, 0).unwrap();
-        assert_eq!(std::fs::read(d.path().join("target")).unwrap(), b"keep");
     }
 
     #[test]

@@ -331,6 +331,15 @@ fn main() -> Result<()> {
                 .to_string();
         daemon.raise(a);
     }
+    if let Some(w) = daemon.store.links_warning.clone() {
+        // Medium: the store keeps writing, and the file guard refuses
+        // writes through the other link; only reads through it remain.
+        let now = kernel.lock().map(|k| k.wall_ms()).unwrap_or(0);
+        let mut a = daemon.blank_alert("alert-store-links", "medium", "alerted");
+        a.ts = sentineld::daemon::format_ts_pub(now);
+        a.message = w;
+        daemon.raise(a);
+    }
     {
         let now = kernel.lock().map(|k| k.wall_ms()).unwrap_or(0);
         daemon.raise_unguarded(cli.no_enforce, cli.no_selfguard, now);

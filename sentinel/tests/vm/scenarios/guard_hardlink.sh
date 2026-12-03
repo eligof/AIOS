@@ -144,19 +144,23 @@ assert_contains $D/verify "alert chain is intact"
 [ -s $D/alerts/alerts.jsonl ] || { echo "ASSERT FAIL: the alert file was truncated"; exit 1; }
 test -d "/proc/$DAEMON" || { echo "ASSERT FAIL: the daemon died"; cat $D/err; exit 1; }
 $CLI alerts --json >$D/alerts.json 2>&1 || { echo "ASSERT FAIL: alerts failed"; cat $D/alerts.json; exit 1; }
+# The old link is not refused (that would deny the store): it is reported.
+assert_contains $D/err "alert store: $D/alerts/alerts.jsonl has 2 links"
 python3 - $D/alerts.json <<'PY'
 import json, sys
-seen, critical = {}, 0
+seen, critical, links = {}, 0, 0
 for a in json.load(open(sys.argv[1])):
     if a.get("severity") == "critical":
         critical += 1
     if a.get("rule") == "self-guard":
         k = ((a.get("event") or {}).get("guard"), a.get("outcome"))
         seen[k] = seen.get(k, 0) + 1
-print("self-guard alerts:", seen, "critical:", critical)
+    if a.get("rule") == "alert-store-links" and a.get("severity") == "medium":
+        links += 1
+print("self-guard alerts:", seen, "critical:", critical, "alert-store-links:", links)
 want = {("file", "denied"): 11, ("mount", "alerted"): 1}
-if seen != want or critical != 12:
-    print("ASSERT FAIL: want", want, "and 12 critical")
+if seen != want or critical != 12 or links != 1:
+    print("ASSERT FAIL: want", want, "12 critical and 1 alert-store-links")
     sys.exit(1)
 PY
 # The daemon stays up: the self-guard refuses our signals; VM teardown reaps it.

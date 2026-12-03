@@ -31,9 +31,10 @@ pub trait Kernel: Send {
     fn drops(&self) -> Result<u64, KernelError>;
     fn lockdown_counts(&self) -> Result<[u64; NHOOKS], KernelError>;
 
-    /// Replace `RULES`, `RULE_COUNT` and the lookup tables (spec §11.3). Write
-    /// the new rules first and `RULE_COUNT` last, so a hook never walks a
-    /// half-written set.
+    /// Replace the kernel rule tables (spec §11.3, S5 §1.6): write the set
+    /// the hooks do not read, flip `ACTIVE_SET`, wait out an RCU grace
+    /// period. Kernel rules are never off during a swap, and a failed write
+    /// leaves the old set active.
     fn swap_rules(&mut self, tables: &Tables) -> Result<(), KernelError>;
 
     fn quarantine_add(&mut self, cgroup_id: u64) -> Result<(), KernelError>;

@@ -1,5 +1,6 @@
 use crate::storage::TaskStorage;
 use aya_ebpf::{
+    btf_maps,
     macros::{btf_map, map},
     maps::{Array, HashMap, PerCpuArray, RingBuf},
 };
@@ -41,6 +42,17 @@ pub static UID_LITERALS: Array<u32> =
 /// reads it once per event; a swap writes the other set, then flips this.
 #[map]
 pub static ACTIVE_SET: Array<u32> = Array::with_max_entries(1, 0);
+/// The swap's grace-period wait (S5 §1.6). No program reads either map:
+/// user space sets `RCU_BARRIER[0]` to `RCU_INNER`, and the kernel returns
+/// from an update of a map-in-map only after `synchronize_rcu()` -- so every
+/// hook that read the old `ACTIVE_SET` has finished. Defined here rather
+/// than made at run time, they are pinned, guarded and reopened by a restart
+/// with every other map.
+#[btf_map]
+pub static RCU_BARRIER: btf_maps::ArrayOfMaps<btf_maps::Array<u32, 1>, 1> =
+    btf_maps::ArrayOfMaps::new();
+#[btf_map]
+pub static RCU_INNER: btf_maps::Array<u32, 1> = btf_maps::Array::new();
 #[map]
 pub static QUARANTINE: HashMap<u64, u8> = HashMap::with_max_entries(1024, 0);
 #[map]

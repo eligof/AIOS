@@ -53,6 +53,7 @@ pub fn pidfd_open(pid: u32) -> io::Result<OwnedFd> {
 }
 
 const BPF_OBJ_GET_INFO_BY_FD: libc::c_long = 15;
+const BPF_MAP_TYPE_ARRAY_OF_MAPS: u32 = 12;
 const BPF_MAP_TYPE_TASK_STORAGE: u32 = 29;
 
 /// `union bpf_attr` as `BPF_OBJ_GET_INFO_BY_FD` reads it.
@@ -74,6 +75,20 @@ struct MapInfoHead {
     value_size: u32,
 }
 
+/// The head of the `bpf_map_info` of the map `fd` refers to.
+fn map_info_head(fd: BorrowedFd<'_>) -> io::Result<MapInfoHead> {
+    let mut info = MapInfoHead::default();
+    let mut attr = InfoAttr {
+        bpf_fd: fd.as_raw_fd() as u32,
+        info_len: std::mem::size_of::<MapInfoHead>() as u32,
+        info: &mut info as *mut MapInfoHead as u64,
+    };
+    // SAFETY: `InfoAttr` is the initialised attr of GET_INFO_BY_FD and
+    // `info` is a live buffer of `info_len` bytes the kernel fills.
+    unsafe { sys_bpf(BPF_OBJ_GET_INFO_BY_FD, &mut attr) }?;
+    Ok(info)
+}
+
 /// An fd verified to be a task-storage map with 4-byte keys (pidfds) and
 /// 4-byte values, so the raw lookups below never read or write past the
 /// buffers they pass.
@@ -84,15 +99,7 @@ impl<'a> TaskStorageMap<'a> {
     /// `InvalidInput` unless `fd` is a `BPF_MAP_TYPE_TASK_STORAGE` map with
     /// `key_size == 4` and `value_size == 4`.
     pub fn check(fd: BorrowedFd<'a>) -> io::Result<Self> {
-        let mut info = MapInfoHead::default();
-        let mut attr = InfoAttr {
-            bpf_fd: fd.as_raw_fd() as u32,
-            info_len: std::mem::size_of::<MapInfoHead>() as u32,
-            info: &mut info as *mut MapInfoHead as u64,
-        };
-        // SAFETY: `InfoAttr` is the initialised attr of GET_INFO_BY_FD and
-        // `info` is a live buffer of `info_len` bytes the kernel fills.
-        unsafe { sys_bpf(BPF_OBJ_GET_INFO_BY_FD, &mut attr) }?;
+        let info = map_info_head(fd)?;
         if info.map_type != BPF_MAP_TYPE_TASK_STORAGE || info.key_size != 4 || info.value_size != 4
         {
             return Err(io::Error::new(
@@ -151,6 +158,61 @@ pub fn task_storage_set(map: BorrowedFd<'_>, pid: u32, value: u32) -> io::Result
 /// [`TaskStorageMap::check`] then [`TaskStorageMap::get`].
 pub fn task_storage_get(map: BorrowedFd<'_>, pid: u32) -> io::Result<Option<u32>> {
     TaskStorageMap::check(map)?.get(pid)
+}
+
+/// The rule swap's grace-period wait (S5 §1.6): an `ARRAY_OF_MAPS` with
+/// 4-byte keys and values, and a map its slot 0 may hold. The kernel returns
+/// from an update of a map-in-map only after `synchronize_rcu()`
+/// (`maybe_wait_bpf_programs`; S5 §1 spike row d), so when [`wait`] returns,
+/// every BPF program that was running when it was called -- every hook that
+/// read the old `ACTIVE_SET` -- has finished. None of Sentinel's programs is
+/// sleepable, which `synchronize_rcu()` would not wait for. A fixed sleep
+/// would be racy on a preemptible kernel.
+///
+/// [`wait`]: RcuBarrier::wait
+#[derive(Debug, Clone, Copy)]
+pub struct RcuBarrier<'a> {
+    outer: BorrowedFd<'a>,
+    inner: BorrowedFd<'a>,
+}
+
+impl<'a> RcuBarrier<'a> {
+    /// `InvalidInput` unless `outer` is a `BPF_MAP_TYPE_ARRAY_OF_MAPS` with
+    /// `key_size == 4` and `value_size == 4`, so the update in [`wait`]
+    /// never reads past the buffers it passes. Whether `inner` fits the
+    /// outer map's inner definition is the kernel's to check, at the update.
+    ///
+    /// [`wait`]: RcuBarrier::wait
+    pub fn check(outer: BorrowedFd<'a>, inner: BorrowedFd<'a>) -> io::Result<Self> {
+        let info = map_info_head(outer)?;
+        if info.map_type != BPF_MAP_TYPE_ARRAY_OF_MAPS || info.key_size != 4 || info.value_size != 4
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "not a 4-byte-key, 4-byte-value array of maps (type {}, key {}, value {})",
+                    info.map_type, info.key_size, info.value_size
+                ),
+            ));
+        }
+        Ok(RcuBarrier { outer, inner })
+    }
+
+    /// Set slot 0 of the outer map to the inner map, and return once an RCU
+    /// grace period has passed.
+    pub fn wait(&self) -> io::Result<()> {
+        let key = 0u32;
+        let value = self.inner.as_raw_fd() as u32;
+        let mut attr = ElemAttr {
+            map_fd: self.outer.as_raw_fd() as u32,
+            key: &key as *const u32 as u64,
+            value: &value as *const u32 as u64,
+            ..ElemAttr::default()
+        };
+        // SAFETY: ElemAttr is the UPDATE_ELEM attr; key and value are live
+        // 4-byte buffers, matching the sizes `check` verified.
+        unsafe { sys_bpf(BPF_MAP_UPDATE_ELEM, &mut attr) }.map(|_| ())
+    }
 }
 
 const BPF_OBJ_PIN: libc::c_long = 6;
@@ -220,6 +282,21 @@ mod tests {
     #[test]
     fn a_pidfd_for_a_pid_that_cannot_exist_is_an_error() {
         assert!(pidfd_open(u32::MAX >> 1).is_err());
+    }
+
+    // The wait itself needs CAP_BPF: every VM scenario's daemon start and
+    // swap_atomic prove it against the object's RCU_BARRIER.
+    #[test]
+    fn a_barrier_on_something_that_is_no_map_is_refused() {
+        let f = std::fs::File::open("/dev/null").unwrap();
+        let e = RcuBarrier::check(f.as_fd(), f.as_fd()).unwrap_err();
+        assert!(
+            matches!(
+                e.raw_os_error(),
+                Some(libc::EPERM | libc::EINVAL | libc::EBADF)
+            ) || e.kind() == io::ErrorKind::InvalidInput,
+            "unexpected error {e}"
+        );
     }
 
     // The pid-to-pidfd key encoding and the 4-byte value are proven against a

@@ -183,8 +183,8 @@ impl Daemon {
     /// optional. On success the change summary (rule diff, then `[sentinel]`
     /// config lines marked "after reboot") is returned, the generation is
     /// recorded, and a critical alert is raised only if something changed. On
-    /// failure the errors come back: a validation failure leaves everything as
-    /// it was; a kernel write failure says the kernel rules are off.
+    /// failure the errors come back, and everything stays as it was: a kernel
+    /// write failure leaves the old rules active in the kernel (S5 §1.6).
     pub fn load_generation(
         &mut self,
         generation: &str,

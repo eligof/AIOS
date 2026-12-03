@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::kernel::{Kernel, KernelError, NHOOKS};
 use crate::plan::{apply_tables, TableSink};
-use sentinel_common::rule::KRule;
+use sentinel_common::rule::{cidr_slot, mount_key, port_slot, rule_slot, uid_slot, KRule};
 use sentinel_common::wire::{CidrEntry, PortRange};
 use sentinel_sys::marks::FileIdKey;
 
@@ -13,7 +13,7 @@ use sentinel_sys::marks::FileIdKey;
 pub const PIN_ROOT: &str = "/sys/fs/bpf/aios-sentinel";
 
 /// Every map the daemon binds, from the S2 ABI and S5 §1.
-pub const MAP_NAMES: [&str; 22] = [
+pub const MAP_NAMES: [&str; 24] = [
     "EVENTS",
     "DROPS",
     "HEARTBEAT",
@@ -36,6 +36,8 @@ pub const MAP_NAMES: [&str; 22] = [
     "BPF_LOADERS",
     "DENY_KFUNCS",
     "ACTIVE_SET",
+    "RCU_BARRIER",
+    "RCU_INNER",
 ];
 
 /// LSM programs as `(program name, kernel hook name)`. `Lsm::load` takes the
@@ -574,7 +576,9 @@ impl RealKernel {
         set_array(&mut bpf, "SHUTDOWN_EXE", 0, PodFileId(st.shutdown))?;
         reseed_sysfiles(&mut bpf, &st.sysfiles)?;
 
-        // 2. Rules and lookup tables.
+        // 2. Rules and lookup tables: ACTIVE_SET is 0 in a fresh object, so
+        //    they land in set 1, which the flip makes live -- before anything
+        //    is attached, so the swap's waits find no hook to wait for.
         write_tables(&mut bpf, st.tables)?;
 
         // 3. The file guard (S5 §1.4), before anything is attached: the
@@ -1190,6 +1194,7 @@ fn map_id(bpf: &aya::Ebpf, name: &str) -> Result<u32, KernelError> {
     let data = match bpf.map(name) {
         Some(
             Map::Array(d)
+            | Map::ArrayOfMaps(d)
             | Map::HashMap(d)
             | Map::PerCpuArray(d)
             | Map::RingBuf(d)
@@ -2020,7 +2025,8 @@ fn usr_mnt_id() -> Result<u32, KernelError> {
         .ok_or_else(|| KernelError("no mount found for /usr".to_string()))
 }
 
-/// The swap's map writes against the loaded object.
+/// The swap's map writes against the loaded object -- on a restart, the
+/// object loaded onto the pins, so these are the live maps either way.
 struct BpfSink<'a>(&'a mut aya::Ebpf);
 
 fn map_err(name: &str, i: impl std::fmt::Display, e: impl std::fmt::Display) -> KernelError {
@@ -2028,34 +2034,74 @@ fn map_err(name: &str, i: impl std::fmt::Display, e: impl std::fmt::Display) -> 
 }
 
 impl TableSink for BpfSink<'_> {
-    fn set_rule_count(&mut self, n: u32) -> Result<(), KernelError> {
-        set_array(self.0, "RULE_COUNT", 0, n)
+    fn active_set(&mut self) -> Result<u32, KernelError> {
+        array::<u32>(self.0, "ACTIVE_SET")?
+            .get(&0, 0)
+            .map_err(|e| map_err("ACTIVE_SET", 0, e))
     }
-    fn set_rule(&mut self, i: u32, r: &KRule) -> Result<(), KernelError> {
-        set_array(self.0, "RULES", i, PodRule(*r))
+    fn set_active(&mut self, set: u32) -> Result<(), KernelError> {
+        set_array(self.0, "ACTIVE_SET", 0, set)
     }
-    fn mount_keys(&mut self) -> Result<Vec<u64>, KernelError> {
-        let m = hash_map::<u64, u32>(self.0, "MOUNTS")?;
-        Ok(m.keys().filter_map(Result::ok).collect())
+    fn rcu_barrier(&mut self) -> Result<(), KernelError> {
+        rcu_barrier(self.0)
     }
-    fn mount_set(&mut self, id: u64, bits: u32) -> Result<(), KernelError> {
+    fn set_rule_count(&mut self, set: u32, n: u32) -> Result<(), KernelError> {
+        set_array(self.0, "RULE_COUNT", set, n)
+    }
+    fn set_rule(&mut self, set: u32, i: u32, r: &KRule) -> Result<(), KernelError> {
+        set_array(self.0, "RULES", rule_slot(set, i), PodRule(*r))
+    }
+    fn mount_ids(&mut self, set: u32) -> Result<Vec<u64>, KernelError> {
+        // Every key is read, or none is used: a stale one left behind would
+        // keep its slot bits in the new set.
+        let keys = hash_map::<u64, u32>(self.0, "MOUNTS")?
+            .keys()
+            .collect::<Result<Vec<u64>, _>>()
+            .map_err(|e| KernelError(format!("MOUNTS: {}", chain(&e))))?;
+        Ok(keys
+            .into_iter()
+            .filter(|k| k >> 32 == u64::from(set))
+            .map(|k| k & 0xffff_ffff)
+            .collect())
+    }
+    fn mount_set(&mut self, set: u32, id: u64, bits: u32) -> Result<(), KernelError> {
         let mut m = hash_map::<u64, u32>(self.0, "MOUNTS")?;
-        m.insert(&id, &bits, 0)
-            .map_err(|e| map_err("MOUNTS", id, e))
+        m.insert(&mount_key(set, id), &bits, 0)
+            .map_err(|e| map_err("MOUNTS", mount_key(set, id), e))
     }
-    fn mount_del(&mut self, id: u64) -> Result<(), KernelError> {
+    fn mount_del(&mut self, set: u32, id: u64) -> Result<(), KernelError> {
         let mut m = hash_map::<u64, u32>(self.0, "MOUNTS")?;
-        m.remove(&id).map_err(|e| map_err("MOUNTS", id, e))
+        m.remove(&mount_key(set, id))
+            .map_err(|e| map_err("MOUNTS", mount_key(set, id), e))
     }
-    fn set_cidr(&mut self, i: u32, e: &CidrEntry) -> Result<(), KernelError> {
-        set_array(self.0, "CIDRS", i, PodCidr(*e))
+    fn set_cidr(&mut self, set: u32, i: u32, e: &CidrEntry) -> Result<(), KernelError> {
+        set_array(self.0, "CIDRS", cidr_slot(set, i), PodCidr(*e))
     }
-    fn set_port(&mut self, i: u32, p: &PortRange) -> Result<(), KernelError> {
-        set_array(self.0, "PORTS", i, PodPort(*p))
+    fn set_port(&mut self, set: u32, i: u32, p: &PortRange) -> Result<(), KernelError> {
+        set_array(self.0, "PORTS", port_slot(set, i), PodPort(*p))
     }
-    fn set_uid(&mut self, i: u32, v: u32) -> Result<(), KernelError> {
-        set_array(self.0, "UID_LITERALS", i, v)
+    fn set_uid(&mut self, set: u32, i: u32, v: u32) -> Result<(), KernelError> {
+        set_array(self.0, "UID_LITERALS", uid_slot(set, i), v)
     }
+}
+
+/// The fd of the map `name` of the loaded object.
+fn map_fd<'a>(bpf: &'a aya::Ebpf, name: &str) -> Result<std::os::fd::BorrowedFd<'a>, KernelError> {
+    use aya::maps::Map;
+    use std::os::fd::AsFd;
+    match bpf.map(name) {
+        Some(Map::Array(d) | Map::ArrayOfMaps(d)) => Ok(d.fd().as_fd()),
+        Some(_) => ke(format!("{name}: an unexpected map type")),
+        None => ke(format!("{name} missing")),
+    }
+}
+
+/// Wait out an RCU grace period through the object's own `RCU_BARRIER`
+/// (S5 §1.6): pinned, guarded and reopened like every other map.
+fn rcu_barrier(bpf: &aya::Ebpf) -> Result<(), KernelError> {
+    sentinel_sys::bpfsys::RcuBarrier::check(map_fd(bpf, "RCU_BARRIER")?, map_fd(bpf, "RCU_INNER")?)
+        .and_then(|b| b.wait())
+        .map_err(|e| KernelError(format!("RCU_BARRIER: {e}")))
 }
 
 /// `mount_id_for`, warning about an `exe_on` path that is not a mount point.
@@ -2397,10 +2443,18 @@ mod tests {
         assert!(PINNED_LINKS.contains(&"task_alloc"));
         assert!(PINNED_LINKS.contains(&"guard_sigio"));
         assert!(PINNED_LINKS.contains(&"guard_rlimit"));
-        assert_eq!(MAP_NAMES.len(), 22);
+        assert_eq!(MAP_NAMES.len(), 24);
         assert!(MAP_NAMES.contains(&"ACTIVE_SET"));
         assert!(PINNED_LINKS.contains(&"guard_pivotroot"));
         assert_eq!(PINNED_LINKS.len(), 37);
+    }
+
+    #[test]
+    fn the_swap_barrier_is_pinned_like_every_map() {
+        // In the object, not made at run time: pinned, guarded and reopened
+        // by a restart with the rest (S5 §1.6).
+        assert!(MAP_NAMES.contains(&"RCU_BARRIER"));
+        assert!(MAP_NAMES.contains(&"RCU_INNER"));
     }
 
     #[test]

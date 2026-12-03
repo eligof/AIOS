@@ -9,6 +9,7 @@ use aya_ebpf::bindings::task_struct;
 use core::ffi::c_void;
 use sentinel_common::event::EventKind;
 use sentinel_common::facts::*;
+use sentinel_common::rule::mount_key;
 use sentinel_common::wire::{GuardReason, GM_GUARD};
 
 #[lsm(hook = "bprm_check_security")]
@@ -60,13 +61,15 @@ unsafe fn try_exec(ctx: &LsmContext) -> Result<i32, i32> {
         } else if info.nlink == 0 {
             (*p).hdr.facts[G_FLAGS] |= F_DELETED;
         }
-        // exe_on: mnt_id -> slot bit (Task 21 fills MOUNTS)
-        if let Some(bit) = crate::maps::MOUNTS.get(&(info.mnt_id as u64)) {
+        // exe_on: (set, mnt_id) -> slot bits of the set this event reads.
+        if let Some(bit) =
+            crate::maps::MOUNTS.get(&mount_key((*p).hdr.set as u32, info.mnt_id as u64))
+        {
             (*p).hdr.facts[G_MOUNT] |= *bit;
         }
         // env_ld / stdio_socket: 0 here; S3: enrich from /proc
     }
-    let v = crate::engine::evaluate((*p).hdr.kind, &Facts((*p).hdr.facts));
+    let v = crate::engine::evaluate_event(p);
     let deny = crate::engine::apply_verdict(p, &v);
     e.submit(0);
     match deny {
@@ -129,7 +132,7 @@ unsafe fn try_connect(ctx: &LsmContext) -> Result<i32, i32> {
     (*p).payload.net._pad = 0;
     facts_kern::set_dest_facts(p, &a);
     facts_kern::set_port_facts(p, port);
-    let v = crate::engine::evaluate((*p).hdr.kind, &Facts((*p).hdr.facts));
+    let v = crate::engine::evaluate_event(p);
     let deny = crate::engine::apply_verdict(p, &v);
     if crate::engine::lockdown_active() {
         crate::engine::count_lockdown(0);
@@ -180,7 +183,7 @@ unsafe fn try_listen(ctx: &LsmContext) -> Result<i32, i32> {
     (*p).payload.net.port = port;
     (*p).payload.net._pad = 0;
     (*p).hdr.facts[G_FLAGS] |= F_LISTEN_NON_LOOPBACK;
-    let v = crate::engine::evaluate((*p).hdr.kind, &Facts((*p).hdr.facts));
+    let v = crate::engine::evaluate_event(p);
     let deny = crate::engine::apply_verdict(p, &v);
     e.submit(0);
     match deny {
@@ -301,7 +304,7 @@ unsafe fn try_open(ctx: &LsmContext) -> Result<i32, i32> {
         i += 1;
     }
     (*p).hdr.facts[G_DEVICE] |= bit;
-    let v = crate::engine::evaluate((*p).hdr.kind, &Facts((*p).hdr.facts));
+    let v = crate::engine::evaluate_event(p);
     let deny = crate::engine::apply_verdict(p, &v);
     e.submit(0);
     match deny {
@@ -339,7 +342,7 @@ unsafe fn try_memfd(ctx: &TracePointContext) -> u32 {
     }
     (*p).payload.memfd.flags = flags as u32;
     (*p).payload.memfd._pad = 0;
-    (*p).hdr.matched_rule = crate::engine::evaluate((*p).hdr.kind, &Facts((*p).hdr.facts)).matched;
+    (*p).hdr.matched_rule = crate::engine::evaluate_event(p).matched;
     e.submit(0);
     0
 }
@@ -414,7 +417,7 @@ unsafe fn try_ptrace(ctx: &LsmContext) -> Result<i32, i32> {
             (*p).payload.ptrace.target_uid = uid;
             (*p).payload.ptrace.mode = mode;
             (*p).payload.ptrace._pad = 0;
-            let v = crate::engine::evaluate((*p).hdr.kind, &Facts((*p).hdr.facts));
+            let v = crate::engine::evaluate_event(p);
             deny = crate::engine::apply_verdict(p, &v);
             if guard_target {
                 crate::guard::mark_refused(p, GuardReason::Ptrace);
@@ -488,7 +491,7 @@ unsafe fn try_module(ctx: &LsmContext, has_file: bool) -> Result<i32, i32> {
     }
     (*p).payload.module.read_id = id;
     (*p).payload.module._pad = 0;
-    (*p).hdr.matched_rule = crate::engine::evaluate((*p).hdr.kind, &Facts((*p).hdr.facts)).matched;
+    (*p).hdr.matched_rule = crate::engine::evaluate_event(p).matched;
     e.submit(0);
     Ok(0)
 }
@@ -538,7 +541,7 @@ unsafe fn try_bpf(ctx: &LsmContext) -> Result<i32, i32> {
             (*p).payload.bpf.prog_type = prog_type;
             (*p).payload.bpf.id = id;
             (*p).payload.bpf._pad = 0;
-            let v = crate::engine::evaluate((*p).hdr.kind, &Facts((*p).hdr.facts));
+            let v = crate::engine::evaluate_event(p);
             deny = crate::engine::apply_verdict(p, &v);
             if let Some(r) = refusal {
                 crate::guard::mark_refused(p, r);
@@ -590,7 +593,7 @@ unsafe fn try_signal(ctx: &LsmContext) -> Result<i32, i32> {
             facts_kern::set_uid_facts(p, core.uid);
             (*p).payload.signal.target_pid = target_tgid;
             (*p).payload.signal.sig = sig;
-            let v = crate::engine::evaluate((*p).hdr.kind, &Facts((*p).hdr.facts));
+            let v = crate::engine::evaluate_event(p);
             deny = crate::engine::apply_verdict(p, &v);
             if refuse {
                 crate::guard::mark_refused(p, GuardReason::Signal);
@@ -663,7 +666,7 @@ unsafe fn try_write_refused(ctx: &FExitContext) -> Result<(), ()> {
         }
         path.path_len = n as u16;
     }
-    (*p).hdr.matched_rule = crate::engine::evaluate((*p).hdr.kind, &Facts((*p).hdr.facts)).matched;
+    (*p).hdr.matched_rule = crate::engine::evaluate_event(p).matched;
     e.submit(0);
     Ok(())
 }

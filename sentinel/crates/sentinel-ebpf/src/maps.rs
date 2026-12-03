@@ -4,7 +4,7 @@ use aya_ebpf::{
     maps::{Array, HashMap, PerCpuArray, RingBuf},
 };
 use sentinel_common::rule::{
-    KRule, MAX_CIDRS, MAX_MOUNTS, MAX_PORT_SETS, MAX_RULES, MAX_UID_LITERALS,
+    KRule, MAX_CIDRS, MAX_MOUNTS, MAX_PORT_SETS, MAX_RULES, MAX_UID_LITERALS, NSETS,
 };
 use sentinel_common::wire::{
     CidrEntry, FileId, KConfig, PortRange, MAX_BPF_LOADERS, MAX_DENY_KFUNCS,
@@ -22,18 +22,25 @@ pub static DROPS: PerCpuArray<u64> = PerCpuArray::with_max_entries(1, 0);
 pub static HEARTBEAT: Array<u64> = Array::with_max_entries(1, 0);
 #[map]
 pub static LOCKDOWN_COUNTS: Array<u64> = Array::with_max_entries(NHOOKS, 0);
+// The rule tables, two sets of each (S5 §1.6): set `s`'s entries sit at
+// `rule_slot(s, i)` and the like, its `MOUNTS` keys are `mount_key(s, id)`.
 #[map]
-pub static RULES: Array<KRule> = Array::with_max_entries(MAX_RULES as u32, 0);
+pub static RULES: Array<KRule> = Array::with_max_entries((MAX_RULES * NSETS) as u32, 0);
 #[map]
-pub static RULE_COUNT: Array<u32> = Array::with_max_entries(1, 0);
+pub static RULE_COUNT: Array<u32> = Array::with_max_entries(NSETS as u32, 0);
 #[map]
-pub static MOUNTS: HashMap<u64, u32> = HashMap::with_max_entries(MAX_MOUNTS as u32, 0);
+pub static MOUNTS: HashMap<u64, u32> = HashMap::with_max_entries((MAX_MOUNTS * NSETS) as u32, 0);
 #[map]
-pub static CIDRS: Array<CidrEntry> = Array::with_max_entries(MAX_CIDRS as u32, 0);
+pub static CIDRS: Array<CidrEntry> = Array::with_max_entries((MAX_CIDRS * NSETS) as u32, 0);
 #[map]
-pub static PORTS: Array<PortRange> = Array::with_max_entries(MAX_PORT_SETS as u32, 0);
+pub static PORTS: Array<PortRange> = Array::with_max_entries((MAX_PORT_SETS * NSETS) as u32, 0);
 #[map]
-pub static UID_LITERALS: Array<u32> = Array::with_max_entries(MAX_UID_LITERALS as u32, 0);
+pub static UID_LITERALS: Array<u32> =
+    Array::with_max_entries((MAX_UID_LITERALS * NSETS) as u32, 0);
+/// The rule-table set the hooks read: 0 or 1 (S5 §1.6). `fill_header`
+/// reads it once per event; a swap writes the other set, then flips this.
+#[map]
+pub static ACTIVE_SET: Array<u32> = Array::with_max_entries(1, 0);
 #[map]
 pub static QUARANTINE: HashMap<u64, u8> = HashMap::with_max_entries(1024, 0);
 #[map]

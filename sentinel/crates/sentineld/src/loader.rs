@@ -13,7 +13,7 @@ use sentinel_sys::marks::FileIdKey;
 pub const PIN_ROOT: &str = "/sys/fs/bpf/aios-sentinel";
 
 /// Every map the daemon binds, from the S2 ABI and S5 §1.
-pub const MAP_NAMES: [&str; 21] = [
+pub const MAP_NAMES: [&str; 22] = [
     "EVENTS",
     "DROPS",
     "HEARTBEAT",
@@ -35,6 +35,7 @@ pub const MAP_NAMES: [&str; 21] = [
     "GUARDED_SYSFILES",
     "BPF_LOADERS",
     "DENY_KFUNCS",
+    "ACTIVE_SET",
 ];
 
 /// LSM programs as `(program name, kernel hook name)`. `Lsm::load` takes the
@@ -2396,7 +2397,8 @@ mod tests {
         assert!(PINNED_LINKS.contains(&"task_alloc"));
         assert!(PINNED_LINKS.contains(&"guard_sigio"));
         assert!(PINNED_LINKS.contains(&"guard_rlimit"));
-        assert_eq!(MAP_NAMES.len(), 21);
+        assert_eq!(MAP_NAMES.len(), 22);
+        assert!(MAP_NAMES.contains(&"ACTIVE_SET"));
         assert!(PINNED_LINKS.contains(&"guard_pivotroot"));
         assert_eq!(PINNED_LINKS.len(), 37);
     }

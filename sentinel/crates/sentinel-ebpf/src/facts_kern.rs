@@ -2,7 +2,9 @@ use crate::shim::{self, TaskCore};
 use aya_ebpf::helpers::bpf_ktime_get_ns;
 use sentinel_common::facts::*;
 use crate::maps::{CIDRS, PORTS, UID_LITERALS};
-use sentinel_common::rule::{MAX_CIDRS, MAX_PORT_SETS, MAX_UID_LITERALS};
+use sentinel_common::rule::{
+    cidr_slot, port_slot, uid_slot, MAX_CIDRS, MAX_PORT_SETS, MAX_UID_LITERALS,
+};
 use sentinel_common::wire::{CidrEntry, RawEvent};
 
 /// Fill the common header from the current task; returns the task core for reuse.
@@ -12,7 +14,9 @@ pub fn fill_header(ev: *mut RawEvent, kind: u8) -> Option<TaskCore> {
         (*ev).hdr.kind = kind;
         (*ev).hdr.kverdict = 0;
         (*ev).hdr.guard = 0;
-        (*ev).hdr._pad0 = 0;
+        // The one read of ACTIVE_SET for this event (S5 §1.6): the lookup
+        // facts and the rule walk use this copy.
+        (*ev).hdr.set = crate::engine::active_set() as u8;
         (*ev).hdr.matched_rule = -1;
         (*ev).hdr.pid = c.pid;
         (*ev).hdr.tid = c.tid;
@@ -65,11 +69,13 @@ fn cidr_match(addr: &[u8; 16], e: &CidrEntry) -> bool {
     true
 }
 
-/// Destination CIDR facts: OR `slot_bit` for every used CIDR containing the address.
+/// Destination CIDR facts: OR `slot_bit` for every used CIDR of the event's
+/// set containing the address.
 pub fn set_dest_facts(ev: *mut RawEvent, a: &shim::SockAddr) {
+    let set = unsafe { (*ev).hdr.set } as u32;
     let mut i: u32 = 0;
     while i < MAX_CIDRS as u32 {
-        if let Some(e) = CIDRS.get(i) {
+        if let Some(e) = CIDRS.get(cidr_slot(set, i)) {
             if e.used != 0 && e.family as u16 == a.family && cidr_match(&a.addr, e) {
                 unsafe {
                     (*ev).hdr.facts[G_DEST] |= slot_bit((e.slot & 31) as usize);
@@ -80,11 +86,13 @@ pub fn set_dest_facts(ev: *mut RawEvent, a: &shim::SockAddr) {
     }
 }
 
-/// Destination port facts: OR `slot_bit` for every used range containing the port.
+/// Destination port facts: OR `slot_bit` for every used range of the
+/// event's set containing the port.
 pub fn set_port_facts(ev: *mut RawEvent, port: u16) {
+    let set = unsafe { (*ev).hdr.set } as u32;
     let mut i: u32 = 0;
     while i < MAX_PORT_SETS as u32 {
-        if let Some(r) = PORTS.get(i) {
+        if let Some(r) = PORTS.get(port_slot(set, i)) {
             if r.used != 0 && port >= r.lo && port <= r.hi {
                 unsafe {
                     (*ev).hdr.facts[G_PORT] |= slot_bit((r.slot & 31) as usize);
@@ -95,12 +103,14 @@ pub fn set_port_facts(ev: *mut RawEvent, port: u16) {
     }
 }
 
-/// Literal-uid facts: OR `uid_literal_bit(i)` for each table slot equal to `uid`.
-/// An unused slot holds `u32::MAX` (loader fills the whole array).
+/// Literal-uid facts: OR `uid_literal_bit(i)` for each slot of the event's
+/// set equal to `uid`. An unused slot holds `u32::MAX` (the loader fills the
+/// whole set).
 pub fn set_uid_literal_facts(ev: *mut RawEvent, uid: u32) {
+    let set = unsafe { (*ev).hdr.set } as u32;
     let mut i: u32 = 0;
     while i < MAX_UID_LITERALS as u32 {
-        if let Some(v) = UID_LITERALS.get(i) {
+        if let Some(v) = UID_LITERALS.get(uid_slot(set, i)) {
             if *v == uid && uid != u32::MAX {
                 unsafe {
                     (*ev).hdr.facts[G_UID] |= uid_literal_bit(i as usize);

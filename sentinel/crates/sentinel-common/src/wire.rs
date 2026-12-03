@@ -25,8 +25,10 @@ pub struct EventHeader {
     /// `GuardReason` when the self-guard refused this (or, for `Mount`,
     /// reported it); 0 for every other event (S5 §1).
     pub guard: u8,
-    pub _pad0: u8,
-    pub matched_rule: i32, // index of the matched kernel rule, -1 if none
+    /// The rule-table set (0 or 1) this event was evaluated against: the
+    /// hook reads `ACTIVE_SET` once, in `fill_header` (S5 §1.6).
+    pub set: u8,
+    pub matched_rule: i32, // position of the matched rule within `set`, -1 if none
     pub pid: u32,          // tgid (userspace pid)
     pub tid: u32,          // kernel pid (thread id)
     pub ppid: u32,
@@ -661,6 +663,14 @@ mod tests {
         assert_eq!(size_of::<EventHeader>(), 80);
         assert_eq!(size_of::<RawEvent>() % 8, 0);
         assert!(align_of::<RawEvent>() <= 8);
+    }
+
+    #[test]
+    fn the_header_records_the_rule_set() {
+        assert_eq!(core::mem::offset_of!(EventHeader, guard), 2);
+        assert_eq!(core::mem::offset_of!(EventHeader, set), 3);
+        assert_eq!(core::mem::offset_of!(EventHeader, matched_rule), 4);
+        assert_eq!(size_of::<EventHeader>(), 80);
     }
     #[test]
     fn exec_is_the_largest_payload() {

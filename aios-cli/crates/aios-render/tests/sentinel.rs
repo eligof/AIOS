@@ -64,3 +64,15 @@ fn no_home_entries_render_just_the_header() {
     let out = sentinel_home_binds(&manifest_from(raw));
     assert_eq!(out, "# Written by aios. Do not edit.\n");
 }
+
+#[test]
+fn the_service_freeze_timeout_is_rendered_and_survives_the_round_trip() {
+    let out = sentinel_toml(&manifest_from(MANIFEST));
+    assert!(out.contains("service_freeze_timeout = \"30s\""), "{out}");
+    let out = sentinel_toml(&with_sentinel(
+        "[sentinel]\nservice_freeze_timeout = \"2m\"\n",
+    ));
+    let parsed = sentinel_rules::config::parse(&out).expect("the daemon can read it");
+    assert_eq!(parsed.service_freeze_timeout, "2m");
+    assert!(sentinel_rules::config::validate(&parsed).is_empty());
+}

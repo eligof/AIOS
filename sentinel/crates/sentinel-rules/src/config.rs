@@ -16,6 +16,10 @@ pub struct SentinelConfig {
     pub storm_brake: u32,
     pub never_act_on: Vec<String>,
     pub bpf_loaders: Vec<String>,
+    /// How long a quarantine holding a service's process stays frozen before
+    /// it is killed (S5 §2.3): a manager may be waiting on that process, and
+    /// nobody is at the keyboard during boot or shutdown. 5s..=10m.
+    pub service_freeze_timeout: String,
     pub beacon: Beacon,
     pub dns_tunnel: DnsTunnel,
 }
@@ -32,6 +36,7 @@ impl Default for SentinelConfig {
                 "dbus-broker.service".to_string(),
             ],
             bpf_loaders: Vec::new(),
+            service_freeze_timeout: "30s".to_string(),
             beacon: Beacon::default(),
             dns_tunnel: DnsTunnel::default(),
         }
@@ -133,6 +138,16 @@ pub fn validate(c: &SentinelConfig) -> Vec<String> {
         if !seen.insert(l.as_str()) {
             e.push(format!("bpf_loaders: {l:?} is listed twice"));
         }
+    }
+
+    // service_freeze_timeout (S5 §2.3)
+    match parse_duration_ms(&c.service_freeze_timeout) {
+        Ok(ms) if (5_000..=600_000).contains(&ms) => {}
+        Ok(_) => e.push(format!(
+            "service_freeze_timeout {:?} must be 5s..=10m",
+            c.service_freeze_timeout
+        )),
+        Err(m) => e.push(format!("service_freeze_timeout: {m}")),
     }
 
     // beacon

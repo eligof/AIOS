@@ -101,3 +101,38 @@ fn bpf_loaders_are_absolute_distinct_and_few() {
     let sixteen = (0..16).map(|i| format!("/usr/bin/l{i}")).collect();
     assert!(validate(&with(sixteen)).is_empty());
 }
+
+#[test]
+fn service_freeze_timeout_defaults_to_30s_and_is_bounded() {
+    assert_eq!(SentinelConfig::default().service_freeze_timeout, "30s");
+    let with = |t: &str| SentinelConfig {
+        service_freeze_timeout: t.into(),
+        ..Default::default()
+    };
+    for ok in ["5s", "30s", "90s", "10m"] {
+        assert!(
+            validate(&with(ok)).is_empty(),
+            "{ok}: {:?}",
+            validate(&with(ok))
+        );
+    }
+    for bad in ["4s", "601s", "1h"] {
+        assert!(
+            validate(&with(bad))
+                .iter()
+                .any(|m| m.contains("service_freeze_timeout") && m.contains("5s..=10m")),
+            "{bad}: {:?}",
+            validate(&with(bad))
+        );
+    }
+    assert!(validate(&with("soon"))
+        .iter()
+        .any(|m| m.starts_with("service_freeze_timeout:")));
+}
+
+#[test]
+fn service_freeze_timeout_parses_from_toml() {
+    let c = parse("service_freeze_timeout = \"2m\"\n").expect("parses");
+    assert_eq!(c.service_freeze_timeout, "2m");
+    assert!(validate(&c).is_empty());
+}

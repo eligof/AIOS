@@ -62,3 +62,13 @@ fn config_change_is_reported() {
         .any(|l| l.contains("lockdown_after") && l.contains("5s") && l.contains("10s")));
     assert!(diff_config(&old, &old).is_empty());
 }
+
+#[test]
+fn a_changed_service_freeze_timeout_is_reported() {
+    let old = SentinelConfig::default();
+    let new = SentinelConfig {
+        service_freeze_timeout: "1m".into(),
+        ..SentinelConfig::default()
+    };
+    assert_eq!(diff_config(&old, &new), ["service_freeze_timeout 30s → 1m"]);
+}

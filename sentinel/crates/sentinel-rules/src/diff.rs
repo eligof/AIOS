@@ -130,6 +130,12 @@ pub fn diff_config(old: &SentinelConfig, new: &SentinelConfig) -> Vec<String> {
     if old.bpf_loaders != new.bpf_loaders {
         c.push("bpf_loaders changed".to_string());
     }
+    if old.service_freeze_timeout != new.service_freeze_timeout {
+        c.push(format!(
+            "service_freeze_timeout {} → {}",
+            old.service_freeze_timeout, new.service_freeze_timeout
+        ));
+    }
     if old.beacon != new.beacon {
         c.push("beacon changed".to_string());
     }

@@ -417,21 +417,34 @@ $CLI --socket $D/sock2 alerts --json >$D/alerts.json 2>&1 || {
     echo "ASSERT FAIL: alerts failed"; cat $D/alerts.json; exit 1; }
 assert_contains $D/alerts.json '"rule": "self-guard"'
 assert_contains $D/alerts.json '"rule": "guard-decoy"'
-python3 - $D/alerts.json <<'PY'
+python3 - $D/alerts.json "$D2" <<'PY'
 import json, sys
 alerts = json.load(open(sys.argv[1]))
+daemon = int(sys.argv[2])
 seen = set()
+sigio = False
 for a in alerts:
     if a.get("rule") != "self-guard":
         continue
     ev = a.get("event") or {}
     if a.get("severity") == "critical" and a.get("outcome") == "denied":
         seen.add(ev.get("guard"))
+        # The F_SETSIG refusal of (d) names the task the signal was aimed
+        # at -- it may be raised in interrupt context, where the current
+        # task is a bystander (plan amendment 13).
+        if (ev.get("guard") == "signal" and ev.get("on") == "signal"
+                and ev.get("target_pid") == daemon and ev.get("sig") == 9
+                and (a.get("process") or {}).get("pid") == daemon):
+            sigio = True
 missing = {"file", "signal", "rlimit", "bpf-fd", "oom-adj", "perf", "mount"} - seen
 if missing:
     print("ASSERT FAIL: no critical, denied self-guard alert for", sorted(missing))
     sys.exit(1)
+if not sigio:
+    print("ASSERT FAIL: the F_SETSIG refusal does not name the daemon it was aimed at")
+    sys.exit(1)
 print("critical, denied self-guard alerts for", sorted(g for g in seen if g))
+print("the F_SETSIG refusal names its target, the daemon")
 PY
 echo "(c) the gap's refusal and every refusal since are critical self-guard alerts"
 

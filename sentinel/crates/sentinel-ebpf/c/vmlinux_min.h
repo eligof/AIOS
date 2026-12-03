@@ -22,6 +22,12 @@ struct nsproxy { struct mnt_namespace *mnt_ns; };
 struct file;
 /* S5 §1.2: the executable of PID 1 (systemd-shutdown at the very end). */
 struct mm_struct { struct file *exe_file; };
+/* A task's cgroup v2 id (what bpf_get_current_cgroup_id returns for the
+ * current one): task->cgroups->dfl_cgrp->kn->id. For a guard report that
+ * names a task other than the current one (plan amendment 13). */
+struct kernfs_node { __u64 id; };
+struct cgroup { struct kernfs_node *kn; };
+struct css_set { struct cgroup *dfl_cgrp; };
 struct task_struct {
     int pid; int tgid;
     int exit_code;
@@ -31,6 +37,7 @@ struct task_struct {
     struct nsproxy *nsproxy;
     struct mm_struct *mm;
     struct hlist_node pid_links[4];
+    struct css_set *cgroups;
 };
 /* kuid_t/kgid_t are struct { uid_t val; } in-kernel; the shim reads ->val */
 typedef struct { __u32 val; } kuid_t;

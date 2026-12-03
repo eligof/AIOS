@@ -405,12 +405,15 @@ pub fn task_alloc(ctx: LsmContext) -> i32 {
     }
 }
 
+/// `SIGIO`: what `F_SETOWN` sends when no `F_SETSIG` chose a signal.
+const SIGIO: u32 = 29;
+
 /// file_send_sigiotask(tsk, fown, sig, ret@3): `F_SETOWN`/`F_SETSIG` let
 /// anyone who can make an fd readable send any signal, `SIGKILL` included,
 /// to the task that owns it — without passing task_kill. The daemon never
 /// asks for SIGIO or SIGURG, so none reaches it. This can run in interrupt
 /// context, where the current task is whoever happened to be running: the
-/// target alone decides.
+/// target alone decides, and the report names it (plan amendment 13).
 #[lsm(hook = "file_send_sigiotask")]
 pub fn guard_sigio(ctx: LsmContext) -> i32 {
     unsafe {
@@ -420,10 +423,34 @@ pub fn guard_sigio(ctx: LsmContext) -> i32 {
         }
         let tsk: *mut task_struct = ctx.arg(0);
         if selfguard_on() && is_daemon(tsk) {
-            return refuse(GuardReason::Signal);
+            // `fown->signum`: 0 is plain SIGIO.
+            let sig: u32 = ctx.arg(2);
+            return refuse_signal_to(tsk, if sig == 0 { SIGIO } else { sig });
         }
         0
     }
+}
+
+/// Refuse a signal the kernel raises for `target` outside task_kill, and
+/// report it as a Signal event about the target -- header and
+/// `target_pid` alike -- never about the current task, which in interrupt
+/// context is a bystander (plan amendment 13). Decided already: a full ring
+/// loses the report, never the refusal.
+unsafe fn refuse_signal_to(target: *mut task_struct, sig: u32) -> i32 {
+    if let Some(mut e) = emit::reserve() {
+        let p = e.as_mut_ptr();
+        match facts_kern::fill_header_for(p, EventKind::Signal as u8, target as *const c_void) {
+            Some(core) => {
+                facts_kern::set_uid_facts(p, core.uid);
+                (*p).payload.signal.target_pid = core.pid;
+                (*p).payload.signal.sig = sig;
+                mark_refused(p, GuardReason::Signal);
+                e.submit(0);
+            }
+            None => e.discard(0),
+        }
+    }
+    -1 // -EPERM
 }
 
 /// task_setrlimit(p, resource, new_rlim, ret@3): a lowered `RLIMIT_CPU` is a
@@ -1338,15 +1365,6 @@ unsafe fn holds_pins(vfsmnt: *const c_void) -> Option<bool> {
     }
 }
 
-/// sb_umount(mnt, flags, ret@2): the pins' bpffs stays mounted for everyone
-/// but PID 1 (shutdown). Unmounting it drops every pin, and with them every
-/// link the daemon does not hold; a lazy unmount of `/sys` detaches it
-/// without this hook ever seeing the bpffs; and an unmount propagates from
-/// a peer's copy -- in a namespace `unshare -m --propagation unchanged`
-/// made, or under a mount a recursive bind made -- to the daemon's. A copy
-/// under a parent that propagates nowhere stays its owner's: systemd's
-/// PrivateNetwork= unmounts /sys and all under it in every such service's
-/// own (slave) namespace. Fails closed.
 /// sb_pivotroot(old_path, new_path, ret@2) (S5 §1.2). pivot_root(2)
 /// re-roots every task whose root is the old `/` -- PID 1 and the daemon
 /// among them -- onto a tree its caller built: another `/etc/ld.so.preload`,
@@ -1373,6 +1391,15 @@ pub fn guard_pivotroot(ctx: LsmContext) -> i32 {
     }
 }
 
+/// sb_umount(mnt, flags, ret@2): the pins' bpffs stays mounted for everyone
+/// but PID 1 as systemd-shutdown. Unmounting it drops every pin, and with
+/// them every link the daemon does not hold; a lazy unmount of `/sys`
+/// detaches it without this hook ever seeing the bpffs; and an unmount
+/// propagates from a peer's copy -- in a namespace `unshare -m
+/// --propagation unchanged` made, or under a mount a recursive bind made --
+/// to the daemon's. A copy under a parent that propagates nowhere stays its
+/// owner's: systemd's PrivateNetwork= unmounts /sys and all under it in
+/// every such service's own (slave) namespace. Fails closed.
 #[lsm(hook = "sb_umount")]
 pub fn guard_umount(ctx: LsmContext) -> i32 {
     unsafe {

@@ -70,6 +70,13 @@ int shim_task_tgid(const void *task, unsigned int *out) {
     return e;
 }
 
+/* The cgroup v2 id of an arbitrary task_struct* (plan amendment 13): a
+ * guard report about a task other than the current one. */
+int shim_task_cgroup_id(const void *task, unsigned long long *out) {
+    const struct task_struct *t = task;
+    return BPF_CORE_READ_INTO(out, t, cgroups, dfl_cgrp, kn, id);
+}
+
 int shim_task_exit_code(const void *task, int *out) {
     const struct task_struct *t = task;
     return BPF_CORE_READ_INTO(out, t, exit_code);

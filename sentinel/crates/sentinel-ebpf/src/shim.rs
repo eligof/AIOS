@@ -76,6 +76,7 @@ unsafe extern "C" {
     fn shim_is_descendant(child: *const c_void, ancestor_tgid: u32) -> i32;
     fn shim_bpf_prog_type(attr: *const c_void, out: *mut u32) -> i32;
     fn shim_task_tgid(task: *const c_void, out: *mut u32) -> i32;
+    fn shim_task_cgroup_id(task: *const c_void, out: *mut u64) -> i32;
     fn shim_task_exit_code(task: *const c_void, out: *mut i32) -> i32;
     fn shim_exec_file_id(bprm: *const c_void, out: *mut FileId) -> i32;
     fn shim_file_id(file: *const c_void, out: *mut FileId) -> i32;
@@ -112,6 +113,17 @@ pub unsafe fn current_core() -> Option<TaskCore> {
     let mut o: TaskCore = core::mem::zeroed();
     if shim_current_core(task, &mut o) == 0 {
         o.cgroup_id = bpf_get_current_cgroup_id();
+        Some(o)
+    } else {
+        None
+    }
+}
+
+/// Core ids of an arbitrary `task_struct*`: a guard report about a task
+/// other than the current one (plan amendment 13).
+pub unsafe fn task_core(task: *const c_void) -> Option<TaskCore> {
+    let mut o: TaskCore = core::mem::zeroed();
+    if shim_current_core(task, &mut o) == 0 && shim_task_cgroup_id(task, &mut o.cgroup_id) == 0 {
         Some(o)
     } else {
         None

@@ -10,6 +10,22 @@ use sentinel_common::wire::{CidrEntry, RawEvent};
 /// Fill the common header from the current task; returns the task core for reuse.
 pub fn fill_header(ev: *mut RawEvent, kind: u8) -> Option<TaskCore> {
     let c = unsafe { shim::current_core()? };
+    fill_header_with(ev, kind, c)
+}
+
+/// Fill the common header from `task`, not the current task: for a report
+/// about a task the kernel acts on outside its own context (plan amendment
+/// 13).
+pub fn fill_header_for(
+    ev: *mut RawEvent,
+    kind: u8,
+    task: *const core::ffi::c_void,
+) -> Option<TaskCore> {
+    let c = unsafe { shim::task_core(task)? };
+    fill_header_with(ev, kind, c)
+}
+
+fn fill_header_with(ev: *mut RawEvent, kind: u8, c: TaskCore) -> Option<TaskCore> {
     unsafe {
         (*ev).hdr.kind = kind;
         (*ev).hdr.kverdict = 0;

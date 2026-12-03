@@ -172,9 +172,25 @@ mod tests {
         assert_ne!(ia.ino, ib.ino);
     }
 
+    /// `statfs(2)`'s `f_type` of `p`, read by path rather than through
+    /// `open_path` and `fs_magic`, which the test below checks.
+    fn statfs_type(p: &Path) -> u64 {
+        let c = cpath(p).unwrap();
+        // SAFETY: statfs writes only into `sf`, a zeroed plain C struct.
+        let mut sf: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `c` is NUL-terminated and outlives the call.
+        assert_eq!(unsafe { libc::statfs(c.as_ptr(), &mut sf) }, 0);
+        sf.f_type as u64 & 0xffff_ffff
+    }
+
     #[test]
     fn a_tmpfs_or_btrfs_file_is_not_on_overlayfs() {
         let d = tempfile::tempdir().unwrap();
+        // The VM scenarios' /tmp, and a container's, is overlayfs.
+        if statfs_type(d.path()) == OVERLAYFS_SUPER_MAGIC {
+            eprintln!("skipped: TMPDIR is on overlayfs");
+            return;
+        }
         assert!(!on_overlayfs(d.path()).unwrap());
         assert!(on_overlayfs(Path::new("/nonexistent/sentinel-fileid")).is_err());
     }

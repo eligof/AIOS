@@ -369,6 +369,8 @@ pub struct Service {
     pub watchers: Arc<Mutex<Vec<Sender<Alert>>>>,
     /// The kernel handle, for `Release` and `Kill`.
     pub kernel: Arc<Mutex<Box<dyn crate::kernel::Kernel>>>,
+    /// Registers this thread as a waiter the drain makes room for (S5 §2.6).
+    pub handover: Arc<crate::handover::Handover>,
     /// The daemon's own rules directory: what `LoadGeneration` reads when the
     /// call names neither `files` nor `dir`.
     pub rules_dir: std::path::PathBuf,
@@ -490,7 +492,7 @@ fn stream_alerts(stream: &mut UnixStream, svc: &Arc<Service>) {
 fn handle(method: &str, params: &serde_json::Value, svc: &Arc<Service>) -> Vec<u8> {
     use crate::action;
 
-    let mut d = match svc.daemon.lock() {
+    let mut d = match svc.handover.lock(&svc.daemon) {
         Ok(d) => d,
         Err(_) => return encode_error("Internal", serde_json::json!({"error": "state poisoned"})),
     };

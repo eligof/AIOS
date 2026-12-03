@@ -1,7 +1,7 @@
 //! The `sentineld` binary: configuration, threads and the §12 exit paths.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
@@ -18,7 +18,8 @@ use sentineld::resolve::HomeBinds;
 use sentineld::status::{self, Health};
 
 /// How often the heartbeat is refreshed (spec §8.3 asks for every second; the
-/// reference loader uses 500 ms, which leaves margin under a 2 s minimum).
+/// reference loader uses 500 ms, which leaves margin under a 2 s minimum),
+/// and the Status snapshot with it.
 const HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
 #[derive(Parser)]
@@ -86,6 +87,12 @@ struct Cli {
     #[cfg(debug_assertions)]
     #[arg(long, hide = true)]
     test_crash_on: Option<PathBuf>,
+    /// Debug builds only: when this path appears the drain thread stops
+    /// iterating, holding no lock, as a wedged daemon would (S5 §2.6): the
+    /// heartbeat must stop with it. For the VM scenario of the gate.
+    #[cfg(debug_assertions)]
+    #[arg(long, hide = true)]
+    test_wedge_drain_on: Option<PathBuf>,
 }
 
 /// Where PID 1's files are on the system (S5 §1.2).
@@ -133,6 +140,17 @@ fn system_paths(_cli: &Cli) -> SystemFiles {
         run_dir: PathBuf::from(RUN_DIR),
         root_dir: PathBuf::from(ROOT_DIR),
     }
+}
+
+/// The drain's wedge trigger: the flag in a debug build, never in a release one.
+#[cfg(debug_assertions)]
+fn wedge_trigger(cli: &Cli) -> Option<PathBuf> {
+    cli.test_wedge_drain_on.clone()
+}
+
+#[cfg(not(debug_assertions))]
+fn wedge_trigger(_cli: &Cli) -> Option<PathBuf> {
+    None
 }
 
 /// SIGTERM, blocked in every thread and taken by one (S5 §1.2): the
@@ -257,6 +275,11 @@ fn main() -> Result<()> {
     // The store's marker (S5 §1.4), taken before `real` becomes the shared
     // Kernel.
     let marker = real.store_marker();
+    // The heartbeat's own handle on HEARTBEAT (S5 §2.6), taken before `real`
+    // becomes the shared Kernel.
+    let mut beat = real
+        .heartbeat_writer()
+        .map_err(|e| anyhow::anyhow!("cannot hold HEARTBEAT: {e}"))?;
 
     // 4. Report whatever the kernel did while nobody was watching (§8.3).
     //    Read it before the first heartbeat of this instance.
@@ -350,7 +373,7 @@ fn main() -> Result<()> {
     }
 
     // 6. The Status snapshot the varlink thread serves. Its live fields are
-    //    kept current by the heartbeat thread from here on.
+    //    kept current by the upkeep thread from here on.
     let health = if degraded {
         Health::Degraded
     } else {
@@ -378,24 +401,37 @@ fn main() -> Result<()> {
     let daemon = Arc::new(Mutex::new(daemon));
     let stop = Arc::new(AtomicBool::new(false));
     let dns_connected = Arc::new(AtomicBool::new(false));
+    // S5 §2.6: the drain's iterations, which gate the heartbeat, and the
+    // hand-over that keeps the drain from starving the other lockers.
+    let progress = Arc::new(AtomicU64::new(0));
+    let handover = Arc::new(sentineld::handover::Handover::default());
 
     // 7. Threads.
+    // The heartbeat: its own handle and no daemon or kernel lock, so no
+    // flood holds a beat up; it beats only while the drain makes progress,
+    // so a wedged daemon still lets the lockdown arm.
     let hb = {
+        let progress = progress.clone();
+        let stop = stop.clone();
+        sentineld::threads::start("heartbeat", move || {
+            sentineld::heartbeat::run(&mut beat, &progress, &stop, HEARTBEAT_INTERVAL)
+        })?
+    };
+
+    // The Status snapshot (§10.1): a tick the daemon stays busy for is
+    // skipped; a flood's drain makes room for it (S5 §2.6).
+    let upkeep = {
         let kernel = kernel.clone();
         let daemon = daemon.clone();
+        let handover = handover.clone();
         let stop = stop.clone();
         let dns_connected = dns_connected.clone();
-        sentineld::threads::start("heartbeat", move || {
+        sentineld::threads::start("upkeep", move || {
             while !stop.load(Ordering::Relaxed) {
-                // Lock order is daemon then kernel, everywhere: the drain and
-                // the varlink methods both need the daemon first, so taking
-                // the kernel first here would deadlock against them.
-                if let (Ok(mut d), Ok(mut k)) = (daemon.lock(), kernel.lock()) {
-                    let now = k.monotonic_ns();
-                    let _ = k.heartbeat(now);
-                    // This tick already holds both, so it is also where the
-                    // Status snapshot is kept current (§10.1).
-                    {
+                std::thread::sleep(HEARTBEAT_INTERVAL);
+                // Daemon before kernel, the one lock order.
+                if let Some(mut d) = handover.try_lock(&daemon) {
+                    if let Ok(k) = kernel.try_lock() {
                         d.refresh_status(
                             k.as_ref(),
                             dns_connected.load(Ordering::Relaxed),
@@ -403,7 +439,6 @@ fn main() -> Result<()> {
                         );
                     }
                 }
-                std::thread::sleep(HEARTBEAT_INTERVAL);
             }
         })?
     };
@@ -412,19 +447,25 @@ fn main() -> Result<()> {
     let pins = {
         let daemon = daemon.clone();
         let kernel = kernel.clone();
+        let handover = handover.clone();
         let stop = stop.clone();
         sentineld::threads::start("pinwatch", move || {
-            sentineld::pinwatch::run(daemon, kernel, stop)
+            sentineld::pinwatch::run(daemon, kernel, handover, stop)
         })?
     };
 
     let drain = {
         let daemon = daemon.clone();
         let kernel = kernel.clone();
+        let handover = handover.clone();
+        let progress = progress.clone();
         let stop = stop.clone();
+        let wedge_on = wedge_trigger(&cli);
         sentineld::threads::start("drain", move || {
             let Some(mut ring) = ring else { return };
-            sentineld::drain(&mut ring, daemon, kernel, stop);
+            sentineld::drain(
+                &mut ring, daemon, kernel, handover, progress, stop, wedge_on,
+            );
         })?
     };
 
@@ -434,16 +475,18 @@ fn main() -> Result<()> {
         daemon: daemon.clone(),
         watchers: Arc::new(Mutex::new(Vec::new())),
         kernel: kernel.clone(),
+        handover: handover.clone(),
         rules_dir: cli.rules.clone(),
     });
 
     let dns = {
         let daemon = daemon.clone();
         let kernel = kernel.clone();
+        let handover = handover.clone();
         let connected = dns_connected.clone();
         let stop = stop.clone();
         sentineld::threads::start("dns", move || {
-            sentineld::dns::run(daemon, kernel, connected, stop)
+            sentineld::dns::run(daemon, kernel, handover, connected, stop)
         })?
     };
 
@@ -475,6 +518,7 @@ fn main() -> Result<()> {
 
     stop.store(true, Ordering::Relaxed);
     let _ = hb.join();
+    let _ = upkeep.join();
     let _ = drain.join();
     let _ = dns.join();
     let _ = pins.join();
@@ -497,5 +541,13 @@ mod tests {
         assert_eq!(p.etc_dir, PathBuf::from("/etc"));
         assert_eq!(p.run_dir, PathBuf::from("/run"));
         assert_eq!(p.root_dir, PathBuf::from("/"));
+    }
+
+    #[test]
+    fn the_wedge_trigger_parses_only_in_debug_builds() {
+        let parsed = Cli::try_parse_from(["sentineld", "--test-wedge-drain-on", "/x"]);
+        assert_eq!(parsed.is_ok(), cfg!(debug_assertions));
+        let none = Cli::try_parse_from(["sentineld"]).unwrap();
+        assert_eq!(wedge_trigger(&none), None);
     }
 }

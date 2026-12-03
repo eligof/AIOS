@@ -307,8 +307,8 @@ impl Daemon {
 
     /// Rebuild the `Status` snapshot the varlink thread serves (spec §10.1).
     ///
-    /// Called from the heartbeat thread, which already holds the kernel each
-    /// tick. Without it the snapshot would keep whatever values it was built
+    /// Called from the upkeep thread every tick it gets both locks (S5 §2.6).
+    /// Without it the snapshot would keep whatever values it was built
     /// with at start-up, and `sentinel status` would report a 0 ms heartbeat
     /// age and no drops however long the daemon had been running.
     pub fn refresh_status(&mut self, k: &dyn Kernel, dns_monitor: bool, lockdown_after_ns: u64) {

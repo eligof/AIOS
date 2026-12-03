@@ -848,6 +848,26 @@ impl RealKernel {
         }))
     }
 
+    /// A handle on `HEARTBEAT` for the heartbeat thread, taken before this
+    /// becomes the shared `Kernel` (S5 §2.6).
+    pub fn heartbeat_writer(&self) -> Result<HeartbeatWriter, KernelError> {
+        use std::os::fd::AsFd;
+        let data = match self.bpf.map("HEARTBEAT") {
+            Some(aya::maps::Map::Array(d)) => d,
+            _ => return ke("HEARTBEAT is missing or not an array"),
+        };
+        let dup = data
+            .fd()
+            .as_fd()
+            .try_clone_to_owned()
+            .map_err(|e| KernelError(format!("HEARTBEAT: {e}")))?;
+        let data = aya::maps::MapData::from_fd(dup)
+            .map_err(|e| KernelError(format!("HEARTBEAT: {}", chain(&e))))?;
+        aya::maps::Array::try_from(aya::maps::Map::Array(data))
+            .map(HeartbeatWriter)
+            .map_err(|e| KernelError(format!("HEARTBEAT: {e}")))
+    }
+
     /// Take the ring buffer for the drain thread.
     pub fn take_ring(&mut self) -> Option<aya::maps::RingBuf<aya::maps::MapData>> {
         self.ring.take()
@@ -1625,6 +1645,19 @@ impl crate::alert::FileMarker for StoreMarker {
     }
 }
 
+/// The heartbeat thread's own handle on `HEARTBEAT` (S5 §2.6): a dup of
+/// this instance's map fd, so it needs no `BPF_OBJ_GET`, no lock, and
+/// outlives a re-pin onto a fresh bpffs.
+pub struct HeartbeatWriter(aya::maps::Array<aya::maps::MapData, u64>);
+
+impl crate::heartbeat::Beat for HeartbeatWriter {
+    fn beat(&mut self, ns: u64) -> Result<(), KernelError> {
+        self.0
+            .set(0, &ns, 0)
+            .map_err(|e| KernelError(format!("HEARTBEAT: {e}")))
+    }
+}
+
 /// Make `BPF_LOADERS` the `FileId`s of `[sentinel] bpf_loaders` (S5 §1.3).
 /// A path that cannot be identified -- not there (yet) -- is skipped with a
 /// warning, and so is a file on overlayfs, whose identity no exec matches
@@ -2182,7 +2215,7 @@ fn map_err(name: &str, i: impl std::fmt::Display, e: impl std::fmt::Display) -> 
 
 impl TableSink for BpfSink<'_> {
     fn monotonic_ns(&mut self) -> u64 {
-        monotonic_ns_now()
+        crate::heartbeat::monotonic_ns()
     }
     fn active_set(&mut self) -> Result<u32, KernelError> {
         array::<u32>(self.0, "ACTIVE_SET")?
@@ -2289,19 +2322,9 @@ fn mount_id_for(path: &str) -> Option<u64> {
     found
 }
 
-fn monotonic_ns_now() -> u64 {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: ts is a valid out-pointer; CLOCK_MONOTONIC matches bpf_ktime_get_ns.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
-}
-
 impl Kernel for RealKernel {
     fn monotonic_ns(&self) -> u64 {
-        monotonic_ns_now()
+        crate::heartbeat::monotonic_ns()
     }
 
     fn wall_ms(&self) -> u64 {
@@ -3027,5 +3050,11 @@ mod tests {
             LSM_PROGRAMS.len() + OTHER_PROGRAMS.len() - 1,
             "every program's link but memfd's"
         );
+    }
+
+    #[test]
+    fn the_heartbeat_handle_is_a_beat() {
+        fn is_beat<T: crate::heartbeat::Beat>() {}
+        is_beat::<HeartbeatWriter>();
     }
 }

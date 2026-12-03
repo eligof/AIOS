@@ -63,6 +63,7 @@ the first failure, prints PASS/FAIL/SKIP per scenario and exits non-zero on fail
 | `daemon` | `sentineld` starts, pins its maps and links, serves varlink; the CLI reads status, alerts and the chain. |
 | `exe_on` | `exe_on` rules: exec from `/dev/shm` is denied, from `/tmp` only audited. |
 | `exe_path` | An `exe` rule matches the executable's canonical path, not the caller's spelling: `/bin/bash`, `/bin/sh` (a symlink to bash), `/usr/bin/../bin/bash` and `/usr/bin/bash` each add an alert of the rule written for `/usr/bin/bash`. |
+| `flood_heartbeat` | Under an unpaced exec and connect flood the lockdown never arms (`lockdown_after` 2 s) and every `LoadGeneration` returns within 1 s: the heartbeat writes through its own handle with no daemon lock, and the drain hands the lock over between batches of at most 256 events or 10 ms. Once the drain has caught up with the flood's backlog (a marker exec's alert), it is wedged (a debug-only trigger): the heartbeat stops and the lockdown arms, while varlink and the status tick go on. No critical alert. |
 | `exec` | Exec events carry `flags_memfd` true for memfd exec and false for a normal one. |
 | `freeze` | A freeze rule on `exe` quarantines the process that exec'd `/tmp/marker`, and its alert names `/tmp/marker`, not the forking shell; the cgroup exists, is frozen and holds the pid; `release` removes it. |
 | `guard_bpf` | With `--selfguard`, a kprobe `BPF_PROG_LOAD` gets EPERM; a socket filter is allowed. |

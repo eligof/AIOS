@@ -540,7 +540,10 @@ pub enum GuardReason {
     Umount = 6,
     /// A write to the daemon's cgroup, or `cgroup.kill`/`cgroup.freeze` of an ancestor.
     Cgroup = 7,
-    /// A mount over a guarded directory or one of its ancestors (reported, not refused).
+    /// A mount where it reaches the daemon's mount namespace (S5 §1.4):
+    /// directly on a guarded inode -- refused -- or on anything else under a
+    /// guarded directory, or over an ancestor of one -- reported, not
+    /// refused.
     Mount = 8,
     /// A change to the daemon's resource limits by anyone but the daemon.
     Rlimit = 9,

@@ -491,7 +491,10 @@ pub unsafe fn path_marks(path: *const c_void) -> u32 {
     shim_path_marks(path) as u32
 }
 
-/// The marks on a `struct path*`'s own inode only.
-pub unsafe fn path_own_marks(path: *const c_void) -> u32 {
-    shim_path_own_marks(path) as u32
+/// The marks on a `struct path*`'s own inode only; `None` when unreadable.
+pub unsafe fn path_own_marks(path: *const c_void) -> Option<u32> {
+    match shim_path_own_marks(path) {
+        m if m >= 0 => Some(m as u32),
+        _ => None,
+    }
 }

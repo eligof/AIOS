@@ -93,7 +93,10 @@ pub fn guard_message(reason: GuardReason) -> &'static str {
              propagation change of it or a mount it hangs under)"
         }
         GuardReason::Cgroup => "refused: a write to sentineld's cgroup",
-        GuardReason::Mount => "a mount over Sentinel's files or one of their parent directories",
+        GuardReason::Mount => {
+            "a mount on Sentinel's files (refused) or over one of their parent directories \
+             (reported)"
+        }
         GuardReason::Loader => {
             "refused: a change to what PID 1 reads or runs when it starts again (ld.so.preload, \
              ld.so.cache, systemd's system.conf and system.conf.d, /run/nextroot, a mount on or \

@@ -21,9 +21,12 @@
 #      interpreter bind-mounted in a private mount namespace load nothing;
 #  (e) nothing reaches the kernel side but through the guard (S5 §1.2): an
 #      impostor (the same bytes at another inode) is refused the pins; the
-#      trusted binary in a private mount namespace does not start; shown a
-#      fresh bpffs over the live one it loads no second kernel side, and
-#      shown a forged pin set it does not drive it; a decoy GUARDED_BPF,
+#      trusted binary in a private mount namespace does not start; nothing
+#      mounts on the pin directory (S5 §1.4: a guarded inode); shown a fresh
+#      bpffs where the pins were -- through a tmpfs over /sys/fs, an
+#      ancestor, which is reported, not refused -- it loads no second kernel
+#      side, and shown a forged pin set there it does not drive it; a decoy
+#      GUARDED_BPF,
 #      bound to an LSM program that is not Sentinel's, stops no restart
 #      and is reported;
 #  (c) the refusals, the one in (a) made while no daemon ran included, reach
@@ -91,12 +94,7 @@ BIN=$D/a/sentineld
 echo "btrfs: $D/a/sentineld and $D/b/sentineld are both inode $(stat -c %i $BIN) of subvolume 5"
 
 ready() {
-    i=0
-    until grep -qF "sentineld: ready" "$D/err$1" 2>/dev/null; do
-        i=$((i + 1))
-        [ "$i" -le 50 ] || { echo "ASSERT FAIL: daemon $1 never became ready"; cat "$D/err$1"; exit 1; }
-        sleep 0.2
-    done
+    wait_ready "$D/err$1"
 }
 # Wait (bounded) for a child to exit without signalling it: a trusted process
 # refuses signals. /proc/<pid>/status makes no ptrace check (stat would).
@@ -197,12 +195,21 @@ trusted_start() { # tag: start the trusted binary, which must stop at the kernel
 P=/sys/fs/bpf/aios-sentinel
 MAPS=$(ls $P/maps)
 LINKS=$(ls $P/links)
-mount -t bpf none $P
+rc=0
+mount -t bpf none $P 2>/dev/null || rc=$?
+[ "$rc" -ne 0 ] || { echo "ASSERT FAIL: root mounted a bpffs on the pin directory"; exit 1; }
+! grep -qF " $P " /proc/self/mounts || { echo "ASSERT FAIL: a mount covers the pin directory"; exit 1; }
+echo "(e) nothing mounts on the pin directory"
+# A tmpfs over /sys/fs, an ancestor of the pins (reported, not refused),
+# and a fresh bpffs in it: the pins' path now resolves there.
+mount -t tmpfs none /sys/fs
+mkdir /sys/fs/bpf
+mount -t bpf none /sys/fs/bpf
 trusted_start fresh
 assert_contains $D/err-fresh "is already loaded"
-umount $P
+umount /sys/fs/bpf
 echo "(e) the trusted binary over a fresh bpffs did not load a second kernel side"
-mount -t bpf none $P
+mount -t bpf none /sys/fs/bpf
 mkdir -p $P/maps $P/links
 # shellcheck disable=SC2046 # one path per pin
 $D/bpf_ops pin-maps $(for m in $MAPS; do echo "$P/maps/$m"; done) \
@@ -210,7 +217,9 @@ $D/bpf_ops pin-maps $(for m in $MAPS; do echo "$P/maps/$m"; done) \
 trusted_start forged
 assert_contains $D/err-forged "reusing the pinned kernel side"
 assert_contains $D/err-forged "is not the live kernel side"
-umount $P
+umount /sys/fs/bpf
+umount /sys/fs
+[ -e $P/maps/CONFIG ] || { echo "ASSERT FAIL: the pins are not back"; exit 1; }
 echo "(e) the trusted binary over a forged pin set did not drive it"
 # A decoy -- a map named and shaped like GUARDED_BPF, holding a key, bound
 # (BPF_PROG_BIND_MAP) to an LSM program that is not Sentinel's -- must not
@@ -418,7 +427,7 @@ for a in alerts:
     ev = a.get("event") or {}
     if a.get("severity") == "critical" and a.get("outcome") == "denied":
         seen.add(ev.get("guard"))
-missing = {"file", "signal", "rlimit", "bpf-fd", "oom-adj", "perf"} - seen
+missing = {"file", "signal", "rlimit", "bpf-fd", "oom-adj", "perf", "mount"} - seen
 if missing:
     print("ASSERT FAIL: no critical, denied self-guard alert for", sorted(missing))
     sys.exit(1)

@@ -10,10 +10,12 @@
 # private with mount(2). Allowed: a map that is not Sentinel's, reopened by
 # id; a socket filter; unmounting the bpffs' copy in a private mount
 # namespace (systemd's PrivateNetwork= does that in every such service;
-# the copy keeps no pin alive) and an unrelated bpffs. What no LSM hook
-# sees is answered by the daemon's mount watch, with a critical
-# bpffs-tamper alert: a mount over the pin directory is unmounted, and a
-# propagation change through mount_setattr(2) is guarded as it is. A
+# the copy keeps no pin alive) and an unrelated bpffs. A mount on the pin
+# directory is refused by the file guard (S5 §1.4: it is a guarded inode).
+# What no LSM hook sees is answered by the daemon's mount watch, with a
+# critical bpffs-tamper alert: a propagation change through
+# mount_setattr(2) is guarded as it is (guard_bpf_dead shows the watch
+# unmounting a mount over the pin directory, made with the guard off). A
 # recursive bind of /sys under a tmpfs, whose lazy unmount would carry the
 # bpffs away through the copies' peer groups, is refused (guard_bpf_dead
 # shows it, and peer-group churn, refused with no daemon running). The old
@@ -48,12 +50,7 @@ CC=$(command -v cc || command -v clang)
 ./target/debug/sentineld --config /nonexistent/sentinel.toml --rules $D/rules --alerts $D/alerts \
     --socket $D/sock --state $D/state >$D/out 2>$D/err &
 DAEMON=$!
-i=0
-until grep -qF "sentineld: ready" $D/err 2>/dev/null; do
-    i=$((i + 1))
-    [ "$i" -le 50 ] || { echo "ASSERT FAIL: never became ready"; cat $D/err; exit 1; }
-    sleep 0.2
-done
+wait_ready $D/err
 
 line=$(grep -F "guarding BPF objects" $D/err) || { echo "ASSERT FAIL: no guarded-object list"; cat $D/err; exit 1; }
 echo "$line"
@@ -140,15 +137,13 @@ watch_for() { # desc: wait for one more tamper report than $before
     done
     grep "sentineld: mount watch: " $D/err | tail -1
 }
-# (1) A mount over the pin directory (no mount root of the guard's: a
-# mount there is no business of the bpffs guard) hides the pins: the watch
-# unmounts it.
-before=$(tampers)
-mount -t tmpfs none /sys/fs/bpf/aios-sentinel
-watch_for "a mount over the pin directory"
-assert_contains $D/err "they are unmounted"
-[ -e /sys/fs/bpf/aios-sentinel/maps/CONFIG ] || { echo "ASSERT FAIL: the pins are still hidden"; exit 1; }
-expect errno=1 "BPF_OBJ_GET of an uncovered pin" $D/bpf_ops obj-get /sys/fs/bpf/aios-sentinel/maps/CONFIG
+# (1) A mount on the pin directory (no mount root of the bpffs guard's)
+# would hide the pins: the file guard refuses it, the pin directory being a
+# guarded inode (S5 §1.4).
+refused "mount a tmpfs on the pin directory" mount -t tmpfs none /sys/fs/bpf/aios-sentinel
+! grep -qF " /sys/fs/bpf/aios-sentinel " /proc/self/mounts || {
+    echo "ASSERT FAIL: a mount covers the pin directory"; exit 1; }
+[ -e /sys/fs/bpf/aios-sentinel/maps/CONFIG ] || { echo "ASSERT FAIL: the pins are hidden"; exit 1; }
 # (2) mount_setattr(2) changes /sys's propagation with no LSM hook: the
 # watch guards the mounts as they are now.
 before=$(tampers)
@@ -162,7 +157,7 @@ sleep 1
 $CLI alerts --json >$D/alerts.json 2>&1 || { echo "ASSERT FAIL: alerts failed"; cat $D/alerts.json; exit 1; }
 n=$(grep -c '"rule": "self-guard"' $D/alerts.json || true)
 echo "self-guard alerts: $n"
-[ "$n" -ge 17 ] || { echo "ASSERT FAIL: want 17 self-guard alerts (3 ids, 3 pins, 1 load, 10 mount changes), got $n"; exit 1; }
+[ "$n" -ge 17 ] || { echo "ASSERT FAIL: want 17 self-guard alerts (3 ids, 2 pins, 1 load, 10 mount changes, 1 mount on the pin directory), got $n"; exit 1; }
 python3 - $D/alerts.json <<'PY'
 import json, sys
 seen = {}
@@ -174,7 +169,7 @@ for a in json.load(open(sys.argv[1])):
     g = (a.get("event") or {}).get("guard")
     seen[g] = seen.get(g, 0) + 1
 print("critical self-guard refusals by guard:", seen)
-want = {"bpf-fd": 6, "bpf-load": 1, "umount": 10}
+want = {"bpf-fd": 5, "bpf-load": 1, "umount": 10, "mount": 1}
 short = {g: n for g, n in want.items() if seen.get(g, 0) < n}
 if short:
     print("ASSERT FAIL: too few refusals for", short)
@@ -182,6 +177,6 @@ if short:
 PY
 n=$(grep -c '"rule": "bpffs-tamper"' $D/alerts.json || true)
 echo "bpffs-tamper alerts: $n"
-[ "$n" -ge 2 ] || { echo "ASSERT FAIL: want 2 bpffs-tamper alerts (the cover, the propagation change), got $n"; exit 1; }
+[ "$n" -ge 1 ] || { echo "ASSERT FAIL: want a bpffs-tamper alert (the propagation change), got $n"; exit 1; }
 # The daemon stays up: the self-guard refuses our signals; VM teardown reaps it.
 echo "guard_bpf_fd: PASS"

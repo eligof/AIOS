@@ -582,6 +582,58 @@ pub fn guard_setattr(ctx: LsmContext) -> i32 {
     }
 }
 
+/// inode_file_setattr(dentry, fa, ret@2): the flags `chattr` sets -- through
+/// `FS_IOC_SETFLAGS`, `FS_IOC_FSSETXATTR` and `file_setattr(2)`, which all go
+/// through `vfs_fileattr_set` and never through inode_setattr. Its target
+/// is opened read-only, so the write-open guard never sees it either. An
+/// immutable or append-only flag on the store's files or directory stops
+/// the store; on sentineld's executable or PID 1's code, it blocks updates.
+#[lsm(hook = "inode_file_setattr")]
+pub fn guard_fileattr(ctx: LsmContext) -> i32 {
+    unsafe {
+        let ret: i64 = ctx.arg(2);
+        if ret != 0 {
+            return ret as i32;
+        }
+        if !selfguard_on() {
+            return 0;
+        }
+        file_guard(shim::dentry_marks(ctx.arg(0)))
+    }
+}
+
+/// inode_setxattr(idmap, dentry, name, value, size, flags, ret@6): an
+/// extended attribute of a guarded inode -- `security.capability` on
+/// sentineld's executable or PID 1's code among them.
+#[lsm(hook = "inode_setxattr")]
+pub fn guard_setxattr(ctx: LsmContext) -> i32 {
+    unsafe {
+        let ret: i64 = ctx.arg(6);
+        if ret != 0 {
+            return ret as i32;
+        }
+        if !selfguard_on() {
+            return 0;
+        }
+        file_guard(shim::dentry_marks(ctx.arg(1)))
+    }
+}
+
+/// inode_removexattr(idmap, dentry, name, ret@3): the same, removed.
+#[lsm(hook = "inode_removexattr")]
+pub fn guard_removexattr(ctx: LsmContext) -> i32 {
+    unsafe {
+        let ret: i64 = ctx.arg(3);
+        if ret != 0 {
+            return ret as i32;
+        }
+        if !selfguard_on() {
+            return 0;
+        }
+        file_guard(shim::dentry_marks(ctx.arg(1)))
+    }
+}
+
 /// path_link(old_dentry, const struct path *new_dir, new_dentry, ret@3):
 /// the source as well as the destination, so no new name for a guarded
 /// file appears anywhere, and none appears in a guarded directory.
@@ -656,28 +708,37 @@ pub fn guard_symlink(ctx: LsmContext) -> i32 {
     }
 }
 
-/// Report -- never refuse -- a mount placed on a guarded inode or anything
-/// under a guarded directory (`GM_GUARD` on the target or an ancestor), or
-/// on an ancestor of one (`GM_ANCESTOR` on the target itself), where it
-/// reaches the daemon's mount namespace: made there, or on a shared mount
-/// whose peer carries it there (S5 §1.4). The daemon writes through the fds
-/// it holds, so such a mount redirects nothing, and mounts over `/var` or
-/// `/var/log` have legitimate uses; it is still worth a critical alert. A
-/// mount in any other namespace (every sandboxed service's) cannot reach
-/// the daemon. Called after every refusal of the mount hooks, so the
-/// daemon and PID 1 as systemd-shutdown are not reported either. An
-/// unreadable target is reported.
-unsafe fn note_mount(path: *const c_void) {
-    let Some((mnt, _)) = shim::path_parts(path) else {
-        report(GuardReason::Mount, false);
-        return;
+/// The file guard's mount rule (S5 §1.4), for a mount placed on `path`
+/// where it reaches the daemon's mount namespace -- made there, or on a
+/// shared mount whose peer carries it there. One directly on a guarded
+/// inode (`GM_GUARD` on the target itself: the store or pin directory, an
+/// entry of one, sentineld's executable, PID 1's code) is refused: a
+/// restart resolving the store's path would find the overmount. One on
+/// anything else under a guarded directory (`GM_GUARD` on an ancestor), or
+/// on an ancestor of one (`GM_ANCESTOR` on the target itself), is reported,
+/// not refused: the daemon writes through the fds it holds, so it
+/// redirects nothing, and mounts over `/var` or `/var/log` have legitimate
+/// uses. A mount in any other namespace (every sandboxed service's) cannot
+/// reach the daemon. Called after every refusal the mount hooks already
+/// make, so the daemon and PID 1 as systemd-shutdown never get here.
+/// Decided before any event is built; a target whose marks cannot be read
+/// is refused where it may reach the daemon.
+unsafe fn mount_guard(path: *const c_void) -> i32 {
+    let reach = match shim::path_parts(path) {
+        Some((mnt, _)) => reaches_pid1(mnt),
+        None => None,
     };
-    if reaches_pid1(mnt) == Some(false) {
-        return;
+    if reach == Some(false) {
+        return 0;
     }
-    let m = (shim::path_marks(path) & GM_GUARD) | (shim::path_own_marks(path) & GM_ANCESTOR);
-    if m != 0 {
-        report(GuardReason::Mount, false);
+    match shim::path_own_marks(path) {
+        Some(own) if own & GM_GUARD == 0 => {
+            if (shim::path_marks(path) & GM_GUARD) | (own & GM_ANCESTOR) != 0 {
+                report(GuardReason::Mount, false);
+            }
+            0
+        }
+        _ => refuse(GuardReason::Mount),
     }
 }
 
@@ -1111,7 +1172,8 @@ pub fn guard_umount(ctx: LsmContext) -> i32 {
 /// out from under its guarded parents lets an unmount of the new parent take
 /// them; making a guarded mount a peer of another (set-group), or mounting
 /// over one -- hiding the pins -- is refused as well. A mount placed on a
-/// directory inside a guarded mount is not. PID 1 and the daemon (which
+/// directory inside a guarded mount is not, unless the file guard's mount
+/// rule (`mount_guard`) refuses or reports it. PID 1 and the daemon (which
 /// mounts a fresh bpffs to pin again) are exempt. Fails closed.
 #[lsm(hook = "move_mount")]
 pub fn guard_move_mount(ctx: LsmContext) -> i32 {
@@ -1136,10 +1198,8 @@ pub fn guard_move_mount(ctx: LsmContext) -> i32 {
             None => None,
         };
         match (from, to) {
-            (Some(false), Some(false)) => {
-                note_mount(ctx.arg(1));
-                0
-            }
+            // The file guard's mount rule (S5 §1.4).
+            (Some(false), Some(false)) => mount_guard(ctx.arg(1)),
             _ => refuse(GuardReason::Umount),
         }
     }
@@ -1175,6 +1235,7 @@ unsafe fn over_pins(path: *const c_void) -> Option<bool> {
 /// unbindable) of one of the daemon's guarded mounts is refused -- it would
 /// let a peer elsewhere, or none, decide what unmounts it -- and so is a new
 /// mount or a bind over one, which would hide the pins. A remount is not.
+/// The file guard's mount rule (`mount_guard`) follows every refusal.
 /// PID 1 and the daemon are exempt. Fails closed. (`mount_setattr(2)`
 /// reaches no LSM hook on 7.3: the daemon's mount watch answers that one.)
 #[lsm(hook = "sb_mount")]
@@ -1216,12 +1277,12 @@ pub fn guard_sb_mount(ctx: LsmContext) -> i32 {
         if flags & (MS_PROPAGATION | MS_REMOUNT) == 0 && mount_over_loader(ctx.arg(1)) != Some(false) {
             return refuse(GuardReason::Loader);
         }
-        // A new mount or a bind over Sentinel's files or an ancestor:
-        // reported, not refused (S5 §1.4). A move in the daemon's
+        // A new mount or a bind on Sentinel's files (refused) or over an
+        // ancestor of them (reported) (S5 §1.4). A move in the daemon's
         // namespace was refused above; one elsewhere lands there only
-        // through a shared parent, which `note_mount` reads.
+        // through a shared parent, which `mount_guard` reads.
         if flags & (MS_PROPAGATION | MS_REMOUNT) == 0 {
-            note_mount(ctx.arg(1));
+            return mount_guard(ctx.arg(1));
         }
         0
     }

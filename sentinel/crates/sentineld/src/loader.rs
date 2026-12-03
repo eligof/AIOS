@@ -44,7 +44,7 @@ pub const MAP_NAMES: [&str; 21] = [
 /// its own setup `bpf()` calls; the BPF-object and bpffs guards come just
 /// before it (S5 §1.2), and the check of what a `bpf_loaders` executable
 /// loads (S5 §1.3).
-pub const LSM_PROGRAMS: [(&str, &str); 31] = [
+pub const LSM_PROGRAMS: [(&str, &str); 34] = [
     ("exec_commit", "bprm_committed_creds"),
     ("task_alloc", "task_alloc"),
     ("exec", "bprm_check_security"),
@@ -64,6 +64,9 @@ pub const LSM_PROGRAMS: [(&str, &str); 31] = [
     ("guard_rename", "path_rename"),
     ("guard_truncate", "path_truncate"),
     ("guard_setattr", "inode_setattr"),
+    ("guard_fileattr", "inode_file_setattr"),
+    ("guard_setxattr", "inode_setxattr"),
+    ("guard_removexattr", "inode_removexattr"),
     ("guard_link", "path_link"),
     ("guard_mkdir", "path_mkdir"),
     ("guard_mknod", "path_mknod"),
@@ -87,7 +90,7 @@ pub const OTHER_PROGRAMS: [&str; 4] = ["fork", "exit", "write_refused", "memfd"]
 /// gives no `FdLink` for a `TracePointLink`, so there is nothing to pin. A
 /// restart that reuses the pins therefore re-attaches that one program —
 /// cheap, and the alternative is losing memfd events after every restart.
-pub const PINNED_LINKS: [&str; 34] = [
+pub const PINNED_LINKS: [&str; 37] = [
     "exec_commit",
     "task_alloc",
     "exec",
@@ -107,6 +110,9 @@ pub const PINNED_LINKS: [&str; 34] = [
     "guard_rename",
     "guard_truncate",
     "guard_setattr",
+    "guard_fileattr",
+    "guard_setxattr",
+    "guard_removexattr",
     "guard_link",
     "guard_mkdir",
     "guard_mknod",
@@ -303,8 +309,6 @@ pub struct RealKernel {
     /// A second handle on EVENTS, whose first the drain thread owns: what a
     /// re-pin pins.
     events: aya::maps::MapData,
-    /// The directories the file guard marks (the pin directory among them).
-    guarded: Vec<PathBuf>,
     /// An fd per inode the file guard marks (S5 §1.4): a `FileId` names the
     /// inode only while it lives, and these keep every marked one alive.
     held: sentinel_sys::marks::HeldMarks,
@@ -508,7 +512,6 @@ impl RealKernel {
             _instance_lock: lock,
             links,
             events,
-            guarded: st.guarded.to_vec(),
             held: sentinel_sys::marks::HeldMarks::default(),
             system_dirs: st.system_dirs.clone(),
             mounts: Vec::new(),
@@ -706,12 +709,14 @@ impl RealKernel {
             _instance_lock: lock,
             links,
             events,
-            guarded: st.guarded.to_vec(),
             held,
             system_dirs: st.system_dirs.clone(),
             mounts,
         };
         k.pin_all()?;
+        // The pins exist only now: mark each, so a mount on one is refused
+        // as a mount on any guarded inode is (S5 §1.4).
+        k.mark_pins()?;
         k.guard_own_objects()?;
         Ok(k)
     }
@@ -727,11 +732,16 @@ impl RealKernel {
         set_array(&mut self.bpf, "CONFIG", 0, PodConfig(cfg))
     }
 
-    /// Mark the guarded directories again: a re-pin makes the pin
-    /// directory anew, on a fresh bpffs.
-    fn mark_dirs(&mut self) -> Result<(), KernelError> {
+    /// Mark the pin directory and every pin in it: a first start pins
+    /// only after marking, and a re-pin makes them anew on a fresh bpffs.
+    fn mark_pins(&mut self) -> Result<(), KernelError> {
         let mut ids = hash_map::<FileIdKey, u32>(&mut self.bpf, "GUARD_IDS")?;
-        mark_guarded(&mut ids, &self.guarded, Vec::new(), &mut self.held)
+        mark_guarded(
+            &mut ids,
+            &[PathBuf::from(PIN_ROOT)],
+            Vec::new(),
+            &mut self.held,
+        )
     }
 
     /// A marker for the alert store (S5 §1.4), on its own handle to this
@@ -908,7 +918,7 @@ impl RealKernel {
         }
         self._instance_lock = instance_lock(Path::new(PIN_ROOT))?;
         self.pin_all()?;
-        self.mark_dirs()?;
+        self.mark_pins()?;
         self.guard_own_objects()?;
         Ok(format!(
             "the bpffs holding Sentinel's pins (mount {was}) was taken from the daemon's mount \
@@ -2250,7 +2260,17 @@ mod tests {
         assert_eq!(by_prog["guard_sb_mount"], "sb_mount");
         assert_eq!(by_prog["guard_move_mount"], "move_mount");
         assert_eq!(by_prog["guard_setattr"], "inode_setattr");
-        assert!(PINNED_LINKS.contains(&"guard_setattr"));
+        assert_eq!(by_prog["guard_fileattr"], "inode_file_setattr");
+        assert_eq!(by_prog["guard_setxattr"], "inode_setxattr");
+        assert_eq!(by_prog["guard_removexattr"], "inode_removexattr");
+        for p in [
+            "guard_setattr",
+            "guard_fileattr",
+            "guard_setxattr",
+            "guard_removexattr",
+        ] {
+            assert!(PINNED_LINKS.contains(&p), "{p} is pinned");
+        }
         assert!(MAP_NAMES.contains(&"GUARD_IDS"));
         assert!(!MAP_NAMES.contains(&"GUARDED_DIRS"));
     }
@@ -2357,7 +2377,7 @@ mod tests {
         assert_eq!(by_prog["guard_sigio"], "file_send_sigiotask");
         assert_eq!(by_prog["guard_rlimit"], "task_setrlimit");
         assert_eq!(by_prog["guard_pivotroot"], "sb_pivotroot");
-        assert_eq!(LSM_PROGRAMS.len(), 31);
+        assert_eq!(LSM_PROGRAMS.len(), 34);
         assert_eq!(by_prog["guard_perf"], "perf_event_alloc");
     }
 
@@ -2378,7 +2398,7 @@ mod tests {
         assert!(PINNED_LINKS.contains(&"guard_rlimit"));
         assert_eq!(MAP_NAMES.len(), 21);
         assert!(PINNED_LINKS.contains(&"guard_pivotroot"));
-        assert_eq!(PINNED_LINKS.len(), 34);
+        assert_eq!(PINNED_LINKS.len(), 37);
     }
 
     #[test]

@@ -15,8 +15,10 @@
 # restart (the static binary, on a fresh tmpfs, where its exec earns the
 # trust mark) reuses the pins and stores the refusals made while no daemon
 # ran as critical self-guard alerts. Started with --no-selfguard, nothing
-# refuses an unmount of the bpffs: the restart's mount watch pins every map
-# and link again on a fresh bpffs and raises a critical bpffs-tamper alert.
+# refuses a mount over the pin directory (with the guard on, the file guard
+# does): the restart's mount watch unmounts it; nor an unmount of the bpffs:
+# the watch pins every map and link again on a fresh bpffs. Each is a
+# critical bpffs-tamper alert.
 # The previous code (recorded peer groups, a watch only while the daemon
 # runs) lost the kernel side to both routes.
 set -eu
@@ -62,12 +64,7 @@ start() { # n [flags]: start the daemon, wait for it to be ready
     $BIN "$@" --config $D/sentinel.toml --rules $D/rules --alerts $D/alerts \
         --socket "$D/sock$n" --state "$D/state$n" >"$D/out$n" 2>"$D/err$n" &
     PID=$!
-    i=0
-    until grep -qF "sentineld: ready" "$D/err$n" 2>/dev/null; do
-        i=$((i + 1))
-        [ "$i" -le 100 ] || { echo "ASSERT FAIL: daemon $n never became ready"; cat "$D/err$n"; exit 1; }
-        sleep 0.2
-    done
+    wait_ready "$D/err$n"
 }
 expect() { # want desc cmd...
     want=$1
@@ -158,6 +155,18 @@ if seen.get("umount", 0) < 3 or seen.get("bpf-load", 0) < 3:
     sys.exit(1)
 PY
 
+# With the guard off, a mount over the pin directory hides the pins until
+# the mount watch unmounts it.
+mount -t tmpfs none /sys/fs/bpf/aios-sentinel
+i=0
+until grep -qF "they are unmounted" $D/err2; do
+    i=$((i + 1))
+    [ "$i" -le 100 ] || { echo "ASSERT FAIL: the mount watch left the pins covered"; cat $D/err2; exit 1; }
+    sleep 0.1
+done
+[ -e /sys/fs/bpf/aios-sentinel/maps/CONFIG ] || { echo "ASSERT FAIL: the pins are still hidden"; exit 1; }
+echo "uncovered: a mount over the pin directory, by the mount watch"
+
 # With the guard off, the bpffs unmounts: the mount watch pins again.
 umount -l /sys/fs/bpf || { echo "ASSERT FAIL: with --no-selfguard the bpffs did not unmount"; exit 1; }
 i=0
@@ -171,7 +180,8 @@ grep -F "mount watch:" $D/err2
 [ -e /sys/fs/bpf/aios-sentinel/links/guard_umount ] || { echo "ASSERT FAIL: no link pins after the re-pin"; exit 1; }
 sleep 1
 $CLI --socket $D/sock2 alerts --json >$D/alerts2.json 2>&1
-assert_contains $D/alerts2.json '"rule": "bpffs-tamper"'
+n=$(grep -c '"rule": "bpffs-tamper"' $D/alerts2.json || true)
+[ "$n" -ge 2 ] || { echo "ASSERT FAIL: want 2 bpffs-tamper alerts (the cover, the re-pin), got $n"; exit 1; }
 [ "$(cat $D/state2)" = "ok" ] || { echo "ASSERT FAIL: state is $(cat $D/state2)"; exit 1; }
 test -d "/proc/$PID" || { echo "ASSERT FAIL: the restarted daemon died"; cat $D/err2; exit 1; }
 # D2 stays up; VM teardown reaps it.

@@ -364,19 +364,25 @@ int shim_path_marks(const void *path)
 	return walk_marks(d);
 }
 
-/* The marks on a struct path*'s own inode only (a mount point's
- * GM_ANCESTOR). */
+/* The marks on a struct path*'s own inode only (a mount point's GM_GUARD,
+ * which refuses the mount, or GM_ANCESTOR, which reports it); negative
+ * when the inode or its identity cannot be read: the caller fails closed. */
 int shim_path_own_marks(const void *path)
 {
 	const struct path *p = path;
 	const struct dentry *d = 0;
 	const struct inode *inode = 0;
+	struct sentinel_file_id id;
+	__u32 *m;
 
 	if (BPF_CORE_READ_INTO(&d, p, dentry) || !d)
-		return 0;
-	if (BPF_CORE_READ_INTO(&inode, d, d_inode))
-		return 0;
-	return marks_of(inode);
+		return -1;
+	if (BPF_CORE_READ_INTO(&inode, d, d_inode) || !inode)
+		return -1;
+	if (file_id_of(inode, &id))
+		return -1;
+	m = bpf_map_lookup_elem((void *)&GUARD_IDS, &id);
+	return m ? (int)*m : 0;
 }
 
 /* For S5 §3 (exe_on, the lockdown /usr check) as much as for §1. */

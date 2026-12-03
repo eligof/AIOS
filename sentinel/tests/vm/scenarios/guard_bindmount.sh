@@ -1,11 +1,13 @@
 #!/bin/sh
 # Runs inside the VM as root. S5 §1.4: a bind mount of a guarded directory
-# reaches the same inodes, so writes through it are refused. A mount over
-# the guarded directory -- through the new mount API (move_mount) and through
-# mount(2) -- or over one of its ancestors raises a critical alert and is not
-# refused; it redirects nothing, because the daemon writes through the
-# directory fd it holds. A mount beside them raises none. Keyed by mount id,
-# the old code refused nothing through the bind mount and reported no mount.
+# reaches the same inodes, so writes through it are refused. A mount on the
+# guarded directory -- through the new mount API (move_mount) and through
+# mount(2) -- or a bind on a file in it is refused: a restart resolving the
+# store's path would find the overmount. A mount over one of its ancestors
+# raises a critical alert and is not refused; it redirects nothing, because
+# the daemon writes through the directory fd it holds. A mount beside them
+# raises none. Keyed by mount id, the old code refused nothing through the
+# bind mount, and neither refused nor reported a mount.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 SENTINEL=$(cd "$HERE/../../.." && pwd)
@@ -38,12 +40,7 @@ TOML
 ./target/debug/sentineld --config /nonexistent/sentinel.toml --rules $D/rules --alerts $A \
     --socket $D/sock --state $D/state >$D/stdout 2>$D/err &
 DAEMON=$!
-i=0
-until grep -qF "sentineld: ready" $D/err 2>/dev/null; do
-    i=$((i + 1))
-    [ "$i" -le 50 ] || { echo "ASSERT FAIL: never became ready"; cat $D/err; exit 1; }
-    sleep 0.2
-done
+wait_ready $D/err
 
 eperm() {
     desc=$1
@@ -64,6 +61,22 @@ allowed() {
     [ "$rc" -eq 0 ] || { echo "ASSERT FAIL: $desc was refused (rc=$rc): $(cat $D/cmd.err)"; exit 1; }
     echo "allowed: $desc"
 }
+# A mount refused with EPERM, and not in place.
+mount_refused() { # desc target cmd...
+    desc=$1
+    target=$2
+    shift 2
+    rc=0
+    timeout 5 "$@" >$D/cmd.err 2>&1 || rc=$?
+    if [ "$rc" -eq 0 ] || ! grep -qiE "not permitted|permission denied|errno=1" $D/cmd.err; then
+        echo "ASSERT FAIL: $desc was not refused with EPERM (rc=$rc): $(cat $D/cmd.err)"
+        exit 1
+    fi
+    if grep -qF " $target " /proc/self/mounts; then
+        echo "ASSERT FAIL: $desc was mounted anyway"; exit 1
+    fi
+    echo "denied: $desc"
+}
 # The number of mount alerts the daemon wrote, read through the bind of the
 # directory it holds.
 mounts_stored() {
@@ -76,26 +89,27 @@ eperm "create through a bind mount" sh -c ": > $D/view/new"
 eperm "unlink through a bind mount" rm -f $D/view/alerts.jsonl
 eperm "rename through a bind mount" mv $D/view/alerts.jsonl $D/view/moved
 
-# A mount over the guarded directory is reported, and redirects nothing: the
-# daemon keeps writing to the directory fd it holds (visible via the bind).
-allowed "a tmpfs over the guarded directory (move_mount)" mount -t tmpfs tmpfs $A
-[ -z "$(ls -A $A)" ] || { echo "ASSERT FAIL: the overmount is not empty"; exit 1; }
+# A mount on the guarded directory, or on a file in it, is refused.
+: >$D/other/x
+mount_refused "a tmpfs on the guarded directory (move_mount)" $A mount -t tmpfs none $A
+mount_refused "a tmpfs on the guarded directory (mount(2))" $A python3 "$MOUNT_OPS" tmpfs-old $A
+mount_refused "a bind on a file in the guarded directory" $A/alerts.jsonl \
+    mount --bind $D/other/x $A/alerts.jsonl
+# A mount over an ancestor is reported and redirects nothing: the daemon
+# keeps writing to the directory fd it holds (visible via the bind) -- the
+# report itself lands there while the ancestor is covered.
+allowed "a tmpfs over an ancestor of the guarded directory" mount -t tmpfs none $D/var
+[ -z "$(ls -A $D/var)" ] || { echo "ASSERT FAIL: the overmount is not empty"; exit 1; }
 sleep 1
-[ "$(mounts_stored)" -eq 1 ] || {
-    echo "ASSERT FAIL: the mount alert is not in the held directory"; cat $D/view/alerts.jsonl; exit 1; }
-echo "reported: a tmpfs over the guarded directory (move_mount), stored in the held directory"
-umount $A
-out=$(python3 "$MOUNT_OPS" tmpfs-old $A) ||{ echo "ASSERT FAIL: mount(2) over the guarded directory: $out"; exit 1; }
-echo "allowed: a tmpfs over the guarded directory (mount(2))"
-umount $A
-allowed "a tmpfs over an ancestor of the guarded directory" mount -t tmpfs tmpfs $D/var
+[ "$(mounts_stored)" -eq 4 ] || {
+    echo "ASSERT FAIL: want 4 mount alerts in the held directory"; cat $D/view/alerts.jsonl; exit 1; }
+echo "reported: a tmpfs over an ancestor, stored in the held directory while it is covered"
 umount $D/var
-allowed "a tmpfs beside them (not reported)" mount -t tmpfs tmpfs $D/other
+allowed "a tmpfs beside them (not reported)" mount -t tmpfs none $D/other
 umount $D/other
 sleep 1
-[ "$(mounts_stored)" -eq 3 ] || {
-    echo "ASSERT FAIL: want 3 mount alerts stored"; cat $D/view/alerts.jsonl; exit 1; }
-echo "reported: the mount(2) over the guarded directory and the mount over its ancestor"
+[ "$(mounts_stored)" -eq 4 ] || {
+    echo "ASSERT FAIL: a mount beside them was reported"; cat $D/view/alerts.jsonl; exit 1; }
 
 test -d "/proc/$DAEMON" || { echo "ASSERT FAIL: the daemon died"; cat $D/err; exit 1; }
 $CLI verify >$D/verify 2>&1 || { echo "ASSERT FAIL: verify failed"; cat $D/verify; exit 1; }
@@ -112,9 +126,9 @@ for a in json.load(open(sys.argv[1])):
         k = ((a.get("event") or {}).get("guard"), a.get("outcome"))
         seen[k] = seen.get(k, 0) + 1
 print("self-guard alerts:", seen, "critical:", critical)
-want = {("file", "denied"): 4, ("mount", "alerted"): 3}
-if seen != want or critical != 7:
-    print("ASSERT FAIL: want", want, "and 7 critical")
+want = {("file", "denied"): 4, ("mount", "denied"): 3, ("mount", "alerted"): 1}
+if seen != want or critical != 8:
+    print("ASSERT FAIL: want", want, "and 8 critical")
     sys.exit(1)
 PY
 umount $D/view

@@ -59,7 +59,9 @@ struct vfsmount { struct dentry *mnt_root; struct super_block *mnt_sb; };
  * flexible array in an anonymous struct of an anonymous union; CO-RE
  * matches the member by name through them. */
 struct bpf_map { __u32 id; };
-struct bpf_prog_aux { __u32 id; };
+/* S5 §1.3, amendment 15b: kprobe_write_ctx (7.x) -- the verifier let a
+ * kprobe-type program write its pt_regs, as a uprobe may. */
+struct bpf_prog_aux { __u32 id; _Bool kprobe_write_ctx; };
 struct bpf_insn { __u8 code; __u8 regs; __s16 off; __s32 imm; };
 struct bpf_prog { struct bpf_prog_aux *aux; __u32 len; struct bpf_insn insnsi[]; };
 struct path { struct vfsmount *mnt; struct dentry *dentry; };
@@ -101,6 +103,6 @@ struct filename { const char *name; };
 struct nameidata { struct filename *name; };
 struct open_flags { int open_flag; __u16 mode; int acc_mode; int intent; int lookup_flags; };
 /* bpf_attr: BPF_PROG_LOAD's anonymous struct has __u32 prog_type first (matched by name). */
-union bpf_attr { struct { __u32 prog_type; }; };
+union bpf_attr { struct { __u32 prog_type; __u32 attach_btf_id; }; };
 #pragma clang attribute pop
 #endif

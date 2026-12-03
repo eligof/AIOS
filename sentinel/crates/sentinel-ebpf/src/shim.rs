@@ -84,6 +84,8 @@ unsafe extern "C" {
     fn shim_bpf_map_id(map: *const c_void, id: *mut u32) -> i32;
     fn shim_bpf_prog_id(prog: *const c_void, id: *mut u32) -> i32;
     fn shim_prog_len(prog: *const c_void, len: *mut u32) -> i32;
+    fn shim_bpf_attach_btf_id(attr: *const c_void, out: *mut u32) -> i32;
+    fn shim_prog_writes_ctx(prog: *const c_void) -> i32;
     fn shim_prog_insn(prog: *const c_void, i: u32, raw: *mut u64) -> i32;
     fn shim_mount_unique_id(vfsmnt: *const c_void, id: *mut u64) -> i32;
     fn shim_mount_walk_start(vfsmnt: *const c_void, w: *mut MountWalk);
@@ -331,6 +333,25 @@ pub unsafe fn bpf_prog_id(prog: *const c_void) -> Option<u32> {
         Some(v)
     } else {
         None
+    }
+}
+
+/// `attr->attach_btf_id` of a kernel `union bpf_attr*` (BPF_PROG_LOAD).
+pub unsafe fn bpf_attach_btf_id(attr: *const c_void) -> Option<u32> {
+    let mut v = 0u32;
+    if shim_bpf_attach_btf_id(attr, &mut v) == 0 {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+/// `prog->aux->kprobe_write_ctx` of a `struct bpf_prog*`; `None` when the
+/// kernel has no such field or it cannot be read.
+pub unsafe fn prog_writes_ctx(prog: *const c_void) -> Option<bool> {
+    match shim_prog_writes_ctx(prog) {
+        r if r >= 0 => Some(r == 1),
+        _ => None,
     }
 }
 

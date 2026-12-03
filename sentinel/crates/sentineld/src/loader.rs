@@ -1509,13 +1509,33 @@ fn btf_func_id(btf: &aya::Btf, name: &str) -> Option<u32> {
         .ok()
 }
 
+/// The vmlinux BTF id of the struct `name`, if the kernel has one.
+fn btf_struct_id(btf: &aya::Btf, name: &str) -> Option<u32> {
+    btf.id_by_type_name_kind(name, aya_obj::btf::BtfKind::Struct)
+        .ok()
+}
+
 /// `DENY_KFUNC_NAMES` resolved through `lookup` (plan amendment 15): the
 /// `(name, BTF id)` of each the kernel has, and the names it lacks.
 fn deny_kfunc_ids(
     lookup: impl Fn(&str) -> Option<u32>,
 ) -> (Vec<(&'static str, u32)>, Vec<&'static str>) {
+    resolve_names(&sentinel_common::wire::DENY_KFUNC_NAMES, lookup)
+}
+
+/// `DENY_STRUCT_OPS_NAMES` resolved through `lookup` (amendment 15b).
+fn deny_struct_ops_ids(
+    lookup: impl Fn(&str) -> Option<u32>,
+) -> (Vec<(&'static str, u32)>, Vec<&'static str>) {
+    resolve_names(&sentinel_common::wire::DENY_STRUCT_OPS_NAMES, lookup)
+}
+
+fn resolve_names(
+    names: &[&'static str],
+    lookup: impl Fn(&str) -> Option<u32>,
+) -> (Vec<(&'static str, u32)>, Vec<&'static str>) {
     let (mut found, mut missing) = (Vec::new(), Vec::new());
-    for name in sentinel_common::wire::DENY_KFUNC_NAMES {
+    for &name in names {
         match lookup(name) {
             Some(id) => found.push((name, id)),
             None => missing.push(name),
@@ -1524,11 +1544,13 @@ fn deny_kfunc_ids(
     (found, missing)
 }
 
-/// Make `DENY_KFUNCS` the BTF ids of `DENY_KFUNC_NAMES` in `btf`, the
+/// Make `DENY_KFUNCS` the BTF ids of `DENY_KFUNC_NAMES` (functions) and
+/// `DENY_STRUCT_OPS_NAMES` (structs, amendment 15b) in `btf`, the
 /// kernel's, and mark the set resolved (plan amendment 15). A name the
-/// kernel lacks is skipped: nothing can call it. Without the kernel's BTF
+/// kernel lacks is skipped: nothing can use it. Without the kernel's BTF
 /// the set is left unresolved -- the marker goes first -- and the guard
-/// refuses every kfunc call to all but the daemon and PID 1.
+/// refuses every kfunc call to all but the daemon and PID 1, and every
+/// struct_ops load to all but the daemon.
 fn reseed_deny_kfuncs(bpf: &mut aya::Ebpf, btf: Option<&aya::Btf>) -> Result<(), KernelError> {
     use sentinel_common::wire::DENY_KFUNCS_RESOLVED as RESOLVED;
     let ids: Option<Vec<u32>> = btf.map(|btf| {
@@ -1539,14 +1561,26 @@ fn reseed_deny_kfuncs(bpf: &mut aya::Ebpf, btf: Option<&aya::Btf>) -> Result<(),
         for name in &missing {
             eprintln!("sentineld: kfunc {name} is not in the kernel's BTF: nothing to refuse");
         }
-        found.into_iter().map(|(_, id)| id).collect()
+        // No sched_ext scheduler while the guard is on: one can starve the
+        // daemon under the watchdog, and AIOS ships none.
+        let (ops, ops_missing) = deny_struct_ops_ids(|n| btf_struct_id(btf, n));
+        for (name, id) in &ops {
+            eprintln!(
+                "sentineld: struct_ops {name} refused to every program (btf id {id}): no \
+                 sched_ext scheduler while the guard is on"
+            );
+        }
+        for name in &ops_missing {
+            eprintln!("sentineld: struct_ops {name} is not in the kernel's BTF: nothing to refuse");
+        }
+        found.into_iter().chain(ops).map(|(_, id)| id).collect()
     });
     let mut m = hash_map::<u32, u8>(bpf, "DENY_KFUNCS")?;
     let keys: Vec<u32> = m.keys().filter_map(Result::ok).collect();
     if ids.is_none() {
         eprintln!(
             "sentineld: warning: the kfunc deny set is unknown: every kfunc call is refused \
-             but the daemon's and PID 1's"
+             but the daemon's and PID 1's, and every struct_ops load but the daemon's"
         );
         if keys.contains(&RESOLVED) {
             m.remove(&RESOLVED)
@@ -2366,6 +2400,28 @@ mod tests {
             sentinel_common::wire::DENY_KFUNC_NAMES.len() - 1
         );
         assert!(!missing.contains(&"bpf_send_signal_task"));
+    }
+
+    #[test]
+    fn a_denied_struct_ops_type_the_kernel_lacks_is_skipped() {
+        let (found, missing) = deny_struct_ops_ids(|n| (n == "sched_ext_ops").then_some(125828));
+        assert_eq!(found, vec![("sched_ext_ops", 125828)]);
+        assert_eq!(missing, vec!["sched_ext_ops_cid"]);
+    }
+
+    #[test]
+    fn the_running_kernel_names_struct_sched_ext_ops() {
+        // Skip where the BTF is unreadable or the kernel has no sched_ext.
+        let Ok(btf) = aya::Btf::from_sys_fs() else {
+            return;
+        };
+        let Some(id) = btf_struct_id(&btf, "sched_ext_ops") else {
+            return;
+        };
+        assert_ne!(id, sentinel_common::wire::DENY_KFUNCS_RESOLVED);
+        // By kind: no function bears the struct's name.
+        assert_eq!(btf_func_id(&btf, "sched_ext_ops"), None);
+        assert_eq!(btf_struct_id(&btf, "bpf_send_signal_task"), None);
     }
 
     #[test]

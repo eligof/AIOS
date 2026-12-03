@@ -9,6 +9,12 @@
  *   bpf_ops prog TYPE                          load a 2-instruction program of TYPE:
  *       kprobe tracepoint raw_tp perf_event tracing lsm ext socket_filter
  *       sched_cls cgroup_skb cgroup_sock cgroup_device cgroup_sock_addr syscall
+ *       uprobe_multi (a kprobe-type program for a uprobe_multi link)
+ *   bpf_ops ctxwrite TYPE                      load a TYPE program that writes its context
+ *                                              (pt_regs ip, as a uprobe on 7.x may)
+ *   bpf_ops struct_ops ID MEMBER [vmlinux]     load a struct_ops program for member
+ *                                              MEMBER of the struct of BTF id ID, naming
+ *                                              it through a vmlinux BTF fd if asked
  *   bpf_ops helper TYPE N                      load a TYPE program calling helper N
  *                                              with arguments the verifier accepts
  *   bpf_ops kfunc TYPE ID                      load a TYPE program calling the kfunc
@@ -181,6 +187,7 @@ static const struct prog_kind {
 	{ "cgroup_device", BPF_PROG_TYPE_CGROUP_DEVICE, BPF_CGROUP_DEVICE, 0 },
 	{ "cgroup_sock_addr", BPF_PROG_TYPE_CGROUP_SOCK_ADDR, BPF_CGROUP_INET4_CONNECT, 0 },
 	{ "syscall", BPF_PROG_TYPE_SYSCALL, 0, BPF_F_SLEEPABLE },
+	{ "uprobe_multi", BPF_PROG_TYPE_KPROBE, BPF_TRACE_UPROBE_MULTI, 0 },
 };
 
 static struct bpf_insn ins(uint8_t code, uint8_t dst, uint8_t src, int16_t off, int32_t imm)
@@ -321,6 +328,46 @@ static int task(const char *type, const char *pid, const char *from, const char 
 	return done(sys_bpf(BPF_PROG_TEST_RUN, &a));
 }
 
+/* A program that zeroes pt_regs->ip (x86-64: the 17th word) of its context:
+ * attached as a uprobe in a process, it would crash it (S5 §1.3). */
+static int ctxwrite(const char *type)
+{
+	struct bpf_insn insn[] = {
+		ins(BPF_ST | BPF_MEM | BPF_DW, BPF_REG_1, 0, 16 * 8, 0),
+		MOV_IMM(BPF_REG_0, 0),
+		EXIT(),
+	};
+
+	return load(type, insn, 3);
+}
+
+/* A struct_ops program returning 0 for member `member` (its index) of the
+ * struct of vmlinux BTF id `id`; with `vmlinux`, the struct is named through
+ * a vmlinux BTF fd (attach_btf_obj_fd) instead of by its id alone. */
+static int struct_ops(const char *id, const char *member, int vmlinux)
+{
+	struct bpf_insn insn[] = { MOV_IMM(BPF_REG_0, 0), EXIT() };
+	union bpf_attr a;
+	long btf = 0;
+
+	if (vmlinux) {
+		memset(&a, 0, sizeof(a));
+		a.btf_id = 1; /* vmlinux's BTF */
+		btf = sys_bpf(BPF_BTF_GET_FD_BY_ID, &a);
+		if (btf < 0)
+			return done(btf);
+	}
+	memset(&a, 0, sizeof(a));
+	a.prog_type = BPF_PROG_TYPE_STRUCT_OPS;
+	a.expected_attach_type = atoi(member);
+	a.attach_btf_id = (uint32_t)atoi(id);
+	a.attach_btf_obj_fd = (uint32_t)btf;
+	a.insn_cnt = 2;
+	a.insns = (uint64_t)(uintptr_t)insn;
+	a.license = (uint64_t)(uintptr_t)"GPL";
+	return done(sys_bpf(BPF_PROG_LOAD, &a));
+}
+
 /* A bpf-to-bpf call (BPF_PSEUDO_CALL) of a subprogram returning 0. */
 static int subprog(const char *type)
 {
@@ -347,6 +394,8 @@ int main(int argc, char **argv)
 		return helper(argv[2], argv[3]);
 	if (argc == 4 && !strcmp(argv[1], "kfunc"))
 		return kfunc(argv[2], argv[3]);
+	if ((argc == 4 || argc == 5) && !strcmp(argv[1], "struct_ops"))
+		return struct_ops(argv[2], argv[3], argc == 5 && !strcmp(argv[4], "vmlinux"));
 	if ((argc == 6 || argc == 7) && !strcmp(argv[1], "task"))
 		return task(argv[2], argv[3], argv[4], argv[5], argc == 7 ? argv[6] : NULL);
 	if (argc != 3) {
@@ -367,6 +416,8 @@ int main(int argc, char **argv)
 		return prog(argv[2]);
 	if (!strcmp(argv[1], "subprog"))
 		return subprog(argv[2]);
+	if (!strcmp(argv[1], "ctxwrite"))
+		return ctxwrite(argv[2]);
 	fprintf(stderr, "unknown operation %s\n", argv[1]);
 	return 2;
 }

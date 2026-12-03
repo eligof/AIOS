@@ -18,11 +18,12 @@ use aya_ebpf::{macros::lsm, programs::LsmContext};
 use core::ffi::c_void;
 use sentinel_common::event::EventKind;
 use sentinel_common::wire::{
-    all_kfuncs_refused, bpf_guard_key, loader_prog_type, prog_insn_refused, FileId, GuardReason,
-    KVerdict, RawEvent, BPF_CMD_MAP_FD_HOOK, BPF_CMD_PROG_FD_HOOK, BPF_CMD_PROG_LOAD_HOOK,
-    BPF_KIND_LINK, BPF_KIND_MAP, BPF_KIND_MOUNT, BPF_KIND_PROG, CFG_SELFGUARD,
-    DENY_KFUNCS_RESOLVED, GM_ANCESTOR, GM_GUARD, MARK_DAEMON, MARK_LOADER, SYSFILE_KEEP,
-    SYSFILE_KILL_SWITCH, SYSFILE_LOADER, SYSFILE_USR,
+    all_kfuncs_refused, bpf_guard_key, ctx_write_refused, loader_prog_type, prog_insn_refused,
+    struct_ops_refused, FileId, GuardReason, KVerdict, RawEvent, BPF_CMD_MAP_FD_HOOK,
+    BPF_CMD_PROG_FD_HOOK, BPF_CMD_PROG_LOAD_HOOK, BPF_KIND_LINK, BPF_KIND_MAP, BPF_KIND_MOUNT,
+    BPF_KIND_PROG, BPF_PROG_TYPE_STRUCT_OPS, CFG_SELFGUARD, DENY_KFUNCS_RESOLVED, GM_ANCESTOR,
+    GM_GUARD, MARK_DAEMON, MARK_LOADER, SYSFILE_KEEP, SYSFILE_KILL_SWITCH, SYSFILE_LOADER,
+    SYSFILE_USR,
 };
 
 pub fn selfguard_on() -> bool {
@@ -899,8 +900,12 @@ unsafe fn prog_insns_refusal(prog: *const c_void, all_kfuncs: bool) -> Option<u3
 /// (`bpf_send_signal_task` signals any task) -- a root SYSCALL program run
 /// through BPF_PROG_TEST_RUN would otherwise kill the daemon. A loader
 /// loading one of its own types may call no kfunc at all, and while the
-/// deny set is not known no one but PID 1 may. Decided before any event is
-/// built; fails closed.
+/// deny set is not known no one but PID 1 may. No struct_ops program is
+/// loaded for a sched_ext scheduler (amendment 15b: one starves the
+/// daemon under the watchdog), and none at all while the deny set is not
+/// known: no sched_ext scheduler runs while the guard is on, AIOS ships
+/// none. A struct_ops map can register no BPF code but such programs'.
+/// Decided before any event is built; fails closed.
 #[lsm(hook = "bpf_prog_load")]
 pub fn guard_prog_load(ctx: LsmContext) -> i32 {
     unsafe {
@@ -911,22 +916,33 @@ pub fn guard_prog_load(ctx: LsmContext) -> i32 {
         if !selfguard_on() || exempt() {
             return 0;
         }
-        // attr is the kernel's copy, the one the bpf hook read; a type
-        // that cannot be read is taken for a loader type (the stricter).
-        let prog_type = shim::bpf_prog_type(ctx.arg(1));
-        let loader_type = prog_type.map(loader_prog_type).unwrap_or(true);
+        // attr is the kernel's copy, the one the bpf hook read.
+        let attr: *const c_void = ctx.arg(1);
+        let Some(prog_type) = shim::bpf_prog_type(attr) else {
+            return refuse_bpf_as(BPF_PROG_LOAD, 0, 0, GuardReason::BpfLoad);
+        };
+        let known = kfunc_denied(DENY_KFUNCS_RESOLVED);
+        if prog_type == BPF_PROG_TYPE_STRUCT_OPS {
+            // Reported as the load it is, naming the struct it attaches to.
+            match shim::bpf_attach_btf_id(attr) {
+                Some(id) if !struct_ops_refused(prog_type, id, known, kfunc_denied) => {}
+                id => {
+                    return refuse_bpf_as(
+                        BPF_PROG_LOAD,
+                        prog_type,
+                        id.unwrap_or(0),
+                        GuardReason::BpfLoad,
+                    )
+                }
+            }
+        }
         let all = all_kfuncs_refused(
-            current_marks() & MARK_LOADER != 0 && loader_type,
-            kfunc_denied(DENY_KFUNCS_RESOLVED),
+            current_marks() & MARK_LOADER != 0 && loader_prog_type(prog_type),
+            known,
             current_tgid() == 1,
         );
         match prog_insns_refusal(ctx.arg(0), all) {
-            Some(at) => refuse_bpf_as(
-                BPF_CMD_PROG_LOAD_HOOK,
-                prog_type.unwrap_or(0),
-                at,
-                GuardReason::BpfLoad,
-            ),
+            Some(at) => refuse_bpf_as(BPF_CMD_PROG_LOAD_HOOK, prog_type, at, GuardReason::BpfLoad),
             None => 0,
         }
     }
@@ -963,7 +979,15 @@ pub fn guard_bpf_prog(ctx: LsmContext) -> i32 {
         if !selfguard_on() || exempt() {
             return 0;
         }
-        match shim::bpf_prog_id(ctx.arg(0)) {
+        // Amendment 15b: the verifier has run, so a program that writes its
+        // context (a uprobe zeroing pt_regs' ip) is known by now.
+        let prog: *const c_void = ctx.arg(0);
+        let loader = current_marks() & MARK_LOADER != 0;
+        if ctx_write_refused(shim::prog_writes_ctx(prog), loader) {
+            let id = shim::bpf_prog_id(prog).unwrap_or(0);
+            return refuse_bpf_as(BPF_CMD_PROG_FD_HOOK, 0, id, GuardReason::BpfLoad);
+        }
+        match shim::bpf_prog_id(prog) {
             Some(id) if !bpf_guarded(BPF_KIND_PROG, id as u64) => 0,
             id => refuse_bpf(BPF_CMD_PROG_FD_HOOK, id.unwrap_or(0)),
         }

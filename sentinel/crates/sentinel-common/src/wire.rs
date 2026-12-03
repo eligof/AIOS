@@ -364,8 +364,8 @@ pub const fn loader_prog_type(t: u32) -> bool {
 /// (109) and `bpf_send_signal_thread` (117).
 pub const REFUSED_HELPERS: [i32; 4] = [36, 58, 109, 117];
 
-/// Capacity of `DENY_KFUNCS`: the ids of `DENY_KFUNC_NAMES` and the
-/// resolved marker.
+/// Capacity of `DENY_KFUNCS`: the ids of `DENY_KFUNC_NAMES` and
+/// `DENY_STRUCT_OPS_NAMES`, and the resolved marker.
 pub const MAX_DENY_KFUNCS: usize = 32;
 
 /// The `DENY_KFUNCS` key that says the daemon has resolved the deny set in
@@ -396,6 +396,47 @@ pub const DENY_KFUNC_NAMES: [&str; 8] = [
     "bpf_binprm_select_interp",
     "bpf_binprm_set_flags",
 ];
+
+/// `bpf_prog_type` of a struct_ops program.
+pub const BPF_PROG_TYPE_STRUCT_OPS: u32 = 27;
+
+/// vmlinux struct_ops types no program but the daemon's may be loaded for
+/// (plan amendment 15b), by name; the daemon resolves their BTF ids into
+/// `DENY_KFUNCS` with the kfuncs' (a struct's id is never a function's). A
+/// sched_ext scheduler -- either flavour -- can starve the daemon's threads
+/// while it stays under the 30 s watchdog. The accepted cost: no sched_ext
+/// scheduler while the guard is on (AIOS ships none). tcp_congestion_ops
+/// and every other struct_ops type stay allowed.
+pub const DENY_STRUCT_OPS_NAMES: [&str; 2] = ["sched_ext_ops", "sched_ext_ops_cid"];
+
+/// Is a load of a `prog_type` program attaching to the vmlinux BTF type
+/// `attach_btf_id` refused (plan amendment 15b)? A struct_ops program for a
+/// type `denied` holds; while the deny set is not known, every struct_ops
+/// program. The resolved marker is no type. Split (module) BTF ids never
+/// equal a vmlinux id, so naming the struct through a BTF fd changes nothing.
+pub fn struct_ops_refused(
+    prog_type: u32,
+    attach_btf_id: u32,
+    deny_set_known: bool,
+    denied: impl Fn(u32) -> bool,
+) -> bool {
+    prog_type == BPF_PROG_TYPE_STRUCT_OPS
+        && (!deny_set_known || (attach_btf_id != DENY_KFUNCS_RESOLVED && denied(attach_btf_id)))
+}
+
+/// Is a program the verifier let write its context refused (plan amendment
+/// 15b)? On 7.x a kprobe-type program attached as a uprobe may write its
+/// pt_regs (`bpf_prog_aux.kprobe_write_ctx`) -- zeroing ip and sp in the
+/// daemon's own functions crashes it. `writes` is that flag, `None` when
+/// the kernel has none or it cannot be read: then refused to a loader,
+/// which may load kprobe programs, and not to anyone else, whose every
+/// kprobe-type load the bpf hook refuses.
+pub const fn ctx_write_refused(writes: Option<bool>, loader: bool) -> bool {
+    match writes {
+        Some(w) => w,
+        None => loader,
+    }
+}
 
 /// Is `raw` -- one `struct bpf_insn` as the kernel holds it, read as a
 /// little-endian u64 (code, dst_reg in the low nibble and src_reg in the
@@ -1000,5 +1041,59 @@ mod tests {
         assert!(DENY_KFUNC_NAMES.len() < MAX_DENY_KFUNCS);
         // BTF id 0 is void: never a function, so free for the marker.
         assert_eq!(DENY_KFUNCS_RESOLVED, 0);
+    }
+
+    /// sched_ext_ops's id on 7.3, and tcp_congestion_ops's.
+    const SCX: u32 = 125828;
+    const TCP_CA: u32 = 132644;
+    fn scx(id: u32) -> bool {
+        id == DENY_KFUNCS_RESOLVED || id == SCX
+    }
+
+    #[test]
+    fn no_sched_ext_scheduler_is_loaded_but_other_struct_ops_are() {
+        assert!(struct_ops_refused(BPF_PROG_TYPE_STRUCT_OPS, SCX, true, scx));
+        assert!(!struct_ops_refused(
+            BPF_PROG_TYPE_STRUCT_OPS,
+            TCP_CA,
+            true,
+            scx
+        ));
+        // The marker key is no struct: an attach id of 0 is not "denied".
+        assert!(!struct_ops_refused(BPF_PROG_TYPE_STRUCT_OPS, 0, true, scx));
+        // Other types are not this rule's business, whatever their id.
+        for t in [1, 2, 26, 29, 31] {
+            assert!(!struct_ops_refused(t, SCX, true, scx), "type {t}");
+        }
+    }
+
+    #[test]
+    fn every_struct_ops_load_is_refused_while_the_deny_set_is_unknown() {
+        for id in [SCX, TCP_CA, 0] {
+            assert!(struct_ops_refused(BPF_PROG_TYPE_STRUCT_OPS, id, false, scx));
+        }
+        assert!(!struct_ops_refused(2, SCX, false, scx));
+    }
+
+    #[test]
+    fn a_program_that_writes_its_context_is_refused() {
+        // (writes: Some(flag) or None when unknown, loader-marked caller)
+        assert!(ctx_write_refused(Some(true), false));
+        assert!(ctx_write_refused(Some(true), true));
+        assert!(!ctx_write_refused(Some(false), true));
+        assert!(!ctx_write_refused(Some(false), false));
+        // Unknown: closed for a loader, which may load kprobes; open for
+        // the rest, refused every kprobe-type load at the bpf hook.
+        assert!(ctx_write_refused(None, true));
+        assert!(!ctx_write_refused(None, false));
+    }
+
+    #[test]
+    fn the_deny_set_holds_the_sched_ext_struct_ops_too() {
+        assert!(DENY_STRUCT_OPS_NAMES.contains(&"sched_ext_ops"));
+        assert!(DENY_STRUCT_OPS_NAMES.contains(&"sched_ext_ops_cid"));
+        assert!(!DENY_STRUCT_OPS_NAMES.contains(&"tcp_congestion_ops"));
+        assert!(DENY_KFUNC_NAMES.len() + DENY_STRUCT_OPS_NAMES.len() < MAX_DENY_KFUNCS);
+        assert_eq!(BPF_PROG_TYPE_STRUCT_OPS, 27);
     }
 }

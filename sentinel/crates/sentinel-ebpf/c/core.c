@@ -445,6 +445,30 @@ int shim_bpf_prog_id(const void *prog, unsigned int *id)
 
 /* ---- what a bpf_loaders executable loads (S5 §1.3) ---- */
 
+/* BPF_PROG_LOAD attr->attach_btf_id (kernel copy): a struct_ops program's
+ * struct type (amendment 15b). */
+int shim_bpf_attach_btf_id(const void *attr, unsigned int *out)
+{
+	const union bpf_attr *a = attr;
+
+	return BPF_CORE_READ_INTO(out, a, attach_btf_id);
+}
+
+/* prog->aux->kprobe_write_ctx: 1 when the verifier let the program write its
+ * context, 0 when not; negative when this kernel has no such field or it
+ * cannot be read (amendment 15b). */
+int shim_prog_writes_ctx(const void *prog)
+{
+	const struct bpf_prog *p = prog;
+	_Bool w = 0;
+
+	if (!bpf_core_field_exists(((struct bpf_prog_aux *)0)->kprobe_write_ctx))
+		return -1;
+	if (BPF_CORE_READ_INTO(&w, p, aux, kprobe_write_ctx))
+		return -1;
+	return w ? 1 : 0;
+}
+
 /* prog->len: how many instructions a program being loaded has. */
 int shim_prog_len(const void *prog, unsigned int *len)
 {

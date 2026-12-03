@@ -5,7 +5,9 @@
 # calling bpf_probe_write_user, bpf_override_return, bpf_send_signal or
 # bpf_send_signal_thread, nor any kfunc (bpf_send_signal_task signals any
 # task): each kills, fails or blinds the daemon past task_kill (plan
-# amendment 15). It may not load tracing (fentry), lsm or ext programs, and
+# amendment 15). Nor a uprobe program that writes its context: zeroing
+# pt_regs' ip in the daemon's own functions crashes it (amendment 15b). It
+# may not load tracing (fentry), lsm or ext programs, and
 # never gets an fd to Sentinel's objects. A copy of it at another inode is
 # not listed, and a traced or seccomp'd exec of it is not marked (amendment
 # 7): each loads nothing. The old code ignored bpf_loaders: the listed
@@ -69,6 +71,7 @@ expect ok "no guard yet: tracepoint calling bpf_send_signal_thread" $L helper tr
 expect ok "no guard yet: kprobe calling bpf_override_return" $L helper kprobe 58
 expect ok "no guard yet: perf event calling bpf_probe_write_user" $L helper perf_event 36
 expect ok "no guard yet: kprobe calling a kfunc" $L kfunc kprobe "$KFUNC"
+expect ok "no guard yet: uprobe writing pt_regs" $L ctxwrite uprobe_multi
 
 ./target/debug/sentineld --config $D/sentinel.toml --rules $D/rules --alerts $D/alerts \
     --socket $D/sock --state $D/state >$D/out 2>$D/err &
@@ -97,6 +100,8 @@ expect ok "listed loader: raw tracepoint" $L prog raw_tp
 expect ok "listed loader: perf event" $L prog perf_event
 expect ok "listed loader: kprobe calling bpf_ktime_get_ns" $L helper kprobe 5
 expect ok "listed loader: tracepoint with a bpf-to-bpf call" $L subprog tracepoint
+expect ok "listed loader: uprobe" $L prog uprobe_multi
+expect errno=1 "listed loader: uprobe writing pt_regs" $L ctxwrite uprobe_multi
 expect errno=1 "listed loader: kprobe calling bpf_send_signal" $L helper kprobe 109
 expect errno=1 "listed loader: tracepoint calling bpf_send_signal_thread" $L helper tracepoint 117
 expect errno=1 "listed loader: kprobe calling bpf_override_return" $L helper kprobe 58
@@ -131,8 +136,9 @@ for a in json.load(open(sys.argv[1])):
     g = (a.get("event") or {}).get("guard")
     seen[g] = seen.get(g, 0) + 1
 print("critical self-guard refusals by guard:", seen)
-# 5 calls, 3 types, 2 by the copy, 2 by a driven exec; 3 ids and a pin.
-want = {"bpf-load": 12, "bpf-fd": 4}
+# 5 calls, a context write, 3 types, 2 by the copy, 2 by a driven exec;
+# 3 ids and a pin.
+want = {"bpf-load": 13, "bpf-fd": 4}
 if seen != want:
     print("ASSERT FAIL: want", want)
     sys.exit(1)

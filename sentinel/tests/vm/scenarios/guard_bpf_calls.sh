@@ -12,6 +12,11 @@
 # program types systemd loads per unit, and a cgroup_skb object loaded
 # through libbpf, feature probes included. The daemon's deny set holds the
 # ids bpftool reads from the kernel's BTF.
+#
+# Amendment 15b: no sched_ext scheduler loads while the guard is on -- one
+# can starve the daemon's threads under the 30 s watchdog. A struct_ops
+# program for sched_ext_ops or sched_ext_ops_cid is refused, the struct
+# named by id or through a vmlinux BTF fd; one for tcp_congestion_ops is not.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 SENTINEL=$(cd "$HERE/../../.." && pwd)
@@ -37,8 +42,18 @@ TOML
 CC=$(command -v cc || command -v clang)
 "$CC" -o $D/bpf_ops tests/vm/payloads/bpf_ops.c
 clang -O2 -g -target bpf -c tests/vm/payloads/cgroup_skb.bpf.c -o $D/cgroup_skb.o
+bpftool btf dump file /sys/kernel/btf/vmlinux >$D/btf.txt
 kfunc() { # name: its id in the kernel's BTF
-    bpftool btf dump file /sys/kernel/btf/vmlinux | sed -n "s/^\[\([0-9]*\)\] FUNC '$1' .*/\1/p"
+    sed -n "s/^\[\([0-9]*\)\] FUNC '$1' .*/\1/p" $D/btf.txt
+}
+struct() { # name: the id of the struct in the kernel's BTF
+    sed -n "s/^\[\([0-9]*\)\] STRUCT '$1' .*/\1/p" $D/btf.txt
+}
+member() { # struct member: the member's index in the struct
+    awk -v s="'$1'" -v m="'$2'" '
+        $2 == "STRUCT" && $3 == s { on = 1; i = 0; next }
+        on && /^\[/ { exit }
+        on { if ($1 == m) { print i; exit } i++ }' $D/btf.txt
 }
 FROM=$(kfunc bpf_task_from_pid)
 REL=$(kfunc bpf_task_release)
@@ -48,6 +63,16 @@ for v in "$FROM" "$REL" "$SEND" "$CAST"; do
     [ -n "$v" ] || { echo "ASSERT FAIL: a kfunc is missing from the kernel's BTF"; exit 1; }
 done
 echo "kfuncs: bpf_task_from_pid $FROM, bpf_task_release $REL, bpf_send_signal_task $SEND"
+SCX=$(struct sched_ext_ops)
+SCXCID=$(struct sched_ext_ops_cid)
+SCXM=$(member sched_ext_ops enqueue)
+SCXCIDM=$(member sched_ext_ops_cid enqueue)
+TCP=$(struct tcp_congestion_ops)
+TCPM=$(member tcp_congestion_ops ssthresh)
+for v in "$SCX" "$SCXCID" "$SCXM" "$SCXCIDM" "$TCP" "$TCPM"; do
+    [ -n "$v" ] || { echo "ASSERT FAIL: a struct_ops type is missing from the kernel's BTF"; exit 1; }
+done
+echo "struct_ops: sched_ext_ops $SCX.$SCXM, sched_ext_ops_cid $SCXCID.$SCXCIDM, tcp_congestion_ops $TCP.$TCPM"
 
 expect() { # want desc cmd...
     want=$1
@@ -81,6 +106,9 @@ wait "$VICTIM" 2>/dev/null || true
 echo "no guard yet: sleep $VICTIM is dead"
 expect ok "no guard yet: a sched_cls program calling bpf_send_signal_task" \
     $D/bpf_ops task sched_cls 1 "$FROM" "$REL" "$SEND"
+expect ok "no guard yet: a sched_ext_ops struct_ops program" $D/bpf_ops struct_ops "$SCX" "$SCXM"
+expect ok "no guard yet: a sched_ext_ops_cid struct_ops program" \
+    $D/bpf_ops struct_ops "$SCXCID" "$SCXCIDM"
 
 ./target/debug/sentineld --config /nonexistent/sentinel.toml --rules $D/rules --alerts $D/alerts \
     --socket $D/sock --state $D/state >$D/out 2>$D/err &
@@ -93,6 +121,8 @@ until grep -qF "sentineld: ready" $D/err 2>/dev/null; do
 done
 grep -F "sentineld: kfunc" $D/err || true
 assert_contains $D/err "sentineld: kfunc bpf_send_signal_task refused to every program (btf id $SEND)"
+assert_contains $D/err "sentineld: struct_ops sched_ext_ops refused to every program (btf id $SCX)"
+assert_contains $D/err "sentineld: struct_ops sched_ext_ops_cid refused to every program (btf id $SCXCID)"
 
 expect errno=1 "root: a syscall program sending SIGKILL to the daemon $DAEMON" \
     $D/bpf_ops task syscall "$DAEMON" "$FROM" "$REL" "$SEND"
@@ -120,6 +150,12 @@ fi
 # daemon since S5 §1.2: the pin's presence is the proof.)
 [ -e $D/bpffs/count ] || { echo "ASSERT FAIL: libbpf pinned no program"; cat $D/libbpf.out; exit 1; }
 echo "root: libbpf (bpftool) loaded a cgroup_skb object, its feature probes included"
+expect errno=1 "root: a sched_ext_ops struct_ops program" $D/bpf_ops struct_ops "$SCX" "$SCXM"
+expect errno=1 "root: a sched_ext_ops struct_ops program, named through a vmlinux BTF fd" \
+    $D/bpf_ops struct_ops "$SCX" "$SCXM" vmlinux
+expect errno=1 "root: a sched_ext_ops_cid struct_ops program" \
+    $D/bpf_ops struct_ops "$SCXCID" "$SCXCIDM"
+expect ok "root: a tcp_congestion_ops struct_ops program" $D/bpf_ops struct_ops "$TCP" "$TCPM"
 
 alive "$DAEMON" || { echo "ASSERT FAIL: the daemon died"; cat $D/err; exit 1; }
 [ "$(cat $D/state)" = "ok" ] || { echo "ASSERT FAIL: state is $(cat $D/state)"; exit 1; }
@@ -143,6 +179,13 @@ for a in json.load(open(sys.argv[1])):
 # nothing else: no libbpf probe, no cgroup program.
 want = sorted([("bpf-load", 1002, 31, "bpf_ops"), ("bpf-load", 1002, 3, "bpf_ops"),
                ("bpf-load", 1002, 1, "bpf_ops")])
+# The three sched_ext struct_ops loads, refused by what they attach to
+# (cmd 5, BPF_PROG_LOAD; type 27, struct_ops).
+ops = [r for r in other if r[1] == 5 and r[2] == 27]
+other = [r for r in other if r not in ops]
+if ops != [("bpf-load", 5, 27, "bpf_ops")] * 3:
+    print("ASSERT FAIL: the sched_ext refusals are", ops)
+    sys.exit(1)
 if sorted(scan) != want:
     print("ASSERT FAIL: the scan refused", sorted(scan), "want", want)
     sys.exit(1)
@@ -152,8 +195,8 @@ for r in other:
     if r[0] != "bpf-load" or r[1] != 5 or r[2] not in (2, 5, 7, 17) or r[3] != "bpftool":
         print("ASSERT FAIL: an unexpected refusal", r)
         sys.exit(1)
-print("critical self-guard refusals: %d by the scan, %d libbpf probes by type"
-      % (len(scan), len(other)))
+print("critical self-guard refusals: %d by the scan, %d sched_ext struct_ops, "
+      "%d libbpf probes by type" % (len(scan), len(ops), len(other)))
 PY
 # The daemon stays up: the self-guard refuses our signals; VM teardown reaps it.
 echo "guard_bpf_calls: PASS"

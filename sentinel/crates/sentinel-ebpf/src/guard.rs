@@ -1045,6 +1045,32 @@ unsafe fn holds_pins(vfsmnt: *const c_void) -> Option<bool> {
 /// under a parent that propagates nowhere stays its owner's: systemd's
 /// PrivateNetwork= unmounts /sys and all under it in every such service's
 /// own (slave) namespace. Fails closed.
+/// sb_pivotroot(old_path, new_path, ret@2) (S5 §1.2). pivot_root(2)
+/// re-roots every task whose root is the old `/` -- PID 1 and the daemon
+/// among them -- onto a tree its caller built: another `/etc/ld.so.preload`,
+/// `lib64` or `nextroot`, whatever the guards on the real ones. Refused in
+/// PID 1's mount namespace for all but the daemon and PID 1 as
+/// systemd-shutdown (its final pivot to `/run/initramfs`); a pivot in any
+/// other mount namespace (a container, `unshare -m`) re-roots only that
+/// namespace's tasks. Fails closed when the namespace cannot be read.
+#[lsm(hook = "sb_pivotroot")]
+pub fn guard_pivotroot(ctx: LsmContext) -> i32 {
+    unsafe {
+        let ret: i64 = ctx.arg(2);
+        if ret != 0 {
+            return ret as i32;
+        }
+        if !selfguard_on() || shutdown_exempt() {
+            return 0;
+        }
+        let pid1_ns = CONFIG.get(0).map(|c| c.mnt_ns_inum).unwrap_or(0);
+        match shim::current_mnt_ns_inum() {
+            Some(ns) if pid1_ns != 0 && ns != pid1_ns => 0,
+            _ => refuse(GuardReason::PivotRoot),
+        }
+    }
+}
+
 #[lsm(hook = "sb_umount")]
 pub fn guard_umount(ctx: LsmContext) -> i32 {
     unsafe {

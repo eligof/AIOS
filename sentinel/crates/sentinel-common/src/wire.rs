@@ -533,6 +533,10 @@ pub enum GuardReason {
     /// task_kill: `/proc/sysrq-trigger`, `hard_offline_page`,
     /// `soft_offline_page`.
     KillSwitch = 13,
+    /// `pivot_root(2)` in PID 1's mount namespace by anyone but the daemon
+    /// and PID 1 as systemd-shutdown: it re-roots PID 1 and the daemon onto
+    /// a tree its caller built (another `/etc`, `lib64` or `nextroot`).
+    PivotRoot = 14,
 }
 
 impl GuardReason {
@@ -551,6 +555,7 @@ impl GuardReason {
             11 => Some(GuardReason::Perf),
             12 => Some(GuardReason::Loader),
             13 => Some(GuardReason::KillSwitch),
+            14 => Some(GuardReason::PivotRoot),
             _ => None,
         }
     }
@@ -571,6 +576,7 @@ impl GuardReason {
             GuardReason::Perf => "perf",
             GuardReason::Loader => "loader",
             GuardReason::KillSwitch => "kill-switch",
+            GuardReason::PivotRoot => "pivot-root",
         }
     }
 }
@@ -754,13 +760,14 @@ mod tests {
 
     #[test]
     fn guard_reasons_round_trip_and_are_named() {
-        for v in 1..=13u8 {
+        for v in 1..=14u8 {
             let r = GuardReason::from_u8(v).expect("a reason");
             assert_eq!(r as u8, v);
             assert!(!r.name().is_empty());
         }
         assert_eq!(GuardReason::from_u8(0), None);
-        assert_eq!(GuardReason::from_u8(14), None);
+        assert_eq!(GuardReason::from_u8(15), None);
+        assert_eq!(GuardReason::PivotRoot.name(), "pivot-root");
         assert_eq!(GuardReason::Loader.name(), "loader");
         assert_eq!(GuardReason::KillSwitch.name(), "kill-switch");
         assert_eq!(GuardReason::OomAdj.name(), "oom-adj");

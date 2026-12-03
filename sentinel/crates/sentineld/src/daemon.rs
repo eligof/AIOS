@@ -107,6 +107,10 @@ pub fn guard_message(reason: GuardReason) -> &'static str {
             "refused: a perf event aimed at sentineld (a sigtrap event's SIGTRAP passes no hook)"
         }
         GuardReason::Rlimit => "refused: a change to sentineld's resource limits",
+        GuardReason::PivotRoot => {
+            "refused: pivot_root in PID 1's mount namespace (it would re-root PID 1 and \
+             sentineld onto another /)"
+        }
     }
 }
 

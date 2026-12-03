@@ -25,10 +25,13 @@
 #    away or replacing (rename over) lib64, lib, bin, sbin, usr, etc and
 #    run -- the path to PID 1's ELF interpreter, /lib64/ld-linux-x86-64.so.2;
 #  - unmounting etc or run, each a mount of its own as on AIOS;
+#  - pivot_root in PID 1's mount namespace, which would re-root PID 1 and
+#    the daemon onto a tree built with its own /etc/ld.so.preload;
 #  - write-opens of /proc/sysrq-trigger, hard_offline_page and
 #    soft_offline_page.
 # A tmpfs on a fresh directory under /tmp mounts and unmounts as ever, and
-# a new entry of / is made, renamed and removed.
+# a new entry of / is made, renamed and removed, and pivot_root in a
+# private mount namespace (unshare -m) works.
 # Writing other files in those directories is allowed, and the daemon lives.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -223,6 +226,29 @@ echo "allowed: a new entry of /, made, renamed and removed"
 refused "lazily unmount etc" umount -l $ETC
 refused "lazily unmount run" umount -l $RUN
 [ "$(findmnt -n -o TARGET -T $ETC/ld.so.cache)" = "$ETC" ] || { echo "ASSERT FAIL: etc is no longer mounted"; exit 1; }
+# pivot_root re-roots every task whose root is the old /, PID 1 and the
+# daemon among them, onto a tree its caller built: here, with its own
+# /etc/ld.so.preload. Refused in PID 1's mount namespace; in a private one
+# it re-roots that namespace alone.
+NR=$D/newroot
+mkdir $NR $D/newroot2
+mount -t tmpfs none $NR
+mkdir $NR/old $NR/etc
+echo /tmp/x.so >$NR/etc/ld.so.preload
+out=$(python3 - $NR $NR/old <<'PY'
+import ctypes, sys
+libc = ctypes.CDLL(None, use_errno=True)
+r = libc.syscall(155, sys.argv[1].encode(), sys.argv[2].encode())  # pivot_root
+print("ok" if r == 0 else "errno=%d" % ctypes.get_errno())
+PY
+)
+[ "$out" = "errno=1" ] || { echo "ASSERT FAIL: pivot_root in PID 1's mount namespace: $out"; exit 1; }
+echo "refused: pivot_root in PID 1's mount namespace"
+[ "$(stat -L -c %d:%i /proc/1/root)" = "$(stat -c %d:%i /)" ] || { echo "ASSERT FAIL: PID 1 was re-rooted"; exit 1; }
+out=$(unshare -m sh -c "mount -t tmpfs none $D/newroot2 && mkdir $D/newroot2/old &&
+    pivot_root $D/newroot2 $D/newroot2/old && echo pivoted" 2>&1) || true
+[ "$out" = pivoted ] || { echo "ASSERT FAIL: pivot_root in a private mount namespace: $out"; exit 1; }
+echo "allowed: pivot_root in a private mount namespace (unshare -m)"
 
 [ ! -e $ETC/ld.so.preload ] || { echo "ASSERT FAIL: ld.so.preload exists"; exit 1; }
 [ "$(cat $ETC/ld.so.cache)" = cache ] || { echo "ASSERT FAIL: ld.so.cache changed"; exit 1; }
@@ -254,7 +280,7 @@ for a in json.load(open(sys.argv[1])):
         g = (a.get("event") or {}).get("guard")
         seen[g] = seen.get(g, 0) + 1
 print("critical self-guard refusals:", seen)
-want = {"ptrace": 2, "loader": 50, "kill-switch": int(sys.argv[2]), "umount": int(sys.argv[3])}
+want = {"ptrace": 2, "loader": 50, "pivot-root": 1, "kill-switch": int(sys.argv[2]), "umount": int(sys.argv[3])}
 short = {g: n for g, n in want.items() if seen.get(g, 0) < n}
 if short:
     print("ASSERT FAIL: too few refusals for", short)

@@ -56,23 +56,29 @@ struct Cli {
     /// instance dying, the same way `ebpf-loadtest` takes `--selfguard`.
     #[arg(long)]
     no_selfguard: bool,
-    /// systemd-shutdown: PID 1 running it -- the end of a shutdown -- is the
-    /// only process besides the daemon that may signal it (S5 §1.2).
-    #[arg(long, default_value = "/usr/lib/systemd/systemd-shutdown")]
+    /// Debug builds only, like the three below: systemd-shutdown, which as
+    /// PID 1 -- the end of a shutdown -- is the only process besides the
+    /// daemon that may signal it (S5 §1.2). A release build parses none of
+    /// them, so a unit drop-in cannot repoint the guards at a restart.
+    #[cfg(debug_assertions)]
+    #[arg(long, default_value = SHUTDOWN_EXE, hide = true)]
     shutdown_exe: PathBuf,
     /// The directory whose ld.so.preload and ld.so.cache PID 1's dynamic
     /// loader reads (S5 §1.2). The VM scenarios name a stand-in: their /etc
     /// is read-only.
-    #[arg(long, default_value = "/etc", hide = true)]
+    #[cfg(debug_assertions)]
+    #[arg(long, default_value = ETC_DIR, hide = true)]
     etc_dir: PathBuf,
     /// The directory whose systemd/system.conf.d PID 1 reads (S5 §1.2); a
     /// stand-in in the VM scenarios, like --etc-dir.
-    #[arg(long, default_value = "/run", hide = true)]
+    #[cfg(debug_assertions)]
+    #[arg(long, default_value = RUN_DIR, hide = true)]
     run_dir: PathBuf,
     /// The directory whose lib64, lib, bin, sbin, usr, etc and run PID 1's
     /// next exec goes through (S5 §1.2); a stand-in in the VM scenarios,
     /// like --etc-dir.
-    #[arg(long, default_value = "/", hide = true)]
+    #[cfg(debug_assertions)]
+    #[arg(long, default_value = ROOT_DIR, hide = true)]
     root_dir: PathBuf,
     /// Debug builds only: exit at once, as a crash would, when this path
     /// appears. The VM scenarios need the daemon dead with its guard on, and
@@ -80,6 +86,53 @@ struct Cli {
     #[cfg(debug_assertions)]
     #[arg(long, hide = true)]
     test_crash_on: Option<PathBuf>,
+}
+
+/// Where PID 1's files are on the system (S5 §1.2).
+const SHUTDOWN_EXE: &str = "/usr/lib/systemd/systemd-shutdown";
+const ETC_DIR: &str = "/etc";
+const RUN_DIR: &str = "/run";
+const ROOT_DIR: &str = "/";
+
+/// The paths `RealKernel::load` guards, owned.
+struct SystemFiles {
+    shutdown_exe: PathBuf,
+    etc_dir: PathBuf,
+    run_dir: PathBuf,
+    root_dir: PathBuf,
+}
+
+impl SystemFiles {
+    fn as_paths(&self) -> sentineld::loader::SystemPaths<'_> {
+        sentineld::loader::SystemPaths {
+            shutdown_exe: &self.shutdown_exe,
+            etc_dir: &self.etc_dir,
+            run_dir: &self.run_dir,
+            root_dir: &self.root_dir,
+        }
+    }
+}
+
+/// A debug build: what the flags name (the VM scenarios' stand-ins).
+#[cfg(debug_assertions)]
+fn system_paths(cli: &Cli) -> SystemFiles {
+    SystemFiles {
+        shutdown_exe: cli.shutdown_exe.clone(),
+        etc_dir: cli.etc_dir.clone(),
+        run_dir: cli.run_dir.clone(),
+        root_dir: cli.root_dir.clone(),
+    }
+}
+
+/// A release build: the system's own, always.
+#[cfg(not(debug_assertions))]
+fn system_paths(_cli: &Cli) -> SystemFiles {
+    SystemFiles {
+        shutdown_exe: PathBuf::from(SHUTDOWN_EXE),
+        etc_dir: PathBuf::from(ETC_DIR),
+        run_dir: PathBuf::from(RUN_DIR),
+        root_dir: PathBuf::from(ROOT_DIR),
+    }
 }
 
 /// SIGTERM, blocked in every thread and taken by one (S5 §1.2): the
@@ -174,12 +227,7 @@ fn main() -> Result<()> {
         &rules.tables,
         &guarded,
         &loaders,
-        &sentineld::loader::SystemPaths {
-            shutdown_exe: &cli.shutdown_exe,
-            etc_dir: &cli.etc_dir,
-            run_dir: &cli.run_dir,
-            root_dir: &cli.root_dir,
-        },
+        &system_paths(&cli).as_paths(),
     )
     .map_err(|e| anyhow::anyhow!("cannot start the kernel side: {e}"))?;
     {
@@ -401,4 +449,23 @@ fn main() -> Result<()> {
     let _ = dns.join();
     let _ = pins.join();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_system_path_flags_parse_only_in_debug_builds() {
+        for flag in ["--shutdown-exe", "--etc-dir", "--run-dir", "--root-dir"] {
+            let parsed = Cli::try_parse_from(["sentineld", flag, "/x"]);
+            assert_eq!(parsed.is_ok(), cfg!(debug_assertions), "{flag}");
+        }
+        // Without them: the system's own.
+        let p = system_paths(&Cli::try_parse_from(["sentineld"]).unwrap());
+        assert_eq!(p.shutdown_exe, PathBuf::from(SHUTDOWN_EXE));
+        assert_eq!(p.etc_dir, PathBuf::from("/etc"));
+        assert_eq!(p.run_dir, PathBuf::from("/run"));
+        assert_eq!(p.root_dir, PathBuf::from("/"));
+    }
 }

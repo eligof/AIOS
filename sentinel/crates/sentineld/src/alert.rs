@@ -892,4 +892,54 @@ mod tests {
         assert!(s.append(store_alert("a1")).is_err());
         assert_eq!(std::fs::read(&outside).unwrap(), b"");
     }
+
+    /// `Store::open(dir)` on a thread, failing the test if it hangs.
+    fn open_within_5s(dir: &Path) -> Result<(), String> {
+        let dir = dir.to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(Store::open(&dir).map(|_| ()).map_err(|e| e.0));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("Store::open hung")
+    }
+
+    // A FIFO under a store name would block the open for reading forever,
+    // and the daemon with it; it is refused at once, naming the file.
+    #[test]
+    fn a_planted_fifo_is_refused_without_blocking() {
+        for name in ["alerts.jsonl", "alerts.1.jsonl"] {
+            let d = tempfile::tempdir().unwrap();
+            let p = d.path().join(name);
+            let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: a NUL-terminated path that outlives the call.
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+            let e = open_within_5s(d.path()).unwrap_err();
+            assert!(e.contains(name) && e.contains("not a regular file"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_planted_directory_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("alerts.jsonl")).unwrap();
+        let e = open_within_5s(d.path()).unwrap_err();
+        assert!(
+            e.contains("alerts.jsonl") && e.contains("not a regular file"),
+            "{e}"
+        );
+    }
+
+    // A device behind a symlink is never reached: O_NOFOLLOW refuses the link.
+    #[test]
+    fn a_symlink_to_dev_null_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("/dev/null", d.path().join("alerts.jsonl")).unwrap();
+        let e = open_within_5s(d.path()).unwrap_err();
+        assert!(e.contains("alerts.jsonl"), "{e}");
+        assert!(
+            e.contains(&std::io::Error::from_raw_os_error(libc::ELOOP).to_string()),
+            "{e}"
+        );
+    }
 }

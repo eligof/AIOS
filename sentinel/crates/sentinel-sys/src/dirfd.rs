@@ -68,8 +68,12 @@ impl Dir {
         self.path.join(name).display().to_string()
     }
 
-    /// `openat` a file in the directory, with `O_CLOEXEC | O_NOFOLLOW` added:
-    /// a symlink in the final component fails with `ELOOP`.
+    /// `openat` a regular file in the directory, with `O_CLOEXEC |
+    /// O_NOFOLLOW` added: a symlink in the final component fails with
+    /// `ELOOP`. The open is non-blocking, so a FIFO planted under `name`
+    /// cannot hang it, and anything but a regular file (a FIFO, a device, a
+    /// directory) is refused with `InvalidData`. The returned file blocks
+    /// unless the caller asked for `O_NONBLOCK`.
     pub fn open_file(
         &self,
         name: &str,
@@ -79,15 +83,31 @@ impl Dir {
         let c = plain_name(name)?;
         // SAFETY: a live dirfd and a NUL-terminated name that outlives the
         // call; `mode` is passed as the variadic `unsigned int` openat reads.
-        let fd = unsafe {
+        let fd = owned(unsafe {
             libc::openat(
                 self.fd.as_raw_fd(),
                 c.as_ptr(),
-                flags | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                flags | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
                 mode as libc::c_uint,
             )
-        };
-        Ok(File::from(owned(fd)?))
+        })?;
+        let f = File::from(fd);
+        if !f.metadata()?.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} is not a regular file", self.display_of(name)),
+            ));
+        }
+        if flags & libc::O_NONBLOCK == 0 {
+            // SAFETY: F_GETFL/F_SETFL on a live fd we own.
+            let fl = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETFL) };
+            if fl < 0
+                || unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETFL, fl & !libc::O_NONBLOCK) } < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(f)
     }
 
     /// Whether `name` exists in the directory (a symlink counts as itself).
@@ -293,6 +313,66 @@ mod tests {
         assert_eq!(e.raw_os_error(), Some(libc::ELOOP));
         // The link counts as itself.
         assert!(dir.exists("l"));
+    }
+
+    fn mkfifo(p: &Path) {
+        let c = crate::fileid::cpath(p).unwrap();
+        // SAFETY: a NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+    }
+
+    /// `open_file` on `name`, on a thread, failing the test if it blocks.
+    fn open_within_5s(dir: &Path, name: &str, flags: libc::c_int) -> io::Result<File> {
+        let (dir, name) = (dir.to_path_buf(), name.to_string());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(Dir::open(&dir).and_then(|d| d.open_file(&name, flags, 0o644)));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("open_file blocked")
+    }
+
+    #[test]
+    fn only_a_regular_file_is_opened() {
+        let d = tempfile::tempdir().unwrap();
+        mkfifo(&d.path().join("fifo"));
+        std::fs::create_dir(d.path().join("sub")).unwrap();
+        for (name, flags) in [
+            ("fifo", libc::O_RDONLY),
+            ("sub", libc::O_RDONLY),
+            ("fifo", libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT),
+            ("sub", libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT),
+        ] {
+            assert!(open_within_5s(d.path(), name, flags).is_err(), "{name}");
+        }
+        // With a reader present a FIFO opens for writing; the type check
+        // still refuses it.
+        let reader = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(d.path().join("fifo"))
+            .unwrap();
+        let e = open_within_5s(d.path(), "fifo", libc::O_WRONLY | libc::O_APPEND).unwrap_err();
+        drop(reader);
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+        assert!(e.to_string().contains("fifo"), "names the file: {e}");
+        let e = open_within_5s(d.path(), "sub", libc::O_RDONLY).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+        assert!(e.to_string().contains("sub"), "names the file: {e}");
+    }
+
+    #[test]
+    fn a_regular_file_is_opened_blocking() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = Dir::open(d.path()).unwrap();
+        let f = dir
+            .open_file("f", libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND, 0o644)
+            .unwrap();
+        // SAFETY: F_GETFL on a live fd.
+        let fl = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETFL) };
+        assert!(fl >= 0);
+        assert_eq!(fl & libc::O_NONBLOCK, 0, "O_NONBLOCK is cleared");
+        assert_ne!(fl & libc::O_APPEND, 0, "the caller's flags are kept");
     }
 
     #[test]

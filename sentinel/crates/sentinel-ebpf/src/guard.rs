@@ -108,8 +108,10 @@ pub fn sysfile_bits(id: &FileId) -> u32 {
 /// Is `dentry`, a name in the directory `dir` (a dentry), a file PID 1
 /// reads on a re-exec (S5 §1.2) -- `ld.so.preload` or `ld.so.cache` in
 /// `/etc`, `system.conf` or `system.conf.d` in `/etc/systemd` or
-/// `/run/systemd`, any entry of a `system.conf.d`, or a `systemd` made in
-/// `/etc` or `/run`? `None` when that cannot be read where it matters.
+/// `/run/systemd`, any entry of a `system.conf.d`, a `systemd` or
+/// `nextroot` in `/etc` or `/run`, or one of the entries of `/` its next
+/// exec goes through (`lib64`, `lib`, `bin`, `sbin`, `usr`, `etc`, `run`)?
+/// `None` when that cannot be read where it matters.
 pub unsafe fn loader_name_in(dir: *const c_void, dentry: *const c_void) -> Option<bool> {
     let class = shim::dentry_name_class(dentry);
     let bits = match shim::dentry_file_id(dir) {
@@ -494,18 +496,21 @@ unsafe fn path_in_guard(path: *const c_void) -> bool {
     }
 }
 
-/// A new name `dentry` in the directory `dir_path` (a `struct path*`) that
-/// PID 1 would read on a re-exec (S5 §1.2). Fails closed where it matters.
-unsafe fn loader_create(dir_path: *const c_void, dentry: *const c_void) -> bool {
+/// A name `dentry` in the directory `dir_path` (a `struct path*`) that PID
+/// 1 would read or go through on a re-exec (S5 §1.2): made, removed,
+/// renamed or replaced, it would change what PID 1 runs. Fails closed where
+/// it matters.
+unsafe fn loader_name(dir_path: *const c_void, dentry: *const c_void) -> bool {
     match shim::path_parts(dir_path) {
         Some((_, dir)) => loader_name_in(dir, dentry) != Some(false),
         None => shim::dentry_name_class(dentry) != Some(0),
     }
 }
 
-/// Refuse a new loader file of PID 1, for everyone but the daemon.
-unsafe fn refuse_loader_create(dir_path: *const c_void, dentry: *const c_void) -> Option<i32> {
-    if selfguard_on() && !exempt() && loader_create(dir_path, dentry) {
+/// Refuse making, or removing, a name `loader_name` guards, for everyone but
+/// the daemon.
+unsafe fn refuse_loader_name(dir_path: *const c_void, dentry: *const c_void) -> Option<i32> {
+    if selfguard_on() && !exempt() && loader_name(dir_path, dentry) {
         Some(refuse(GuardReason::Loader))
     } else {
         None
@@ -528,6 +533,9 @@ pub fn guard_unlink(ctx: LsmContext) -> i32 {
         if ret != 0 {
             return ret as i32;
         }
+        if let Some(r) = refuse_loader_name(ctx.arg(0), ctx.arg(1)) {
+            return r;
+        }
         finish(selfguard_on() && path_in_guard(ctx.arg::<*const c_void>(0)))
     }
 }
@@ -539,6 +547,9 @@ pub fn guard_rmdir(ctx: LsmContext) -> i32 {
         let ret: i64 = ctx.arg(2);
         if ret != 0 {
             return ret as i32;
+        }
+        if let Some(r) = refuse_loader_name(ctx.arg(0), ctx.arg(1)) {
+            return r;
         }
         if !selfguard_on() {
             return 0;
@@ -567,14 +578,19 @@ pub fn guard_rename(ctx: LsmContext) -> i32 {
             return 0;
         }
         // S5 §1.2: no loader file of PID 1 is renamed into /etc, and /etc
-        // itself is neither moved nor replaced.
+        // itself is neither moved nor replaced; no guarded name (an entry
+        // of / PID 1's next exec goes through, a drop-in) moves out.
         if !exempt() {
             let (old_d, new_d) = (ctx.arg::<*const c_void>(1), ctx.arg::<*const c_void>(3));
             let moves_etc = |d: *const c_void| match shim::dentry_file_id(d) {
                 Some(id) => sysfile_bits(&id) & (SYSFILE_KEEP | SYSFILE_LOADER) != 0,
                 None => false,
             };
-            if loader_create(ctx.arg(2), new_d) || moves_etc(old_d) || moves_etc(new_d) {
+            if loader_name(ctx.arg(2), new_d)
+                || loader_name(ctx.arg(0), old_d)
+                || moves_etc(old_d)
+                || moves_etc(new_d)
+            {
                 return refuse(GuardReason::Loader);
             }
         }
@@ -619,7 +635,7 @@ pub fn guard_link(ctx: LsmContext) -> i32 {
         if ret != 0 {
             return ret as i32;
         }
-        if let Some(r) = refuse_loader_create(ctx.arg(1), ctx.arg(2)) {
+        if let Some(r) = refuse_loader_name(ctx.arg(1), ctx.arg(2)) {
             return r;
         }
         finish(selfguard_on() && path_in_guard(ctx.arg::<*const c_void>(1)))
@@ -634,7 +650,7 @@ pub fn guard_mkdir(ctx: LsmContext) -> i32 {
         if ret != 0 {
             return ret as i32;
         }
-        if let Some(r) = refuse_loader_create(ctx.arg(0), ctx.arg(1)) {
+        if let Some(r) = refuse_loader_name(ctx.arg(0), ctx.arg(1)) {
             return r;
         }
         finish(selfguard_on() && path_in_guard(ctx.arg::<*const c_void>(0)))
@@ -649,7 +665,7 @@ pub fn guard_mknod(ctx: LsmContext) -> i32 {
         if ret != 0 {
             return ret as i32;
         }
-        if let Some(r) = refuse_loader_create(ctx.arg(0), ctx.arg(1)) {
+        if let Some(r) = refuse_loader_name(ctx.arg(0), ctx.arg(1)) {
             return r;
         }
         finish(selfguard_on() && path_in_guard(ctx.arg::<*const c_void>(0)))
@@ -664,7 +680,7 @@ pub fn guard_symlink(ctx: LsmContext) -> i32 {
         if ret != 0 {
             return ret as i32;
         }
-        if let Some(r) = refuse_loader_create(ctx.arg(0), ctx.arg(1)) {
+        if let Some(r) = refuse_loader_name(ctx.arg(0), ctx.arg(1)) {
             return r;
         }
         finish(selfguard_on() && path_in_guard(ctx.arg::<*const c_void>(0)))

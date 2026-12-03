@@ -20,9 +20,15 @@
 #    mount API and mount(2); unmounting /usr when it is a mount of its own;
 #    making run/nextroot (directory, symlink, file or rename) for a
 #    soft-reboot;
+#  - in the directory the daemon was told is / (a tmpfs stand-in; the VM's
+#    / is read-only): replacing lib64 with ln -sfn, and removing, moving
+#    away or replacing (rename over) lib64, lib, bin, sbin, usr, etc and
+#    run -- the path to PID 1's ELF interpreter, /lib64/ld-linux-x86-64.so.2;
+#  - unmounting etc or run, each a mount of its own as on AIOS;
 #  - write-opens of /proc/sysrq-trigger, hard_offline_page and
 #    soft_offline_page.
-# A tmpfs on a fresh directory under /tmp mounts and unmounts as ever.
+# A tmpfs on a fresh directory under /tmp mounts and unmounts as ever, and
+# a new entry of / is made, renamed and removed.
 # Writing other files in those directories is allowed, and the daemon lives.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -50,20 +56,33 @@ CC=$(command -v cc || command -v clang)
 "$CC" -o $D/ptrace_probe tests/vm/payloads/ptrace_probe.c
 "$CC" -o $D/fd_probe tests/vm/payloads/fd_probe.c
 
-# The stand-in /etc, with an ld.so.cache and a hardlink to it made before
-# the daemon starts.
+# The stand-in /, laid out as AIOS's: lib64, lib, bin and sbin symlinks
+# into usr, and etc and run mounts of their own (@etc-live and a tmpfs).
+# The stand-in /etc has an ld.so.cache and a hardlink to it made before the
+# daemon starts. What is renamed or linked into etc or run comes from a
+# stage directory on the same mount: across mounts it would fail with
+# EXDEV before any guard is asked.
 mount -t tmpfs none $D/fs
-ETC=$D/fs/etc
-RUN=$D/fs/run
-mkdir -p $ETC/systemd/system.conf.d $RUN/systemd $D/fs/other
+ROOT=$D/fs
+ETC=$ROOT/etc
+RUN=$ROOT/run
+mkdir -p $ETC $RUN $ROOT/other $ROOT/usr/lib $ROOT/usr/bin
+mount -t tmpfs none $ETC
+mount -t tmpfs none $RUN
+mkdir -p $ETC/systemd/system.conf.d $ETC/stage $RUN/systemd $RUN/stage
+ln -s usr/lib $ROOT/lib64
+ln -s usr/lib $ROOT/lib
+ln -s usr/bin $ROOT/bin
+ln -s usr/bin $ROOT/sbin
 echo cache >$ETC/ld.so.cache
-ln $ETC/ld.so.cache $D/fs/other/cache-link
+ln $ETC/ld.so.cache $ETC/stage/cache-link
 echo conf >$ETC/other.conf
 printf '[Manager]\n' >$ETC/systemd/system.conf
 printf '[Manager]\nDefaultTimeoutStopSec=10s\n' >$ETC/systemd/system.conf.d/10-old.conf
 
 ./target/debug/sentineld --config /nonexistent/sentinel.toml --rules $D/rules --alerts $D/alerts \
-    --socket $D/sock --state $D/state --etc-dir $ETC --run-dir $RUN >$D/out 2>$D/err &
+    --socket $D/sock --state $D/state --root-dir $ROOT --etc-dir $ETC --run-dir $RUN \
+    >$D/out 2>$D/err &
 DAEMON=$!
 i=0
 until grep -qF "sentineld: ready" $D/err 2>/dev/null; do
@@ -100,28 +119,28 @@ echo "refused: pidfd_getfd of PID 1's fd 0"
 # PID 1's loader files.
 refused "create ld.so.preload" sh -c "echo /tmp/x.so >$ETC/ld.so.preload"
 refused "write ld.so.cache" sh -c "echo x >>$ETC/ld.so.cache"
-refused "write ld.so.cache through a hardlink made before" sh -c "echo x >>$D/fs/other/cache-link"
-echo /tmp/x.so >$D/fs/other/preload
-refused "rename a file to ld.so.preload" mv $D/fs/other/preload $ETC/ld.so.preload
-refused "hardlink a file as ld.so.preload" ln $D/fs/other/preload $ETC/ld.so.preload
-refused "symlink ld.so.preload" ln -s $D/fs/other/preload $ETC/ld.so.preload
-refused "move the directory away" mv $ETC $D/fs/etc.old
+refused "write ld.so.cache through a hardlink made before" sh -c "echo x >>$ETC/stage/cache-link"
+echo /tmp/x.so >$ETC/stage/preload
+refused "rename a file to ld.so.preload" mv $ETC/stage/preload $ETC/ld.so.preload
+refused "hardlink a file as ld.so.preload" ln $ETC/stage/preload $ETC/ld.so.preload
+refused "symlink ld.so.preload" ln -s $ETC/stage/preload $ETC/ld.so.preload
+refused "move the directory away" mv $ETC $ROOT/etc.old
 refused "mount over the directory" mount -t tmpfs none $ETC
-refused "bind a file over ld.so.cache" mount --bind $D/fs/other/preload $ETC/ld.so.cache
+refused "bind a file over ld.so.cache" mount --bind $ETC/stage/preload $ETC/ld.so.cache
 # systemd's manager configuration: a drop-in can put LD_PRELOAD in PID 1's
 # own environment, which its next re-execution carries.
-printf '[Manager]\nManagerEnvironment=LD_PRELOAD=/tmp/x.so\n' >$D/fs/other/99-inject.conf
+printf '[Manager]\nManagerEnvironment=LD_PRELOAD=/tmp/x.so\n' >$ETC/stage/99-inject.conf
 refused "create a ManagerEnvironment drop-in in etc/systemd/system.conf.d" \
-    cp $D/fs/other/99-inject.conf $ETC/systemd/system.conf.d/99-inject.conf
+    cp $ETC/stage/99-inject.conf $ETC/systemd/system.conf.d/99-inject.conf
 refused "rename a drop-in into etc/systemd/system.conf.d" \
-    mv $D/fs/other/99-inject.conf $ETC/systemd/system.conf.d/99-inject.conf
+    mv $ETC/stage/99-inject.conf $ETC/systemd/system.conf.d/99-inject.conf
 refused "write system.conf" sh -c "echo ManagerEnvironment=LD_PRELOAD=/tmp/x.so >>$ETC/systemd/system.conf"
 refused "write an existing drop-in" sh -c "echo ManagerEnvironment=LD_PRELOAD=/tmp/x.so >>$ETC/systemd/system.conf.d/10-old.conf"
 refused "make run/systemd/system.conf.d" mkdir $RUN/systemd/system.conf.d
 refused "symlink run/systemd/system.conf.d" ln -s $ETC/systemd/system.conf.d $RUN/systemd/system.conf.d
-refused "move etc/systemd/system.conf.d away" mv $ETC/systemd/system.conf.d $D/fs/other/confd
-refused "move etc/systemd away" mv $ETC/systemd $D/fs/other/systemd
-refused "move run/systemd away" mv $RUN/systemd $D/fs/other/run-systemd
+refused "move etc/systemd/system.conf.d away" mv $ETC/systemd/system.conf.d $ETC/stage/confd
+refused "move etc/systemd away" mv $ETC/systemd $ETC/stage/systemd
+refused "move run/systemd away" mv $RUN/systemd $RUN/stage/run-systemd
 refused "mount over run" mount -t tmpfs none $RUN
 [ ! -e $ETC/systemd/system.conf.d/99-inject.conf ] || { echo "ASSERT FAIL: the drop-in exists"; exit 1; }
 [ ! -e $RUN/systemd/system.conf.d ] || { echo "ASSERT FAIL: run/systemd/system.conf.d exists"; exit 1; }
@@ -136,7 +155,7 @@ SYSD=/usr/lib/systemd/systemd
 [ -e $SYSD ] || SYSD=/usr/bin/true
 UNDER=/usr/lib
 echo evil >$D/fs/other/evil
-mkdir $D/fs/other/evil-dir
+mkdir $D/fs/other/evil-dir $RUN/stage/evil-dir
 mounts_before=$(wc -l </proc/self/mountinfo)
 refused "bind a file over $SYSD" mount --bind $D/fs/other/evil $SYSD
 refused "bind a file over $SYSD with mount(2)" mnt rbind-old $D/fs/other/evil $SYSD
@@ -165,8 +184,45 @@ echo "allowed: a tmpfs on a fresh directory under /tmp, mounted and unmounted"
 refused "make run/nextroot" mkdir $RUN/nextroot
 refused "symlink run/nextroot" ln -s / $RUN/nextroot
 refused "create a file run/nextroot" touch $RUN/nextroot
-refused "rename a directory to run/nextroot" mv $D/fs/other/evil-dir $RUN/nextroot
+refused "rename a directory to run/nextroot" mv $RUN/stage/evil-dir $RUN/nextroot
 [ ! -e $RUN/nextroot ] || { echo "ASSERT FAIL: run/nextroot exists"; exit 1; }
+
+# The entries of / PID 1's next exec goes through: its ELF interpreter is
+# /lib64/ld-linux-x86-64.so.2. None is replaced (ln -sfn makes a temporary
+# symlink and renames it over), removed, moved away, or replaced by a
+# rename over it: a removed or moved name could only come back made anew.
+refused "replace lib64 with ln -sfn" ln -sfn $ROOT/other/evil-dir $ROOT/lib64
+for n in lib64 lib bin sbin usr etc run; do
+    if [ -L $ROOT/$n ]; then
+        refused "remove $n" rm $ROOT/$n
+        ln -s other/evil-dir $ROOT/other/new-$n
+    else
+        refused "remove $n" rmdir $ROOT/$n
+        mkdir $ROOT/other/new-$n
+    fi
+    refused "move $n away" mv $ROOT/$n $ROOT/other/old-$n
+    refused "replace $n by a rename over it" mv -T $ROOT/other/new-$n $ROOT/$n
+done
+for n in lib64 lib; do
+    [ "$(readlink $ROOT/$n)" = usr/lib ] || { echo "ASSERT FAIL: $n changed"; exit 1; }
+done
+for n in bin sbin; do
+    [ "$(readlink $ROOT/$n)" = usr/bin ] || { echo "ASSERT FAIL: $n changed"; exit 1; }
+done
+if ! [ -d $ROOT/usr/lib ] || ! [ -f $ETC/ld.so.cache ] || ! [ -d $RUN/systemd ]; then
+    echo "ASSERT FAIL: usr, etc or run changed"; exit 1
+fi
+probe() {
+    touch $ROOT/aios-probe-ok && mv $ROOT/aios-probe-ok $ROOT/aios-probe-ok2 &&
+        rm $ROOT/aios-probe-ok2 && mkdir $ROOT/aios-probe-dir && rmdir $ROOT/aios-probe-dir
+}
+probe || { echo "ASSERT FAIL: an ordinary new entry of / could not be made, renamed and removed"; exit 1; }
+echo "allowed: a new entry of /, made, renamed and removed"
+# etc and run are mounts of their own: unmounted, they would bare the
+# directories beneath for anyone to fill before a re-exec.
+refused "lazily unmount etc" umount -l $ETC
+refused "lazily unmount run" umount -l $RUN
+[ "$(findmnt -n -o TARGET -T $ETC/ld.so.cache)" = "$ETC" ] || { echo "ASSERT FAIL: etc is no longer mounted"; exit 1; }
 
 [ ! -e $ETC/ld.so.preload ] || { echo "ASSERT FAIL: ld.so.preload exists"; exit 1; }
 [ "$(cat $ETC/ld.so.cache)" = cache ] || { echo "ASSERT FAIL: ld.so.cache changed"; exit 1; }
@@ -189,7 +245,7 @@ test -d "/proc/$DAEMON" || { echo "ASSERT FAIL: the daemon died"; cat $D/err; ex
 [ "$(cat $D/state)" = "ok" ] || { echo "ASSERT FAIL: state is $(cat $D/state)"; exit 1; }
 sleep 1
 $CLI alerts --json >$D/alerts.json 2>&1 || { echo "ASSERT FAIL: alerts failed"; cat $D/alerts.json; exit 1; }
-python3 - $D/alerts.json "$n_ks" "$n_usr_umount" <<'PY'
+python3 - $D/alerts.json "$n_ks" "$((n_usr_umount + 2))" <<'PY'
 import json, sys
 seen = {}
 for a in json.load(open(sys.argv[1])):
@@ -198,7 +254,7 @@ for a in json.load(open(sys.argv[1])):
         g = (a.get("event") or {}).get("guard")
         seen[g] = seen.get(g, 0) + 1
 print("critical self-guard refusals:", seen)
-want = {"ptrace": 2, "loader": 28, "kill-switch": int(sys.argv[2]), "umount": int(sys.argv[3])}
+want = {"ptrace": 2, "loader": 50, "kill-switch": int(sys.argv[2]), "umount": int(sys.argv[3])}
 short = {g: n for g, n in want.items() if seen.get(g, 0) < n}
 if short:
     print("ASSERT FAIL: too few refusals for", short)

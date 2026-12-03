@@ -306,6 +306,8 @@ pub struct RealKernel {
     events: aya::maps::MapData,
     /// The directories `GUARDED_DIRS` guards (the pin directory among them).
     guarded: Vec<PathBuf>,
+    /// The directories whose own mounts are guarded (`own_mounts`).
+    system_dirs: Vec<PathBuf>,
     /// The mounts the pins hang on, as last guarded: the bpffs mount first.
     mounts: Vec<sentinel_sys::mounts::MountFacts>,
 }
@@ -323,8 +325,12 @@ impl RealKernel {
         loaders: &[PathBuf],
         system: &SystemPaths<'_>,
     ) -> Result<RealKernel, KernelError> {
-        let (shutdown_exe, etc_dir, run_dir) =
-            (system.shutdown_exe, system.etc_dir, system.run_dir);
+        let (shutdown_exe, etc_dir, run_dir, root_dir) = (
+            system.shutdown_exe,
+            system.etc_dir,
+            system.run_dir,
+            system.root_dir,
+        );
         // The bpffs guard keeps the mounts the pins hang on in the system's
         // mount table; in a private mount namespace it would keep a copy,
         // or a fresh bpffs that holds none of them (S5 §1.2).
@@ -383,7 +389,12 @@ impl RealKernel {
         let start = Start {
             cfg,
             shutdown: shutdown.unwrap_or(sentinel_common::wire::FileId::NONE),
-            sysfiles: guarded_sysfiles(etc_dir, run_dir)?,
+            sysfiles: guarded_sysfiles(root_dir, etc_dir, run_dir)?,
+            system_dirs: vec![
+                PathBuf::from(USR_DIR),
+                etc_dir.to_path_buf(),
+                run_dir.to_path_buf(),
+            ],
             exe,
             on_overlayfs,
             tables,
@@ -483,6 +494,7 @@ impl RealKernel {
             links,
             events,
             guarded: st.guarded.to_vec(),
+            system_dirs: st.system_dirs.clone(),
             mounts: Vec::new(),
         };
         k.config(st.cfg)?;
@@ -557,13 +569,15 @@ impl RealKernel {
             maps.push(map_id(&bpf, name)?);
         }
         let mounts = guarded_chain()?;
-        let usr = usr_mounts()?;
+        let own = own_mounts(&st.system_dirs)?;
         guard_insert(
             &mut bpf,
-            &guard_keys(&maps, &[], &[], &with_usr(&mounts, &usr))?,
+            &guard_keys(&maps, &[], &[], &with_own(&mounts, &own))?,
         )?;
         let mut mountpoints = guarded_mountpoints(&mounts)?;
-        mountpoints.extend(mountpoints_of(&usr)?);
+        for pair in &own {
+            mountpoints.extend(mountpoints_of(pair)?);
+        }
         reseed_mountpoints(&mut bpf, &mountpoints)?;
 
         // 5. Attach. The tracing programs first: if LSM fails we still observe.
@@ -667,6 +681,7 @@ impl RealKernel {
             links,
             events,
             guarded: st.guarded.to_vec(),
+            system_dirs: st.system_dirs.clone(),
             mounts,
         };
         k.pin_all()?;
@@ -757,10 +772,12 @@ impl RealKernel {
             progs.push(info.id());
         }
         let mounts = guarded_chain()?;
-        let usr = usr_mounts()?;
+        let own = own_mounts(&self.system_dirs)?;
         let mut mountpoints = guarded_mountpoints(&mounts)?;
-        mountpoints.extend(mountpoints_of(&usr)?);
-        let keys = guard_keys(&maps, &progs, &links, &with_usr(&mounts, &usr))?;
+        for pair in &own {
+            mountpoints.extend(mountpoints_of(pair)?);
+        }
+        let keys = guard_keys(&maps, &progs, &links, &with_own(&mounts, &own))?;
         reseed_bpf(
             &mut hash_map::<u64, u8>(&mut self.bpf, "GUARDED_BPF")?,
             &keys,
@@ -914,19 +931,22 @@ pub const USR_DIR: &str = "/usr";
 pub const LOADER_FILES: [&str; 2] = ["ld.so.preload", "ld.so.cache"];
 
 /// `GUARDED_SYSFILES` entries (S5 §1.2), each `FileId` with its `SYSFILE_*`
-/// bits: every kill switch present; `etc_dir` and `run_dir`; the loader
+/// bits: every kill switch present; `/usr`; `root_dir`, whose entries PID
+/// 1's next exec goes through (guarded by name); `etc_dir` and `run_dir`; the loader
 /// files in `etc_dir`; `systemd` in each, its `system.conf`, its
 /// `system.conf.d` and every entry there -- a drop-in can set
 /// `ManagerEnvironment=LD_PRELOAD=`, which systemd puts in its own
 /// environment and carries into its next start. What does not exist yet is
 /// guarded by its name in the directory that would hold it.
 fn guarded_sysfiles(
+    root_dir: &Path,
     etc_dir: &Path,
     run_dir: &Path,
 ) -> Result<Vec<(sentinel_common::wire::FileId, u32)>, KernelError> {
     use sentinel_common::wire::{
         FileId, MAX_GUARDED_SYSFILES, SYSFILE_CONFD, SYSFILE_ETC, SYSFILE_KEEP,
-        SYSFILE_KILL_SWITCH, SYSFILE_LOADER, SYSFILE_RUN, SYSFILE_SYSTEMD, SYSFILE_USR,
+        SYSFILE_KILL_SWITCH, SYSFILE_LOADER, SYSFILE_ROOT, SYSFILE_RUN, SYSFILE_SYSTEMD,
+        SYSFILE_USR,
     };
     let id = |p: &Path| match sentinel_sys::fileid::of_path(p) {
         Ok(id) => Ok(Some(id)),
@@ -946,6 +966,10 @@ fn guarded_sysfiles(
     match id(Path::new(USR_DIR))? {
         Some(f) => add(f, SYSFILE_USR),
         None => return ke(format!("{USR_DIR} is missing")),
+    }
+    match id(root_dir)? {
+        Some(f) => add(f, SYSFILE_ROOT),
+        None => return ke(format!("{} is missing", root_dir.display())),
     }
     for (dir, own) in [(etc_dir, SYSFILE_ETC), (run_dir, SYSFILE_RUN)] {
         match id(dir)? {
@@ -1014,6 +1038,8 @@ pub struct SystemPaths<'a> {
     pub etc_dir: &'a Path,
     /// The directory of `systemd/system.conf.d`.
     pub run_dir: &'a Path,
+    /// The directory of `lib64`, `lib`, `bin`, `sbin`, `usr`, `etc`, `run`.
+    pub root_dir: &'a Path,
 }
 
 /// What both start paths need.
@@ -1026,6 +1052,7 @@ struct Start<'a> {
     tables: &'a sentinel_rules::compile::Tables,
     guarded: &'a [PathBuf],
     loaders: &'a [PathBuf],
+    system_dirs: Vec<PathBuf>,
 }
 
 /// The pinned link a restart anchors the kernel side on: an LSM program of
@@ -1495,40 +1522,51 @@ fn guarded_mountpoints(
     Ok(out)
 }
 
-/// `/usr`'s mount and the mount it hangs on, when `/usr` is a mount of its
-/// own (S5 §1.2) -- on AIOS it is the generation's read-only snapshot.
-/// Unmounted, it would bare the root filesystem's own `/usr` directory for
-/// anyone to fill with PID 1's next binary; so it is guarded like the
-/// mounts the pins hang on (by unique id, and its mountpoint against a
-/// peer's unmount). Empty when `/usr` is a directory of the root mount:
-/// the root mount is guarded already.
-fn usr_mounts() -> Result<Vec<sentinel_sys::mounts::MountFacts>, KernelError> {
-    let id = |p: &str| {
-        sentinel_sys::mounts::mount_id_of(Path::new(p))
-            .map_err(|e| KernelError(format!("statx {p}: {e}")))
+/// Of the directories PID 1's next start reads or runs from (S5 §1.2) --
+/// `/usr` (on AIOS the generation's read-only snapshot), `/etc` (the live
+/// `@etc-live` subvolume) and `/run` -- those that are mounts of their own,
+/// each with the mount it hangs on. Unmounted, each would bare the
+/// directory beneath for anyone to fill: with PID 1's next binary, an
+/// `ld.so.preload`, a `system.conf.d` drop-in or a `nextroot`. So each is
+/// guarded like the mounts the pins hang on: by unique id, and its
+/// mountpoint against a peer's unmount; systemd-shutdown as PID 1 may
+/// still unmount it. A directory of its parent's mount adds none.
+fn own_mounts(dirs: &[PathBuf]) -> Result<Vec<[sentinel_sys::mounts::MountFacts; 2]>, KernelError> {
+    let id = |p: &Path| {
+        sentinel_sys::mounts::mount_id_of(p)
+            .map_err(|e| KernelError(format!("statx {}: {e}", p.display())))
     };
-    let (usr, root) = (id(USR_DIR)?, id("/")?);
-    if !separate_mount(usr, root) {
-        return Ok(Vec::new());
-    }
     let stat = |m: u64| {
         sentinel_sys::mounts::statmount(m).map_err(|e| KernelError(format!("statmount {m}: {e}")))
     };
-    let m = stat(usr)?;
-    Ok(vec![m, stat(m.parent)?])
+    let mut out: Vec<[sentinel_sys::mounts::MountFacts; 2]> = Vec::new();
+    for dir in dirs {
+        let (m, parent) = (id(dir)?, id(dir.parent().unwrap_or(dir))?);
+        if !separate_mount(m, parent) || out.iter().any(|[o, _]| o.id == m) {
+            continue;
+        }
+        let facts = stat(m)?;
+        out.push([facts, stat(facts.parent)?]);
+    }
+    Ok(out)
 }
 
-/// `/usr` is a mount of its own: the mount it resolves on is not `/`'s.
-pub fn separate_mount(usr: u64, root: u64) -> bool {
-    usr != root
+/// A directory is a mount of its own: the mount it resolves on is not its
+/// parent directory's.
+pub fn separate_mount(dir: u64, parent: u64) -> bool {
+    dir != parent
 }
 
-/// `chain` and `/usr`'s mount, for `GUARDED_BPF`.
-fn with_usr(
+/// `chain` and the system directories' own mounts, for `GUARDED_BPF`.
+fn with_own(
     chain: &[sentinel_sys::mounts::MountFacts],
-    usr: &[sentinel_sys::mounts::MountFacts],
+    own: &[[sentinel_sys::mounts::MountFacts; 2]],
 ) -> Vec<sentinel_sys::mounts::MountFacts> {
-    chain.iter().chain(usr.first()).copied().collect()
+    chain
+        .iter()
+        .copied()
+        .chain(own.iter().map(|[m, _]| *m))
+        .collect()
 }
 
 /// The inodes the mounts of `chain` are mounted on, each over the next
@@ -2240,7 +2278,8 @@ mod tests {
     #[test]
     fn the_sysfiles_are_the_kill_switches_and_what_pid_1_reads_when_started_again() {
         use sentinel_common::wire::{
-            SYSFILE_CONFD, SYSFILE_ETC, SYSFILE_KEEP, SYSFILE_LOADER, SYSFILE_RUN, SYSFILE_SYSTEMD,
+            SYSFILE_CONFD, SYSFILE_ETC, SYSFILE_KEEP, SYSFILE_LOADER, SYSFILE_ROOT, SYSFILE_RUN,
+            SYSFILE_SYSTEMD,
         };
         let root = tempfile::tempdir().unwrap();
         let (etc, run) = (root.path().join("etc"), root.path().join("run"));
@@ -2249,9 +2288,10 @@ mod tests {
         std::fs::write(etc.join("ld.so.cache"), b"x").unwrap();
         std::fs::write(etc.join("systemd/system.conf"), b"[Manager]").unwrap();
         std::fs::write(etc.join("systemd/system.conf.d/10-a.conf"), b"[Manager]").unwrap();
-        let s = guarded_sysfiles(&etc, &run).unwrap();
+        let s = guarded_sysfiles(root.path(), &etc, &run).unwrap();
         let of = |p: &Path| sentinel_sys::fileid::of_path(p).unwrap();
         let has = |p: &Path, b: u32| s.contains(&(of(p), b));
+        assert!(has(root.path(), SYSFILE_ROOT));
         assert!(has(&etc, SYSFILE_ETC | SYSFILE_KEEP));
         assert!(has(&run, SYSFILE_RUN | SYSFILE_KEEP));
         assert!(has(&etc.join("systemd"), SYSFILE_SYSTEMD | SYSFILE_KEEP));
@@ -2274,18 +2314,35 @@ mod tests {
             .count();
         let usr = of(Path::new(USR_DIR));
         assert!(s.contains(&(usr, sentinel_common::wire::SYSFILE_USR)));
-        assert_eq!(s.len(), 9 + switches);
-        assert!(guarded_sysfiles(Path::new("/nonexistent/sentinel-etc"), &run).is_err());
-        assert!(guarded_sysfiles(&etc, Path::new("/nonexistent/sentinel-run")).is_err());
+        assert_eq!(s.len(), 10 + switches);
+        let nowhere = |n: &str| PathBuf::from(format!("/nonexistent/sentinel-{n}"));
+        assert!(guarded_sysfiles(&nowhere("root"), &etc, &run).is_err());
+        assert!(guarded_sysfiles(root.path(), &nowhere("etc"), &run).is_err());
+        assert!(guarded_sysfiles(root.path(), &etc, &nowhere("run")).is_err());
     }
 
     #[test]
-    fn usr_is_guarded_as_a_mount_only_when_it_is_one() {
+    fn a_system_directory_is_guarded_as_a_mount_only_when_it_is_one() {
         assert!(separate_mount(1 << 31 | 40, 1 << 31 | 28));
         assert!(!separate_mount(1 << 31 | 28, 1 << 31 | 28));
-        // Here, as everywhere: /usr's own mount and its parent, or nothing.
-        let u = usr_mounts().unwrap();
-        assert!(u.is_empty() || (u.len() == 2 && u[0].parent == u[1].id));
+        // Here, as everywhere: each one's own mount and its parent, or
+        // nothing; a directory of its parent's mount (a fresh tempdir) adds
+        // none, and a mount listed twice is guarded once.
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = [
+            PathBuf::from(USR_DIR),
+            PathBuf::from("/etc"),
+            PathBuf::from("/run"),
+            PathBuf::from("/run"),
+            tmp.path().to_path_buf(),
+        ];
+        let own = own_mounts(&dirs).unwrap();
+        assert!(own.len() <= 3);
+        for [m, parent] in &own {
+            assert_eq!(m.parent, parent.id);
+        }
+        let ids: std::collections::HashSet<u64> = own.iter().map(|[m, _]| m.id).collect();
+        assert_eq!(ids.len(), own.len());
     }
 
     #[test]

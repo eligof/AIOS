@@ -337,6 +337,9 @@ pub const SYSFILE_KEEP: u32 = 1 << 6;
 /// it -- `/usr/lib/systemd/systemd`, its libraries and systemd-shutdown are
 /// what PID 1 runs when it starts again.
 pub const SYSFILE_USR: u32 = 1 << 7;
+/// `/`: the entries PID 1's next exec goes through (`NAME_ROOT`) are
+/// neither made, removed, renamed nor replaced.
+pub const SYSFILE_ROOT: u32 = 1 << 8;
 /// Capacity of `GUARDED_SYSFILES`.
 pub const MAX_GUARDED_SYSFILES: usize = 128;
 /// Name classes the guard reads from a dentry: `ld.so.preload` or
@@ -346,6 +349,11 @@ pub const NAME_SYSCONF: u32 = 1 << 1;
 pub const NAME_SYSTEMD: u32 = 1 << 2;
 /// `nextroot`: `/run/nextroot` is the root a soft-reboot switches to.
 pub const NAME_NEXTROOT: u32 = 1 << 3;
+/// `lib64`, `lib`, `bin`, `sbin`, `usr`, `etc` or `run`: in `/`, the path
+/// to PID 1's ELF interpreter (`/lib64/ld-linux-x86-64.so.2`; `lib64`,
+/// `lib`, `bin` and `sbin` are symlinks into `usr` on AIOS), its binary and
+/// what it reads when it starts again.
+pub const NAME_ROOT: u32 = 1 << 4;
 
 /// Is a name of class `class` (`NAME_*`) in a directory with `SYSFILE_*`
 /// bits `dir` one of PID 1's loader or manager files?
@@ -354,6 +362,7 @@ pub const fn guarded_name(dir: u32, class: u32) -> bool {
         || (dir & SYSFILE_ETC != 0 && class & (NAME_LD | NAME_SYSTEMD) != 0)
         || (dir & SYSFILE_SYSTEMD != 0 && class & NAME_SYSCONF != 0)
         || (dir & SYSFILE_RUN != 0 && class & (NAME_SYSTEMD | NAME_NEXTROOT) != 0)
+        || (dir & SYSFILE_ROOT != 0 && class & NAME_ROOT != 0)
 }
 
 /// `GUARDED_BPF` key kinds (S5 §1.2): each kind is its own id space.
@@ -777,6 +786,9 @@ mod tests {
         assert!(guarded_name(SYSFILE_RUN, NAME_SYSTEMD));
         assert!(guarded_name(SYSFILE_RUN, NAME_NEXTROOT));
         assert!(!guarded_name(SYSFILE_ETC, NAME_NEXTROOT));
+        assert!(guarded_name(SYSFILE_ROOT, NAME_ROOT));
+        assert!(!guarded_name(SYSFILE_ROOT, NAME_SYSTEMD));
+        assert!(!guarded_name(SYSFILE_ETC | SYSFILE_RUN, NAME_ROOT));
         assert!(!guarded_name(SYSFILE_RUN, NAME_LD));
         // Every entry of a system.conf.d, whatever its name.
         assert!(guarded_name(SYSFILE_CONFD, 0));

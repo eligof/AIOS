@@ -69,6 +69,11 @@ struct Cli {
     /// stand-in in the VM scenarios, like --etc-dir.
     #[arg(long, default_value = "/run", hide = true)]
     run_dir: PathBuf,
+    /// The directory whose lib64, lib, bin, sbin, usr, etc and run PID 1's
+    /// next exec goes through (S5 §1.2); a stand-in in the VM scenarios,
+    /// like --etc-dir.
+    #[arg(long, default_value = "/", hide = true)]
+    root_dir: PathBuf,
     /// Debug builds only: exit at once, as a crash would, when this path
     /// appears. The VM scenarios need the daemon dead with its guard on, and
     /// nothing else may kill it.
@@ -173,6 +178,7 @@ fn main() -> Result<()> {
             shutdown_exe: &cli.shutdown_exe,
             etc_dir: &cli.etc_dir,
             run_dir: &cli.run_dir,
+            root_dir: &cli.root_dir,
         },
     )
     .map_err(|e| anyhow::anyhow!("cannot start the kernel side: {e}"))?;

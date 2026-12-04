@@ -35,6 +35,7 @@ from .vm import (
     Vm,
     VmConfig,
     find_iso,
+    gauntlet_config,
     missing_requirements,
     qemu_argv,
     render_install_conf,
@@ -193,6 +194,79 @@ def test_the_boots_after_the_install_have_no_iso_or_install_config_and_the_same_
         assert "virtio-blk-pci,drive=disk0,bootindex=0" in option(argv, "-device")
     # The install boot only adds: -no-reboot, the CD-ROM (-drive + -device) and -fw_cfg.
     assert len(install) - len(later) == 1 + 4 + 2
+
+
+def test_the_gauntlets_vm_has_a_keyboard_and_a_qmp_socket_on_every_boot(tmp_path: Path) -> None:
+    # S5 §4.1: the input rows open the keyboard's /dev/input/event*; the SysRq row sends its
+    # keys through QMP. The base suite's VM has neither.
+    cfg = gauntlet_config(VmConfig(workdir=tmp_path, iso=Path("/out/aios.iso")))
+
+    assert (cfg.workdir, cfg.iso, cfg.gauntlet) == (tmp_path / "gauntlet", Path("/out/aios.iso"), True)
+    install, later = qemu_argv(cfg, install=True), qemu_argv(cfg, install=False)
+    for argv in (install, later):
+        assert option(argv, "-device").count("virtio-keyboard-pci") == 1
+        assert option(argv, "-qmp") == [f"unix:{tmp_path}/gauntlet/qmp.sock,server=on,wait=off"]
+        assert option(argv, "-monitor") == ["none"]
+    assert len(install) - len(later) == 1 + 4 + 2
+    base = qemu_argv(VmConfig(workdir=tmp_path, iso=None), install=False)
+    assert "virtio-keyboard-pci" not in option(base, "-device") and "-qmp" not in base
+
+
+def test_the_gauntlet_assets_are_a_read_only_cdrom_on_a_boot_from_the_disk(tmp_path: Path) -> None:
+    cfg = VmConfig(workdir=tmp_path, iso=None)
+    assets = tmp_path / "assets.iso"
+
+    plain, with_assets = qemu_argv(cfg, install=False), qemu_argv(cfg, install=False, assets=assets)
+
+    assert f"if=none,id=assets,media=cdrom,readonly=on,format=raw,file={assets}" in option(with_assets, "-drive")
+    # No bootindex: the firmware keeps booting the disk.
+    assert "ide-cd,drive=assets" in option(with_assets, "-device")
+    assert len(with_assets) - len(plain) == 4
+    assert not any("id=assets" in a or "drive=assets" in a for a in plain)
+
+
+def test_the_install_boot_takes_no_assets_and_an_asset_path_no_comma(tmp_path: Path) -> None:
+    cfg = VmConfig(workdir=tmp_path, iso=Path("/out/aios.iso"))
+
+    with pytest.raises(ValueError, match="no gauntlet assets"):
+        qemu_argv(cfg, install=True, assets=tmp_path / "assets.iso")
+    with pytest.raises(ValueError, match="may not contain ','"):
+        qemu_argv(cfg, install=False, assets=tmp_path / "a,b.iso")
+
+
+def test_a_vms_assets_go_to_its_boots_from_the_disk_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, text in (("qemu", f"#!{sys.executable}\n{FAKE_QEMU}"), ("swtpm", f"#!{sys.executable}\n{FAKE_SWTPM}")):
+        (bin_dir / name).write_text(text)
+        (bin_dir / name).chmod(0o755)
+    (bin_dir / "qemu-img").write_text('#!/bin/sh\n: > "$5"\n')
+    (bin_dir / "qemu-img").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    (tmp_path / "VARS.fd").write_bytes(b"vars")
+    cfg = gauntlet_config(
+        VmConfig(
+            workdir=tmp_path / "vm",
+            iso=tmp_path / "aios.iso",
+            ovmf_code=tmp_path / "CODE.fd",
+            ovmf_vars=tmp_path / "VARS.fd",
+            qemu=str(bin_dir / "qemu"),
+            swtpm=str(bin_dir / "swtpm"),
+        )
+    )
+    assets = tmp_path / "assets.iso"
+    vm = Vm(cfg, assets=assets)
+    vm.prepare(E2E_INSTALL)
+
+    with vm:
+        vm.start(install=True)
+        vm.serial.expect(r"rebooting into AIOS", 5)
+        vm.wait_until_off(10)
+        vm.start(install=False)
+        vm.serial.expect(r"Please enter passphrase", 5)
+
+    started = [json.loads(line) for line in (cfg.workdir / "qemu-starts.jsonl").read_text().splitlines()]
+    assert started == [qemu_argv(cfg, install=True), qemu_argv(cfg, install=False, assets=assets)]
 
 
 # Stand-ins for swtpm and QEMU: they make their sockets the way the real ones do, record each

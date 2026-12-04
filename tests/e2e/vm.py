@@ -13,6 +13,7 @@ install again: its aios-install-auto.service runs whenever the fw_cfg config is 
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import shutil
 import subprocess
@@ -67,6 +68,8 @@ class VmConfig:
     qemu: str = "qemu-system-x86_64"
     swtpm: str = "swtpm"
     kvm: Path = Path("/dev/kvm")
+    # The Sentinel gauntlet's VM (S5 §4.1): a virtio keyboard and a QMP socket on every boot.
+    gauntlet: bool = False
 
     @property
     def disk(self) -> Path:
@@ -89,6 +92,10 @@ class VmConfig:
         return self.tpm_dir / "swtpm.sock"
 
     @property
+    def qmp_socket(self) -> Path:
+        return self.workdir / "qmp.sock"
+
+    @property
     def install_conf(self) -> Path:
         return self.workdir / "install.conf"
 
@@ -105,11 +112,14 @@ def _opt(path: Path) -> str:
     return text
 
 
-def qemu_argv(cfg: VmConfig, *, install: bool) -> list[str]:
+def qemu_argv(cfg: VmConfig, *, install: bool, assets: Path | None = None) -> list[str]:
     """The QEMU command line (spec §9): for the install boot from the ISO, or for a boot of
-    the installed disk."""
+    the installed disk, optionally with the gauntlet's assets image as a read-only CD-ROM
+    (S5 §4.1). The gauntlet's VM also has a virtio keyboard and a QMP socket."""
     if install and cfg.iso is None:
         raise ValueError("the install boot needs the ISO")
+    if install and assets is not None:
+        raise ValueError("the install boot takes no gauntlet assets")
     argv = [
         cfg.qemu,
         "-name", "aios-e2e",
@@ -138,6 +148,12 @@ def qemu_argv(cfg: VmConfig, *, install: bool) -> list[str]:
             # The installer's reboot ends QEMU, so the next power-on is without the ISO.
             "-no-reboot",
         ]
+    if assets is not None:
+        argv += [
+            "-drive", f"if=none,id=assets,media=cdrom,readonly=on,format=raw,file={_opt(assets)}",
+            # No bootindex: the firmware keeps booting the disk.
+            "-device", "ide-cd,drive=assets",
+        ]
     argv += [
         # No option ROM: OVMF would refuse the unsigned iPXE ROM once keys are enrolled.
         "-netdev", "user,id=net0",
@@ -150,6 +166,13 @@ def qemu_argv(cfg: VmConfig, *, install: bool) -> list[str]:
         "-monitor", "none",
         "-parallel", "none",
     ]
+    if cfg.gauntlet:
+        argv += [
+            # The input rows open its /dev/input/event* (core spec §14 assumed one); the SysRq
+            # row presses alt+SysRq+i on it through QMP.
+            "-device", "virtio-keyboard-pci",
+            "-qmp", f"unix:{_opt(cfg.qmp_socket)},server=on,wait=off",
+        ]
     return argv
 
 
@@ -201,7 +224,7 @@ def missing_requirements(
         missing.append(f"{cfg.kvm} is not readable and writable")
     if cfg.iso is None or not cfg.iso.is_file():
         missing.append("no out/aios-*.iso: build it first (make iso)")
-    if max(len(os.fsencode(p)) for p in (cfg.serial_socket, cfg.tpm_socket)) > UNIX_PATH_MAX:
+    if max(len(os.fsencode(p)) for p in (cfg.serial_socket, cfg.tpm_socket, cfg.qmp_socket)) > UNIX_PATH_MAX:
         missing.append(f"{cfg.workdir} is too long for unix socket paths: set AIOS_E2E_DIR to a shorter one")
     return missing
 
@@ -213,6 +236,12 @@ def default_config() -> VmConfig:
     iso_env = os.environ.get("AIOS_E2E_ISO")
     iso = Path(iso_env) if iso_env else find_iso(REPO / "out")
     return VmConfig(workdir=workdir, iso=iso)
+
+
+def gauntlet_config(base: VmConfig) -> VmConfig:
+    """The Sentinel gauntlet's VM (S5 §4.1): the base suite's ISO and firmware, its own
+    directory (build/e2e/gauntlet/), a virtio keyboard and a QMP socket."""
+    return dataclasses.replace(base, workdir=base.workdir / "gauntlet", gauntlet=True)
 
 
 def _wait_for(path: Path, timeout: float, what: str) -> None:
@@ -228,8 +257,10 @@ class Vm:
     the config, once. start() powers on: it runs swtpm and QEMU and connects to the serial
     console; wait_until_off() waits for both to exit, ready for the next start()."""
 
-    def __init__(self, cfg: VmConfig):
+    def __init__(self, cfg: VmConfig, assets: Path | None = None):
         self.cfg = cfg
+        # The gauntlet's assets image, attached to every boot from the disk (S5 §4.1).
+        self.assets = assets
         self.qemu: subprocess.Popen | None = None
         self.swtpm: subprocess.Popen | None = None
         self.serial: Serial | None = None
@@ -255,14 +286,17 @@ class Vm:
             if proc is not None and proc.poll() is None:
                 raise RuntimeError("the VM is still running")
         # The previous power-on's sockets: _wait_for would take a stale one for the new one.
-        for sock in (cfg.tpm_socket, cfg.serial_socket):
+        for sock in (cfg.tpm_socket, cfg.serial_socket, cfg.qmp_socket):
             sock.unlink(missing_ok=True)
         with open(cfg.workdir / "swtpm.out", "ab") as out:
             self.swtpm = subprocess.Popen(swtpm_argv(cfg), stdin=subprocess.DEVNULL, stdout=out, stderr=out)
         _wait_for(cfg.tpm_socket, 10, "swtpm")
         with open(cfg.workdir / "qemu.out", "ab") as out:
             self.qemu = subprocess.Popen(
-                qemu_argv(cfg, install=install), stdin=subprocess.DEVNULL, stdout=out, stderr=out
+                qemu_argv(cfg, install=install, assets=None if install else self.assets),
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=out,
             )
         self.serial = Serial.connect(cfg.serial_socket, transcript=cfg.transcript, timeout=30)
         return self.serial

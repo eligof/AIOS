@@ -115,9 +115,10 @@ unit-check:
 	ours=$$(printf '%s\n' "$$out" | grep -F 'build/unit-check/' || true); \
 	if [ -n "$$ours" ]; then printf '%s\n' "$$ours"; exit 1; fi
 
-# The e2e harness's own tests: no VM, no root (spec §9).
+# The e2e harness's own tests: no VM, no root (spec §9, S5 §4). pytester runs the conftest
+# tests in test_gauntlet_unit.py.
 e2e-unit: tools
-	$(PYTEST) -p no:cacheprovider -q tests/e2e/test_harness_unit.py
+	$(PYTEST) -p no:cacheprovider -p pytester -q tests/e2e/test_harness_unit.py tests/e2e/test_gauntlet_unit.py
 
 # bpf-linker links the eBPF object; clang compiles the C CO-RE shim. cargo install lands in
 # ~/.cargo/bin (on PATH above) and is a quick no-op when this version is already installed.

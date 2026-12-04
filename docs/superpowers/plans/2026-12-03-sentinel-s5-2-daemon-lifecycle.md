@@ -7435,7 +7435,7 @@ Expected: PASS throughout — fmt and clippy clean in both workspaces, every tes
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest all 2>&1 | tail -60`
 Expected: `50/50 scenarios passed` — the 42 after §1 plus `ring_full`, `flood_heartbeat`, `lockdown_pid1`, `sigterm_final`, `quarantine_adopt`, `live_config`, `restart_snapshot`, `pinwatch`. `ls sentinel/tests/vm/scenarios/*.sh | wc -l` prints 50, and `grep -c '^| \`' sentinel/tests/vm/README.md` prints 50.
 
-- [ ] **Step 3: The installed system**
+- [x] **Step 3: The installed system** (2026-12-04: `make iso SUDO=` + `make e2e` 9/9 on 5198624's code; two earlier runs failed on transient VM network — mirror DNS, package retrieval — and passed on rerun with the same ISO)
 
 Run:
 

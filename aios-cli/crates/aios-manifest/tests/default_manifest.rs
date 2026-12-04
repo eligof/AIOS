@@ -239,3 +239,20 @@ fn default_manifest_masks_soft_reboot() {
         m.services.mask
     );
 }
+
+#[test]
+fn default_manifest_masks_the_exitrd_generator() {
+    // S5 §4 (open question 12a): mkinitcpio builds /run/initramfs/shutdown at every
+    // reboot, and in it PID 1 runs a copy of systemd-shutdown that neither the
+    // self-guard nor the lockdown exempts. Without it systemd-shutdown finishes the
+    // shutdown itself (S5 §2.8).
+    let m = parse_ok(&substitute(&template(), ""));
+    assert!(
+        m.services
+            .mask
+            .iter()
+            .any(|u| u == "mkinitcpio-generate-shutdown-ramfs.service"),
+        "{:?}",
+        m.services.mask
+    );
+}

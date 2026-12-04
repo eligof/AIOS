@@ -98,6 +98,12 @@ struct Cli {
     #[cfg(debug_assertions)]
     #[arg(long, hide = true)]
     test_panic_on: Option<PathBuf>,
+    /// Debug builds only: do not attach this LSM program, as if the kernel
+    /// had refused it -- a degraded start, for the VM scenario of the pin
+    /// watch.
+    #[cfg(debug_assertions)]
+    #[arg(long, hide = true)]
+    test_skip_attach: Option<String>,
 }
 
 /// Where PID 1's files are on the system (S5 §1.2).
@@ -112,6 +118,7 @@ struct SystemFiles {
     etc_dir: PathBuf,
     run_dir: PathBuf,
     root_dir: PathBuf,
+    skip_attach: Option<String>,
 }
 
 impl SystemFiles {
@@ -121,6 +128,7 @@ impl SystemFiles {
             etc_dir: &self.etc_dir,
             run_dir: &self.run_dir,
             root_dir: &self.root_dir,
+            skip_attach: self.skip_attach.as_deref(),
         }
     }
 }
@@ -133,6 +141,7 @@ fn system_paths(cli: &Cli) -> SystemFiles {
         etc_dir: cli.etc_dir.clone(),
         run_dir: cli.run_dir.clone(),
         root_dir: cli.root_dir.clone(),
+        skip_attach: cli.test_skip_attach.clone(),
     }
 }
 
@@ -144,6 +153,7 @@ fn system_paths(_cli: &Cli) -> SystemFiles {
         etc_dir: PathBuf::from(ETC_DIR),
         run_dir: PathBuf::from(RUN_DIR),
         root_dir: PathBuf::from(ROOT_DIR),
+        skip_attach: None,
     }
 }
 
@@ -415,9 +425,9 @@ fn main() -> Result<()> {
         let now = kernel.lock().map(|k| k.wall_ms()).unwrap_or(0);
         let mut a = daemon.blank_alert("degraded", "critical", "alerted");
         a.ts = sentineld::daemon::format_ts_pub(now);
-        a.message =
-            "LSM programs did not attach: observe only, no deny, no self-guard, no lockdown"
-                .to_string();
+        a.message = sentineld::loader::degraded_message(&attached);
+        let (on, off) = sentineld::loader::lsm_attached(&attached);
+        a.event = serde_json::json!({ "on": "start", "attached": on, "missing": off });
         daemon.raise(a);
     }
     if let Some(w) = daemon.store.links_warning.clone() {
@@ -604,6 +614,14 @@ mod tests {
         assert_eq!(p.etc_dir, PathBuf::from("/etc"));
         assert_eq!(p.run_dir, PathBuf::from("/run"));
         assert_eq!(p.root_dir, PathBuf::from("/"));
+    }
+
+    #[test]
+    fn the_skip_attach_flag_parses_only_in_debug_builds() {
+        let parsed = Cli::try_parse_from(["sentineld", "--test-skip-attach", "open"]);
+        assert_eq!(parsed.is_ok(), cfg!(debug_assertions));
+        let none = Cli::try_parse_from(["sentineld"]).unwrap();
+        assert_eq!(system_paths(&none).skip_attach, None);
     }
 
     #[test]

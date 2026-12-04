@@ -183,13 +183,52 @@ pub fn link_pin_path(program: &str) -> PathBuf {
     Path::new(PIN_ROOT).join("links").join(program)
 }
 
+/// The LSM programs of `attached`, and those missing from it, in
+/// `LSM_PROGRAMS` order.
+pub fn lsm_attached(attached: &[String]) -> (Vec<&'static str>, Vec<&'static str>) {
+    LSM_PROGRAMS
+        .iter()
+        .map(|(p, _)| *p)
+        .partition(|p| attached.iter().any(|a| a == p))
+}
+
+/// The `degraded` alert's text (spec §12). An LSM program that does not
+/// attach stops the attaching there: what it and the ones after it enforce
+/// is off, and what the ones before it enforce -- their rule denies, their
+/// self-guards, the lockdown in exec and connect -- still holds.
+pub fn degraded_message(attached: &[String]) -> String {
+    let (on, off) = lsm_attached(attached);
+    let list = |v: &[&str]| {
+        if v.is_empty() {
+            "none".to_string()
+        } else {
+            v.join(", ")
+        }
+    };
+    format!(
+        "LSM programs missing ({}/{}), so what they enforce is off: {}; attached and \
+         enforcing ({}): {}",
+        off.len(),
+        LSM_PROGRAMS.len(),
+        list(&off),
+        on.len(),
+        list(&on)
+    )
+}
+
 /// Is a complete pin set already in place — that is, did a previous instance
 /// attach everything (spec §8.1)?
 pub fn pins_complete(root: &Path) -> bool {
+    pins_hold(root, &PINNED_LINKS)
+}
+
+/// Are every map and each of `links` pinned under `root`? The mount watch
+/// checks an instance's pins against the links it holds: a degraded one
+/// attached, and pinned, only some, and asked for every link it would find
+/// its own pin set short forever and re-pin it on every pass.
+pub fn pins_hold(root: &Path, links: &[&str]) -> bool {
     MAP_NAMES.iter().all(|m| root.join("maps").join(m).exists())
-        && PINNED_LINKS
-            .iter()
-            .all(|p| root.join("links").join(p).exists())
+        && links.iter().all(|p| root.join("links").join(p).exists())
 }
 
 /// The cgroup v2 path out of a `/proc/<pid>/cgroup` body: its `0::` line
@@ -516,6 +555,7 @@ impl RealKernel {
             guarded,
             files: files.files,
             loaders,
+            skip_attach: system.skip_attach,
         };
         // A complete pin set means the previous instance is still attached.
         // Re-open its maps rather than attaching again, so a restart leaves no
@@ -784,10 +824,13 @@ impl RealKernel {
                 Ok(p) => p,
                 Err(e) => return ke(format!("{name} is not an LSM program: {e}")),
             };
-            let one = prog
-                .load(hook, &btf)
-                .map_err(|e| e.to_string())
-                .and_then(|()| prog.attach().map_err(|e| e.to_string()));
+            let one = if st.skip_attach == Some(name) {
+                Err("skipped (--test-skip-attach)".to_string())
+            } else {
+                prog.load(hook, &btf)
+                    .map_err(|e| e.to_string())
+                    .and_then(|()| prog.attach().map_err(|e| e.to_string()))
+            };
             match one {
                 Ok(id) => {
                     let link = prog
@@ -1021,7 +1064,10 @@ impl RealKernel {
                 .map(|i| i.id())
                 .ok()
                 == Some(own)
-            && pins_complete(Path::new(PIN_ROOT));
+            && pins_hold(
+                Path::new(PIN_ROOT),
+                &self.links.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+            );
         if !pinned {
             return self.repin().map(Some);
         }
@@ -1232,6 +1278,10 @@ pub struct SystemPaths<'a> {
     pub run_dir: &'a Path,
     /// The directory of `lib64`, `lib`, `bin`, `sbin`, `usr`, `etc`, `run`.
     pub root_dir: &'a Path,
+    /// Debug builds only (`--test-skip-attach`): this LSM program is not
+    /// attached, as if the kernel had refused it -- a degraded start for the
+    /// VM scenarios. A release build always passes `None`.
+    pub skip_attach: Option<&'a str>,
 }
 
 /// What both start paths need.
@@ -1246,6 +1296,7 @@ struct Start<'a> {
     files: Vec<GuardedFile>,
     loaders: &'a [PathBuf],
     system_dirs: Vec<PathBuf>,
+    skip_attach: Option<&'a str>,
 }
 
 /// The pinned link a restart anchors the kernel side on: an LSM program of
@@ -2574,6 +2625,39 @@ mod tests {
     }
 
     #[test]
+    fn a_degraded_instance_checks_its_pins_against_the_links_it_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("maps")).unwrap();
+        std::fs::create_dir_all(dir.path().join("links")).unwrap();
+        // `open` did not attach: the LSM programs before it and the tracing
+        // ones did, and are what it pinned.
+        let held = [
+            "fork",
+            "exit",
+            "exec_commit",
+            "task_alloc",
+            "exec",
+            "connect",
+            "sendmsg",
+            "listen",
+        ];
+        for p in held {
+            std::fs::write(dir.path().join("links").join(p), b"").unwrap();
+        }
+        assert!(!pins_hold(dir.path(), &held), "the maps are not pinned");
+        for m in MAP_NAMES {
+            std::fs::write(dir.path().join("maps").join(m), b"").unwrap();
+        }
+        assert!(pins_hold(dir.path(), &held), "its own pin set is whole");
+        assert!(
+            !pins_complete(dir.path()),
+            "a start after it still finds the set short, and starts afresh"
+        );
+        std::fs::remove_file(dir.path().join("links").join("exec")).unwrap();
+        assert!(!pins_hold(dir.path(), &held), "a taken pin is still seen");
+    }
+
+    #[test]
     fn the_file_guard_is_keyed_by_file_id_and_the_mount_and_setattr_guards_are_attached() {
         let by_prog: std::collections::HashMap<&str, &str> = LSM_PROGRAMS.iter().copied().collect();
         assert_eq!(by_prog["guard_sb_mount"], "sb_mount");
@@ -3147,6 +3231,53 @@ mod tests {
             LSM_PROGRAMS.len() + OTHER_PROGRAMS.len() - 1,
             "every program's link but memfd's"
         );
+    }
+
+    #[test]
+    fn the_degraded_alert_names_what_attached_and_what_did_not() {
+        let attached: Vec<String> = [
+            "fork",
+            "exit",
+            "exec_commit",
+            "task_alloc",
+            "exec",
+            "connect",
+            "sendmsg",
+            "listen",
+            "memfd",
+        ]
+        .map(String::from)
+        .to_vec();
+        let (on, off) = lsm_attached(&attached);
+        assert_eq!(
+            on,
+            [
+                "exec_commit",
+                "task_alloc",
+                "exec",
+                "connect",
+                "sendmsg",
+                "listen"
+            ]
+        );
+        assert_eq!(&off[..2], ["open", "ptrace"]);
+        assert_eq!(on.len() + off.len(), LSM_PROGRAMS.len());
+        let m = degraded_message(&attached);
+        let head = format!(
+            "LSM programs missing ({}/{}), so what they enforce is off: open, ptrace, ",
+            off.len(),
+            LSM_PROGRAMS.len()
+        );
+        assert!(m.starts_with(&head), "{m}");
+        assert!(
+            m.ends_with(
+                "; attached and enforcing (6): exec_commit, task_alloc, exec, connect, \
+                 sendmsg, listen"
+            ),
+            "{m}"
+        );
+        let m = degraded_message(&[]);
+        assert!(m.ends_with("attached and enforcing (0): none"), "{m}");
     }
 
     #[test]

@@ -23,6 +23,8 @@ pub const F_OUTSIDE_USR: u32 = 1 << 2;
 pub const F_STDIO_SOCKET: u32 = 1 << 3;
 pub const F_ENV_LD: u32 = 1 << 4;
 pub const F_LISTEN_NON_LOOPBACK: u32 = 1 << 5;
+/// A module event that is an autoload request, not a load (S5 §3.5).
+pub const F_MODULE_REQUEST: u32 = 1 << 6;
 /// The executable's superblock was mounted in a user namespace other than
 /// the initial one (S5 §3.1): a fresh mount inside `unshare -Urm`, rootless
 /// podman, flatpak, bwrap.

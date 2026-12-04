@@ -337,6 +337,9 @@ impl Resolved {
                 detail["outside_usr"] = facts
                     .has(G_FLAGS, sentinel_common::facts::F_OUTSIDE_USR)
                     .into();
+                detail["module_request"] = facts
+                    .has(G_FLAGS, sentinel_common::facts::F_MODULE_REQUEST)
+                    .into();
             }
             EventKind::Bpf => {
                 // SAFETY: the kernel wrote the bpf variant for this kind.

@@ -103,6 +103,15 @@ action   = "alert"
 match    = { module_outside_usr = true }
 
 [[rule]]
+id       = "module-autoload-user"
+desc     = "A non-root process caused a kernel module autoload"
+on       = "module"
+severity = "medium"
+action   = "alert"
+match    = { module_request = true }
+except   = { uid = [0] }
+
+[[rule]]
 id       = "user-listener"
 desc     = "A user process opened a non-loopback listener"
 on       = "listen"

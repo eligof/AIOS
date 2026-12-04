@@ -816,6 +816,7 @@ fn load(enforce: bool, selfguard: bool, guard_dir: Option<std::path::PathBuf>) -
     attach_lsm(&mut bpf, &btf, "ptrace", "ptrace_access_check")?;
     attach_lsm(&mut bpf, &btf, "module_read", "kernel_read_file")?;
     attach_lsm(&mut bpf, &btf, "module_data", "kernel_load_data")?;
+    attach_lsm(&mut bpf, &btf, "module_request", "kernel_module_request")?;
     attach_lsm(&mut bpf, &btf, "signal", "task_kill")?;
     for (prog, hook) in [
         ("guard_sigio", "file_send_sigiotask"),

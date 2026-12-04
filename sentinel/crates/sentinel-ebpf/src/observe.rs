@@ -1,7 +1,7 @@
 use crate::{emit, facts_kern, shim};
 use aya_ebpf::{
     cty::c_int,
-    helpers::bpf_probe_read_user_str_bytes,
+    helpers::{bpf_probe_read_kernel_str_bytes, bpf_probe_read_user_str_bytes},
     macros::{btf_tracepoint, fexit, lsm, tracepoint},
     programs::{BtfTracePointContext, FExitContext, LsmContext, TracePointContext},
 };
@@ -11,6 +11,7 @@ use sentinel_common::event::EventKind;
 use sentinel_common::facts::*;
 use sentinel_common::wire::{
     FileId, FsId, GuardReason, KVerdict, RawEvent, GM_GUARD, MODULE_FROM_FILE, MODULE_FROM_MEMORY,
+    MODULE_REQUEST,
 };
 
 #[lsm(hook = "bprm_check_security")]
@@ -690,6 +691,44 @@ unsafe fn try_module(ctx: &LsmContext, has_file: bool) -> Result<i32, i32> {
     (*p).hdr.matched_rule = crate::engine::evaluate_event(p).matched;
     e.submit(0);
     Ok(0)
+}
+
+/// kernel_module_request(char *kmod_name, ret@1) (S5 §3.5): the kernel is
+/// about to ask for a module. It runs in the context of the task whose
+/// request caused it, so the event's uid is the requester's. Observe only.
+#[lsm(hook = "kernel_module_request")]
+pub fn module_request(ctx: LsmContext) -> i32 {
+    let ret: i64 = unsafe { ctx.arg(1) };
+    if ret != 0 {
+        return ret as c_int;
+    }
+    unsafe { emit_module_request(ctx.arg(0)) };
+    0
+}
+
+/// A Module event for an autoload request of `name` (a kernel string).
+unsafe fn emit_module_request(name: *const u8) {
+    let Some(mut e) = emit::reserve() else {
+        return;
+    };
+    let p = e.as_mut_ptr();
+    let Some(core) = facts_kern::fill_header(p, EventKind::Module as u8) else {
+        e.discard(0);
+        return;
+    };
+    facts_kern::set_uid_facts(p, core.uid);
+    let mut i = 0;
+    while i < 64 {
+        (*p).payload.module.name[i] = 0;
+        i += 1;
+    }
+    let buf = core::slice::from_raw_parts_mut((*p).payload.module.name.as_mut_ptr(), 64);
+    let _ = bpf_probe_read_kernel_str_bytes(name, buf);
+    (*p).payload.module.read_id = 0;
+    (*p).payload.module.source = MODULE_REQUEST;
+    (*p).hdr.facts[G_FLAGS] |= F_MODULE_REQUEST;
+    (*p).hdr.matched_rule = crate::engine::evaluate_event(p).matched;
+    e.submit(0);
 }
 
 #[lsm(hook = "bpf")]

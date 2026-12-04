@@ -221,3 +221,23 @@ fn module_outside_usr_is_a_kernel_fact_of_module_events() {
         "{e:?}"
     );
 }
+
+#[test]
+fn module_autoload_user_is_a_kernel_rule_that_excepts_root() {
+    let rs = rules(
+        "[[rule]]\nid = \"a\"\non = \"module\"\nseverity = \"medium\"\nmatch = { module_request = true }\nexcept = { uid = [0] }\n",
+    );
+    assert!(sentinel_rules::validate::validate(&rs).is_empty());
+    let t = compile_kernel(&rs).unwrap();
+    assert_eq!(t.rules.len(), 1);
+    assert_eq!(t.rules[0].all[G_FLAGS], sentinel_common::F_MODULE_REQUEST);
+    assert_eq!(t.uid_lits, vec![0]);
+    assert_eq!(
+        t.rules[0].ex_any[sentinel_common::G_UID],
+        sentinel_common::uid_literal_bit(0)
+    );
+    assert_ne!(
+        sentinel_common::F_MODULE_REQUEST,
+        sentinel_common::F_OUTSIDE_USR
+    );
+}

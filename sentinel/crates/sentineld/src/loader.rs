@@ -51,7 +51,7 @@ pub const MAP_NAMES: [&str; 28] = [
 /// its own setup `bpf()` calls; the BPF-object and bpffs guards come just
 /// before it (S5 §1.2), and the check of what a `bpf_loaders` executable
 /// loads (S5 §1.3).
-pub const LSM_PROGRAMS: [(&str, &str); 39] = [
+pub const LSM_PROGRAMS: [(&str, &str); 40] = [
     ("exec_commit", "bprm_committed_creds"),
     ("task_alloc", "task_alloc"),
     ("exec", "bprm_check_security"),
@@ -62,6 +62,7 @@ pub const LSM_PROGRAMS: [(&str, &str); 39] = [
     ("ptrace", "ptrace_access_check"),
     ("module_read", "kernel_read_file"),
     ("module_data", "kernel_load_data"),
+    ("module_request", "kernel_module_request"),
     ("signal", "task_kill"),
     ("guard_sigio", "file_send_sigiotask"),
     ("guard_rlimit", "task_setrlimit"),
@@ -135,7 +136,7 @@ pub const TRACING_PROGRAMS: [(&str, &str, bool); 8] = [
 /// gives no `FdLink` for a `TracePointLink`, so there is nothing to pin. A
 /// restart that reuses the pins therefore re-attaches that one program —
 /// cheap, and the alternative is losing memfd events after every restart.
-pub const PINNED_LINKS: [&str; 50] = [
+pub const PINNED_LINKS: [&str; 51] = [
     "exec_commit",
     "task_alloc",
     "exec",
@@ -146,6 +147,7 @@ pub const PINNED_LINKS: [&str; 50] = [
     "ptrace",
     "module_read",
     "module_data",
+    "module_request",
     "signal",
     "guard_sigio",
     "guard_rlimit",
@@ -3131,7 +3133,8 @@ mod tests {
         assert_eq!(by_prog["guard_sigio"], "file_send_sigiotask");
         assert_eq!(by_prog["guard_rlimit"], "task_setrlimit");
         assert_eq!(by_prog["guard_pivotroot"], "sb_pivotroot");
-        assert_eq!(LSM_PROGRAMS.len(), 39);
+        assert_eq!(by_prog["module_request"], "kernel_module_request");
+        assert_eq!(LSM_PROGRAMS.len(), 40);
         assert_eq!(by_prog["guard_perf"], "perf_event_alloc");
     }
 
@@ -3156,7 +3159,7 @@ mod tests {
         assert!(!MAP_NAMES.contains(&"MOUNTS"));
         assert!(MAP_NAMES.contains(&"ACTIVE_SET"));
         assert!(PINNED_LINKS.contains(&"guard_pivotroot"));
-        assert_eq!(PINNED_LINKS.len(), 50);
+        assert_eq!(PINNED_LINKS.len(), 51);
     }
 
     #[test]

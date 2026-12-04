@@ -212,6 +212,7 @@ pub fn is_empty(m: &Match) -> bool {
         ptrace_target,
         any,
         module_outside_usr,
+        module_request,
         managed_home,
         exe,
         argv,
@@ -235,6 +236,7 @@ pub fn is_empty(m: &Match) -> bool {
         && ptrace_target.is_none()
         && any.is_none()
         && module_outside_usr.is_none()
+        && module_request.is_none()
         && managed_home.is_none()
         && exe.is_none()
         && argv.is_none()
@@ -257,7 +259,7 @@ fn applies_to(pred: &str) -> Option<&'static [EventKind]> {
         "ptrace_target" => &[Ptrace],
         "path" => &[Open, WriteRefused],
         "managed_home" => &[WriteRefused],
-        "module_outside_usr" => &[Module],
+        "module_outside_usr" | "module_request" => &[Module],
         // uid, exe, parent, ancestors, unit, any apply to all
         _ => return None,
     })
@@ -330,6 +332,7 @@ fn validate_match(
     appl!(exe_outside_usr, "exe_outside_usr");
     appl!(exe_userns_fs, "exe_userns_fs");
     appl!(module_outside_usr, "module_outside_usr");
+    appl!(module_request, "module_request");
     appl!(stdio_socket, "stdio_socket");
     appl!(env_ld, "env_ld");
     appl!(exe_on, "exe_on");

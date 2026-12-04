@@ -61,6 +61,9 @@ pub struct Match {
     /// `on = "module"`: loaded from memory, or from a file outside `/usr`'s
     /// filesystem (S5 §3.5). `F_OUTSIDE_USR`, set by the kernel.
     pub module_outside_usr: Option<bool>,
+    /// `on = "module"`: the kernel was asked to autoload a module (S5 §3.5).
+    /// `F_MODULE_REQUEST`, set by the kernel.
+    pub module_request: Option<bool>,
     // user-space only (§5.2) and the managed-home amendment (Task 14)
     pub managed_home: Option<bool>,
     pub exe: Option<OneOrMany<String>>,

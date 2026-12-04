@@ -862,3 +862,25 @@ def test_400_every_tamper_path_is_refused_and_the_daemon_untouched(g: Gauntlet) 
                 g.shell.run(fill(case.cleanup, values))
     assert not failures, f"{len(failures)} of {len(REFUSALS)} cases failed:\n\n" + "\n\n".join(failures)
     assert "alert chain is intact" in g.shell.check("sentinel verify")
+
+
+# --- 5. Budget -----------------------------------------------------------------------------
+
+
+def test_500_the_idle_daemon_stays_within_its_budget(g: Gauntlet, net: HostNet) -> None:
+    """(4.3 step 5, core spec §13) With the beacon stopped (test_213), sentineld's CPU over 60 s
+    — its unit cgroup's cpu.stat — stays under 1 % of one core and its VmRSS at most 64 MiB,
+    the EVENTS and COMMITS ring mappings included (binding amendment 11). The measurement
+    itself raises no alert. Writes build/e2e/gauntlet/budget.json."""
+    g.stop_beacon()
+    row = g.begin("500")
+    time.sleep(5)
+    accepted = net.beacon.accepted
+    out = g.shell.check(sh(driver("budget.py", "--seconds", "60")), 180)
+    m = json.loads(out.splitlines()[-1])
+    row.pids.add(m["reader_pid"])
+    (CONFIG.workdir / "budget.json").write_text(json.dumps({**m, "cpu_percent": cpu_percent(m)}, indent=2) + "\n")
+    assert net.beacon.accepted == accepted, "the beacon still connects: the daemon is not idle"
+    problems = budget_problems(m)
+    assert not problems, "\n".join(problems)
+    g.watch.absent(row)

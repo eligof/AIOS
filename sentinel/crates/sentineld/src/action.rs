@@ -643,11 +643,5 @@ mod tests {
             v.extend(self.extras[..self.visible()].iter().map(|p| p.pid));
             v
         }
-        fn has_env_ld(&self, pid: u32) -> bool {
-            self.base.has_env_ld(pid)
-        }
-        fn has_stdio_socket(&self, pid: u32) -> bool {
-            self.base.has_stdio_socket(pid)
-        }
     }
 }

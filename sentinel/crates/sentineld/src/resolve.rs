@@ -3,11 +3,13 @@
 use std::collections::HashSet;
 
 use sentinel_common::event::EventKind;
-use sentinel_common::facts::{Facts, F_DELETED, F_ENV_LD, F_MEMFD, F_STDIO_SOCKET, G_FLAGS};
-use sentinel_common::wire::{EventHeader, FileId, KVerdict, RawEvent};
+use sentinel_common::facts::{
+    Facts, F_DELETED, F_ENV_LD, F_MEMFD, F_OUTSIDE_USR, F_STDIO_SOCKET, F_USERNS_FS, G_FLAGS,
+};
+use sentinel_common::wire::{EventHeader, ExecCommit, FileId, KVerdict, RawEvent, ENV_WINDOW};
 use sentinel_rules::matcher::ResolvedEvent;
 
-use crate::proc::ProcSource;
+use crate::proc::{argv_from_cmdline, ProcSource};
 use crate::table::Table;
 
 /// The manifest-managed home targets (Base ISO §4.4), from the rendered home
@@ -70,6 +72,9 @@ impl HomeBinds {
 #[derive(Debug, Clone)]
 pub struct Resolved {
     pub kind: EventKind,
+    /// An exec-commit record (S5 §3.2): the user exec rules run on this,
+    /// never on an exec's check record.
+    pub commit: bool,
     pub facts: Facts,
     pub pid: u32,
     pub ppid: u32,
@@ -150,6 +155,49 @@ fn field_str(buf: &[u8], len: usize) -> String {
     String::from_utf8_lossy(&buf[..n]).into_owned()
 }
 
+/// The executable a commit names, as exec rules match it: the kernel's
+/// path, canonicalised unless it is a memfd or deleted image (no path worth
+/// resolving); `None` for a relative path.
+pub fn commit_exe(c: &ExecCommit, src: &dyn ProcSource) -> Option<String> {
+    let raw = field_str(&c.exe, c.exe_len as usize);
+    if !raw.starts_with('/') {
+        return None;
+    }
+    let f = Facts(c.hdr.facts);
+    if f.has(G_FLAGS, F_MEMFD) || f.has(G_FLAGS, F_DELETED) {
+        return Some(raw);
+    }
+    Some(src.canonical_path(&raw).unwrap_or(raw))
+}
+
+/// A commit's argv, NUL-separated in the record, joined with spaces.
+pub fn commit_argv(c: &ExecCommit) -> String {
+    argv_from_cmdline(&c.argv[..(c.argv_len as usize).min(c.argv.len())])
+}
+
+/// A commit record of `pid` running `exe`, with `env` as its environment
+/// window and stdio on a TCP socket when `stdio` -- for the tests.
+#[cfg(test)]
+pub(crate) fn test_commit(pid: u32, exe: &str, env: &[u8], stdio: bool) -> ExecCommit {
+    // SAFETY: ExecCommit is plain data; all-zero is a valid value.
+    let mut c: ExecCommit = unsafe { std::mem::zeroed() };
+    c.hdr.kind = EventKind::ExecCommit as u8;
+    c.hdr.pid = pid;
+    c.hdr.ppid = 1;
+    c.hdr.uid = 1000;
+    c.hdr.matched_rule = -1;
+    c.exe[..exe.len()].copy_from_slice(exe.as_bytes());
+    c.exe_len = exe.len() as u16;
+    c.env[..env.len()].copy_from_slice(env);
+    c.env_len = env.len() as u32;
+    c.env_total = env.len() as u64;
+    if stdio {
+        c.stdio_inet = 0b111;
+        c.hdr.facts[G_FLAGS] |= F_STDIO_SOCKET;
+    }
+    c
+}
+
 /// A NUL-terminated byte field as a string.
 fn cstr(buf: &[u8]) -> String {
     let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
@@ -173,7 +221,7 @@ impl Resolved {
     ) -> Option<Resolved> {
         let h: &EventHeader = &ev.hdr;
         let kind = EventKind::from_u8(h.kind)?;
-        let mut facts = Facts(h.facts);
+        let facts = Facts(h.facts);
 
         let me = table.get(h.pid);
         let mut exe = me.map(|p| p.exe.clone()).unwrap_or_default();
@@ -216,12 +264,6 @@ impl Resolved {
                     } else {
                         src.canonical_path(&from_kernel).unwrap_or(from_kernel)
                     };
-                }
-                if src.has_env_ld(h.pid) {
-                    facts.set(G_FLAGS, F_ENV_LD);
-                }
-                if src.has_stdio_socket(h.pid) {
-                    facts.set(G_FLAGS, F_STDIO_SOCKET);
                 }
                 detail["mnt_id"] = x.mnt_id.into();
                 detail["fs"] = format!("{}:{}:{}", x.fs.kind, x.fs.dev, x.fs.id).into();
@@ -325,6 +367,7 @@ impl Resolved {
 
         Some(Resolved {
             kind,
+            commit: false,
             facts,
             pid: h.pid,
             ppid: h.ppid,
@@ -349,6 +392,68 @@ impl Resolved {
             net,
             detail,
         })
+    }
+
+    /// Resolve an exec-commit record (S5 §3.2). The path and argv come from
+    /// the record, read in the kernel as the exec happened; the chain from
+    /// the table (`Daemon::on_commit` has already put this exec in it).
+    pub fn from_commit(c: &ExecCommit, table: &Table, src: &dyn ProcSource) -> Resolved {
+        let h = &c.hdr;
+        let mut facts = Facts(h.facts);
+        // A pid whose exit was handled first is a tombstone or gone: its
+        // entry is still what the commit names.
+        let me = table.get_any(h.pid);
+        let exe = commit_exe(c, src)
+            .or_else(|| me.map(|p| p.exe.clone()))
+            .unwrap_or_default();
+        let argv = commit_argv(c);
+        let unit = me.map(|p| p.unit.clone()).unwrap_or_default();
+        let chain = table.ancestors(h.pid);
+        let env = &c.env[..(c.env_len as usize).min(ENV_WINDOW)];
+        let libs = crate::proc::ld_libraries(env);
+        if crate::proc::ld_outside_usr(env) {
+            facts.set(G_FLAGS, F_ENV_LD);
+        }
+        let fds: Vec<u32> = (0..3).filter(|i| c.stdio_inet & (1 << i) != 0).collect();
+        let detail = serde_json::json!({
+            "on": "exec",
+            "commit": true,
+            "argv": argv,
+            "exe_id": file_id_json(&c.exe_id),
+            "memfd": facts.has(G_FLAGS, F_MEMFD),
+            "deleted": facts.has(G_FLAGS, F_DELETED),
+            "outside_usr": facts.has(G_FLAGS, F_OUTSIDE_USR),
+            "userns_fs": facts.has(G_FLAGS, F_USERNS_FS),
+            "env_ld": facts.has(G_FLAGS, F_ENV_LD),
+            "ld_libraries": libs,
+            "env_truncated": c.env_total > u64::from(c.env_len),
+            "env_bytes": c.env_total,
+            "stdio_socket": facts.has(G_FLAGS, F_STDIO_SOCKET),
+            "stdio_inet_fds": fds,
+        });
+        Resolved {
+            kind: EventKind::Exec,
+            commit: true,
+            facts,
+            pid: h.pid,
+            ppid: h.ppid,
+            uid: h.uid,
+            cgroup_id: h.cgroup_id,
+            ts_ns: h.ts_ns,
+            set: h.set,
+            matched_rule: -1,
+            kverdict: KVerdict::None,
+            exe,
+            argv,
+            parent_exe: chain.first().map(|p| p.exe.clone()).unwrap_or_default(),
+            ancestors: chain.iter().map(|p| p.exe.clone()).collect(),
+            ancestor_pids: chain.iter().map(|p| p.pid).collect(),
+            unit,
+            path: String::new(),
+            managed_home: false,
+            net: None,
+            detail,
+        }
     }
 
     /// The borrowed view `sentinel-rules` matches against.
@@ -573,28 +678,8 @@ mod tests {
     }
 
     #[test]
-    fn exec_adds_the_user_space_facts() {
-        let (t, mut src) = fixture();
-        src.env_ld.insert(200);
-        src.stdio_socket.insert(200);
-        let ev = RawEvent {
-            hdr: hdr(EventKind::Exec, 200),
-            payload: exec_payload(0),
-        };
-        let r = Resolved::from_raw(&ev, &t, &src, &HomeBinds::default()).expect("a known kind");
-        assert!(
-            r.facts.has(G_FLAGS, F_ENV_LD),
-            "env_ld filled in user space"
-        );
-        assert!(r.facts.has(G_FLAGS, F_STDIO_SOCKET));
-        assert_eq!(r.detail["env_ld"], true);
-        assert_eq!(r.detail["stdio_socket"], true);
-    }
-
-    #[test]
     fn non_exec_kinds_do_not_pay_for_the_proc_fact_reads() {
-        let (t, mut src) = fixture();
-        src.env_ld.insert(200);
+        let (t, src) = fixture();
         let ev = RawEvent {
             hdr: hdr(EventKind::Connect, 200),
             payload: EventPayload {
@@ -810,5 +895,67 @@ mod tests {
             payload: exec_payload(0),
         };
         assert!(Resolved::from_raw(&ev, &t, &src, &HomeBinds::default()).is_none());
+    }
+
+    #[test]
+    fn a_commit_carries_argv_and_the_environment_facts() {
+        let (t, src) = fixture();
+        let mut c = test_commit(
+            200,
+            "/usr/bin/true",
+            b"PATH=/usr/bin\0LD_AUDIT=/tmp/a.so\0",
+            true,
+        );
+        let argv = b"/usr/bin/true\0-x\0";
+        c.argv[..argv.len()].copy_from_slice(argv);
+        c.argv_len = argv.len() as u16;
+        let r = Resolved::from_commit(&c, &t, &src);
+        assert_eq!(r.kind, EventKind::Exec);
+        assert!(r.commit);
+        assert_eq!(r.matched_rule, -1);
+        assert_eq!(r.exe, "/usr/bin/true");
+        assert_eq!(r.argv, "/usr/bin/true -x");
+        assert!(
+            r.facts.has(G_FLAGS, F_ENV_LD),
+            "LD_AUDIT outside /usr counts"
+        );
+        assert!(r.facts.has(G_FLAGS, F_STDIO_SOCKET));
+        assert_eq!(r.detail["commit"], true);
+        assert_eq!(r.detail["argv"], "/usr/bin/true -x");
+        assert_eq!(r.detail["ld_libraries"], serde_json::json!(["/tmp/a.so"]));
+        assert_eq!(r.detail["env_truncated"], false);
+        assert_eq!(r.detail["stdio_inet_fds"], serde_json::json!([0, 1, 2]));
+    }
+
+    #[test]
+    fn an_environment_past_the_window_is_truncated_and_its_tail_unseen() {
+        let (t, src) = fixture();
+        let mut c = test_commit(200, "/usr/bin/true", b"PATH=/usr/bin\0", false);
+        c.env_total = 5000;
+        let r = Resolved::from_commit(&c, &t, &src);
+        assert_eq!(r.detail["env_truncated"], true);
+        assert_eq!(r.detail["env_bytes"], 5000);
+        assert!(!r.facts.has(G_FLAGS, F_ENV_LD));
+    }
+
+    #[test]
+    fn a_commit_path_is_canonicalised_like_a_check_path() {
+        let (t, mut src) = fixture();
+        src.canonical
+            .insert("/bin/sh".to_string(), "/usr/bin/bash".to_string());
+        let r = Resolved::from_commit(&test_commit(200, "/bin/sh", b"", false), &t, &src);
+        assert_eq!(r.exe, "/usr/bin/bash");
+    }
+
+    #[test]
+    fn a_memfd_commit_keeps_the_kernels_spelling() {
+        let (t, mut src) = fixture();
+        src.canonical
+            .insert("/dev/fd/7".to_string(), "/memfd:x (deleted)".to_string());
+        let mut c = test_commit(200, "/dev/fd/7", b"", false);
+        c.hdr.facts[G_FLAGS] |= F_MEMFD;
+        let r = Resolved::from_commit(&c, &t, &src);
+        assert_eq!(r.exe, "/dev/fd/7");
+        assert_eq!(r.detail["memfd"], true);
     }
 }

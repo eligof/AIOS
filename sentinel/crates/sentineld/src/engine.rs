@@ -5,7 +5,7 @@ use std::collections::{HashMap, VecDeque};
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ipnet::IpNet;
-use sentinel_common::event::{Action, Mode};
+use sentinel_common::event::{Action, EventKind, Mode};
 use sentinel_common::rule::KRule;
 use sentinel_common::wire::KVerdict;
 use sentinel_detect::beacon::{Beacon, BeaconConfig};
@@ -229,6 +229,11 @@ impl RuleSet {
     /// own match is named by [`KernelGenerations::decide`]: it was judged by
     /// whichever rules the kernel held then, not necessarily these.
     pub fn decide(&mut self, r: &Resolved, policy: &Policy, now_ms: u64) -> Vec<Decision> {
+        // S5 §3.2: a user exec rule runs on the exec's commit record, once;
+        // a check record exists only because a kernel rule matched.
+        if r.kind == EventKind::Exec && !r.commit {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         let protected = policy.is_protected_event(r);
 
@@ -730,22 +735,33 @@ match = { exe_deleted = true }
         }
     }
 
-    /// An exec event for `pid`, with the table and /proc wired to `exe`.
+    /// The commit of `pid` running `exe` (LD_PRELOAD from /tmp in its
+    /// environment when `env_ld`, stdio on a TCP socket when `stdio`), with
+    /// the table and /proc wired to it.
     fn exec_for(pid: u32, exe: &str, unit: &str, env_ld: bool, stdio: bool) -> (Resolved, Table) {
         let mut src = FakeProc::default();
         src.add(proc_at(1, 0, "/usr/lib/systemd/systemd", "init.scope"));
         src.add(proc_at(pid, 1, exe, unit));
-        if env_ld {
-            src.env_ld.insert(pid);
-        }
-        if stdio {
-            src.stdio_socket.insert(pid);
-        }
         let mut t = Table::default();
         t.seed(&src);
-        let ev = exec_event(pid);
-        let r = Resolved::from_raw(&ev, &t, &src, &HomeBinds::default()).expect("a known kind");
-        (r, t)
+        let env: &[u8] = if env_ld {
+            b"LD_PRELOAD=/tmp/x.so\0"
+        } else {
+            b"PATH=/usr/bin\0"
+        };
+        let c = crate::resolve::test_commit(pid, exe, env, stdio);
+        (Resolved::from_commit(&c, &t, &src), t)
+    }
+
+    /// The check record of `pid`, whose table entry runs `exe`: what the
+    /// kernel reports when one of its rules matched.
+    fn check_for(pid: u32, exe: &str) -> Resolved {
+        let mut src = FakeProc::default();
+        src.add(proc_at(1, 0, "/usr/lib/systemd/systemd", "init.scope"));
+        src.add(proc_at(pid, 1, exe, "session-2.scope"));
+        let mut t = Table::default();
+        t.seed(&src);
+        Resolved::from_raw(&exec_event(pid), &t, &src, &HomeBinds::default()).expect("a known kind")
     }
 
     fn policy() -> Policy {
@@ -771,11 +787,10 @@ match = { exe_deleted = true }
         src.add(proc_at(1, 0, "/usr/lib/systemd/systemd", "init.scope"));
         src.add(proc_at(100, 1, "/usr/bin/sshd", "sshd.service"));
         src.add(proc_at(200, 100, "/usr/bin/bash", "session-2.scope"));
-        src.stdio_socket.insert(200);
         let mut t = Table::default();
         t.seed(&src);
-        let ev = exec_event(200);
-        let r = Resolved::from_raw(&ev, &t, &src, &HomeBinds::default()).expect("a known kind");
+        let c = crate::resolve::test_commit(200, "/usr/bin/bash", b"", true);
+        let r = Resolved::from_commit(&c, &t, &src);
         let d = rs.decide(&r, &policy(), 0);
         assert!(
             d.iter().all(|x| x.rule_id != "reverse-shell"),
@@ -793,7 +808,7 @@ match = { exe_deleted = true }
 
     /// A kernel hit at `pos`, judged by `set` at `ts_ns`.
     fn kernel_hit(pos: i32, set: u8, ts_ns: u64, v: KVerdict) -> Resolved {
-        let (mut r, _) = exec_for(200, "/usr/bin/x", "session-2.scope", false, false);
+        let mut r = check_for(200, "/usr/bin/x");
         r.matched_rule = pos;
         r.set = set;
         r.ts_ns = ts_ns;
@@ -1266,5 +1281,17 @@ match = { exe_deleted = true }
             .expect("a high-entropy label is a tunnel");
         assert_eq!(hit.rule_id, "dns-tunnel");
         assert_eq!(hit.event["domain"], "example.com");
+    }
+
+    #[test]
+    fn user_exec_rules_run_on_the_commit_never_on_the_check() {
+        let mut rs = ruleset();
+        // A check record exists only because a kernel rule matched; the
+        // user rule `audited` must not fire on it as well (S5 §3.2).
+        assert!(rs
+            .decide(&check_for(200, "/usr/bin/audited"), &policy(), 0)
+            .is_empty());
+        let (r, _) = exec_for(200, "/usr/bin/audited", "session-2.scope", false, false);
+        assert_eq!(rs.decide(&r, &policy(), 0)[0].rule_id, "audited");
     }
 }

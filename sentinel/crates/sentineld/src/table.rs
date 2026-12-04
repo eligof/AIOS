@@ -12,6 +12,13 @@ pub const MAX_CONTEXT: usize = 20;
 pub const CONTEXT_WINDOW_MS: u64 = 5 * 60 * 1000;
 /// Hard cap on the ring, so a storm cannot grow it past the §13 budget.
 pub const MAX_CONTEXT_RING: usize = 200_000;
+/// Exits remembered for a commit handled after its pid's exit (S5 §3.2). The
+/// drain merges the two rings in stamp order, which puts an exec's commit
+/// before its exit; but a ring shows nothing past a record still being
+/// written, so a commit queued behind another exec's can surface after the
+/// exit. It lags by at most what `COMMITS` holds (about 880 records); this
+/// is far past it.
+pub const MAX_RECENT_EXITS: usize = 16_384;
 
 #[derive(Debug, Clone)]
 struct ContextEvent {
@@ -40,6 +47,12 @@ pub struct Table {
     /// Tombstoned pids: present in `procs`, but gone from the machine.
     exited: HashSet<u32>,
     ring: VecDeque<ContextEvent>,
+    /// The latest exits, oldest first, as `(pid, n)`: the `n`th exit seen.
+    recent_exits: VecDeque<(u32, u64)>,
+    /// pid -> `n` of its latest exit, while that exit is in `recent_exits`
+    /// and no fork has reused the pid since.
+    exited_at: HashMap<u32, u64>,
+    exits_seen: u64,
 }
 
 impl Table {
@@ -103,40 +116,80 @@ impl Table {
 
     /// A fork: the child starts as a copy of the parent.
     pub fn on_fork(&mut self, parent: u32, child: u32) {
+        // A fork that hands out a pid ends what an exit of it said.
+        self.exited_at.remove(&child);
         let mut p = self.procs.get(&parent).cloned().unwrap_or_default();
         p.pid = child;
         p.ppid = parent;
         self.insert(p);
     }
 
-    /// An exec: re-read the pid, because its image, argv and cgroup changed.
-    /// `/proc` is also the authority on its parent, so this repairs a link
-    /// that a missed or out-of-order fork left wrong.
-    pub fn on_exec(&mut self, pid: u32, src: &dyn ProcSource) {
-        if let Some(p) = src.read(pid) {
-            self.insert(p);
-        }
-    }
-
-    /// Record the image an exec event named. The hook runs before the new
-    /// image is installed, so the `/proc` read in `on_exec` may still show the
-    /// caller's; the kernel's path for this very exec is the better answer
-    /// for every later event and alert that reads this entry.
-    pub fn set_exe(&mut self, pid: u32, exe: &str) {
-        if let Some(p) = self.procs.get_mut(&pid) {
+    /// An exec committed (S5 §3.2): the image, argv and cgroup changed.
+    /// `/proc` answers for the parent, uid, unit and cgroup -- and repairs a
+    /// link a missed or out-of-order fork left wrong; a process already gone
+    /// keeps what its fork recorded, and one never seen takes the record's
+    /// parent, so even a short-lived program is in the table. `exe` (the
+    /// kernel's path, canonicalised; `None` for a memfd or deleted image, or
+    /// a relative path) and `argv` come from the record and win over
+    /// `/proc`, which may be stale or empty by now.
+    ///
+    /// True when the pid's exit was already handled (see
+    /// [`MAX_RECENT_EXITS`]). The entry is then the dead process's, for this
+    /// commit's alerts only: the caller ends it with [`Table::on_exit`] once
+    /// they are raised, so the commit does not bring the pid back to life.
+    pub fn on_commit(
+        &mut self,
+        pid: u32,
+        ppid: u32,
+        src: &dyn ProcSource,
+        exe: Option<&str>,
+        argv: &str,
+    ) -> bool {
+        let exited = self.exited_at.contains_key(&pid);
+        let fresh = if exited { None } else { src.read(pid) };
+        let mut p = fresh
+            .or_else(|| self.procs.get(&pid).cloned())
+            .unwrap_or_else(|| Proc {
+                pid,
+                ppid,
+                ..Proc::default()
+            });
+        if let Some(exe) = exe {
             p.exe = exe.to_string();
         }
+        if !argv.is_empty() {
+            p.argv = argv.to_string();
+        }
+        self.insert(p);
+        exited
     }
 
     /// An exit: drop the pid, or keep it as a tombstone while anything below
     /// it is still running. Its context events age out of the ring on their
     /// own, so an alert raised moments later still has them.
     pub fn on_exit(&mut self, pid: u32) {
+        self.remember_exit(pid);
         if !self.procs.contains_key(&pid) {
             return;
         }
         self.exited.insert(pid);
         self.prune(pid);
+    }
+
+    /// Note an exit for the commits still to come (S5 §3.2), forgetting the
+    /// oldest past [`MAX_RECENT_EXITS`].
+    fn remember_exit(&mut self, pid: u32) {
+        self.exits_seen += 1;
+        self.exited_at.insert(pid, self.exits_seen);
+        self.recent_exits.push_back((pid, self.exits_seen));
+        while self.recent_exits.len() > MAX_RECENT_EXITS {
+            let Some((old, n)) = self.recent_exits.pop_front() else {
+                break;
+            };
+            if self.exited_at.get(&old) == Some(&n) {
+                self.exited_at.remove(&old);
+            }
+        }
     }
 
     /// Drop `pid` if it is a childless tombstone, then do the same to its
@@ -320,11 +373,65 @@ mod tests {
     }
 
     #[test]
-    fn exec_replaces_the_image_of_an_existing_pid() {
+    fn a_commit_replaces_the_image_of_an_existing_pid() {
         let (mut t, mut src) = seeded();
         src.add(p(200, 100, "/usr/bin/python3"));
-        t.on_exec(200, &src);
+        t.on_commit(200, 100, &src, None, "");
         assert_eq!(t.get(200).unwrap().exe, "/usr/bin/python3");
+    }
+
+    #[test]
+    fn the_commit_events_image_and_argv_win_over_proc() {
+        let (mut t, src) = seeded();
+        t.on_commit(200, 100, &src, Some("/usr/bin/true"), "/usr/bin/true x");
+        let p = t.get(200).unwrap();
+        assert_eq!(p.exe, "/usr/bin/true");
+        assert_eq!(p.argv, "/usr/bin/true x");
+    }
+
+    #[test]
+    fn a_process_gone_from_proc_keeps_its_fork_entry() {
+        let (mut t, src) = seeded();
+        t.on_fork(200, 201); // 201 has no /proc entry
+        t.on_commit(201, 200, &src, Some("/usr/bin/true"), "/usr/bin/true");
+        let p = t.get(201).unwrap();
+        assert_eq!(p.ppid, 200);
+        assert_eq!(p.exe, "/usr/bin/true");
+    }
+
+    #[test]
+    fn a_commit_of_an_unknown_pid_takes_the_events_parent() {
+        let (mut t, src) = seeded();
+        t.on_commit(4242, 200, &src, Some("/usr/bin/true"), "");
+        assert_eq!(t.get(4242).unwrap().ppid, 200);
+    }
+
+    #[test]
+    fn a_commit_read_after_its_exit_says_so() {
+        // A commit can surface after its pid's exit (MAX_RECENT_EXITS): it
+        // must not bring the pid back to life for good (S5 §3.2).
+        let (mut t, src) = seeded();
+        t.on_fork(200, 300);
+        t.on_exit(300);
+        assert!(t.on_commit(300, 200, &src, Some("/usr/bin/true"), ""));
+        t.on_exit(300);
+        assert!(t.get_any(300).is_none(), "no entry is left behind");
+        // A new process given the pid is not the one that exited.
+        t.on_fork(200, 300);
+        assert!(!t.on_commit(300, 200, &src, Some("/usr/bin/true"), ""));
+    }
+
+    #[test]
+    fn the_exits_remembered_are_bounded() {
+        let (mut t, src) = seeded();
+        for pid in 10_000..10_000 + MAX_RECENT_EXITS as u32 + 1 {
+            t.on_exit(pid);
+        }
+        assert!(
+            !t.on_commit(10_000, 1, &src, None, ""),
+            "the oldest is forgotten"
+        );
+        assert!(t.on_commit(10_001, 1, &src, None, ""));
     }
 
     #[test]
@@ -425,12 +532,12 @@ mod tests {
     }
 
     #[test]
-    fn exec_relinks_a_pid_under_its_real_parent() {
+    fn a_commit_relinks_a_pid_under_its_real_parent() {
         let (mut t, mut src) = seeded();
         t.on_fork(200, 201);
         // /proc disagrees with the fork event: 201's parent is really sshd.
         src.add(p(201, 100, "/usr/bin/python3"));
-        t.on_exec(201, &src);
+        t.on_commit(201, 200, &src, None, "");
         assert_eq!(
             t.descendants(200),
             vec![200],

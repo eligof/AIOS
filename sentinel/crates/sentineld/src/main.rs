@@ -451,6 +451,7 @@ fn main() -> Result<()> {
         eprintln!("sentineld: warning: {w}");
     }
     let ring = real.take_ring();
+    let commits = real.take_commits();
     // The store's marker (S5 §1.4), taken before `real` becomes the shared
     // Kernel.
     let marker = real.store_marker();
@@ -688,8 +689,16 @@ fn main() -> Result<()> {
         let wedge_on = wedge_trigger(&cli);
         sentineld::threads::start("drain", move || {
             let Some(mut ring) = ring else { return };
+            let mut commits = commits;
             sentineld::drain(
-                &mut ring, daemon, kernel, handover, progress, stop, wedge_on,
+                &mut ring,
+                commits.as_mut(),
+                daemon,
+                kernel,
+                handover,
+                progress,
+                stop,
+                wedge_on,
             );
         })?
     };

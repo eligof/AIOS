@@ -48,6 +48,10 @@ pub trait Kernel: Send {
     fn heartbeat(&mut self, ns: u64) -> Result<(), KernelError>;
     fn heartbeat_value(&self) -> Result<u64, KernelError>;
     fn drops(&self) -> Result<u64, KernelError>;
+    /// Exec-commit records lost to a full `COMMITS` ring (S5 §3.2).
+    fn commit_drops(&self) -> Result<u64, KernelError> {
+        Ok(0)
+    }
     fn lockdown_counts(&self) -> Result<[u64; NHOOKS], KernelError>;
 
     /// Replace the kernel rule tables (spec §11.3, S5 §1.6): write the set
@@ -146,6 +150,7 @@ pub struct FakeKernel {
     pub cgroup_pids: HashMap<String, Vec<u32>>,
     pub heartbeat_ns: u64,
     pub drops_value: u64,
+    pub commit_drops_value: u64,
     pub lockdown: [u64; NHOOKS],
     pub destroyed: Vec<u32>,
     pub rule_swaps: usize,
@@ -206,6 +211,9 @@ impl Kernel for FakeKernel {
     }
     fn drops(&self) -> Result<u64, KernelError> {
         Ok(self.drops_value)
+    }
+    fn commit_drops(&self) -> Result<u64, KernelError> {
+        Ok(self.commit_drops_value)
     }
     fn lockdown_counts(&self) -> Result<[u64; NHOOKS], KernelError> {
         Ok(self.lockdown)

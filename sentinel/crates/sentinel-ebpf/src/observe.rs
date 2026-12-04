@@ -66,14 +66,19 @@ unsafe fn try_exec(ctx: &LsmContext) -> Result<i32, i32> {
     }
     let v = crate::engine::evaluate(EventKind::Exec as u8, &j.facts, j.set);
     let deny = crate::engine::deny_of(&v);
-    if let Some(mut e) = emit::reserve() {
-        let p = e.as_mut_ptr();
-        if facts_kern::fill_header_judged(p, EventKind::Exec as u8, &j) {
-            exec_payload(p, bprm, mnt_id, fs);
-            crate::engine::record_verdict(p, &v, deny.is_some());
-            e.submit(0);
-        } else {
-            e.discard(0);
+    // S5 §3.2: the exec-commit record reports every exec that happens; the
+    // check records only what a kernel rule matched (deny, would-deny or
+    // alert), as every hook that can deny does (§2.5).
+    if deny.is_some() || v.matched >= 0 {
+        if let Some(mut e) = emit::reserve() {
+            let p = e.as_mut_ptr();
+            if facts_kern::fill_header_judged(p, EventKind::Exec as u8, &j) {
+                exec_payload(p, bprm, mnt_id, fs);
+                crate::engine::record_verdict(p, &v, deny.is_some());
+                e.submit(0);
+            } else {
+                e.discard(0);
+            }
         }
     }
     match deny {
@@ -82,10 +87,10 @@ unsafe fn try_exec(ctx: &LsmContext) -> Result<i32, i32> {
     }
 }
 
-/// The exec payload: the path execve was given -- from bprm, since this
-/// hook runs before the new image is installed and a /proc read would name
-/// the caller's -- its mount and its filesystem (S5 §3.1). argv still comes
-/// from /proc.
+/// A check record's payload: the path execve was given -- from bprm, since
+/// this hook runs before the new image is installed and a /proc read would
+/// name the caller's -- its mount and its filesystem (S5 §3.1). argv is the
+/// commit's (S5 §3.2).
 unsafe fn exec_payload(p: *mut RawEvent, bprm: *const c_void, mnt_id: u32, fs: FsId) {
     (*p).payload.exec.exe_len = shim::exec_path(
         bprm,

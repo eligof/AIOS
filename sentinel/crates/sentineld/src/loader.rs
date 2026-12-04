@@ -1178,6 +1178,21 @@ impl RealKernel {
         self.commits_ring.take()
     }
 
+    /// The records a full ring lost, summed over the CPUs: slot 0 `EVENTS`,
+    /// slot 1 `COMMITS` (S5 §3.2).
+    fn drop_count(&self, slot: u32) -> Result<u64, KernelError> {
+        let m = self
+            .bpf
+            .map("DROPS")
+            .ok_or_else(|| KernelError("DROPS missing".to_string()))?;
+        let a = aya::maps::PerCpuArray::<_, u64>::try_from(m)
+            .map_err(|e| KernelError(format!("DROPS: {e}")))?;
+        let per_cpu = a
+            .get(&slot, 0)
+            .map_err(|e| KernelError(format!("DROPS: {e}")))?;
+        Ok(per_cpu.iter().sum())
+    }
+
     /// Pin every map and link under `PIN_ROOT`; an existing pin is left in
     /// place.
     fn pin_all(&self) -> Result<(), KernelError> {
@@ -2778,16 +2793,11 @@ impl Kernel for RealKernel {
     }
 
     fn drops(&self) -> Result<u64, KernelError> {
-        let m = self
-            .bpf
-            .map("DROPS")
-            .ok_or_else(|| KernelError("DROPS missing".to_string()))?;
-        let a = aya::maps::PerCpuArray::<_, u64>::try_from(m)
-            .map_err(|e| KernelError(format!("DROPS: {e}")))?;
-        let per_cpu = a
-            .get(&0, 0)
-            .map_err(|e| KernelError(format!("DROPS: {e}")))?;
-        Ok(per_cpu.iter().sum())
+        self.drop_count(0)
+    }
+
+    fn commit_drops(&self) -> Result<u64, KernelError> {
+        self.drop_count(1)
     }
 
     fn lockdown_counts(&self) -> Result<[u64; NHOOKS], KernelError> {

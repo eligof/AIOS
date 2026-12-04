@@ -941,6 +941,36 @@ impl Daemon {
         changed
     }
 
+    /// The mount table changed (S5 §3.1): re-resolve every `exe_on` path and
+    /// swap the same rules in again when one names something else -- the
+    /// planner re-resolves on the swap -- and re-check `/usr`. A failed
+    /// swap keeps the old tables and the old view, so the next change tries
+    /// again. Called by the pin watch, which wakes on every change of the
+    /// daemon's mount table and every 5 s.
+    pub fn filesystems_changed(&mut self, k: &mut dyn Kernel) {
+        let before = self.exe_on.clone();
+        if self.check_exe_on(&*k) {
+            match k.swap_rules(&self.rules.tables) {
+                Ok(at) => {
+                    self.kernel_rules.loaded(at, &self.rules);
+                    eprintln!("sentineld: exe_on re-resolved after a mount change");
+                }
+                Err(e) => {
+                    self.exe_on = before;
+                    eprintln!("sentineld: exe_on re-resolve failed, the old tables stay: {e}");
+                }
+            }
+        }
+        match k.refresh_usr() {
+            Ok(Some(why)) => {
+                let now = k.wall_ms();
+                self.raise_usr_identity(&why, now);
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("sentineld: /usr re-resolve failed: {e}"),
+        }
+    }
+
     /// The ids of the loaded rules whose `match` or `except` names `path`
     /// in `exe_on`.
     fn rules_naming(&self, path: &str) -> Vec<String> {
@@ -3059,5 +3089,57 @@ match = { exe_on = ["/home/x/dl", "/dev/shm"] }
         assert_eq!(a.severity, "critical");
         assert!(a.message.contains("allows exec only from /usr's mount"));
         assert_eq!(a.event["why"], "/usr is not the root of a filesystem");
+    }
+
+    #[test]
+    fn a_mount_change_that_moves_an_exe_on_path_swaps_the_rules_in_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = dl_daemon(tmp.path());
+        d.check_exe_on(k.as_ref()); // the start's look
+        let swaps = k.rule_swaps;
+        d.filesystems_changed(k.as_mut());
+        assert_eq!(k.rule_swaps, swaps, "nothing moved: no swap");
+        k.exe_on.insert(
+            "/home/x/dl".to_string(),
+            crate::plan::ExeOn::Fs(sentinel_common::wire::FsId {
+                kind: sentinel_common::wire::FILE_ID_DEV,
+                dev: 12,
+                id: 12,
+            }),
+        );
+        d.filesystems_changed(k.as_mut());
+        assert_eq!(k.rule_swaps, swaps + 1, "the planner re-resolves on a swap");
+    }
+
+    #[test]
+    fn a_failed_re_resolve_is_tried_again_at_the_next_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = dl_daemon(tmp.path());
+        d.check_exe_on(k.as_ref());
+        k.exe_on
+            .insert("/dev/shm".to_string(), crate::plan::ExeOn::Missing);
+        k.fail_all_prefixed = Some("swap_rules".to_string());
+        d.filesystems_changed(k.as_mut());
+        k.fail_all_prefixed = None;
+        let swaps = k.rule_swaps;
+        d.filesystems_changed(k.as_mut());
+        assert_eq!(k.rule_swaps, swaps + 1);
+    }
+
+    #[test]
+    fn a_usr_identity_lost_on_a_mount_change_is_a_critical_alert() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = dl_daemon(tmp.path());
+        k.usr_alert = Some("/usr is not the root of a filesystem".to_string());
+        d.filesystems_changed(k.as_mut());
+        d.filesystems_changed(k.as_mut());
+        let n = d
+            .store
+            .read_all()
+            .unwrap()
+            .iter()
+            .filter(|a| a.rule == "usr-identity")
+            .count();
+        assert_eq!(n, 1, "said once, when it changed");
     }
 }

@@ -61,6 +61,13 @@ pub trait Kernel: Send {
     /// planner asks too, so the daemon reports exactly what it left out.
     fn resolve_exe_on(&self, path: &str) -> crate::plan::ExeOn;
 
+    /// Re-resolve `/usr`'s filesystem and mount after a mount-table change
+    /// (S5 §3.1), rewriting `CONFIG` when they moved. `Some(why)` when the
+    /// filesystem just stopped being trusted, for a critical alert.
+    fn refresh_usr(&mut self) -> Result<Option<String>, KernelError> {
+        Ok(None)
+    }
+
     /// Keep only these `bpf_loaders` in `BPF_LOADERS` and bump `LOADER_GEN`,
     /// so every loader mark already given stops counting (S5 §2.4). Called
     /// only when the list shrank.
@@ -143,6 +150,8 @@ pub struct FakeKernel {
     pub lockdown_after_ns: u64,
     /// What `resolve_exe_on` answers, by path; `Missing` for any other.
     pub exe_on: HashMap<String, crate::plan::ExeOn>,
+    /// What the next `refresh_usr` answers (then `None`).
+    pub usr_alert: Option<String>,
     now_ms: u64,
     next_cgroup_id: u64,
 }
@@ -205,6 +214,10 @@ impl Kernel for FakeKernel {
             .get(path)
             .copied()
             .unwrap_or(crate::plan::ExeOn::Missing)
+    }
+    fn refresh_usr(&mut self) -> Result<Option<String>, KernelError> {
+        self.record("refresh_usr".to_string())?;
+        Ok(self.usr_alert.take())
     }
     fn revoke_loaders(&mut self, keep: &[std::path::PathBuf]) -> Result<(), KernelError> {
         self.record(format!(

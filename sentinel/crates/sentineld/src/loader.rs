@@ -581,6 +581,10 @@ pub struct RealKernel {
     /// Why `/usr`'s filesystem is not trusted at this start (S5 §3.1), for
     /// a critical `usr-identity`.
     pub usr_alert: Option<String>,
+    /// The `/usr` directory and the check `CONFIG` holds, for the
+    /// re-resolve on a mount-table change (S5 §3.1).
+    usr_dir: PathBuf,
+    usr: UsrCheck,
     /// The single-instance lock on the pin directory, held for the
     /// daemon's lifetime (taken again when the pins move to a new bpffs).
     _instance_lock: std::os::fd::OwnedFd,
@@ -699,6 +703,7 @@ impl RealKernel {
         let start = Start {
             cfg,
             usr,
+            usr_dir: system.usr_dir.to_path_buf(),
             shutdown: shutdown.unwrap_or(sentinel_common::wire::FileId::NONE),
             sysfiles: guarded_sysfiles(root_dir, etc_dir, run_dir)?,
             system_dirs: vec![
@@ -822,6 +827,8 @@ impl RealKernel {
             },
             shutdown_exe: st.shutdown.is_set().then_some(st.shutdown),
             usr_alert: st.usr.alert.clone(),
+            usr_dir: st.usr_dir.clone(),
+            usr: st.usr.clone(),
             trust_warning: trust_warning(st.on_overlayfs),
             decoys: sides.decoys,
             _instance_lock: lock,
@@ -1043,6 +1050,8 @@ impl RealKernel {
             rules_at,
             shutdown_exe: st.shutdown.is_set().then_some(st.shutdown),
             usr_alert: st.usr.alert.clone(),
+            usr_dir: st.usr_dir.clone(),
+            usr: st.usr.clone(),
             trust_warning: trust_warning(st.on_overlayfs),
             decoys: sides.decoys,
             _instance_lock: lock,
@@ -1483,8 +1492,9 @@ pub struct SystemPaths<'a> {
 /// What both start paths need.
 struct Start<'a> {
     cfg: sentinel_common::wire::KConfig,
-    /// The `/usr` check `cfg` holds (S5 §3.1).
+    /// The `/usr` check `cfg` holds (S5 §3.1), and the directory it read.
     usr: UsrCheck,
+    usr_dir: PathBuf,
     shutdown: sentinel_common::wire::FileId,
     sysfiles: Vec<(sentinel_common::wire::FileId, u32)>,
     exe: sentinel_common::wire::FileId,
@@ -2640,6 +2650,30 @@ impl Kernel for RealKernel {
 
     fn resolve_exe_on(&self, path: &str) -> ExeOn {
         resolve_exe_on_path(path)
+    }
+
+    fn refresh_usr(&mut self) -> Result<Option<String>, KernelError> {
+        let now = read_usr_check(&self.usr_dir)?;
+        if (now.fs, now.mnt_id) == (self.usr.fs, self.usr.mnt_id) {
+            return Ok(None);
+        }
+        // A read-modify-write, as set_lockdown_after's: nothing else writes
+        // CONFIG while this instance holds the single-instance lock.
+        let mut a = array::<PodConfig>(&mut self.bpf, "CONFIG")?;
+        let mut cfg = a
+            .get(&0, 0)
+            .map_err(|e| KernelError(format!("CONFIG: {e}")))?;
+        cfg.0.usr_fs = now.fs;
+        cfg.0.usr_mnt_id = now.mnt_id;
+        a.set(0, &cfg, 0)
+            .map_err(|e| KernelError(format!("CONFIG: {e}")))?;
+        eprintln!(
+            "sentineld: /usr re-resolved: filesystem {}:{}:{}, mount {}",
+            now.fs.kind, now.fs.dev, now.fs.id, now.mnt_id
+        );
+        let newly = now.alert.clone().filter(|_| self.usr.alert.is_none());
+        self.usr = now;
+        Ok(newly)
     }
 
     fn wall_ms(&self) -> u64 {

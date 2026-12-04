@@ -7,6 +7,10 @@
 # the path and its rule: a binary in that directory and one elsewhere on
 # its filesystem both run. A tmpfs mounted at a path is a root: its binary
 # is refused. The old daemon only logged "not a mount point".
+# The mount table changes after the start: a tmpfs mounted at
+# /tmp/emr/plain makes it a filesystem root, and the daemon re-resolves and
+# swaps the rule in with no LoadGeneration; unmounted, the path is no root
+# again (a second alert) and the binary underneath runs.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 SENTINEL=$(cd "$HERE/../../.." && pwd)
@@ -66,6 +70,24 @@ timeout 20 $CLI load-generation gen-2 $D/rules >$D/lg.out 2>&1 || {
     echo "ASSERT FAIL: load-generation failed"; cat $D/lg.out; exit 1; }
 runs "after a reload, a binary in /tmp/emr/plain" $D/plain/t
 
+mount -t tmpfs -o size=8m tmpfs $D/plain
+cp /bin/true $D/plain/t2
+i=0
+until ! $D/plain/t2 2>/dev/null; do
+    i=$((i + 1))
+    [ "$i" -le 100 ] || { echo "ASSERT FAIL: the rule did not follow the new mount within 20 s"; exit 1; }
+    sleep 0.2
+done
+echo "a tmpfs mounted on /tmp/emr/plain: its binary is refused, with no reload"
+umount $D/plain
+i=0
+until $D/plain/t 2>/dev/null; do
+    i=$((i + 1))
+    [ "$i" -le 100 ] || { echo "ASSERT FAIL: the rule did not let go of the unmounted path within 20 s"; exit 1; }
+    sleep 0.2
+done
+echo "unmounted again: the binary underneath runs"
+
 timeout 20 $CLI alerts --json >$D/alerts.json
 python3 - $D/alerts.json <<'PY' || { echo "ASSERT FAIL: the alert does not name the path and its rule"; cat $D/alerts.json; exit 1; }
 import json, sys
@@ -74,5 +96,5 @@ sys.exit(0 if hits and hits[0]["event"].get("exe_on") == "/tmp/emr/plain"
          and hits[0]["event"].get("rules") == ["deny-plain"] else 1)
 PY
 echo "exe-on-not-root names /tmp/emr/plain and deny-plain"
-expect_criticals $D/alerts.json "exe-on-not-root 1"
+expect_criticals $D/alerts.json "exe-on-not-root 2"
 echo "exe_on_mount_root: PASS"

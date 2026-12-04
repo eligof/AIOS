@@ -271,6 +271,10 @@ def test_03_runtime_state_is_ephemeral_and_declared_state_persists(machine: Mach
     shell = machine.reboot()
 
     assert machine.gen() == 1
+    # S5 §3.4: /var/tmp is a subvolume of its own, nested in the fresh root.
+    assert shell.check("stat -c %i /var/tmp") == "256"
+    assert shell.check("stat -c %d /var/tmp") != shell.check("stat -c %d /")
+    assert shell.check("stat -c %a /var/tmp") == "1777"
     for gone in ("/etc/aios-e2e", "/var/tmp/aios-e2e", "/root/aios-e2e"):
         assert shell.run(f"test -e {gone}").rc == 1, f"{gone} survived the reboot"
     assert shell.check("cat /persist/aios-e2e") == "e2e"

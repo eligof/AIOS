@@ -21,6 +21,8 @@ setup() {
     mkdir -p "$AIOS_TOP"
     subvol @blank
     mkdir -p "$AIOS_TOP/@blank/etc" "$AIOS_TOP/@blank/usr" "$AIOS_TOP/@blank/persist"
+    mkdir -p "$AIOS_TOP/@blank/var/tmp"
+    chmod 1777 "$AIOS_TOP/@blank/var/tmp"
     subvol @usr-gen-0007
     subvol @etc-gen-0007
     mkdir -p "$AIOS_TOP/@etc-gen-0007/aios"
@@ -121,7 +123,7 @@ call_index() {
     called "btrfs subvolume delete --recursive $AIOS_TOP/@root-live"
     [ "$(call_index "btrfs subvolume show $AIOS_TOP/@root-live")" -lt \
         "$(call_index "btrfs subvolume delete --recursive $AIOS_TOP/@root-live")" ]
-    [ ! -e "$AIOS_TOP/@root-live/var" ]
+    [ ! -e "$AIOS_TOP/@root-live/var/lib" ]
     [ -f "$AIOS_TOP/@root-live/.subvol" ]
 }
 
@@ -145,7 +147,7 @@ call_index() {
     [ -f "$AIOS_TOP/@persist/state" ]
     [ -f "$AIOS_TOP/@root-live/.subvol" ]
     [ -d "$AIOS_TOP/@root-live/etc" ]
-    [ ! -e "$AIOS_TOP/@root-live/var" ]
+    [ ! -e "$AIOS_TOP/@root-live/var/tmp/x @home" ]
 }
 
 @test "a plain directory at @root-live fails without deleting anything" {
@@ -376,6 +378,44 @@ umount -l $AIOS_TOP" ]
     [ ! -s "$CALLS" ]
 }
 
+@test "the fresh root gets /var/tmp as a nested subvolume, mode 1777" {
+    run "$SCRIPT"
+
+    [ "$status" -eq 0 ]
+    called "btrfs subvolume create $AIOS_TOP/@root-live/var/tmp"
+    [ "$(call_index "btrfs subvolume snapshot $AIOS_TOP/@blank $AIOS_TOP/@root-live")" -lt \
+        "$(call_index "btrfs subvolume create $AIOS_TOP/@root-live/var/tmp")" ]
+    [ -f "$AIOS_TOP/@root-live/var/tmp/.subvol" ]
+    [ "$(stat -c %a "$AIOS_TOP/@root-live/var/tmp")" = 1777 ]
+    [[ "$output" == *"aios: /var/tmp is a subvolume of its own"* ]]
+    [ ! -e "$AIOS_TOP/@blank/var/tmp/.subvol" ]
+    [ "$(tail -n 1 "$CALLS")" = "umount $AIOS_TOP" ]
+}
+
+@test "a failed /var/tmp subvolume leaves a plain 1777 directory and the boot goes on" {
+    fail_call "btrfs subvolume create $AIOS_TOP/@root-live/var/tmp"
+
+    run "$SCRIPT"
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"aios: warning: cannot make $AIOS_TOP/@root-live/var/tmp a subvolume"* ]]
+    [ -d "$AIOS_TOP/@root-live/var/tmp" ]
+    [ ! -e "$AIOS_TOP/@root-live/var/tmp/.subvol" ]
+    [ "$(stat -c %a "$AIOS_TOP/@root-live/var/tmp")" = 1777 ]
+    [[ "$output" == *"aios: generation 0007 ready"* ]]
+}
+
+@test "a /var/tmp with content in @blank is left alone" {
+    touch "$AIOS_TOP/@blank/var/tmp/keep"
+
+    run "$SCRIPT"
+
+    [ "$status" -eq 0 ]
+    [ -f "$AIOS_TOP/@root-live/var/tmp/keep" ]
+    [ "$(grep -c ' create ' "$CALLS")" -eq 0 ]
+    [[ "$output" == *"aios: warning: $AIOS_TOP/@root-live/var/tmp is not an empty directory"* ]]
+}
+
 @test "fake btrfs: a plain delete refuses nested subvolumes, --recursive takes them" {
     subvol @root-live
     subvol @root-live/var/lib/machines
@@ -407,4 +447,14 @@ umount -l $AIOS_TOP" ]
     run btrfs subvolume delete --recursive "$AIOS_TOP/link"
     [ "$status" -eq 0 ]
     [ ! -e "$AIOS_TOP/@home" ]
+}
+
+@test "fake btrfs: create makes a subvolume only where its parent exists" {
+    run btrfs subvolume create "$AIOS_TOP/nope/x"
+    [ "$status" -eq 1 ]
+    run btrfs subvolume create "$AIOS_TOP/new"
+    [ "$status" -eq 0 ]
+    [ -f "$AIOS_TOP/new/.subvol" ]
+    run btrfs subvolume create "$AIOS_TOP/new"
+    [ "$status" -eq 1 ]
 }

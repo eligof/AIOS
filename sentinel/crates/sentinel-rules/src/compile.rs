@@ -252,6 +252,15 @@ pub fn compile_kernel(rules: &[Rule]) -> Result<Tables, Vec<RuleError>> {
     let mut errors = Vec::new();
 
     for (i, r) in rules.iter().enumerate() {
+        // S5 §3.2: whoever compiles without validating gets the same answer.
+        if let Some(message) = crate::validate::deny_problem(r) {
+            errors.push(RuleError {
+                file: r.source.clone(),
+                rule: Some(r.id.clone()),
+                message,
+            });
+            continue;
+        }
         let (kind, _) = classify(&r.match_, &r.except, r.window.is_some());
         if kind != Kind::Kernel {
             continue;

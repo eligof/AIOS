@@ -193,3 +193,34 @@ fn an_exe_on_path_must_be_absolute_and_normal() {
         assert!(e.is_empty(), "{good:?}: {e}");
     }
 }
+
+#[test]
+fn deny_on_an_observed_kind_is_refused() {
+    for (on, m) in [
+        ("memfd", "any = true"),
+        ("module", "any = true"),
+        ("write_refused", "any = true"),
+    ] {
+        let e = msgs(&format!(
+            "[[rule]]\nid=\"x\"\non=\"{on}\"\nseverity=\"high\"\naction=\"deny\"\nmatch={{ {m} }}\n"
+        ));
+        assert!(e.contains("needs a hook that can refuse"), "{on}: {e}");
+        assert!(e.contains(&format!("on = \"{on}\"")), "{on}: {e}");
+    }
+}
+
+#[test]
+fn deny_on_a_kind_whose_hook_decides_is_still_accepted() {
+    for (on, m) in [
+        ("exec", "exe_memfd = true"),
+        ("connect", "dest = [\"10.0.0.0/8\"]"),
+        ("listen", "listen_scope = \"non-loopback\""),
+        ("open", "device = \"camera\""),
+        ("ptrace", "ptrace_target = \"any\""),
+    ] {
+        let e = msgs(&format!(
+            "[[rule]]\nid=\"x\"\non=\"{on}\"\nseverity=\"high\"\naction=\"deny\"\nmatch={{ {m} }}\n"
+        ));
+        assert!(e.is_empty(), "{on}: {e}");
+    }
+}

@@ -169,3 +169,35 @@ fn exe_userns_fs_is_a_kernel_fact_of_exec_events() {
         "{e:?}"
     );
 }
+
+#[test]
+fn the_compilers_refuse_a_deny_no_hook_can_carry_out() {
+    // Compiled without validation: the compilers check on their own.
+    let rs = rules(
+        "[[rule]]\nid = \"m\"\non = \"module\"\nseverity = \"high\"\naction = \"deny\"\nmatch = { any = true }\n",
+    );
+    let e = compile_kernel(&rs).expect_err("compile_kernel refuses it");
+    assert!(
+        e[0].message.contains("needs a hook that can refuse"),
+        "{e:?}"
+    );
+    assert_eq!(e[0].rule.as_deref(), Some("m"));
+    let e = sentinel_rules::matcher::compile_all(&rs)
+        .err()
+        .expect("compile_all refuses it");
+    assert!(
+        e[0].message.contains("needs a hook that can refuse"),
+        "{e:?}"
+    );
+
+    let rs = rules(
+        "[[rule]]\nid = \"u\"\non = \"exec\"\nseverity = \"high\"\naction = \"deny\"\nmatch = { exe = [\"/usr/bin/x\"] }\n",
+    );
+    let e = sentinel_rules::matcher::compile_all(&rs)
+        .err()
+        .expect("a user-space deny is refused too");
+    assert!(
+        e[0].message.contains("must be decided in the kernel"),
+        "{e:?}"
+    );
+}

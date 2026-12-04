@@ -52,6 +52,7 @@ pub struct SockAddr {
 unsafe extern "C" {
     fn shim_sockaddr(address: *const c_void, out: *mut SockAddr) -> i32;
     fn shim_sock_laddr(sock: *const c_void, out: *mut SockAddr) -> i32;
+    fn shim_msg_dest(msg: *const c_void, out: *mut SockAddr) -> i32;
     fn shim_current_core(task: *const c_void, out: *mut TaskCore) -> i32;
     fn shim_exec_info(bprm: *const c_void, out: *mut ExecInfo) -> i32;
     fn shim_file_dev(file: *const c_void, out: *mut FileDev) -> i32;
@@ -167,6 +168,18 @@ pub unsafe fn sockaddr(address: *const c_void) -> Option<SockAddr> {
         Some(o)
     } else {
         None
+    }
+}
+
+/// The destination a send names (`struct msghdr*`): `Ok(None)` for a
+/// connected socket's send, which names none; `Err` when it cannot be read.
+/// An IPv4-mapped address comes back as the IPv4 one, as `sockaddr`'s does.
+pub unsafe fn msg_dest(msg: *const c_void) -> Result<Option<SockAddr>, ()> {
+    let mut o: SockAddr = core::mem::zeroed();
+    match shim_msg_dest(msg, &mut o) {
+        0 => Ok(Some(o)),
+        1 => Ok(None),
+        _ => Err(()),
     }
 }
 

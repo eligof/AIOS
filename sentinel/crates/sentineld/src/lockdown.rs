@@ -88,6 +88,22 @@ pub fn report(k: &mut dyn Kernel, lockdown_after_ns: u64) -> Option<Gap> {
     })
 }
 
+/// A previous instance of this boot that did not exit cleanly (S5 §2.2):
+/// its heartbeat is still in the pins. The only clean exit is the final
+/// SIGTERM of a shutdown, after which nothing restarts, so a heartbeat at a
+/// start that reused the pins means a crash, a kill or the OOM killer --
+/// also when the restart came back inside `lockdown_after` and [`report`]
+/// finds no gap. Returns the milliseconds since that heartbeat.
+///
+/// Call this **before** this instance's first heartbeat.
+pub fn unclean_restart(k: &dyn Kernel) -> Option<u64> {
+    let beat = k.heartbeat_value().ok()?;
+    if beat == 0 {
+        return None;
+    }
+    Some(k.monotonic_ns().saturating_sub(beat) / 1_000_000)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,5 +178,24 @@ mod tests {
         assert_eq!(e["counts"]["exec"], 2);
         assert_eq!(e["total"], 3);
         assert_eq!(e["gapMs"], 1_000);
+    }
+
+    #[test]
+    fn a_fresh_boot_is_no_unclean_restart() {
+        let mut k = FakeKernel::default();
+        k.advance_ms(10_000);
+        assert_eq!(unclean_restart(&k), None);
+    }
+
+    #[test]
+    fn any_heartbeat_left_in_the_pins_is_an_unclean_restart() {
+        let mut k = FakeKernel::default();
+        k.advance_ms(10_000);
+        k.heartbeat(9_000_000_000).unwrap();
+        assert_eq!(unclean_restart(&k), Some(1_000));
+        assert!(
+            report(&mut k, 5_000_000_000).is_none(),
+            "under the threshold there is no gap, and still the restart is unclean"
+        );
     }
 }

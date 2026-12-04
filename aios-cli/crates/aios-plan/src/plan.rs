@@ -224,13 +224,11 @@ pub fn sentinel_summary(old: &[Rule], new: &[Rule]) -> Vec<String> {
 }
 
 /// Changed `[sentinel]` fields, one line each, worded exactly as the daemon's `LoadGeneration`
-/// reply words them: `[sentinel] <diff_config line> (after reboot)`, since config only takes
-/// effect at the next boot.
+/// reply words them (`sentinel_rules::diff::config_summary`): `[sentinel] <change> (now)` for a
+/// change that can only make Sentinel stricter, which the daemon puts in force at once, and
+/// `(after reboot)` for every other (S5 §2.4).
 pub fn sentinel_config_summary(old: &SentinelConfig, new: &SentinelConfig) -> Vec<String> {
-    sentinel_rules::diff::diff_config(old, new)
-        .into_iter()
-        .map(|l| format!("[sentinel] {l} (after reboot)"))
-        .collect()
+    sentinel_rules::diff::config_summary(old, new)
 }
 
 /// The §11.2 warning for a disabled Sentinel.

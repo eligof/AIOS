@@ -130,3 +130,25 @@ fn load_dir_rejects_a_file_over_one_mebibyte() {
     std::fs::write(d.path().join("ok.toml"), ok).unwrap();
     assert_eq!(load_dir(d.path()).unwrap().len(), 1);
 }
+
+#[test]
+fn read_files_keeps_the_texts_a_restart_snapshot_needs() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("a.toml"), RULE).unwrap();
+    std::fs::write(d.path().join(".hidden.toml"), "x").unwrap();
+    std::fs::write(d.path().join("notes.txt"), "x").unwrap();
+    std::fs::create_dir(d.path().join("b.toml")).unwrap();
+    let (files, errors) = sentinel_rules::read_files(d.path()).unwrap();
+    assert_eq!(files.keys().collect::<Vec<_>>(), vec!["a.toml"]);
+    assert_eq!(files["a.toml"], RULE);
+    assert_eq!(
+        errors.len(),
+        1,
+        "the directory named like a rule file: {errors:?}"
+    );
+    assert!(sentinel_rules::read_files(&d.path().join("missing")).is_err());
+    assert!(
+        load_dir(d.path()).is_err(),
+        "load_dir still reports the bad entry"
+    );
+}

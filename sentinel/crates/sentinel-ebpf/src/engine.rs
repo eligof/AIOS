@@ -3,7 +3,7 @@ use aya_ebpf::helpers::{bpf_ktime_get_ns, bpf_loop};
 use sentinel_common::event::{Action, Mode};
 use sentinel_common::facts::Facts;
 use sentinel_common::rule::{eval as rule_match, rule_slot, MAX_RULES};
-use sentinel_common::wire::RawEvent;
+use sentinel_common::wire::{KVerdict, RawEvent, CFG_ENFORCE};
 
 /// §8.3: lockdown is on when the heartbeat is stale by more than
 /// `lockdown_after_ns`. Before the first heartbeat (0) there is no lockdown.
@@ -32,9 +32,10 @@ pub fn count_lockdown(hook: u32) {
     }
 }
 
-/// The rule-table set the hooks read now (S5 §1.6). Read once per event, in
-/// `fill_header`; the facts and the walk then use the header's copy, so one
-/// event never mixes two sets.
+/// The rule-table set the hooks read now (S5 §1.6). Read once per event --
+/// in `facts_kern::judge` by a hook that decides, in `fill_header` by one
+/// that only records -- and the facts, the walk and the header use that
+/// copy, so one event never mixes two sets.
 pub fn active_set() -> u32 {
     ACTIVE_SET.get(0).copied().unwrap_or(0) & 1
 }
@@ -118,23 +119,33 @@ pub unsafe fn evaluate_event(p: *const RawEvent) -> Verdict {
     evaluate((*p).hdr.kind, &Facts((*p).hdr.facts), (*p).hdr.set as u32)
 }
 
-/// Record the verdict on the event; return Some(-EPERM) when the kernel must
-/// deny (rule is Deny+Enforce AND the global CFG_ENFORCE gate is set).
-pub fn apply_verdict(p: *mut sentinel_common::wire::RawEvent, v: &Verdict) -> Option<i32> {
+/// What the kernel answers for a verdict (S5 §2.5): `Some(-EPERM)` when a
+/// Deny+Enforce rule matched and the global `CFG_ENFORCE` gate is set.
+/// Decided before the ring; the record follows, best-effort.
+#[inline(always)]
+pub fn deny_of(v: &Verdict) -> Option<i32> {
     let enforce = CONFIG
         .get(0)
-        .map(|c| c.flags & sentinel_common::wire::CFG_ENFORCE != 0)
+        .map(|c| c.flags & CFG_ENFORCE != 0)
         .unwrap_or(false);
-    unsafe {
-        (*p).hdr.matched_rule = v.matched;
-        if v.deny && enforce {
-            (*p).hdr.kverdict = sentinel_common::wire::KVerdict::Denied as u8;
-            Some(-1) // -EPERM
-        } else {
-            if v.would_deny {
-                (*p).hdr.kverdict = sentinel_common::wire::KVerdict::WouldDeny as u8;
-            }
-            None
-        }
+    if v.deny && enforce {
+        Some(-1) // -EPERM
+    } else {
+        None
+    }
+}
+
+/// Record a verdict on a reserved event: the rule it names, and `Denied`
+/// (when the hook refuses) or `WouldDeny`.
+///
+/// # Safety
+/// `p` points at a reserved event whose header is filled.
+#[inline(always)]
+pub unsafe fn record_verdict(p: *mut RawEvent, v: &Verdict, denied: bool) {
+    (*p).hdr.matched_rule = v.matched;
+    if denied {
+        (*p).hdr.kverdict = KVerdict::Denied as u8;
+    } else if v.would_deny {
+        (*p).hdr.kverdict = KVerdict::WouldDeny as u8;
     }
 }

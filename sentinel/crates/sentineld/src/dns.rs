@@ -48,6 +48,7 @@ pub fn query_names(reply: &serde_json::Value) -> Vec<String> {
 pub fn run(
     daemon: Arc<Mutex<crate::daemon::Daemon>>,
     kernel: Arc<Mutex<Box<dyn crate::kernel::Kernel>>>,
+    handover: Arc<crate::handover::Handover>,
     connected: Arc<std::sync::atomic::AtomicBool>,
     stop: Arc<std::sync::atomic::AtomicBool>,
 ) {
@@ -83,7 +84,7 @@ pub fn run(
                     // Daemon before kernel, the one lock order every thread
                     // uses; taking the clock first would deadlock against the
                     // drain and the varlink methods.
-                    if let Ok(mut d) = daemon.lock() {
+                    if let Ok(mut d) = handover.lock(&daemon) {
                         let now = kernel.lock().map(|k| k.wall_ms()).unwrap_or(0);
                         if let Some(hit) = d.detectors.on_dns(&name, now) {
                             d.raise_dns(hit, now);

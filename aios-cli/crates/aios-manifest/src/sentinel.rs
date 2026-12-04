@@ -123,6 +123,19 @@ unique_per_min = 30
     }
 
     #[test]
+    fn the_service_freeze_timeout_is_validated() {
+        let ok: Sentinel = toml::from_str("service_freeze_timeout = \"2m\"\n").expect("parses");
+        assert!(ok.problems().is_empty(), "{:?}", ok.problems());
+        let short: Sentinel = toml::from_str("service_freeze_timeout = \"1s\"\n").expect("parses");
+        let p = short.problems();
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(
+            p[0].starts_with("[sentinel]: service_freeze_timeout"),
+            "{p:?}"
+        );
+    }
+
+    #[test]
     fn a_valid_rule_directory_loads() {
         let dir = tempfile::tempdir().unwrap();
         let rules = dir.path().join("sentinel/rules");

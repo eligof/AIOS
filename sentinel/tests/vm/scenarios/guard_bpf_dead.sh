@@ -14,11 +14,8 @@
 # pins are in place); binds and mounts on / come and go as before. A trusted
 # restart (the static binary, on a fresh tmpfs, where its exec earns the
 # trust mark) reuses the pins and stores the refusals made while no daemon
-# ran as critical self-guard alerts. Started with --no-selfguard, nothing
-# refuses a mount over the pin directory (with the guard on, the file guard
-# does): the restart's mount watch unmounts it; nor an unmount of the bpffs:
-# the watch pins every map and link again on a fresh bpffs. Each is a
-# critical bpffs-tamper alert.
+# ran as critical self-guard alerts. (The mount watch with the guard off is
+# pinwatch: since S5 §2.4 a restart keeps the first start's guard.)
 # The previous code (recorded peer groups, a watch only while the daemon
 # runs) lost the kernel side to both routes.
 set -eu
@@ -62,7 +59,7 @@ start() { # n [flags]: start the daemon, wait for it to be ready
     n=$1
     shift
     $BIN "$@" --config $D/sentinel.toml --rules $D/rules --alerts $D/alerts \
-        --socket "$D/sock$n" --state "$D/state$n" >"$D/out$n" 2>"$D/err$n" &
+        --socket $D/sock --state $D/state >"$D/out$n" 2>"$D/err$n" &
     PID=$!
     wait_ready "$D/err$n"
 }
@@ -134,12 +131,11 @@ umount -l $D/n || { echo "ASSERT FAIL: a tmpfs on / could not be lazily unmounte
 echo "allowed: a bind and a tmpfs on / come and go"
 
 # A trusted restart reuses the pins and stores what was refused meanwhile.
-# --no-selfguard: for the re-pin below.
-start 2 --no-selfguard
+start 2
 cat $D/err2
 assert_contains $D/err2 "reusing the pinned kernel side"
 sleep 1
-$CLI --socket $D/sock2 alerts --json >$D/alerts.json 2>&1 || {
+$CLI --socket $D/sock alerts --json >$D/alerts.json 2>&1 || {
     echo "ASSERT FAIL: alerts failed"; cat $D/alerts.json; exit 1; }
 python3 - $D/alerts.json <<'PY'
 import json, sys
@@ -155,34 +151,7 @@ if seen.get("umount", 0) < 3 or seen.get("bpf-load", 0) < 3:
     sys.exit(1)
 PY
 
-# With the guard off, a mount over the pin directory hides the pins until
-# the mount watch unmounts it.
-mount -t tmpfs none /sys/fs/bpf/aios-sentinel
-i=0
-until grep -qF "they are unmounted" $D/err2; do
-    i=$((i + 1))
-    [ "$i" -le 100 ] || { echo "ASSERT FAIL: the mount watch left the pins covered"; cat $D/err2; exit 1; }
-    sleep 0.1
-done
-[ -e /sys/fs/bpf/aios-sentinel/maps/CONFIG ] || { echo "ASSERT FAIL: the pins are still hidden"; exit 1; }
-echo "uncovered: a mount over the pin directory, by the mount watch"
-
-# With the guard off, the bpffs unmounts: the mount watch pins again.
-umount -l /sys/fs/bpf || { echo "ASSERT FAIL: with --no-selfguard the bpffs did not unmount"; exit 1; }
-i=0
-until grep -qF "is pinned again" $D/err2; do
-    i=$((i + 1))
-    [ "$i" -le 100 ] || { echo "ASSERT FAIL: the mount watch did not pin again"; cat $D/err2; exit 1; }
-    sleep 0.1
-done
-grep -F "mount watch:" $D/err2
-[ -e /sys/fs/bpf/aios-sentinel/maps/CONFIG ] || { echo "ASSERT FAIL: no pins after the re-pin"; exit 1; }
-[ -e /sys/fs/bpf/aios-sentinel/links/guard_umount ] || { echo "ASSERT FAIL: no link pins after the re-pin"; exit 1; }
-sleep 1
-$CLI --socket $D/sock2 alerts --json >$D/alerts2.json 2>&1
-n=$(grep -c '"rule": "bpffs-tamper"' $D/alerts2.json || true)
-[ "$n" -ge 2 ] || { echo "ASSERT FAIL: want 2 bpffs-tamper alerts (the cover, the re-pin), got $n"; exit 1; }
-[ "$(cat $D/state2)" = "ok" ] || { echo "ASSERT FAIL: state is $(cat $D/state2)"; exit 1; }
+[ "$(cat $D/state)" = "ok" ] || { echo "ASSERT FAIL: state is $(cat $D/state)"; exit 1; }
 test -d "/proc/$PID" || { echo "ASSERT FAIL: the restarted daemon died"; cat $D/err2; exit 1; }
 # D2 stays up; VM teardown reaps it.
 echo "guard_bpf_dead: PASS"

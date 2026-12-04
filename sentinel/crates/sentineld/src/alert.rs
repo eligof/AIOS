@@ -404,30 +404,31 @@ impl Store {
         Ok(out)
     }
 
-    /// Every record, oldest first, across rotated files.
-    pub fn read_all(&self) -> Result<Vec<Alert>, StoreError> {
-        let mut out = Vec::new();
+    /// The store's files as they are now -- open, with their lengths -- to
+    /// read after the daemon lock is released (S5 §2.6, review): reading
+    /// and verifying a big store takes seconds, and the drain, with the
+    /// heartbeat it gates, must not wait for it. Cheap: a directory listing
+    /// and an open per file.
+    pub fn snapshot(&self) -> Result<Snapshot, StoreError> {
+        let mut files = Vec::new();
         for name in self.files()? {
             let shown = self.dir.display_of(&name);
             let f = match self.dir.open_file(&name, libc::O_RDONLY, 0) {
                 Ok(f) => f,
                 Err(e) => return err(format!("cannot read {shown}: {e}")),
             };
-            for (i, line) in BufReader::new(f).lines().enumerate() {
-                let line = match line {
-                    Ok(l) => l,
-                    Err(e) => return err(format!("{shown}: line {}: {e}", i + 1)),
-                };
-                if line.trim().is_empty() {
-                    continue;
-                }
-                match serde_json::from_str::<Alert>(&line) {
-                    Ok(a) => out.push(a),
-                    Err(e) => return err(format!("{shown}: line {}: {e}", i + 1)),
-                }
-            }
+            let len = match f.metadata() {
+                Ok(m) => m.len(),
+                Err(e) => return err(format!("cannot stat {shown}: {e}")),
+            };
+            files.push((shown, f, len));
         }
-        Ok(out)
+        Ok(Snapshot { files })
+    }
+
+    /// Every record, oldest first, across rotated files.
+    pub fn read_all(&self) -> Result<Vec<Alert>, StoreError> {
+        self.snapshot()?.read_all()
     }
 
     /// The chain head: the hash of the most recent record, or [`GENESIS`] for
@@ -538,22 +539,78 @@ impl Store {
     /// itself, which keeps other writers from truncating it in the first
     /// place.
     pub fn verify(&self) -> Result<usize, StoreError> {
-        let all = self.read_all()?;
-        let mut prev = GENESIS.to_string();
-        for (i, a) in all.iter().enumerate() {
-            if a.prev_hash != prev {
-                return err(format!(
-                    "record {i} ({}) chains from {}, expected {prev}",
-                    a.id, a.prev_hash
-                ));
-            }
-            if a.hash != a.compute_hash() {
-                return err(format!("record {i} ({}) hash mismatch", a.id));
-            }
-            prev = a.hash.clone();
-        }
-        Ok(all.len())
+        verify_chain(&self.read_all()?)
     }
+}
+
+/// The store's files at one moment (see [`Store::snapshot`]): what an
+/// append or a rotation does after it is not seen, and nothing needs the
+/// daemon lock.
+#[derive(Debug)]
+pub struct Snapshot {
+    files: Vec<(String, std::fs::File, u64)>,
+}
+
+impl Snapshot {
+    /// Every record, oldest first. The last file's final line may be half
+    /// written -- an append in flight -- and is left out when it has no
+    /// newline and does not parse; anywhere else a bad line is an error.
+    pub fn read_all(self) -> Result<Vec<Alert>, StoreError> {
+        #[cfg(test)]
+        if let Some(hook) = READ_HOOK.take() {
+            hook();
+        }
+        let mut out = Vec::new();
+        let last = self.files.len().saturating_sub(1);
+        for (n, (shown, f, len)) in self.files.into_iter().enumerate() {
+            let mut r = BufReader::new(f.take(len));
+            let mut line = Vec::new();
+            for i in 1.. {
+                line.clear();
+                match r.read_until(b'\n', &mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) => return err(format!("{shown}: line {i}: {e}")),
+                }
+                if line.iter().all(u8::is_ascii_whitespace) {
+                    continue;
+                }
+                match serde_json::from_slice::<Alert>(&line) {
+                    Ok(a) => out.push(a),
+                    Err(_) if n == last && !line.ends_with(b"\n") => break,
+                    Err(e) => return err(format!("{shown}: line {i}: {e}")),
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs at the start of the next [`Snapshot::read_all`] on this thread,
+    /// once: a test looks at the daemon lock while the store is read.
+    pub(crate) static READ_HOOK: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Walk a chain read in full (see [`Store::verify`]). Returns the number of
+/// records, or an error naming the index of the first bad one.
+pub fn verify_chain(all: &[Alert]) -> Result<usize, StoreError> {
+    let mut prev = GENESIS.to_string();
+    for (i, a) in all.iter().enumerate() {
+        if a.prev_hash != prev {
+            return err(format!(
+                "record {i} ({}) chains from {}, expected {prev}",
+                a.id, a.prev_hash
+            ));
+        }
+        if a.hash != a.compute_hash() {
+            return err(format!("record {i} ({}) hash mismatch", a.id));
+        }
+        prev = a.hash.clone();
+    }
+    Ok(all.len())
 }
 
 #[cfg(test)]
@@ -1213,5 +1270,43 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
         assert!(Store::open(d.path()).is_err());
+    }
+
+    // S5 §2.6 (review): the read methods take the store's files under the
+    // daemon lock and read them after it is released.
+    #[test]
+    fn a_snapshot_reads_the_store_as_it_was_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path()).unwrap();
+        s.append(store_alert("a1")).unwrap();
+        s.append(store_alert("a2")).unwrap();
+        let snap = s.snapshot().unwrap();
+        // Appends since, and a rotation of the file the snapshot holds.
+        s.rotate_at = 1;
+        s.append(store_alert("a3")).unwrap();
+        s.append(store_alert("a4")).unwrap();
+        assert!(dir.path().join("alerts.2.jsonl").exists());
+        let ids: Vec<String> = snap.read_all().unwrap().into_iter().map(|a| a.id).collect();
+        assert_eq!(ids, ["a1", "a2"]);
+        assert_eq!(s.verify().unwrap(), 4);
+    }
+
+    #[test]
+    fn a_half_written_last_line_is_left_out_of_a_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path()).unwrap();
+        s.append(store_alert("a1")).unwrap();
+        s.append(store_alert("a2")).unwrap();
+        // An append in flight: part of a record, no newline yet.
+        let line = serde_json::to_string(&store_alert("a3")).unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join(LIVE))
+            .unwrap()
+            .write_all(&line.as_bytes()[..line.len() / 2])
+            .unwrap();
+        let all = s.snapshot().unwrap().read_all().unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(verify_chain(&all).unwrap(), 2);
     }
 }

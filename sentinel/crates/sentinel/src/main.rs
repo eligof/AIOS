@@ -55,8 +55,8 @@ enum Cmd {
         gen: String,
         /// A directory of rule files; they are read here and sent, not named.
         dir: std::path::PathBuf,
-        /// The rendered sentinel.toml for this generation. Its changes are
-        /// reported and take effect after a reboot into it.
+        /// The rendered sentinel.toml for this generation. A change that only
+        /// tightens takes effect at once, every other after a reboot into it.
         #[arg(long)]
         config: Option<std::path::PathBuf>,
         /// The manifest commit, named in the config-changed alert.

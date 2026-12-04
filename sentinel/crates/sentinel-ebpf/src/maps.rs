@@ -107,3 +107,9 @@ pub static DENY_KFUNCS: HashMap<u32, u8> = HashMap::with_max_entries(MAX_DENY_KF
 /// kernel holds `cgroup_mutex` across both, so no two such writes overlap.
 #[map]
 pub static CGROUP_MOVE: Array<u64> = Array::with_max_entries(1, 0);
+
+/// The generation of loader marks (S5 §2.4): `exec_commit` folds it into a
+/// loader mark, the loader checks count a mark only under the same value,
+/// and the daemon bumps it when a loader is removed.
+#[map]
+pub static LOADER_GEN: Array<u32> = Array::with_max_entries(1, 0);

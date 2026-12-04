@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::config::SentinelConfig;
 use crate::model::Rule;
+use crate::validate::parse_duration_ms;
 
 #[derive(Debug, Default, PartialEq)]
 pub struct RuleSetDiff {
@@ -103,38 +104,129 @@ pub fn diff_rules(old: &[Rule], new: &[Rule]) -> RuleSetDiff {
     d
 }
 
-/// Changed `[sentinel]` fields as `name old → new` lines.
-pub fn diff_config(old: &SentinelConfig, new: &SentinelConfig) -> Vec<String> {
+/// When a `[sentinel]` change takes effect (S5 §2.4): at once when it can
+/// only make Sentinel stricter, otherwise at the next boot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Applies {
+    Now,
+    AfterReboot,
+}
+
+impl Applies {
+    pub fn label(self) -> &'static str {
+        match self {
+            Applies::Now => "now",
+            Applies::AfterReboot => "after reboot",
+        }
+    }
+}
+
+/// One changed `[sentinel]` field, or one entry of a list field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigChange {
+    pub text: String,
+    pub applies: Applies,
+}
+
+impl ConfigChange {
+    /// The one wording `aios plan` prints and `LoadGeneration` returns:
+    /// `[sentinel] <change> (now)` or `[sentinel] <change> (after reboot)`.
+    pub fn line(&self) -> String {
+        format!("[sentinel] {} ({})", self.text, self.applies.label())
+    }
+}
+
+fn push(out: &mut Vec<ConfigChange>, text: String, applies: Applies) {
+    out.push(ConfigChange { text, applies });
+}
+
+/// A duration field: shorter applies now, longer after a reboot. Equal
+/// values in other units ("60s", "1m") are no change; a side that does not
+/// parse (never valid config) is compared as text and waits for a reboot.
+fn duration(out: &mut Vec<ConfigChange>, name: &str, old: &str, new: &str) {
+    match (parse_duration_ms(old), parse_duration_ms(new)) {
+        (Ok(o), Ok(n)) if o == n => {}
+        (Ok(o), Ok(n)) => push(
+            out,
+            format!("{name} {old} → {new}"),
+            if n < o {
+                Applies::Now
+            } else {
+                Applies::AfterReboot
+            },
+        ),
+        _ if old != new => push(out, format!("{name} {old} → {new}"), Applies::AfterReboot),
+        _ => {}
+    }
+}
+
+/// A list field: an entry removed applies now, one added after a reboot.
+fn list(out: &mut Vec<ConfigChange>, name: &str, old: &[String], new: &[String]) {
+    for e in old.iter().filter(|e| !new.contains(e)) {
+        push(out, format!("{name} removes {e:?}"), Applies::Now);
+    }
+    for e in new.iter().filter(|e| !old.contains(e)) {
+        push(out, format!("{name} adds {e:?}"), Applies::AfterReboot);
+    }
+}
+
+/// Changed `[sentinel]` fields, each tagged with when it takes effect
+/// (S5 §2.4), in field order.
+pub fn diff_config(old: &SentinelConfig, new: &SentinelConfig) -> Vec<ConfigChange> {
     let mut c = Vec::new();
     if old.enable != new.enable {
-        c.push(format!("enable {} → {}", old.enable, new.enable));
+        push(
+            &mut c,
+            format!("enable {} → {}", old.enable, new.enable),
+            Applies::AfterReboot,
+        );
     }
     if old.rules != new.rules {
-        c.push(format!("rules {} → {}", old.rules, new.rules));
+        push(
+            &mut c,
+            format!("rules {} → {}", old.rules, new.rules),
+            Applies::AfterReboot,
+        );
     }
-    if old.lockdown_after != new.lockdown_after {
-        c.push(format!(
-            "lockdown_after {} → {}",
-            old.lockdown_after, new.lockdown_after
-        ));
-    }
+    duration(
+        &mut c,
+        "lockdown_after",
+        &old.lockdown_after,
+        &new.lockdown_after,
+    );
     if old.storm_brake != new.storm_brake {
-        c.push(format!(
-            "storm_brake {} → {}",
-            old.storm_brake, new.storm_brake
-        ));
+        push(
+            &mut c,
+            format!("storm_brake {} → {}", old.storm_brake, new.storm_brake),
+            Applies::AfterReboot,
+        );
     }
-    if old.never_act_on != new.never_act_on {
-        c.push("never_act_on changed".to_string());
-    }
-    if old.bpf_loaders != new.bpf_loaders {
-        c.push("bpf_loaders changed".to_string());
-    }
+    list(&mut c, "never_act_on", &old.never_act_on, &new.never_act_on);
+    list(&mut c, "bpf_loaders", &old.bpf_loaders, &new.bpf_loaders);
+    duration(
+        &mut c,
+        "service_freeze_timeout",
+        &old.service_freeze_timeout,
+        &new.service_freeze_timeout,
+    );
     if old.beacon != new.beacon {
-        c.push("beacon changed".to_string());
+        push(&mut c, "beacon changed".to_string(), Applies::AfterReboot);
     }
     if old.dns_tunnel != new.dns_tunnel {
-        c.push("dns_tunnel changed".to_string());
+        push(
+            &mut c,
+            "dns_tunnel changed".to_string(),
+            Applies::AfterReboot,
+        );
     }
     c
+}
+
+/// The lines `aios plan` shows and `LoadGeneration` returns for a config
+/// change -- one function, so the plan says exactly what the daemon does.
+pub fn config_summary(old: &SentinelConfig, new: &SentinelConfig) -> Vec<String> {
+    diff_config(old, new)
+        .iter()
+        .map(ConfigChange::line)
+        .collect()
 }

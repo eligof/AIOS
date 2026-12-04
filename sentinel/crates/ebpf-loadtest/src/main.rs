@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
-const MAP_NAMES: [&str; 27] = [
+const MAP_NAMES: [&str; 28] = [
     "EVENTS",
     "DROPS",
     "HEARTBEAT",
@@ -29,6 +29,7 @@ const MAP_NAMES: [&str; 27] = [
     "CGROUP_MOVE",
     "LOADER_GEN",
     "HOME_BINDS",
+    "COMMITS",
 ];
 
 #[derive(Parser)]
@@ -545,9 +546,8 @@ fn attach_btf_tp(bpf: &mut aya::Ebpf, btf: &aya::Btf, name: &str, tp: &str) -> R
 /// per kind by later observers.
 fn event_json(ev: &sentinel_common::wire::RawEvent) -> String {
     use sentinel_common::event::EventKind;
-    use sentinel_common::facts::{F_DELETED, F_LISTEN_NON_LOOPBACK, F_MEMFD, G_FLAGS};
+    use sentinel_common::facts::{F_LISTEN_NON_LOOPBACK, G_FLAGS};
     let h = &ev.hdr;
-    let facts = h.facts.map(|f| f.to_string()).join(",");
     let flags = h.facts[G_FLAGS];
     let proc_json = if h.kind == EventKind::Fork as u8 || h.kind == EventKind::Exit as u8 {
         // SAFETY: for Fork/Exit events the kernel side wrote the proc_ variant.
@@ -656,13 +656,65 @@ fn event_json(ev: &sentinel_common::wire::RawEvent) -> String {
     } else {
         String::new()
     };
+    header_json(h, &proc_json)
+}
+
+/// The header fields every JSON line carries, then `extra` (`,"k":v…`).
+fn header_json(h: &sentinel_common::wire::EventHeader, extra: &str) -> String {
+    use sentinel_common::facts::{F_DELETED, F_MEMFD, G_FLAGS};
+    let facts = h.facts.map(|f| f.to_string()).join(",");
+    let flags = h.facts[G_FLAGS];
     format!(
         "{{\"kind\":{},\"pid\":{},\"tid\":{},\"ppid\":{},\"uid\":{},\"euid\":{},\"cgroup\":{},\"ts_ns\":{},\"matched_rule\":{},\"kverdict\":{},\"guard\":{},\"facts\":[{}],\"flags_memfd\":{},\"flags_deleted\":{}{}}}",
-        h.kind, h.pid, h.tid, h.ppid, h.uid, h.euid, h.cgroup_id, h.ts_ns,
-        h.matched_rule, h.kverdict, h.guard, facts,
+        h.kind,
+        h.pid,
+        h.tid,
+        h.ppid,
+        h.uid,
+        h.euid,
+        h.cgroup_id,
+        h.ts_ns,
+        h.matched_rule,
+        h.kverdict,
+        h.guard,
+        facts,
         flags & F_MEMFD != 0,
         flags & F_DELETED != 0,
-        proc_json,
+        extra,
+    )
+}
+
+/// One exec-commit record as a JSON line (S5 §3.2).
+fn commit_json(c: &sentinel_common::wire::ExecCommit) -> String {
+    use sentinel_common::facts::{F_STDIO_SOCKET, G_FLAGS};
+    let text = |b: &[u8]| {
+        String::from_utf8_lossy(b)
+            .replace('\0', " ")
+            .replace(['"', '\\'], "?")
+            .trim_end()
+            .to_string()
+    };
+    let exe = text(&c.exe[..(c.exe_len as usize).min(c.exe.len())]);
+    let argv = text(&c.argv[..(c.argv_len as usize).min(c.argv.len())]);
+    let env = &c.env[..(c.env_len as usize).min(c.env.len())];
+    let has = |name: &[u8]| env.split(|b| *b == 0).any(|e| e.starts_with(name));
+    header_json(
+        &c.hdr,
+        &format!(
+            ",\"exe\":\"{}\",\"argv\":\"{}\",\"fs\":\"{}:{}:{}\",\"ino\":{},\"env_len\":{},\"env_total\":{},\"env_ld_preload\":{},\"env_ld_audit\":{},\"stdio_inet\":{},\"flags_stdio_socket\":{}",
+            exe,
+            argv,
+            c.exe_id.kind,
+            c.exe_id.dev,
+            c.exe_id.id,
+            c.exe_id.ino,
+            c.env_len,
+            c.env_total,
+            has(b"LD_PRELOAD="),
+            has(b"LD_AUDIT="),
+            c.stdio_inet,
+            c.hdr.facts[G_FLAGS] & F_STDIO_SOCKET != 0
+        ),
     )
 }
 
@@ -782,6 +834,7 @@ fn load(enforce: bool, selfguard: bool, guard_dir: Option<std::path::PathBuf>) -
     }
     attach_btf_tp(&mut bpf, &btf, "fork", "sched_process_fork")?;
     attach_btf_tp(&mut bpf, &btf, "exit", "sched_process_exit")?;
+    attach_btf_tp(&mut bpf, &btf, "process_exec", "sched_process_exec")?;
 
     {
         let prog: &mut aya::programs::FExit = bpf
@@ -803,6 +856,10 @@ fn load(enforce: bool, selfguard: bool, guard_dir: Option<std::path::PathBuf>) -
     let mut ring = aya::maps::RingBuf::try_from(
         bpf.take_map("EVENTS")
             .ok_or_else(|| anyhow::anyhow!("EVENTS missing"))?,
+    )?;
+    let mut commits = aya::maps::RingBuf::try_from(
+        bpf.take_map("COMMITS")
+            .ok_or_else(|| anyhow::anyhow!("COMMITS missing"))?,
     )?;
 
     // Attach last so the loader's own setup bpf() calls are not observed.
@@ -840,6 +897,18 @@ fn load(enforce: bool, selfguard: bool, guard_dir: Option<std::path::PathBuf>) -
                 core::ptr::read_unaligned(item.as_ptr() as *const sentinel_common::wire::RawEvent)
             };
             writeln!(out, "{}", event_json(&ev))?;
+        }
+        // The exec commits, a ring of their own (S5 §3.2).
+        while let Some(item) = commits.next() {
+            if item.len() < core::mem::size_of::<sentinel_common::wire::ExecCommit>() {
+                continue;
+            }
+            // SAFETY: length checked above; ExecCommit is repr(C) POD and
+            // the ring item is not necessarily aligned.
+            let c = unsafe {
+                core::ptr::read_unaligned(item.as_ptr() as *const sentinel_common::wire::ExecCommit)
+            };
+            writeln!(out, "{}", commit_json(&c))?;
         }
         out.flush()?;
         drop(out);

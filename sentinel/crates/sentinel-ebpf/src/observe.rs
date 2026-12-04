@@ -9,8 +9,7 @@ use aya_ebpf::bindings::task_struct;
 use core::ffi::c_void;
 use sentinel_common::event::EventKind;
 use sentinel_common::facts::*;
-use sentinel_common::rule::fs_key;
-use sentinel_common::wire::{FsId, GuardReason, KVerdict, RawEvent, GM_GUARD};
+use sentinel_common::wire::{FileId, FsId, GuardReason, KVerdict, RawEvent, GM_GUARD};
 
 #[lsm(hook = "bprm_check_security")]
 pub fn exec(ctx: LsmContext) -> i32 {
@@ -31,24 +30,17 @@ unsafe fn try_exec(ctx: &LsmContext) -> Result<i32, i32> {
     // S5 §2.5: decide before the ring -- the lockdown, then the rules over
     // facts on the stack. The reservations below only record: a full ring
     // loses the record, never the verdict.
-    let (have, fs, mnt_id, memfd, deleted, userns) = match shim::exec_info(bprm) {
-        Some(i) => (
-            true,
-            i.fs,
-            i.mnt_id,
-            i.is_memfd != 0,
-            i.nlink == 0,
-            i.userns != 0,
-        ),
-        None => (false, FsId::NONE, 0, false, false, false),
+    let info = shim::exec_info(bprm);
+    let (fs, mnt_id) = match &info {
+        Some(i) => (i.fs, i.mnt_id),
+        None => (FsId::NONE, 0),
     };
-    let usr = have && crate::engine::on_usr(&fs, mnt_id);
     // S5 §2.1: PID 1 running systemd-shutdown is exempt -- the exitrd's
     // shutdown must run however long ago the daemon stopped. PID 1 as the
     // manager is not, nor anything else running that file.
-    if have
+    if info.is_some()
         && crate::engine::lockdown_active()
-        && !usr
+        && !crate::engine::on_usr(&fs, mnt_id)
         && !crate::guard::pid1_shutting_down()
     {
         crate::engine::count_lockdown(1);
@@ -67,26 +59,10 @@ unsafe fn try_exec(ctx: &LsmContext) -> Result<i32, i32> {
         return Err(-1);
     }
     let mut j = facts_kern::judge();
-    if have {
-        if memfd {
-            j.facts.0[G_FLAGS] |= F_MEMFD;
-        } else if deleted {
-            j.facts.0[G_FLAGS] |= F_DELETED;
-        }
-        // exe_userns_fs: a filesystem mounted in a user namespace (S5 §3.1).
-        if userns {
-            j.facts.0[G_FLAGS] |= F_USERNS_FS;
-        }
-        // exe_outside_usr: the same comparison the lockdown makes.
-        if !usr {
-            j.facts.0[G_FLAGS] |= F_OUTSIDE_USR;
-        }
-        // exe_on: (set, filesystem) -> slot bits of the set this event
-        // reads. A namespace copy or a bind keeps the filesystem (S5 §3.1).
-        if let Some(bit) = crate::maps::FILESYSTEMS.get(&fs_key(j.set, fs)) {
-            j.facts.0[G_MOUNT] |= *bit;
-        }
-        // env_ld / stdio_socket: 0 here; S3: enrich from /proc
+    // The image's facts, shared with its exec-commit record (S5 §3.2):
+    // env_ld and stdio_socket are the commit's alone.
+    if let Some(i) = &info {
+        facts_kern::exec_file_facts(&mut j.facts, j.set, i);
     }
     let v = crate::engine::evaluate(EventKind::Exec as u8, &j.facts, j.set);
     let deny = crate::engine::deny_of(&v);
@@ -119,6 +95,92 @@ unsafe fn exec_payload(p: *mut RawEvent, bprm: *const c_void, mnt_id: u32, fs: F
     (*p).payload.exec.argv_len = 0;
     (*p).payload.exec.mnt_id = mnt_id;
     (*p).payload.exec.fs = fs;
+}
+
+/// sched_process_exec(p, old_pid, bprm) (S5 §3.2): the exec-commit event,
+/// the one complete record of an exec that happened -- past the point of no
+/// return, after create_elf_tables, in the new image's context. An exec that
+/// failed never gets here; a script gets here once. Observe only. Its own
+/// program and stack: the 4736-byte record lives in the ring.
+#[btf_tracepoint(function = "sched_process_exec")]
+pub fn process_exec(ctx: BtfTracePointContext) -> i32 {
+    unsafe { try_process_exec(ctx.arg(0), ctx.arg(2)) };
+    0
+}
+
+/// Copy `[start, end)` of user memory into `dst`: at most `cap` bytes (a
+/// power of two) and never past `end` (S5 §3.2: a fixed read of a short
+/// environment runs past the stack top, fails, and zeroes the buffer). The
+/// bytes copied; 0 when the range is empty or unreadable. The mask keeps the
+/// size provably in 1..=cap for the verifier.
+#[inline(always)]
+unsafe fn read_user_window(dst: *mut u8, cap: u64, start: u64, end: u64) -> u64 {
+    if end <= start {
+        return 0;
+    }
+    let n = if end - start > cap { cap } else { end - start };
+    let size = ((n - 1) & (cap - 1)) + 1;
+    if aya_ebpf::helpers::generated::bpf_probe_read_user(
+        dst as *mut c_void,
+        size as u32,
+        start as *const c_void,
+    ) == 0
+    {
+        size
+    } else {
+        0
+    }
+}
+
+/// The exec-commit record of the current task, which `bprm` just became.
+unsafe fn try_process_exec(task: *const c_void, bprm: *const c_void) {
+    let Some(mut e) = emit::reserve_commit() else {
+        return;
+    };
+    let c = e.as_mut_ptr();
+    let h = core::ptr::addr_of_mut!((*c).hdr);
+    let Some(core) = facts_kern::fill_hdr(h, EventKind::ExecCommit as u8) else {
+        e.discard(0);
+        return;
+    };
+    // The header's facts, in place: `Facts` wraps the group array
+    // (`facts_kern::set_uid_facts` asserts the layout).
+    let f = &mut *(core::ptr::addr_of_mut!((*h).facts) as *mut Facts);
+    let set = (*h).set as u32;
+    facts_kern::uid_facts(f, set, core.uid);
+    (*c).exe_len = shim::exec_path(
+        bprm,
+        (*c).exe.as_mut_ptr(),
+        sentinel_common::wire::EXE_LEN as i32,
+    );
+    (*c).exe_id = shim::exec_file_id(bprm).unwrap_or(FileId::NONE);
+    if let Some(i) = shim::exec_info(bprm) {
+        facts_kern::exec_file_facts(f, set, &i);
+    }
+    (*c).argv_len = 0;
+    (*c).env_len = 0;
+    (*c).env_total = 0;
+    if let Some(mm) = shim::exec_mm(task) {
+        (*c).argv_len = read_user_window(
+            (*c).argv.as_mut_ptr(),
+            sentinel_common::wire::ARGV_LEN as u64,
+            mm.arg_start,
+            mm.arg_end,
+        ) as u16;
+        (*c).env_len = read_user_window(
+            (*c).env.as_mut_ptr(),
+            sentinel_common::wire::ENV_WINDOW as u64,
+            mm.env_start,
+            mm.env_end,
+        ) as u32;
+        (*c).env_total = mm.env_end.saturating_sub(mm.env_start);
+    }
+    (*c).stdio_inet = shim::stdio_inet(task);
+    if (*c).stdio_inet != 0 {
+        f.0[G_FLAGS] |= F_STDIO_SOCKET;
+    }
+    (*c)._pad = 0;
+    e.submit(0);
 }
 
 /// A connect's or a listen's payload.

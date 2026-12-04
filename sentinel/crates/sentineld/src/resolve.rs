@@ -112,6 +112,7 @@ fn kind_name(k: EventKind) -> &'static str {
         EventKind::Bpf => "bpf",
         EventKind::Signal => "signal",
         EventKind::Dns => "dns",
+        EventKind::ExecCommit => "exec",
     }
 }
 
@@ -308,6 +309,9 @@ impl Resolved {
                 detail["target_pid"] = s.target_pid.into();
                 detail["sig"] = s.sig.into();
             }
+            // A commit is never a RawEvent: it comes off the COMMITS ring as
+            // an `ExecCommit`. One claiming the kind here is forged.
+            EventKind::ExecCommit => return None,
             // No kernel program emits Dns: the DNS detector synthesizes it in
             // user space from port-53 connects, so the union holds no variant
             // for it and there is nothing here to decode.
@@ -796,5 +800,15 @@ mod tests {
             r.detail.get("id").is_none(),
             "a program load names no object"
         );
+    }
+
+    #[test]
+    fn a_raw_event_claiming_to_be_a_commit_is_dropped() {
+        let (t, src) = fixture();
+        let ev = RawEvent {
+            hdr: hdr(EventKind::ExecCommit, 200),
+            payload: exec_payload(0),
+        };
+        assert!(Resolved::from_raw(&ev, &t, &src, &HomeBinds::default()).is_none());
     }
 }

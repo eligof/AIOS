@@ -950,3 +950,63 @@ int shim_mount_root_id(const void *vfsmnt, struct sentinel_file_id *o)
 		return -1;
 	return file_id_of(inode, o);
 }
+
+/* ---- the exec-commit event (S5 §3.2) ---- */
+
+/* The argument and environment block bounds of a task's mm. At
+ * sched_process_exec create_elf_tables has just set them for the new image. */
+int shim_exec_mm(const void *task, struct sentinel_exec_mm *o)
+{
+	const struct task_struct *t = task;
+	const struct mm_struct *mm = 0;
+	int e = 0;
+
+	if (BPF_CORE_READ_INTO(&mm, t, mm) || !mm)
+		return -1;
+	e |= BPF_CORE_READ_INTO(&o->arg_start, mm, arg_start);
+	e |= BPF_CORE_READ_INTO(&o->arg_end, mm, arg_end);
+	e |= BPF_CORE_READ_INTO(&o->env_start, mm, env_start);
+	e |= BPF_CORE_READ_INTO(&o->env_end, mm, env_end);
+	return e;
+}
+
+/* Bit i of *mask: fd i (0..2) of `task` is an AF_INET or AF_INET6 socket. A
+ * socket file has S_IFSOCK in its inode mode and its struct socket in
+ * private_data. AF_UNIX (journald's stream), netlink and the rest are not. */
+int shim_stdio_inet(const void *task, unsigned int *mask)
+{
+	const struct task_struct *t = task;
+	const struct files_struct *files = 0;
+	const struct fdtable *fdt = 0;
+	struct file **fd = 0;
+	unsigned int max = 0;
+
+	*mask = 0;
+	if (BPF_CORE_READ_INTO(&files, t, files) || !files)
+		return -1;
+	if (BPF_CORE_READ_INTO(&fdt, files, fdt) || !fdt)
+		return -1;
+	if (BPF_CORE_READ_INTO(&max, fdt, max_fds) || BPF_CORE_READ_INTO(&fd, fdt, fd) || !fd)
+		return -1;
+	for (int i = 0; i < 3; i++) {
+		const struct file *f = 0;
+		const struct socket *so = 0;
+		unsigned short mode = 0, fam = 0;
+
+		if ((unsigned int)i >= max)
+			break;
+		if (bpf_probe_read_kernel(&f, sizeof(f), &fd[i]) || !f)
+			continue;
+		if (BPF_CORE_READ_INTO(&mode, f, f_inode, i_mode))
+			continue;
+		if ((mode & SENTINEL_S_IFMT) != SENTINEL_S_IFSOCK)
+			continue;
+		if (BPF_CORE_READ_INTO(&so, f, private_data) || !so)
+			continue;
+		if (BPF_CORE_READ_INTO(&fam, so, sk, __sk_common.skc_family))
+			continue;
+		if (fam == 2 || fam == 10)
+			*mask |= 1u << i;
+	}
+	return 0;
+}

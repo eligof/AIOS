@@ -13,7 +13,7 @@ use sentinel_sys::marks::FileIdKey;
 pub const PIN_ROOT: &str = "/sys/fs/bpf/aios-sentinel";
 
 /// Every map the daemon binds, from the S2 ABI and S5 §1.
-pub const MAP_NAMES: [&str; 27] = [
+pub const MAP_NAMES: [&str; 28] = [
     "EVENTS",
     "DROPS",
     "HEARTBEAT",
@@ -41,6 +41,7 @@ pub const MAP_NAMES: [&str; 27] = [
     "CGROUP_MOVE",
     "LOADER_GEN",
     "HOME_BINDS",
+    "COMMITS",
 ];
 
 /// LSM programs as `(program name, kernel hook name)`. `Lsm::load` takes the
@@ -92,9 +93,9 @@ pub const LSM_PROGRAMS: [(&str, &str); 39] = [
     ("bpf", "bpf"),
 ];
 
-/// The non-LSM programs: two BTF tracepoints, the fentry/fexit programs of
+/// The non-LSM programs: three BTF tracepoints, the fentry/fexit programs of
 /// `TRACING_PROGRAMS`, one tracepoint.
-pub const OTHER_PROGRAMS: [&str; 11] = [
+pub const OTHER_PROGRAMS: [&str; 12] = [
     "fork",
     "exit",
     "write_refused",
@@ -106,6 +107,7 @@ pub const OTHER_PROGRAMS: [&str; 11] = [
     "memfd",
     "write_refused_mount",
     "write_refused_want",
+    "process_exec",
 ];
 
 /// The fentry/fexit programs as `(program name, kernel function, fexit?)`.
@@ -133,7 +135,7 @@ pub const TRACING_PROGRAMS: [(&str, &str, bool); 8] = [
 /// gives no `FdLink` for a `TracePointLink`, so there is nothing to pin. A
 /// restart that reuses the pins therefore re-attaches that one program —
 /// cheap, and the alternative is losing memfd events after every restart.
-pub const PINNED_LINKS: [&str; 49] = [
+pub const PINNED_LINKS: [&str; 50] = [
     "exec_commit",
     "task_alloc",
     "exec",
@@ -175,6 +177,7 @@ pub const PINNED_LINKS: [&str; 49] = [
     "bpf",
     "fork",
     "exit",
+    "process_exec",
     "write_refused",
     "write_refused_mount",
     "write_refused_want",
@@ -571,6 +574,8 @@ pub struct RealKernel {
     pub attached: Vec<String>,
     /// Taken out of `bpf` so the drain thread can own it.
     pub ring: Option<aya::maps::RingBuf<aya::maps::MapData>>,
+    /// The exec-commit ring (S5 §3.2), until the drain takes it.
+    pub commits_ring: Option<aya::maps::RingBuf<aya::maps::MapData>>,
     /// True when this instance re-used a previous instance's pins and so did
     /// not attach anything itself (spec §8.1: a restart leaves no gap). Its
     /// object is loaded onto the pinned maps (S5 §1.2), so `bpf` holds the
@@ -605,6 +610,8 @@ pub struct RealKernel {
     /// A second handle on EVENTS, whose first the drain thread owns: what a
     /// re-pin pins.
     events: aya::maps::MapData,
+    /// The same for COMMITS (S5 §3.2).
+    commits: aya::maps::MapData,
     /// An fd per inode the file guard marks (S5 §1.4): a `FileId` names the
     /// inode only while it lives, and these keep every marked one alive.
     held: sentinel_sys::marks::HeldMarks,
@@ -823,12 +830,14 @@ impl RealKernel {
             Mode::Degraded
         };
         let attached = links.iter().map(|(n, _)| (*n).to_string()).collect();
-        let (ring, events) = take_events(&mut bpf)?;
+        let (ring, events) = take_ring_map(&mut bpf, "EVENTS")?;
+        let (commits_ring, commits) = take_ring_map(&mut bpf, "COMMITS")?;
         let mut k = RealKernel {
             bpf,
             mode,
             attached,
             ring: Some(ring),
+            commits_ring: Some(commits_ring),
             reused_pins: true,
             // Set by the swap below, before anything reads it.
             rules_at: ActiveSet {
@@ -844,6 +853,7 @@ impl RealKernel {
             _instance_lock: lock,
             links,
             events,
+            commits,
             held: sentinel_sys::marks::HeldMarks::default(),
             system_dirs: st.system_dirs.clone(),
             mounts: Vec::new(),
@@ -963,6 +973,7 @@ impl RealKernel {
         for (name, tp) in [
             ("fork", "sched_process_fork"),
             ("exit", "sched_process_exit"),
+            ("process_exec", "sched_process_exec"),
         ] {
             let prog: &mut BtfTracePoint =
                 match bpf.program_mut(name).and_then(|p| p.try_into().ok()) {
@@ -1012,7 +1023,8 @@ impl RealKernel {
 
         // The ring is taken before the bpf self-guard attaches, exactly as the
         // reference loader does.
-        let (ring, events) = take_events(&mut bpf)?;
+        let (ring, events) = take_ring_map(&mut bpf, "EVENTS")?;
+        let (commits_ring, commits) = take_ring_map(&mut bpf, "COMMITS")?;
 
         let mut mode = Mode::Full;
         for (name, hook) in LSM_PROGRAMS {
@@ -1056,6 +1068,7 @@ impl RealKernel {
             mode,
             attached,
             ring: Some(ring),
+            commits_ring: Some(commits_ring),
             reused_pins: false,
             rules_at,
             shutdown_exe: st.shutdown.is_set().then_some(st.shutdown),
@@ -1067,6 +1080,7 @@ impl RealKernel {
             _instance_lock: lock,
             links,
             events,
+            commits,
             held,
             system_dirs: st.system_dirs.clone(),
             mounts,
@@ -1159,15 +1173,21 @@ impl RealKernel {
         self.ring.take()
     }
 
+    /// The exec-commit ring, for the drain (S5 §3.2).
+    pub fn take_commits(&mut self) -> Option<aya::maps::RingBuf<aya::maps::MapData>> {
+        self.commits_ring.take()
+    }
+
     /// Pin every map and link under `PIN_ROOT`; an existing pin is left in
     /// place.
     fn pin_all(&self) -> Result<(), KernelError> {
         pin_maps(&self.bpf)?;
-        let events = map_pin_path("EVENTS");
-        if !events.exists() {
-            self.events
-                .pin(&events)
-                .map_err(|e| KernelError(format!("cannot pin map EVENTS: {}", chain(&e))))?;
+        for (name, data) in [("EVENTS", &self.events), ("COMMITS", &self.commits)] {
+            let path = map_pin_path(name);
+            if !path.exists() {
+                data.pin(&path)
+                    .map_err(|e| KernelError(format!("cannot pin map {name}: {}", chain(&e))))?;
+            }
         }
         for (name, link) in &self.links {
             let path = link_pin_path(name);
@@ -1196,13 +1216,17 @@ impl RealKernel {
     fn guard_own_objects(&mut self) -> Result<(), KernelError> {
         let mut maps = Vec::with_capacity(MAP_NAMES.len());
         for name in MAP_NAMES {
-            maps.push(if name == "EVENTS" {
-                self.events
+            let held = match name {
+                "EVENTS" => Some(&self.events),
+                "COMMITS" => Some(&self.commits),
+                _ => None,
+            };
+            maps.push(match held {
+                Some(d) => d
                     .info()
-                    .map_err(|e| KernelError(format!("map EVENTS: {}", chain(&e))))?
-                    .id()
-            } else {
-                map_id(&self.bpf, name)?
+                    .map_err(|e| KernelError(format!("map {name}: {}", chain(&e))))?
+                    .id(),
+                None => map_id(&self.bpf, name)?,
             });
         }
         let (mut progs, mut links) = (Vec::new(), Vec::new());
@@ -1562,27 +1586,29 @@ fn clear_pins(root: &Path) -> Result<(), KernelError> {
     Ok(())
 }
 
-/// The ring for the drain thread, and a second handle on EVENTS to pin.
-fn take_events(
+/// The ring map `name` for the drain thread, and a second handle on it to
+/// pin and guard (`EVENTS`; `COMMITS`, S5 §3.2).
+fn take_ring_map(
     bpf: &mut aya::Ebpf,
+    name: &str,
 ) -> Result<(aya::maps::RingBuf<aya::maps::MapData>, aya::maps::MapData), KernelError> {
     use std::os::fd::AsFd;
     let map = bpf
-        .take_map("EVENTS")
-        .ok_or_else(|| KernelError("EVENTS missing".to_string()))?;
+        .take_map(name)
+        .ok_or_else(|| KernelError(format!("{name} missing")))?;
     let dup = match &map {
         aya::maps::Map::RingBuf(d) => d
             .fd()
             .as_fd()
             .try_clone_to_owned()
-            .map_err(|e| KernelError(format!("EVENTS: {e}")))?,
-        _ => return ke("EVENTS is not a ring buffer"),
+            .map_err(|e| KernelError(format!("{name}: {e}")))?,
+        _ => return ke(format!("{name} is not a ring buffer")),
     };
-    let events = aya::maps::MapData::from_fd(dup)
-        .map_err(|e| KernelError(format!("EVENTS: {}", chain(&e))))?;
+    let handle = aya::maps::MapData::from_fd(dup)
+        .map_err(|e| KernelError(format!("{name}: {}", chain(&e))))?;
     let ring =
-        aya::maps::RingBuf::try_from(map).map_err(|e| KernelError(format!("EVENTS: {e}")))?;
-    Ok((ring, events))
+        aya::maps::RingBuf::try_from(map).map_err(|e| KernelError(format!("{name}: {e}")))?;
+    Ok((ring, handle))
 }
 
 /// The kernel id of the map `name` of the loaded object.
@@ -3115,12 +3141,12 @@ mod tests {
         assert!(PINNED_LINKS.contains(&"guard_sigio"));
         assert!(PINNED_LINKS.contains(&"guard_rlimit"));
         assert!(MAP_NAMES.contains(&"LOADER_GEN"));
-        assert_eq!(MAP_NAMES.len(), 27);
+        assert_eq!(MAP_NAMES.len(), 28);
         assert!(MAP_NAMES.contains(&"FILESYSTEMS"));
         assert!(!MAP_NAMES.contains(&"MOUNTS"));
         assert!(MAP_NAMES.contains(&"ACTIVE_SET"));
         assert!(PINNED_LINKS.contains(&"guard_pivotroot"));
-        assert_eq!(PINNED_LINKS.len(), 49);
+        assert_eq!(PINNED_LINKS.len(), 50);
     }
 
     #[test]
@@ -3792,5 +3818,16 @@ mod tests {
                 "the eBPF object names the build host's {n}"
             );
         }
+    }
+
+    #[test]
+    fn the_exec_commit_event_has_its_own_program_and_ring() {
+        assert!(OTHER_PROGRAMS.contains(&"process_exec"));
+        assert!(PINNED_LINKS.contains(&"process_exec"));
+        assert!(MAP_NAMES.contains(&"COMMITS"));
+        // Not §1's trust-mark program, which keeps its hook.
+        assert!(LSM_PROGRAMS
+            .iter()
+            .any(|(p, h)| *p == "exec_commit" && *h == "bprm_committed_creds"));
     }
 }

@@ -16,7 +16,7 @@ pub use rule::{
     MAX_PORT_SETS, MAX_RULES, MAX_UID_LITERALS, NSETS,
 };
 pub use wire::{
-    CidrEntry, EventHeader, EventPayload, FileId, FsId, FsKey, GuardReason, KConfig, KVerdict,
-    PortRange, RawEvent, ARGV_LEN, CFG_ENFORCE, CFG_SELFGUARD, EXE_LEN, MARK_DAEMON, MARK_LOADER,
-    NAME_LEN, PATH_LEN,
+    CidrEntry, EventHeader, EventPayload, ExecCommit, FileId, FsId, FsKey, GuardReason, KConfig,
+    KVerdict, PortRange, RawEvent, ARGV_LEN, CFG_ENFORCE, CFG_SELFGUARD, ENV_WINDOW, EXE_LEN,
+    MARK_DAEMON, MARK_LOADER, NAME_LEN, PATH_LEN,
 };

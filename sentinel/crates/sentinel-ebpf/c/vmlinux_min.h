@@ -20,8 +20,12 @@ struct ns_common { unsigned int inum; };
 struct mnt_namespace { struct ns_common ns; };
 struct nsproxy { struct mnt_namespace *mnt_ns; };
 struct file;
-/* S5 §1.2: the executable of PID 1 (systemd-shutdown at the very end). */
-struct mm_struct { struct file *exe_file; };
+/* S5 §1.2: the executable of PID 1 (systemd-shutdown at the very end). S5
+ * §3.2: the new image's argument and environment blocks. */
+struct mm_struct { struct file *exe_file; unsigned long arg_start, arg_end, env_start, env_end; };
+/* S5 §3.2: a task's fds 0-2. */
+struct fdtable { unsigned int max_fds; struct file **fd; };
+struct files_struct { struct fdtable *fdt; };
 /* A task's cgroup v2 id (what bpf_get_current_cgroup_id returns for the
  * current one): task->cgroups->dfl_cgrp->kn->id. For a guard report that
  * names a task other than the current one (plan amendment 13). */
@@ -36,6 +40,7 @@ struct task_struct {
     struct seccomp seccomp;
     struct nsproxy *nsproxy;
     struct mm_struct *mm;
+    struct files_struct *files;
     struct hlist_node pid_links[4];
     struct css_set *cgroups;
 };
@@ -75,7 +80,7 @@ struct bpf_prog_aux { __u32 id; _Bool kprobe_write_ctx; };
 struct bpf_insn { __u8 code; __u8 regs; __s16 off; __s32 imm; };
 struct bpf_prog { struct bpf_prog_aux *aux; __u32 len; struct bpf_insn insnsi[]; };
 struct path { struct vfsmount *mnt; struct dentry *dentry; };
-struct file { struct inode *f_inode; struct path f_path; unsigned int f_mode; };
+struct file { struct inode *f_inode; struct path f_path; unsigned int f_mode; void *private_data; };
 /* S5 §1.2: mnt_id_unique is never reused (6.8); mnt_group_id is the shared
  * peer group, 0 when the mount is not shared. */
 struct mount {

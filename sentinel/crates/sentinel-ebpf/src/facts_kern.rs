@@ -5,12 +5,49 @@ use crate::maps::{CIDRS, PORTS, UID_LITERALS};
 use sentinel_common::rule::{
     cidr_slot, port_slot, uid_slot, MAX_CIDRS, MAX_PORT_SETS, MAX_UID_LITERALS,
 };
-use sentinel_common::wire::{CidrEntry, RawEvent};
+use sentinel_common::wire::{CidrEntry, EventHeader, RawEvent};
 
 /// Fill the common header from the current task; returns the task core for reuse.
 pub fn fill_header(ev: *mut RawEvent, kind: u8) -> Option<TaskCore> {
     let c = unsafe { shim::current_core()? };
-    fill_header_with(ev, kind, c, crate::engine::active_set())
+    fill_header_with(
+        unsafe { core::ptr::addr_of_mut!((*ev).hdr) },
+        kind,
+        c,
+        crate::engine::active_set(),
+    )
+}
+
+/// Fill any record's header from the current task (S5 §3.2: the exec
+/// commit's is not inside a `RawEvent`).
+pub fn fill_hdr(h: *mut EventHeader, kind: u8) -> Option<TaskCore> {
+    let c = unsafe { shim::current_core()? };
+    fill_header_with(h, kind, c, crate::engine::active_set())
+}
+
+/// The facts of the image an exec installs (S5 §3.1, §3.2), for the check
+/// and the commit alike: memfd or deleted, outside `/usr` (the comparison
+/// the lockdown makes), a filesystem mounted in a user namespace, and the
+/// `exe_on` slots of `set` its filesystem fills -- a namespace copy or a
+/// bind keeps the filesystem.
+#[inline(always)]
+pub fn exec_file_facts(f: &mut Facts, set: u32, i: &shim::ExecInfo) {
+    if i.is_memfd != 0 {
+        f.0[G_FLAGS] |= F_MEMFD;
+    } else if i.nlink == 0 {
+        f.0[G_FLAGS] |= F_DELETED;
+    }
+    if !crate::engine::on_usr(&i.fs, i.mnt_id) {
+        f.0[G_FLAGS] |= F_OUTSIDE_USR;
+    }
+    if i.userns != 0 {
+        f.0[G_FLAGS] |= F_USERNS_FS;
+    }
+    if let Some(bit) = unsafe {
+        crate::maps::FILESYSTEMS.get(&sentinel_common::rule::fs_key(set, i.fs))
+    } {
+        f.0[G_MOUNT] |= *bit;
+    }
 }
 
 /// Fill the common header from `task`, not the current task: for a report
@@ -22,28 +59,33 @@ pub fn fill_header_for(
     task: *const core::ffi::c_void,
 ) -> Option<TaskCore> {
     let c = unsafe { shim::task_core(task)? };
-    fill_header_with(ev, kind, c, crate::engine::active_set())
+    fill_header_with(
+        unsafe { core::ptr::addr_of_mut!((*ev).hdr) },
+        kind,
+        c,
+        crate::engine::active_set(),
+    )
 }
 
-fn fill_header_with(ev: *mut RawEvent, kind: u8, c: TaskCore, set: u32) -> Option<TaskCore> {
+fn fill_header_with(h: *mut EventHeader, kind: u8, c: TaskCore, set: u32) -> Option<TaskCore> {
     unsafe {
-        (*ev).hdr.kind = kind;
-        (*ev).hdr.kverdict = 0;
-        (*ev).hdr.guard = 0;
+        (*h).kind = kind;
+        (*h).kverdict = 0;
+        (*h).guard = 0;
         // The set that judges this event (S5 §1.6): read once, by the
         // caller, and used by the facts and the rule walk alike.
-        (*ev).hdr.set = set as u8;
-        (*ev).hdr.matched_rule = -1;
-        (*ev).hdr.pid = c.pid;
-        (*ev).hdr.tid = c.tid;
-        (*ev).hdr.ppid = c.ppid;
-        (*ev).hdr.uid = c.uid;
-        (*ev).hdr.euid = c.euid;
-        (*ev).hdr._pad1 = 0;
-        (*ev).hdr.cgroup_id = c.cgroup_id;
-        (*ev).hdr.ts_ns = bpf_ktime_get_ns();
-        (*ev).hdr.facts = [0; NGROUPS];
-        (*ev).hdr._pad2 = 0;
+        (*h).set = set as u8;
+        (*h).matched_rule = -1;
+        (*h).pid = c.pid;
+        (*h).tid = c.tid;
+        (*h).ppid = c.ppid;
+        (*h).uid = c.uid;
+        (*h).euid = c.euid;
+        (*h)._pad1 = 0;
+        (*h).cgroup_id = c.cgroup_id;
+        (*h).ts_ns = bpf_ktime_get_ns();
+        (*h).facts = [0; NGROUPS];
+        (*h)._pad2 = 0;
     }
     Some(c)
 }

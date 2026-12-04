@@ -13,12 +13,19 @@ use sentinel_common::wire::{
 };
 
 pub const RING_BYTES: u32 = 8 * 1024 * 1024;
+/// The exec-commit ring's size (S5 §3.2): ≈ 880 records of 4736 bytes.
+pub const COMMIT_RING_BYTES: u32 = 4 * 1024 * 1024;
 pub const NHOOKS: u32 = 8;
 
 #[map]
 pub static EVENTS: RingBuf = RingBuf::with_byte_size(RING_BYTES, 0);
+/// The exec-commit events (S5 §3.2), on a ring of their own: an exec storm
+/// fills this one, never EVENTS, whose kernel-rule and guard records stay.
 #[map]
-pub static DROPS: PerCpuArray<u64> = PerCpuArray::with_max_entries(1, 0);
+pub static COMMITS: RingBuf = RingBuf::with_byte_size(COMMIT_RING_BYTES, 0);
+/// Records lost to a full ring: slot 0 `EVENTS`, slot 1 `COMMITS` (S5 §3.2).
+#[map]
+pub static DROPS: PerCpuArray<u64> = PerCpuArray::with_max_entries(2, 0);
 #[map]
 pub static HEARTBEAT: Array<u64> = Array::with_max_entries(1, 0);
 #[map]

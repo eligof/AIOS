@@ -26,4 +26,8 @@ struct sentinel_mount_walk {
     __u32 parent_shared;            /* its parent is in a peer group */
     __u32 _pad;
 };
+/* The new image's argument and environment block bounds (S5 §3.2). */
+struct sentinel_exec_mm { unsigned long long arg_start, arg_end, env_start, env_end; };
+#define SENTINEL_S_IFMT 0170000
+#define SENTINEL_S_IFSOCK 0140000
 #endif

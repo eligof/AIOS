@@ -17,11 +17,14 @@ pub enum EventKind {
     Bpf = 10,
     Signal = 11,
     Dns = 12,
+    /// The exec-commit event (S5 §3.2): its own ring record, `wire::ExecCommit`,
+    /// on the `COMMITS` ring. Rules say `on = "exec"`; user exec rules run on it.
+    ExecCommit = 13,
 }
 
 impl EventKind {
     /// Every variant, for exhaustive iteration in tests and validation.
-    pub const ALL: [EventKind; 13] = [
+    pub const ALL: [EventKind; 14] = [
         EventKind::Exec,
         EventKind::Fork,
         EventKind::Exit,
@@ -35,6 +38,7 @@ impl EventKind {
         EventKind::Bpf,
         EventKind::Signal,
         EventKind::Dns,
+        EventKind::ExecCommit,
     ];
 
     pub fn from_u8(v: u8) -> Option<EventKind> {
@@ -98,5 +102,11 @@ mod tests {
         assert_eq!(Action::Kill as u8, 3);
         assert_eq!(Mode::Enforce as u8, 0);
         assert_eq!(Mode::Audit as u8, 1);
+    }
+
+    #[test]
+    fn the_exec_commit_kind_is_13() {
+        assert_eq!(EventKind::ExecCommit as u8, 13);
+        assert_eq!(EventKind::from_u8(13), Some(EventKind::ExecCommit));
     }
 }

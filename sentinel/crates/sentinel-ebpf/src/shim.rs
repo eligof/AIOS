@@ -46,6 +46,15 @@ pub struct MountWalk {
     pub _pad: u32,
 }
 
+/// The argument and environment block bounds of a task's mm (S5 §3.2).
+#[repr(C)]
+pub struct ExecMm {
+    pub arg_start: u64,
+    pub arg_end: u64,
+    pub env_start: u64,
+    pub env_end: u64,
+}
+
 #[repr(C)]
 pub struct SockAddr {
     pub family: u16,
@@ -110,6 +119,8 @@ unsafe extern "C" {
     fn shim_path_marks(path: *const c_void) -> i32;
     fn shim_path_own_marks(path: *const c_void) -> i32;
     fn shim_mount_root_id(vfsmnt: *const c_void, out: *mut FileId) -> i32;
+    fn shim_exec_mm(task: *const c_void, out: *mut ExecMm) -> i32;
+    fn shim_stdio_inet(task: *const c_void, mask: *mut u32) -> i32;
 }
 
 /// Core ids of the current task (pid/tid/ppid/uid/euid + cgroup id).
@@ -560,5 +571,22 @@ pub unsafe fn path_own_marks(path: *const c_void) -> Option<u32> {
     match shim_path_own_marks(path) {
         m if m >= 0 => Some(m as u32),
         _ => None,
+    }
+}
+
+/// The argument and environment bounds of `task`'s mm (S5 §3.2).
+pub unsafe fn exec_mm(task: *const c_void) -> Option<ExecMm> {
+    let mut o: ExecMm = core::mem::zeroed();
+    (shim_exec_mm(task, &mut o) == 0).then_some(o)
+}
+
+/// fds 0..=2 of `task` that are `AF_INET`/`AF_INET6` sockets, as bits
+/// (S5 §3.2); 0 when the fd table cannot be read.
+pub unsafe fn stdio_inet(task: *const c_void) -> u32 {
+    let mut m = 0u32;
+    if shim_stdio_inet(task, &mut m) == 0 {
+        m
+    } else {
+        0
     }
 }

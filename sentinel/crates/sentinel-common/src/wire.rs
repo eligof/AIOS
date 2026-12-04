@@ -152,6 +152,39 @@ pub struct RawEvent {
     pub payload: EventPayload,
 }
 
+/// Bytes of the exec-commit event's environment window (S5 §3.2).
+pub const ENV_WINDOW: usize = 4096;
+
+/// The exec-commit event (S5 §3.2): one per exec that happened, emitted at
+/// `sched_process_exec` in the new image's context once its arguments and
+/// environment are in place, on the `COMMITS` ring. Not a `RawEvent`
+/// variant: its environment window would make every event 4 KiB larger.
+/// Bytes past `exe_len`, `argv_len` and `env_len` are unspecified.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ExecCommit {
+    pub hdr: EventHeader,
+    /// `bprm->filename`: the path `execve` was given.
+    pub exe: [u8; EXE_LEN],
+    /// The start of the argument block, NUL-separated, read no further than
+    /// `arg_end`.
+    pub argv: [u8; ARGV_LEN],
+    /// The start of the environment block, NUL-separated, read no further
+    /// than `env_end`.
+    pub env: [u8; ENV_WINDOW],
+    /// The image that runs (`bprm->file`: the interpreter, for a script).
+    pub exe_id: FileId,
+    pub exe_len: u16,
+    pub argv_len: u16,
+    pub env_len: u32,
+    /// `env_end - env_start`: the whole environment. More than `env_len`
+    /// means it did not fit the window.
+    pub env_total: u64,
+    /// Bit i set: fd i (0..=2) is an `AF_INET` or `AF_INET6` socket.
+    pub stdio_inet: u32,
+    pub _pad: u32,
+}
+
 // ---- map value types (shared so the loader fills them identically) ----
 
 #[repr(C)]
@@ -820,6 +853,7 @@ const _: () = {
     assert_copy::<MemfdPayload>();
     assert_copy::<EventPayload>();
     assert_copy::<RawEvent>();
+    assert_copy::<ExecCommit>();
     assert_copy::<CidrEntry>();
     assert_copy::<PortRange>();
     assert_copy::<KConfig>();
@@ -830,6 +864,8 @@ const _: () = {
     use core::mem::size_of;
     assert!(size_of::<EventHeader>() == 80);
     assert!(size_of::<RawEvent>() % 8 == 0);
+    assert!(size_of::<ExecCommit>() == 4736);
+    assert!(size_of::<ExecCommit>() % 8 == 0);
     assert!(size_of::<KConfig>() == 40);
     assert!(size_of::<FileId>() == 24);
     assert!(size_of::<FsId>() == 16);
@@ -1475,5 +1511,16 @@ mod tests {
         assert_eq!(core::mem::offset_of!(KConfig, mnt_ns_inum), 20);
         assert_eq!(core::mem::offset_of!(KConfig, usr_fs), 24);
         assert_eq!(size_of::<KConfig>(), 40);
+    }
+
+    #[test]
+    fn the_exec_commit_record_is_4736_unpadded_bytes() {
+        assert_eq!(size_of::<ExecCommit>(), 4736);
+        assert_eq!(core::mem::offset_of!(ExecCommit, exe), 80);
+        assert_eq!(core::mem::offset_of!(ExecCommit, env), 592);
+        assert_eq!(core::mem::offset_of!(ExecCommit, exe_id), 4688);
+        assert_eq!(core::mem::offset_of!(ExecCommit, env_total), 4720);
+        assert_eq!(core::mem::offset_of!(ExecCommit, _pad), 4732);
+        assert_eq!(ENV_WINDOW, 4096);
     }
 }

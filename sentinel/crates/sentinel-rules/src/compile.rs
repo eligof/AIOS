@@ -188,6 +188,9 @@ fn add_flags(m: &Match, out: &mut [u32; NGROUPS]) {
     if m.exe_userns_fs == Some(true) {
         out[G_FLAGS] |= F_USERNS_FS;
     }
+    if m.module_outside_usr == Some(true) {
+        out[G_FLAGS] |= F_OUTSIDE_USR;
+    }
     if m.stdio_socket == Some(true) {
         out[G_FLAGS] |= F_STDIO_SOCKET;
     }

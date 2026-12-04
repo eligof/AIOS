@@ -100,6 +100,7 @@ the first failure, prints PASS/FAIL/SKIP per scenario and exits non-zero on fail
 | `lockdown_namespace` | During a lockdown exec is allowed only from `/usr`'s filesystem, by identity: on the VM's `/usr`, `/usr/bin/true` runs in the daemon's namespace and in a private copy (`unshare -m`), a copy under `/tmp` is refused; on a btrfs stand-in (`--usr-dir`; one loop device, subvolumes `gen` and `other`) the stand-in's binaries run, in a copy too, and a binary in the other subvolume, on a tmpfs or on the real `/usr` is refused. The old check compared mount ids, which the copy renews. Exactly 2 `unguarded-start` critical alerts. |
 | `memfd` | `memfd_create` emits a Memfd event with the memfd name. |
 | `module` | A module load attempt emits a Module event with a module name. |
+| `module_sources` | With the default pack and a btrfs stand-in for `/usr` (`--usr-dir`): `insmod` of `dummy.ko` from the stand-in's subvolume raises no `module-load`; `init_module` from memory raises one (source `memory`), and `insmod` of the same file from another subvolume of the same btrfs another (source `file`). No critical alert. |
 | `open` | Opening camera and input device nodes emits Open events; a regular file does not. |
 | `proctree` | Fork and Exit events are emitted, with an exit matching a fork's child pid. |
 | `ptrace` | `PTRACE_ATTACH` of an unrelated pid emits a Ptrace event with `p_non_descendant` true, of its own child one with it false; procfs reads of PID 1 (`environ`, `fd`, `exe`) emit none. |

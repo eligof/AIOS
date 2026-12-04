@@ -201,3 +201,23 @@ fn the_compilers_refuse_a_deny_no_hook_can_carry_out() {
         "{e:?}"
     );
 }
+
+#[test]
+fn module_outside_usr_is_a_kernel_fact_of_module_events() {
+    let rs = rules(
+        "[[rule]]\nid = \"m\"\non = \"module\"\nseverity = \"medium\"\nmatch = { module_outside_usr = true }\n",
+    );
+    assert!(sentinel_rules::validate::validate(&rs).is_empty());
+    let t = compile_kernel(&rs).unwrap();
+    assert_eq!(t.rules.len(), 1);
+    assert_eq!(t.rules[0].all[G_FLAGS], sentinel_common::F_OUTSIDE_USR);
+    let rs = rules(
+        "[[rule]]\nid = \"m\"\non = \"exec\"\nseverity = \"medium\"\nmatch = { module_outside_usr = true }\n",
+    );
+    let e = sentinel_rules::validate::validate(&rs);
+    assert!(
+        e.iter()
+            .any(|e| e.message.contains("does not apply to on = exec")),
+        "{e:?}"
+    );
+}

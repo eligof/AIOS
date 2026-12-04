@@ -23,7 +23,7 @@ fn default_pack_loads_validates_and_compiles() {
     // spot checks: the amendment predicates are present and classified right
     assert!(rules
         .iter()
-        .any(|r| r.id == "module-load" && r.match_.any == Some(true)));
+        .any(|r| r.id == "module-load" && r.match_.module_outside_usr == Some(true)));
     let user_ids: Vec<&str> = user
         .iter()
         .map(|u| rules[u.index as usize].id.as_str())

@@ -635,7 +635,13 @@ fn event_json(ev: &sentinel_common::wire::RawEvent) -> String {
         let m = unsafe { ev.payload.module };
         let end = m.name.iter().position(|b| *b == 0).unwrap_or(m.name.len());
         let name = String::from_utf8_lossy(&m.name[..end]).replace(['"', '\\'], "?");
-        format!(",\"read_id\":{},\"module_name\":\"{}\"", m.read_id, name)
+        format!(
+            ",\"read_id\":{},\"module_name\":\"{}\",\"source\":{},\"outside_usr\":{}",
+            m.read_id,
+            name,
+            m.source,
+            flags & sentinel_common::facts::F_OUTSIDE_USR != 0
+        )
     } else if h.kind == EventKind::Bpf as u8 {
         // SAFETY: for Bpf events the kernel side wrote the bpf variant.
         let b = unsafe { ev.payload.bpf };

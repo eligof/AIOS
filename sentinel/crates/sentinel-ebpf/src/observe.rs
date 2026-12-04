@@ -9,7 +9,9 @@ use aya_ebpf::bindings::task_struct;
 use core::ffi::c_void;
 use sentinel_common::event::EventKind;
 use sentinel_common::facts::*;
-use sentinel_common::wire::{FileId, FsId, GuardReason, KVerdict, RawEvent, GM_GUARD};
+use sentinel_common::wire::{
+    FileId, FsId, GuardReason, KVerdict, RawEvent, GM_GUARD, MODULE_FROM_FILE, MODULE_FROM_MEMORY,
+};
 
 #[lsm(hook = "bprm_check_security")]
 pub fn exec(ctx: LsmContext) -> i32 {
@@ -667,12 +669,24 @@ unsafe fn try_module(ctx: &LsmContext, has_file: bool) -> Result<i32, i32> {
         (*p).payload.module.name[i] = 0;
         i += 1;
     }
+    // S5 §3.5: where the module comes from. Memory (init_module) is never
+    // /usr; a file is outside /usr unless its filesystem is /usr's.
     if has_file {
         let file: *const c_void = ctx.arg(0);
         let _ = shim::file_name(file, (*p).payload.module.name.as_mut_ptr(), 64);
+        (*p).payload.module.source = MODULE_FROM_FILE;
+        let on_usr = match shim::file_fs(file) {
+            Some((fs, mnt_id)) => crate::engine::on_usr(&fs, mnt_id),
+            None => false,
+        };
+        if !on_usr {
+            (*p).hdr.facts[G_FLAGS] |= F_OUTSIDE_USR;
+        }
+    } else {
+        (*p).payload.module.source = MODULE_FROM_MEMORY;
+        (*p).hdr.facts[G_FLAGS] |= F_OUTSIDE_USR;
     }
     (*p).payload.module.read_id = id;
-    (*p).payload.module._pad = 0;
     (*p).hdr.matched_rule = crate::engine::evaluate_event(p).matched;
     e.submit(0);
     Ok(0)

@@ -327,6 +327,16 @@ impl Resolved {
                 let m = unsafe { ev.payload.module };
                 detail["name"] = cstr(&m.name).into();
                 detail["read_id"] = m.read_id.into();
+                detail["source"] = match m.source {
+                    sentinel_common::wire::MODULE_FROM_FILE => "file",
+                    sentinel_common::wire::MODULE_FROM_MEMORY => "memory",
+                    sentinel_common::wire::MODULE_REQUEST => "request",
+                    _ => "unknown",
+                }
+                .into();
+                detail["outside_usr"] = facts
+                    .has(G_FLAGS, sentinel_common::facts::F_OUTSIDE_USR)
+                    .into();
             }
             EventKind::Bpf => {
                 // SAFETY: the kernel wrote the bpf variant for this kind.
@@ -957,5 +967,24 @@ mod tests {
         let r = Resolved::from_commit(&c, &t, &src);
         assert_eq!(r.exe, "/dev/fd/7");
         assert_eq!(r.detail["memfd"], true);
+    }
+
+    #[test]
+    fn a_module_event_says_where_the_module_came_from() {
+        let (t, src) = fixture();
+        let mut ev = RawEvent {
+            hdr: hdr(EventKind::Module, 200),
+            payload: EventPayload {
+                module: sentinel_common::wire::ModulePayload {
+                    name: [0; 64],
+                    read_id: 0,
+                    source: sentinel_common::wire::MODULE_FROM_MEMORY,
+                },
+            },
+        };
+        ev.hdr.facts[G_FLAGS] = sentinel_common::facts::F_OUTSIDE_USR;
+        let r = Resolved::from_raw(&ev, &t, &src, &HomeBinds::default()).unwrap();
+        assert_eq!(r.detail["source"], "memory");
+        assert_eq!(r.detail["outside_usr"], true);
     }
 }

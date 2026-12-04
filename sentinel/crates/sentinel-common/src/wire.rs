@@ -101,8 +101,17 @@ pub struct ProcPayload {
 pub struct ModulePayload {
     pub name: [u8; NAME_LEN],
     pub read_id: u32,
-    pub _pad: u32,
+    /// Where the module comes from: `MODULE_FROM_FILE`, `MODULE_FROM_MEMORY`
+    /// or `MODULE_REQUEST` (S5 §3.5).
+    pub source: u32,
 }
+
+/// `ModulePayload.source` (S5 §3.5): `kernel_read_file` (`finit_module`).
+pub const MODULE_FROM_FILE: u32 = 1;
+/// `kernel_load_data` (`init_module`): no file, so never from `/usr`.
+pub const MODULE_FROM_MEMORY: u32 = 2;
+/// `kernel_module_request`: a module autoload was asked for.
+pub const MODULE_REQUEST: u32 = 3;
 
 #[repr(C)]
 #[derive(Clone, Copy)]

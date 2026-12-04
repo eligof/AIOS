@@ -68,6 +68,7 @@ unsafe extern "C" {
     fn shim_msg_dest(msg: *const c_void, out: *mut SockAddr) -> i32;
     fn shim_current_core(task: *const c_void, out: *mut TaskCore) -> i32;
     fn shim_exec_info(bprm: *const c_void, out: *mut ExecInfo) -> i32;
+    fn shim_file_fs(file: *const c_void, fs: *mut FsId, mnt_id: *mut u32) -> i32;
     fn shim_file_dev(file: *const c_void, out: *mut FileDev) -> i32;
     fn shim_path_parts(
         path: *const c_void,
@@ -154,6 +155,13 @@ pub unsafe fn exec_info(bprm: *const c_void) -> Option<ExecInfo> {
     } else {
         None
     }
+}
+
+/// The filesystem and mount id of a `struct file*` (S5 §3.5).
+pub unsafe fn file_fs(file: *const c_void) -> Option<(FsId, u32)> {
+    let mut fs = FsId::NONE;
+    let mut mnt_id = 0u32;
+    (shim_file_fs(file, &mut fs, &mut mnt_id) == 0 && fs.is_set()).then_some((fs, mnt_id))
 }
 
 /// Thread-group id of an arbitrary `task_struct*`.

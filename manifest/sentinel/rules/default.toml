@@ -96,11 +96,11 @@ match    = { device = "uinput" }
 
 [[rule]]
 id       = "module-load"
-desc     = "A kernel module was loaded"
+desc     = "A kernel module was loaded from memory or from outside /usr"
 on       = "module"
 severity = "medium"
 action   = "alert"
-match    = { any = true }
+match    = { module_outside_usr = true }
 
 [[rule]]
 id       = "user-listener"

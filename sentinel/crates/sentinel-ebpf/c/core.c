@@ -363,6 +363,15 @@ int shim_exec_info(const void *bprm, struct sentinel_exec_info *o)
 	return e;
 }
 
+/* The filesystem and mount of a struct file* (S5 §3.5: where a module file
+ * lives). */
+int shim_file_fs(const void *file, struct sentinel_fs_id *fs, unsigned int *mnt_id)
+{
+	int userns = 0;
+
+	return file_fs_of(file, fs, mnt_id, &userns);
+}
+
 /* ---- the file guard (S5 §1.4) ---- */
 
 /* sentinel_common::wire::GM_* and MAX_GUARD_IDS. */

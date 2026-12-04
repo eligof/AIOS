@@ -14,8 +14,10 @@ install again: its aios-install-auto.service runs whenever the fw_cfg config is 
 from __future__ import annotations
 
 import dataclasses
+import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -252,6 +254,71 @@ def _wait_for(path: Path, timeout: float, what: str) -> None:
         time.sleep(0.1)
 
 
+class QmpError(RuntimeError):
+    """QEMU answered a QMP command with an error, or the socket went away."""
+
+
+class Qmp:
+    """QEMU's machine protocol on the gauntlet VM's unix socket (S5 §4.1): one JSON object
+    per line each way. The SysRq row presses alt+SysRq+i through it; send-key reaches the
+    guest's active keyboard, the virtio one once its driver is up."""
+
+    def __init__(self, sock: socket.socket, timeout: float):
+        self._sock = sock
+        self._sock.settimeout(timeout)
+        self._buffer = b""
+        greeting = self._read()
+        if "QMP" not in greeting:
+            raise QmpError(f"no QMP greeting: {greeting}")
+        self.execute("qmp_capabilities")
+
+    @classmethod
+    def connect(cls, path: Path, timeout: float = 10.0) -> Qmp:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(timeout)
+            sock.connect(str(path))
+            return cls(sock, timeout)
+        except BaseException:
+            sock.close()
+            raise
+
+    def _read(self) -> dict:
+        while b"\n" not in self._buffer:
+            chunk = self._sock.recv(65536)
+            if not chunk:
+                raise QmpError("QEMU closed the QMP socket")
+            self._buffer += chunk
+        line, self._buffer = self._buffer.split(b"\n", 1)
+        return json.loads(line)
+
+    def execute(self, command: str, arguments: dict | None = None) -> object:
+        """Run one command; its `return`, or QmpError with QEMU's description."""
+        message: dict = {"execute": command}
+        if arguments is not None:
+            message["arguments"] = arguments
+        self._sock.sendall(json.dumps(message).encode() + b"\n")
+        while True:
+            reply = self._read()
+            if "event" in reply:
+                continue  # asynchronous events interleave with replies
+            if "error" in reply:
+                raise QmpError(f"{command}: {reply['error'].get('desc', reply['error'])}")
+            if "return" in reply:
+                return reply["return"]
+
+    def send_key(self, *keys: str, hold_ms: int = 200) -> None:
+        """Press `keys` (QEMU qcodes: alt, sysrq, i) together and release them after
+        hold_ms."""
+        self.execute(
+            "send-key",
+            {"keys": [{"type": "qcode", "data": k} for k in keys], "hold-time": hold_ms},
+        )
+
+    def close(self) -> None:
+        self._sock.close()
+
+
 class Vm:
     """A fresh VM: prepare() creates the disk, the variable store, the TPM state directory and
     the config, once. start() powers on: it runs swtpm and QEMU and connects to the serial
@@ -314,6 +381,12 @@ class Vm:
         except subprocess.TimeoutExpired:
             self.swtpm.terminate()
             self.swtpm.wait(timeout=30)
+
+    def qmp(self) -> Qmp:
+        """A QMP connection to the running gauntlet VM (VmConfig.gauntlet)."""
+        if not self.cfg.gauntlet:
+            raise ValueError("only the gauntlet's VM has a QMP socket")
+        return Qmp.connect(self.cfg.qmp_socket)
 
     def stop(self) -> None:
         if self.serial is not None:

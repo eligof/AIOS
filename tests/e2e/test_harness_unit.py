@@ -32,6 +32,8 @@ from .vm import (
     E2E_INSTALL,
     FW_CFG_NAME,
     REPO,
+    Qmp,
+    QmpError,
     Vm,
     VmConfig,
     find_iso,
@@ -420,6 +422,78 @@ def test_a_workdir_too_long_for_unix_sockets_is_reported(tmp_path: Path) -> None
     assert missing_requirements(cfg, which=lambda tool: tool)[-1] == (
         f"{deep} is too long for unix socket paths: set AIOS_E2E_DIR to a shorter one"
     )
+
+
+class FakeQmp:
+    """QEMU's side of a QMP socket: the greeting, then answer(request) -> the lines to send,
+    for each request line. Records every request."""
+
+    def __init__(self, path: Path, answer: Callable[[dict], list[dict]]):
+        self.requests: list[dict] = []
+        self._answer = answer
+        self._server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._server.bind(str(path))
+        self._server.listen(1)
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        conn, _ = self._server.accept()
+        with conn:
+            conn.sendall(b'{"QMP": {"version": {"qemu": {"major": 10}}, "capabilities": []}}\r\n')
+            buffer = b""
+            while True:
+                data = conn.recv(4096)
+                if not data:
+                    return
+                buffer += data
+                while b"\n" in buffer:
+                    line, buffer = buffer.split(b"\n", 1)
+                    request = json.loads(line)
+                    self.requests.append(request)
+                    conn.sendall(b"".join(json.dumps(r).encode() + b"\r\n" for r in self._answer(request)))
+
+    def join(self) -> None:
+        self._thread.join(timeout=10)
+        self._server.close()
+
+
+def test_qmp_negotiates_and_presses_keys_through_interleaved_events(tmp_path: Path) -> None:
+    def answer(request: dict) -> list[dict]:
+        if request["execute"] == "send-key":
+            return [{"event": "RTC_CHANGE", "data": {"offset": 0}}, {"return": {}}]
+        return [{"return": {}}]
+
+    fake = FakeQmp(tmp_path / "qmp.sock", answer)
+    qmp = Qmp.connect(tmp_path / "qmp.sock", timeout=5)
+    qmp.send_key("alt", "sysrq", "i")
+    qmp.close()
+    fake.join()
+
+    assert fake.requests == [
+        {"execute": "qmp_capabilities"},
+        {
+            "execute": "send-key",
+            "arguments": {
+                "keys": [{"type": "qcode", "data": k} for k in ("alt", "sysrq", "i")],
+                "hold-time": 200,
+            },
+        },
+    ]
+
+
+def test_a_qmp_error_names_the_command_and_qemus_description(tmp_path: Path) -> None:
+    def answer(request: dict) -> list[dict]:
+        if request["execute"] == "send-key":
+            return [{"error": {"class": "GenericError", "desc": "Parameter 'keys.0' does not accept value 'sysrqq'"}}]
+        return [{"return": {}}]
+
+    fake = FakeQmp(tmp_path / "qmp.sock", answer)
+    qmp = Qmp.connect(tmp_path / "qmp.sock", timeout=5)
+    with pytest.raises(QmpError, match=r"^send-key: Parameter 'keys.0' does not accept value 'sysrqq'$"):
+        qmp.send_key("sysrqq")
+    qmp.close()
+    fake.join()
 
 
 def test_find_iso_takes_the_newest(tmp_path: Path) -> None:

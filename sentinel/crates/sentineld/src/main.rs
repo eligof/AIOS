@@ -11,6 +11,7 @@ use sentinel_common::wire::{CFG_ENFORCE, CFG_SELFGUARD};
 use sentineld::alert::Store;
 use sentineld::daemon::Daemon;
 use sentineld::engine::{Policy, RuleSet};
+use sentineld::eprintln;
 use sentineld::kernel::Kernel;
 use sentineld::loader::{Mode, RealKernel};
 use sentineld::proc::{ProcSource, RealProc};

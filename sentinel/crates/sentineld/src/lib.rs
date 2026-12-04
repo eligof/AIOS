@@ -3,6 +3,18 @@
 //! Every effect on the kernel goes through the [`kernel::Kernel`] trait, so the
 //! whole dispatch path is unit-testable on the host without root.
 
+/// `eprintln!` that cannot panic (S5 §3.7). std's panics when the write
+/// fails -- `EPIPE` once journald's stream socket is gone -- and a panic
+/// ends the daemon (`threads::exit_on_panic`). Defined before the modules,
+/// so it shadows std's in every one of them; `main.rs` imports it.
+#[macro_export]
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        use ::std::io::Write as _;
+        let _ = ::std::writeln!(::std::io::stderr(), $($arg)*);
+    }};
+}
+
 pub mod action;
 pub mod alert;
 pub mod daemon;
@@ -209,5 +221,23 @@ mod tests {
     #[test]
     fn an_empty_ring_is_an_empty_batch() {
         assert_eq!(take_batch(|| None, || 0, |_| panic!("no event")), 0);
+    }
+
+    #[test]
+    fn eprintln_survives_a_stderr_whose_reader_is_gone() {
+        // fd 2 becomes a pipe with no reader: std's eprintln! would panic
+        // with EPIPE (Rust's runtime ignores SIGPIPE). Restored afterwards.
+        let mut fds = [0; 2];
+        // SAFETY: plain fd syscalls on fds this test owns; fd 2 is put back.
+        unsafe {
+            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+            libc::close(fds[0]);
+            let saved = libc::dup(2);
+            libc::dup2(fds[1], 2);
+            crate::eprintln!("sentineld: this line goes nowhere");
+            libc::dup2(saved, 2);
+            libc::close(saved);
+            libc::close(fds[1]);
+        }
     }
 }

@@ -43,8 +43,13 @@ enum Cmd {
     /// Single-process heartbeat/lockdown check (fresh -> stale).
     HeartbeatSelftest,
     /// Single-process quarantine check: a forked child in a quarantined
-    /// cgroup gets EPERM on connect, the parent does not.
-    QuarantineSelftest,
+    /// cgroup gets EPERM on the probe, the parent does not. `--probe
+    /// sendmsg` sends a UDP datagram on an unconnected socket, which only
+    /// socket_sendmsg sees (S5 §3.7).
+    QuarantineSelftest {
+        #[arg(long, default_value = "connect")]
+        probe: String,
+    },
     /// Attach the observers and stream every ring-buffer event as a JSON line
     /// on stdout until SIGINT/SIGTERM.
     Load {
@@ -71,7 +76,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::HeartbeatSelftest => heartbeat_selftest(),
-        Cmd::QuarantineSelftest => quarantine_selftest(),
+        Cmd::QuarantineSelftest { probe } => quarantine_selftest(&probe),
         Cmd::Load {
             enforce,
             selfguard,
@@ -380,7 +385,39 @@ fn probe_connect() -> i32 {
     }
 }
 
-fn quarantine_selftest() -> Result<()> {
+/// sendto() of one UDP datagram to a non-loopback address on an unconnected
+/// socket: socket_sendmsg's path, never socket_connect's (S5 §3.7). Returns
+/// errno (0 if it was sent).
+fn probe_sendto() -> i32 {
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_NONBLOCK, 0);
+        if fd < 0 {
+            return -1;
+        }
+        let mut sa: libc::sockaddr_in = std::mem::zeroed();
+        sa.sin_family = libc::AF_INET as u16;
+        sa.sin_port = 9u16.to_be();
+        sa.sin_addr.s_addr = u32::from_ne_bytes([10, 0, 2, 2]);
+        let r = libc::sendto(
+            fd,
+            b"x".as_ptr() as *const libc::c_void,
+            1,
+            0,
+            &sa as *const _ as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_in>() as u32,
+        );
+        let e = if r >= 0 { 0 } else { *libc::__errno_location() };
+        libc::close(fd);
+        e
+    }
+}
+
+fn quarantine_selftest(probe: &str) -> Result<()> {
+    let probe_fn: fn() -> i32 = match probe {
+        "connect" => probe_connect,
+        "sendmsg" => probe_sendto,
+        other => anyhow::bail!("unknown probe {other:?} (connect|sendmsg)"),
+    };
     use std::os::unix::fs::MetadataExt;
     let data = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/sentinel-ebpf"));
     let mut bpf = load_object(data)?;
@@ -423,7 +460,7 @@ fn quarantine_selftest() -> Result<()> {
     if pid == 0 {
         let code =
             match std::fs::write(format!("{cg}/cgroup.procs"), std::process::id().to_string()) {
-                Ok(()) => probe_connect(),
+                Ok(()) => probe_fn(),
                 Err(_) => 255,
             };
         unsafe { libc::_exit(code) };
@@ -435,9 +472,9 @@ fn quarantine_selftest() -> Result<()> {
     } else {
         -1
     };
-    let parent = probe_connect();
+    let parent = probe_fn();
     let _ = std::fs::remove_dir(cg);
-    println!("quarantine: child errno {child}, parent errno {parent}");
+    println!("quarantine ({probe}): child errno {child}, parent errno {parent}");
     if child == libc::EPERM && parent != libc::EPERM {
         println!("quarantine: PASS");
         Ok(())

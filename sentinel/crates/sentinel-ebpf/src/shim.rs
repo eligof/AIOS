@@ -73,7 +73,6 @@ unsafe extern "C" {
     ) -> i32;
     fn shim_dentry_step(dentry: *const c_void, ino: *mut u64, parent: *mut *const c_void) -> i32;
     fn shim_file_name(file: *const c_void, out: *mut u8, cap: i32) -> i32;
-    fn shim_filename(filename: *const c_void, out: *mut u8, cap: i32) -> i32;
     fn shim_exec_path(bprm: *const c_void, out: *mut u8, cap: i32) -> i32;
     fn shim_nd_filename(nd: *const c_void, out: *mut u8, cap: i32) -> i32;
     fn shim_open_flag(op: *const c_void, out: *mut i32) -> i32;
@@ -289,11 +288,6 @@ pub unsafe fn exec_path(bprm: *const c_void, out: *mut u8, cap: i32) -> u16 {
     } else {
         0
     }
-}
-
-/// Copy `filename->name` of a `struct filename*` into `out` (NUL-terminated).
-pub unsafe fn filename(filename: *const c_void, out: *mut u8, cap: i32) -> bool {
-    shim_filename(filename, out, cap) == 0
 }
 
 /// `op->open_flag` of a `struct open_flags*`.

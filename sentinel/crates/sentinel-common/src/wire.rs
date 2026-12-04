@@ -742,6 +742,23 @@ pub const CGROUP_SUPER_MAGIC: u64 = 0x27e0eb;
 pub const fn cgroup_v1_superblock(magic: u64) -> bool {
     magic == CGROUP_SUPER_MAGIC
 }
+
+/// Is a `BPF_PROG_LOAD` the self-guard refuses by type only a feature probe
+/// (S5 §4 gauntlet, P3): at most two instructions of a kprobe (2),
+/// tracepoint (5) or perf event (7) program? libbpf probes with exactly
+/// these -- `r0 = 0; exit` (the perf link probe, a tracepoint) or one call
+/// and `exit` (bpf_cookie, a kprobe). Such a program can neither observe
+/// nor blind: its return value only filters the perf event it is attached
+/// to; a helper call in it gets the context in r1 and nothing else (r2-r5
+/// unset, which the verifier refuses to read), so no map, no output and no
+/// `bpf_override_return` (two arguments), and `bpf_send_signal` would get a
+/// pointer for a signal number; the kfuncs that act on the system are
+/// refused to every program (`DENY_KFUNCS`). Not raw tracepoints, tracing
+/// (`fmod_ret`), extension or LSM programs: their return value alone acts.
+/// The insn count is the kernel's own copy, so no user write races it.
+pub const fn bpf_feature_probe(prog_type: u32, insn_cnt: u32) -> bool {
+    insn_cnt <= 2 && matches!(prog_type, 2 | 5 | 7)
+}
 /// Capacity of `GUARD_IDS` (`core.c` sizes the map with the same number).
 pub const MAX_GUARD_IDS: usize = 1024;
 
@@ -812,6 +829,10 @@ pub enum GuardReason {
     /// the guard is up, in any mount namespace: a v1 freezer would stop
     /// the daemon through writes no hook sees.
     CgroupV1Mount = 17,
+    /// A `BpfLoad` refusal of what can only be a feature probe
+    /// (`bpf_feature_probe`): libbpf's, made by `systemd --user` at every
+    /// login. Refused all the same, and a low alert, not a critical one.
+    BpfProbe = 18,
 }
 
 impl GuardReason {
@@ -834,6 +855,7 @@ impl GuardReason {
             15 => Some(GuardReason::Sched),
             16 => Some(GuardReason::CgroupV1),
             17 => Some(GuardReason::CgroupV1Mount),
+            18 => Some(GuardReason::BpfProbe),
             _ => None,
         }
     }
@@ -858,6 +880,7 @@ impl GuardReason {
             GuardReason::Sched => "sched",
             GuardReason::CgroupV1 => "cgroup-v1",
             GuardReason::CgroupV1Mount => "cgroup-v1-mount",
+            GuardReason::BpfProbe => "bpf-probe",
         }
     }
 }
@@ -1103,13 +1126,14 @@ mod tests {
 
     #[test]
     fn guard_reasons_round_trip_and_are_named() {
-        for v in 1..=17u8 {
+        for v in 1..=18u8 {
             let r = GuardReason::from_u8(v).expect("a reason");
             assert_eq!(r as u8, v);
             assert!(!r.name().is_empty());
         }
         assert_eq!(GuardReason::from_u8(0), None);
-        assert_eq!(GuardReason::from_u8(18), None);
+        assert_eq!(GuardReason::from_u8(19), None);
+        assert_eq!(GuardReason::BpfProbe.name(), "bpf-probe");
         assert_eq!(GuardReason::CgroupV1Mount.name(), "cgroup-v1-mount");
         assert_eq!(GuardReason::Cgroup.name(), "cgroup");
         assert_eq!(GuardReason::Sched.name(), "sched");
@@ -1620,5 +1644,25 @@ mod tests {
         assert_eq!(core::mem::offset_of!(ExecCommit, env_total), 4720);
         assert_eq!(core::mem::offset_of!(ExecCommit, _pad), 4732);
         assert_eq!(ENV_WINDOW, 4096);
+    }
+
+    #[test]
+    fn only_a_two_instruction_tracing_program_is_a_feature_probe() {
+        // (prog_type, insn_cnt): libbpf's probes -- perf link (tracepoint),
+        // bpf_cookie (kprobe) -- are r0 = 0; exit, or one call and exit.
+        for t in [2, 5, 7] {
+            assert!(bpf_feature_probe(t, 2), "{t}");
+            assert!(bpf_feature_probe(t, 1), "{t}");
+            assert!(
+                !bpf_feature_probe(t, 3),
+                "{t}: three instructions are a program"
+            );
+        }
+        // Raw tracepoints (writable), tracing (fmod_ret), extension and LSM
+        // programs act through their return value alone: never a probe.
+        for t in [17, 24, 26, 28, 29] {
+            assert!(!bpf_feature_probe(t, 2), "{t}");
+        }
+        assert!(!bpf_feature_probe(5, u32::MAX), "unreadable");
     }
 }

@@ -1124,9 +1124,12 @@ pub fn bpf_guarded(kind: u32, id: u64) -> bool {
 
 /// Whether the self-guard refuses this `bpf()` command, and why. `id` is the
 /// object a `*_GET_FD_BY_ID` asks for, `None` when it could not be read:
-/// then the command is refused (fail closed). Decided before any event is
-/// built, so a full ring cannot turn it into an allow.
-pub fn bpf_refusal(cmd: u32, prog_type: u32, id: Option<u32>) -> Option<GuardReason> {
+/// then the command is refused (fail closed). `insn_cnt` is a
+/// `BPF_PROG_LOAD`'s (`u32::MAX` when unreadable): a refused load that can
+/// only be a feature probe is refused as `BpfProbe`, a low alert (S5 §4
+/// gauntlet, P3). Decided before any event is built, so a full ring cannot
+/// turn it into an allow.
+pub fn bpf_refusal(cmd: u32, prog_type: u32, insn_cnt: u32, id: Option<u32>) -> Option<GuardReason> {
     if !selfguard_on() || exempt() {
         return None;
     }
@@ -1153,7 +1156,11 @@ pub fn bpf_refusal(cmd: u32, prog_type: u32, id: Option<u32>) -> Option<GuardRea
             if is_hostile_prog_type(prog_type)
                 && !(current_is_loader() && loader_prog_type(prog_type)) =>
         {
-            Some(GuardReason::BpfLoad)
+            Some(if sentinel_common::wire::bpf_feature_probe(prog_type, insn_cnt) {
+                GuardReason::BpfProbe
+            } else {
+                GuardReason::BpfLoad
+            })
         }
         // Nothing but PID 1 and the daemon needs to open a pin, and a pinned
         // link reaches no LSM hook of its own: refuse every BPF_OBJ_GET.

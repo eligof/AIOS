@@ -120,6 +120,7 @@ unsafe extern "C" {
     fn shim_open_marks(dentry: *const c_void) -> i32;
     fn shim_inode_cg_self(inode: *const c_void) -> i32;
     fn shim_cg_service_procs(dentry: *const c_void) -> i32;
+    fn shim_bpf_prog_insn_cnt(attr: *const c_void, out: *mut u32) -> i32;
     fn shim_sb_magic(sb: *const c_void, magic: *mut u64) -> i32;
     fn shim_path_marks(path: *const c_void) -> i32;
     fn shim_path_own_marks(path: *const c_void) -> i32;
@@ -571,6 +572,13 @@ pub unsafe fn inode_cg_self(inode: *const c_void) -> bool {
 /// (`DAEMON_SLICE/DAEMON_SERVICE/cgroup.procs`, S5 §4 gauntlet P1)?
 pub unsafe fn cg_service_procs(dentry: *const c_void) -> bool {
     shim_cg_service_procs(dentry) == 1
+}
+
+/// `BPF_PROG_LOAD`'s `insn_cnt` from a `union bpf_attr*` (the kernel's
+/// copy); `None` when unreadable.
+pub unsafe fn bpf_prog_insn_cnt(attr: *const c_void) -> Option<u32> {
+    let mut n = 0u32;
+    (shim_bpf_prog_insn_cnt(attr, &mut n) == 0).then_some(n)
 }
 
 /// `s_magic` of a `struct super_block*`; `None` when unreadable.

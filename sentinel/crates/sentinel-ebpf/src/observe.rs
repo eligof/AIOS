@@ -752,10 +752,13 @@ unsafe fn try_bpf(ctx: &LsmContext) -> Result<i32, i32> {
     }
     let cmd: u32 = ctx.arg(0);
     let attr: *const c_void = ctx.arg(1);
-    let prog_type = if cmd == crate::guard::BPF_PROG_LOAD {
-        shim::bpf_prog_type(attr).unwrap_or(0)
+    let (prog_type, insn_cnt) = if cmd == crate::guard::BPF_PROG_LOAD {
+        (
+            shim::bpf_prog_type(attr).unwrap_or(0),
+            shim::bpf_prog_insn_cnt(attr).unwrap_or(u32::MAX),
+        )
     } else {
-        0
+        (0, u32::MAX)
     };
     let id = if matches!(
         cmd,
@@ -770,7 +773,7 @@ unsafe fn try_bpf(ctx: &LsmContext) -> Result<i32, i32> {
     } else {
         Some(0)
     };
-    let refusal = crate::guard::bpf_refusal(cmd, prog_type, id);
+    let refusal = crate::guard::bpf_refusal(cmd, prog_type, insn_cnt, id);
     let id = id.unwrap_or(0);
     // S5 §2.5: the rules decide before the ring, as the guard already did.
     let j = facts_kern::judge();

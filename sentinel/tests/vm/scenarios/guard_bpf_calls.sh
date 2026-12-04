@@ -17,6 +17,11 @@
 # can starve the daemon's threads under the 30 s watchdog. A struct_ops
 # program for sched_ext_ops or sched_ext_ops_cid is refused, the struct
 # named by id or through a vmlinux BTF fd; one for tcp_congestion_ops is not.
+#
+# S5 §4 gauntlet, P3: a kprobe load is refused either way, but libbpf's
+# two-instruction feature probe (systemd --user makes them at every login)
+# is a low bpf-probe-refused, not a critical self-guard; a three-instruction
+# kprobe program is still the critical one.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 SENTINEL=$(cd "$HERE/../../.." && pwd)
@@ -137,6 +142,8 @@ expect ok "root: a syscall program taking and releasing the daemon's task, run" 
     $D/bpf_ops task syscall "$DAEMON" "$FROM" "$REL"
 expect ok "root: a socket filter calling bpf_cast_to_kern_ctx" $D/bpf_ops kfunc socket_filter "$CAST"
 expect ok "root: a socket filter" $D/bpf_ops prog socket_filter
+expect errno=1 "root: libbpf's two-instruction kprobe feature probe" $D/bpf_ops probe kprobe
+expect errno=1 "root: a three-instruction kprobe program" $D/bpf_ops prog kprobe
 for t in cgroup_skb cgroup_sock cgroup_device cgroup_sock_addr; do
     expect ok "root: a $t program, as systemd loads per unit" $D/bpf_ops prog "$t"
 done
@@ -186,6 +193,19 @@ other = [r for r in other if r not in ops]
 if ops != [("bpf-load", 5, 27, "bpf_ops")] * 3:
     print("ASSERT FAIL: the sched_ext refusals are", ops)
     sys.exit(1)
+# The three-instruction kprobe program: critical, by type.
+kp = [r for r in other if r == ("bpf-load", 5, 2, "bpf_ops")]
+other = [r for r in other if r != ("bpf-load", 5, 2, "bpf_ops")]
+if len(kp) != 1:
+    print("ASSERT FAIL: the kprobe program's critical refusals are", kp)
+    sys.exit(1)
+# The two-instruction probe: refused, a low bpf-probe-refused, never critical.
+probes = [a for a in json.load(open(sys.argv[1])) if a.get("rule") == "bpf-probe-refused"
+          and ((a.get("process") or {}).get("exe") or "").endswith("/bpf_ops")]
+if [(a["severity"], a["outcome"], a["event"].get("guard"), a["event"].get("prog_type"))
+        for a in probes] != [("low", "denied", "bpf-probe", 2)]:
+    print("ASSERT FAIL: the probe's alerts are", probes)
+    sys.exit(1)
 if sorted(scan) != want:
     print("ASSERT FAIL: the scan refused", sorted(scan), "want", want)
     sys.exit(1)
@@ -196,7 +216,8 @@ for r in other:
         print("ASSERT FAIL: an unexpected refusal", r)
         sys.exit(1)
 print("critical self-guard refusals: %d by the scan, %d sched_ext struct_ops, "
-      "%d libbpf probes by type" % (len(scan), len(ops), len(other)))
+      "1 kprobe program, %d libbpf loads by type; the kprobe probe: one low "
+      "bpf-probe-refused" % (len(scan), len(ops), len(other)))
 PY
 # The daemon stays up: the self-guard refuses our signals; VM teardown reaps it.
 echo "guard_bpf_calls: PASS"

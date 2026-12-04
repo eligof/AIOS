@@ -241,6 +241,13 @@ int shim_bpf_prog_type(const void *attr, unsigned int *out) {
     return BPF_CORE_READ_INTO(out, a, prog_type);
 }
 
+/* BPF_PROG_LOAD's insn_cnt, from the kernel's copy of bpf_attr (S5 §4
+ * gauntlet, P3: a feature probe has at most two). */
+int shim_bpf_prog_insn_cnt(const void *attr, unsigned int *out) {
+    const union bpf_attr *a = attr;
+    return BPF_CORE_READ_INTO(out, a, insn_cnt);
+}
+
 /* struct filename->name (kernel string) into out, NUL-terminated (cap <= 256). */
 int shim_filename(const void *filename, unsigned char *out, int cap) {
     const struct filename *f = filename;

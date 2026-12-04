@@ -118,6 +118,10 @@ pub fn guard_message(reason: GuardReason) -> &'static str {
         GuardReason::Signal => "refused: a signal to sentineld",
         GuardReason::Ptrace => "refused: ptrace attach of sentineld",
         GuardReason::BpfLoad => "refused: a BPF program able to observe or blind the system",
+        GuardReason::BpfProbe => {
+            "refused: a BPF feature probe (two instructions of a kprobe, tracepoint or perf \
+             event program, as libbpf makes), which could neither observe nor blind anything"
+        }
         GuardReason::BpfFd => "refused: an fd to one of Sentinel's BPF objects",
         GuardReason::Umount => {
             "refused: taking away the bpffs that holds Sentinel's pins (an unmount, a move or a \
@@ -875,10 +879,16 @@ impl Daemon {
     }
 
     /// A self-guard event (S5 §1): every refusal, and a mount over a guarded
-    /// directory, is a critical alert naming the actor and its ancestry.
+    /// directory, is a critical alert naming the actor and its ancestry --
+    /// but a refused feature probe, which could neither observe nor blind
+    /// anything, is a low `bpf-probe-refused` (S5 §4 gauntlet, P3).
     fn raise_guard(&mut self, r: &Resolved, reason: GuardReason, refused: bool, now_ms: u64) {
         let outcome = if refused { "denied" } else { "alerted" };
-        let mut a = self.blank_alert("self-guard", "critical", outcome);
+        let (rule, severity) = match reason {
+            GuardReason::BpfProbe => ("bpf-probe-refused", "low"),
+            _ => ("self-guard", "critical"),
+        };
+        let mut a = self.blank_alert(rule, severity, outcome);
         a.ts = Self::format_ts(now_ms);
         a.action = if refused { "deny" } else { "alert" }.to_string();
         a.message = guard_message(reason).to_string();
@@ -2295,7 +2305,7 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
 
     #[test]
     fn every_guard_reason_has_a_message() {
-        for v in 1..=17u8 {
+        for v in 1..=18u8 {
             assert!(!guard_message(GuardReason::from_u8(v).unwrap()).is_empty());
         }
         assert!(guard_message(GuardReason::CgroupV1Mount).starts_with("refused: "));
@@ -3548,5 +3558,30 @@ match = { managed_home = true }
         assert_eq!(crit.len(), 2, "/home/x/dl at the start, /dev/shm now");
         assert_eq!(crit[1].event["exe_on"], "/dev/shm");
         assert!(count_rule(&d, "exe-on-root-gone").is_empty());
+    }
+
+    #[test]
+    fn a_refused_feature_probe_is_a_low_alert_not_a_critical_self_guard() {
+        // systemd --user's libbpf probes at every login (S5 §4 gauntlet, P3).
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        d.on_event(
+            &guard_event(EventKind::Bpf, 200, GuardReason::BpfProbe, true),
+            k.as_mut(),
+        );
+        let alerts = d.read_view().alerts;
+        assert!(
+            alerts.iter().all(|a| a.rule != "self-guard"),
+            "no critical self-guard"
+        );
+        let a = alerts
+            .iter()
+            .find(|a| a.rule == "bpf-probe-refused")
+            .expect("a bpf-probe-refused alert");
+        assert_eq!(a.severity, "low");
+        assert_eq!(a.outcome, "denied");
+        assert_eq!(a.event["guard"], "bpf-probe");
+        assert_eq!(a.message, guard_message(GuardReason::BpfProbe));
+        assert_eq!(a.process.as_ref().unwrap().pid, 200);
     }
 }

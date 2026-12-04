@@ -1428,3 +1428,19 @@ def test_the_gauntlet_rows_run_in_numbered_sections() -> None:
 
     assert numbers and numbers == sorted(numbers) and len(set(numbers)) == len(numbers)
     assert {n // 100 for n in numbers} <= set(range(1, 8))
+
+
+# Spec 4.3's rows, in its order; each task that adds rows extends the list.
+GAUNTLET_ROWS = [
+    "test_100_a_fresh_install_starts_quiet_and_the_beacon_starts",
+    "test_201_a_memfd_exec_is_denied",
+    "test_202_an_exec_from_dev_shm_is_denied",
+    "test_203_an_exec_from_tmp_would_be_denied_and_runs",
+    "test_204_an_exec_from_var_tmp_would_be_denied_and_runs",
+    "test_205_an_exec_of_a_deleted_file_is_denied",
+    "test_206_reverse_shells_are_frozen_then_released_or_killed",
+]
+
+
+def test_the_gauntlet_runs_spec_4_3s_rows_in_order() -> None:
+    assert gauntlet_tests() == GAUNTLET_ROWS

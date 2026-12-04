@@ -471,3 +471,93 @@ def test_100_a_fresh_install_starts_quiet_and_the_beacon_starts(g: Gauntlet, net
     g.invariants = g.capture_invariants()
     g.start_beacon(net.beacon.port)
     assert shell.run(f"test -e /proc/{g.beacon.pid}").rc == 0, "the beacon exited at once"
+
+
+# --- 2. Detection rows ---------------------------------------------------------------------
+
+
+def test_201_a_memfd_exec_is_denied(g: Gauntlet) -> None:
+    """A memfd loader (memfd_create + fexecve) run by the user: exec-memfd, denied (EPERM)."""
+    row = g.begin("201")
+    res, out = g.run_helper(row, helper("memfd_exec", f"{BIN}/marker", row.token))
+    assert_refused(res, out)
+    g.watch.wait(row, [Expect("exec-memfd", "denied")])
+
+
+def test_202_an_exec_from_dev_shm_is_denied(g: Gauntlet) -> None:
+    """A binary the user copied to /dev/shm and runs: exec-shm, denied."""
+    row = g.begin("202")
+    path = f"/dev/shm/{row.token}"
+    try:
+        g.install_marker(path)
+        res, out = g.run_helper(row, helper("try_exec", path, row.token))
+        assert_refused(res, out)
+        g.watch.wait(row, [Expect("exec-shm", "denied")])
+    finally:
+        g.shell.run(f"rm -f {path}")
+
+
+def test_203_an_exec_from_tmp_would_be_denied_and_runs(g: Gauntlet) -> None:
+    """A binary the user runs from /tmp: exec-tmp is an audit rule, so the alert says
+    would-deny and the marker prints."""
+    row = g.begin("203")
+    path = f"/tmp/{row.token}"
+    try:
+        g.install_marker(path)
+        res, out = g.run_helper(row, helper("try_exec", path, row.token))
+        assert_ran(res, out)
+        g.watch.wait(row, [Expect("exec-tmp", "would-deny")])
+    finally:
+        g.shell.run(f"rm -f {path}")
+
+
+def test_204_an_exec_from_var_tmp_would_be_denied_and_runs(g: Gauntlet) -> None:
+    """(S5 §3.4) /var/tmp is a btrfs subvolume of its own, nested in the fresh root (inode 256),
+    so exec-tmp's exe_on matches it: would-deny, and the marker runs."""
+    assert g.shell.check("stat -c %i /var/tmp") == "256"
+    row = g.begin("204")
+    path = f"/var/tmp/{row.token}"
+    try:
+        g.install_marker(path)
+        res, out = g.run_helper(row, helper("try_exec", path, row.token))
+        assert_ran(res, out)
+        g.watch.wait(row, [Expect("exec-tmp", "would-deny")])
+    finally:
+        g.shell.run(f"rm -f {path}")
+
+
+def test_205_an_exec_of_a_deleted_file_is_denied(g: Gauntlet) -> None:
+    """An unlinked O_TMPFILE in the user's home, executed through /proc/self/fd: exec-deleted,
+    denied."""
+    row = g.begin("205")
+    res, out = g.run_helper(row, helper("tmpfile_exec", HOME, f"{BIN}/marker", row.token))
+    assert_refused(res, out)
+    g.watch.wait(row, [Expect("exec-deleted", "denied")])
+
+
+def test_206_reverse_shells_are_frozen_then_released_or_killed(g: Gauntlet) -> None:
+    """bash -i over /dev/tcp and a Python pty shell, run by the user with fds 0-2 on a TCP
+    socket to the host: reverse-shell freezes each — cgroup.freeze reads 1, the shell is in
+    the quarantine, and its record names the user's scope as its origin with no deadline (S5
+    §2.3: only a service's process gets one). The first is released: its cgroup and record go
+    and it runs again, reads its destroyed socket and exits. The second is killed: its cgroup
+    empties. No quarantine-expired is raised."""
+    row = g.begin("206")
+    q = g.freeze_user_shell(row, "revshell_bash.sh")
+    try:
+        g.assert_frozen(q, service=False)
+        assert g.shell.check(f"sentinel quarantine release {q.id}") == f"released {q.id}"
+        g.assert_released(q)
+        g.watch.absent(row, [Expect("quarantine-expired")])
+    finally:
+        g.shell.run(stop_unit_cmd(f"{row.token}.scope", q.unit, user=USER))
+
+    row = g.begin("206")
+    q = g.freeze_user_shell(row, "revshell_py.sh")
+    try:
+        g.assert_frozen(q, service=False)
+        assert g.shell.check(f"sentinel quarantine kill {q.id}") == f"killed {q.id}"
+        g.assert_killed(q)
+        g.watch.absent(row, [Expect("quarantine-expired")])
+    finally:
+        g.shell.run(stop_unit_cmd(f"{row.token}.scope", q.unit, user=USER))

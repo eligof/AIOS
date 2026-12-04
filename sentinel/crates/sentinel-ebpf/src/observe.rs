@@ -913,37 +913,49 @@ unsafe fn try_write_refused(ctx: &FExitContext) -> Result<(), ()> {
     Ok(())
 }
 
-/// fexit mnt_get_write_access(struct vfsmount *m) -> int (S5 §3.3): a write
-/// refused because the mount is read-only.
-#[fexit(function = "mnt_get_write_access")]
-pub fn write_refused_mount(ctx: FExitContext) -> i32 {
+/// fexit vfs_open(const struct path *path, struct file *file) -> int (S5
+/// §3.3): an open for writing refused by the read-only mount it opens on --
+/// `do_dentry_open`'s write access, the one check a write-open of an
+/// existing file meets (`open_last_lookups` takes a cached dentry straight
+/// to `do_open`; a single-file bind's parent is writable). Not an fexit on
+/// `mnt_get_write_access`: `touch_atime` asks it too, on every read of a
+/// file or directory on a read-only mount, and drops its -EROFS (S5 §4
+/// gauntlet run 1).
+#[fexit(function = "vfs_open")]
+pub fn write_refused_open(ctx: FExitContext) -> i32 {
     unsafe {
-        let _ = try_write_refused_mount(&ctx);
+        // An int return after two arguments: only its low 32 bits count.
+        let ret: i64 = ctx.arg(2);
+        if ret as i32 == EROFS_RET as i32 {
+            let path: *const c_void = ctx.arg(0);
+            if let Some((m, _)) = shim::path_parts(path) {
+                let _ = report_refusal(m);
+            }
+        }
     }
     0
 }
 
 /// fexit mnt_want_write(struct vfsmount *m) -> int (S5 §3.3, binding
-/// amendment 10): the same, where `mnt_get_write_access` may be inlined --
-/// create, unlink, rename, chmod. The daemon merges a refusal both report.
+/// amendment 10): every other modification a read-only mount refuses --
+/// create, mkdir, unlink, rmdir, rename, chmod, chown, xattrs, truncate,
+/// utimes, and the write-open of a name the dentry cache did not have. No
+/// read path asks it. The daemon merges a refusal both fexits report.
 #[fexit(function = "mnt_want_write")]
 pub fn write_refused_want(ctx: FExitContext) -> i32 {
     unsafe {
-        let _ = try_write_refused_mount(&ctx);
+        let ret: i64 = ctx.arg(1);
+        if ret as i32 == EROFS_RET as i32 {
+            let _ = report_refusal(ctx.arg(0));
+        }
     }
     0
 }
 
-/// Report a `-EROFS` whose refusing mount's root is a home bind
-/// (`HOME_BINDS`), whatever path, symlink or mount namespace led there.
+/// Report a write the mount `m` refused (-EROFS) when its root is a home
+/// bind (`HOME_BINDS`), whatever path, symlink or mount namespace led there.
 /// Observe only.
-unsafe fn try_write_refused_mount(ctx: &FExitContext) -> Result<(), ()> {
-    // An int return: only the low 32 bits of the slot are the value.
-    let ret: i64 = ctx.arg(1);
-    if ret as i32 != EROFS_RET as i32 {
-        return Err(());
-    }
-    let m: *const c_void = ctx.arg(0);
+unsafe fn report_refusal(m: *const c_void) -> Result<(), ()> {
     let id = shim::mount_root_id(m).ok_or(())?;
     if crate::maps::HOME_BINDS.get(&id).is_none() {
         return Err(());

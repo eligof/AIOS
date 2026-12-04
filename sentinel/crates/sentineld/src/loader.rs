@@ -106,7 +106,7 @@ pub const OTHER_PROGRAMS: [&str; 12] = [
     "cgroup_move_v1_procs",
     "cgroup_move_v1_tasks",
     "memfd",
-    "write_refused_mount",
+    "write_refused_open",
     "write_refused_want",
     "process_exec",
 ];
@@ -123,10 +123,12 @@ pub const TRACING_PROGRAMS: [(&str, &str, bool); 8] = [
     ("cgroup_move_threads", "cgroup_threads_write", true),
     ("cgroup_move_v1_procs", "cgroup1_procs_write", true),
     ("cgroup_move_v1_tasks", "cgroup1_tasks_write", true),
-    // S5 §3.3: a refused write by the refusing mount's identity, from both
-    // write-access checks (binding amendment 10: mnt_want_write may inline
-    // mnt_get_write_access); the daemon merges a refusal both report.
-    ("write_refused_mount", "mnt_get_write_access", true),
+    // S5 §3.3: a refused write by the refusing mount's identity -- a
+    // write-open from vfs_open (do_dentry_open's write access), every other
+    // modification from mnt_want_write; the daemon merges a refusal both
+    // report. Never mnt_get_write_access: touch_atime asks it on every read
+    // of a read-only mount (S5 §4 gauntlet run 1).
+    ("write_refused_open", "vfs_open", true),
     ("write_refused_want", "mnt_want_write", true),
 ];
 
@@ -181,7 +183,7 @@ pub const PINNED_LINKS: [&str; 51] = [
     "exit",
     "process_exec",
     "write_refused",
-    "write_refused_mount",
+    "write_refused_open",
     "write_refused_want",
     "cgroup_move_start",
     "cgroup_move_procs",
@@ -3164,15 +3166,21 @@ mod tests {
 
     #[test]
     fn a_refused_write_is_reported_from_both_write_access_checks() {
-        assert!(TRACING_PROGRAMS.contains(&("write_refused_mount", "mnt_get_write_access", true)));
+        assert!(TRACING_PROGRAMS.contains(&("write_refused_open", "vfs_open", true)));
         assert!(TRACING_PROGRAMS.contains(&("write_refused_want", "mnt_want_write", true)));
-        for p in ["write_refused_mount", "write_refused_want"] {
+        for p in ["write_refused_open", "write_refused_want"] {
             assert!(
                 OTHER_PROGRAMS.contains(&p) && PINNED_LINKS.contains(&p),
                 "{p}"
             );
         }
         assert!(MAP_NAMES.contains(&"HOME_BINDS"));
+        // S5 §4 gauntlet run 1: touch_atime asks mnt_get_write_access for
+        // every read of a read-only mount, and drops the -EROFS; an fexit on
+        // it called every login's reads of the home binds writes.
+        assert!(!TRACING_PROGRAMS
+            .iter()
+            .any(|(_, f, _)| *f == "mnt_get_write_access" || *f == "touch_atime"));
     }
 
     #[test]

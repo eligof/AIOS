@@ -74,7 +74,7 @@ pub struct OpenPayload {
     pub _pad: u8,
     pub mode: u32,
     /// A refused write's refusing mount, by the `FileId` of its root (S5
-    /// §3.3): set by `write_refused_mount` and `write_refused_want`,
+    /// §3.3): set by `write_refused_open` and `write_refused_want`,
     /// `FileId::NONE` on every other record.
     pub mount_root: FileId,
 }

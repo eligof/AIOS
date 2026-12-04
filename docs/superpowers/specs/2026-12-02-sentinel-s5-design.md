@@ -872,12 +872,20 @@ start and on `LoadGeneration`). No per-task scratch, no pairing with `path_opena
 also catches `unlink`, `rename` and `chmod` attempts, which `path_openat` never sees. The
 existing `path_openat` record still carries the path string when there is one.
 
-*As built.* Two fexits, on `mnt_get_write_access` and on `mnt_want_write`
-(`write_refused_mount`, `write_refused_want`; plan amendment 10): `open_last_lookups`,
-`do_unlinkat`, `do_renameat2` and `chmod_common` reach the first through the second inside
-`fs/namespace.c`, where it may be inlined, and an `O_WRONLY` open of an existing file is
-refused once by each. The daemon takes a thread's second record for the same mount root
-within 1 ms as the same refusal: one `persistence-write` per refused write. `HOME_BINDS`
+*As built.* Two fexits, on `vfs_open` and on `mnt_want_write` (`write_refused_open`,
+`write_refused_want`; plan amendment 10 as revised by the first §4 gauntlet run). Not on
+`mnt_get_write_access`: `touch_atime` asks it for write access on every read of a file or
+directory whose atime is due, and a read-only bind refuses that with `-EROFS`, which the
+kernel drops -- so every login's shell and generators raised `persistence-write` by
+reading their home binds. On 7.3.5 (read from the built `vmlinux`), `mnt_get_write_access`
+is called out of line only by `do_dentry_open` and `touch_atime`; `mnt_want_write` only by
+modifications (create, mkdir, unlink, rmdir, rename, chmod, chown, xattrs, truncate,
+utimes) and by a write-open's `lookup_open` (a name not in the dentry cache) and `O_TRUNC`.
+A write-open of an existing, cached name goes from `lookup_fast_for_open` straight to
+`do_open` and meets the mount only in `vfs_open` → `do_dentry_open`, whose `-EROFS` the
+`vfs_open` fexit reports with `path->mnt`, still held. A write-open of an uncached name is
+refused by both; the daemon takes a thread's second record for the same mount root within
+1 ms as the same refusal: one `persistence-write` per refused write. `HOME_BINDS`
 (64 entries) holds the `FileId` of each `--home-binds` target that is a mount root now
 (`fileid::bind_root`: `statx` with `AT_SYMLINK_NOFOLLOW`, so the bind in place, never what
 a planted symlink names) -- the bind's source, which `vfsmount.mnt_root` names in every

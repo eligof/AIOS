@@ -1241,9 +1241,9 @@ impl Daemon {
             return;
         };
         // S5 §3.3: one refused write can be refused twice on its way -- an
-        // open's lookup (mnt_want_write), then its file (do_dentry_open) --
-        // and both fexits report it: a thread's second record for the same
-        // mount within 1 ms is the same refusal.
+        // open's lookup of an uncached name (mnt_want_write), then its file
+        // (vfs_open) -- and both fexits report it: a thread's second record
+        // for the same mount within 1 ms is the same refusal.
         if kind == EventKind::WriteRefused {
             // SAFETY: the kernel wrote the open variant for this kind.
             let root = unsafe { ev.payload.open }.mount_root;

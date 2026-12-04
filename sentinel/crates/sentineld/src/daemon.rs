@@ -16,6 +16,15 @@ use crate::report::Sink;
 use crate::resolve::{HomeBinds, Resolved};
 use crate::table::Table;
 
+/// When the daemon looks at what its `exe_on` paths name (review F5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExeOnLook {
+    /// At the start or a `LoadGeneration`: the rules are new.
+    Load,
+    /// After a change of the mount table: the rules are not.
+    MountChange,
+}
+
 /// Everything the daemon owns. The threads share one `Mutex<Daemon>`.
 pub struct Daemon {
     pub rules: RuleSet,
@@ -941,6 +950,16 @@ impl Daemon {
     /// anything differs from the last look (a mount-table change swaps the
     /// rules in again then).
     pub fn check_exe_on(&mut self, k: &dyn Kernel) -> bool {
+        self.look_at_exe_on(k, ExeOnLook::Load)
+    }
+
+    /// `check_exe_on`, at a load or after a mount-table change (review F5):
+    /// a path that was a filesystem root at the last look and is none after
+    /// a mount change was unmounted -- `tmp.mount` stops before the daemon
+    /// at every shutdown -- which is a medium `exe-on-root-gone`; a path
+    /// that is no root at a load, or never was one, is the critical
+    /// `exe-on-not-root`. Either way its rules match nothing there.
+    fn look_at_exe_on(&mut self, k: &dyn Kernel, look: ExeOnLook) -> bool {
         use crate::plan::ExeOn;
         let now: std::collections::BTreeMap<String, ExeOn> = self
             .rules
@@ -949,14 +968,21 @@ impl Daemon {
             .iter()
             .map(|p| (p.clone(), k.resolve_exe_on(p)))
             .collect();
-        let fresh: Vec<(String, Vec<String>)> = now
+        let fresh: Vec<(String, bool, Vec<String>)> = now
             .iter()
             .filter(|(p, r)| **r == ExeOn::NotRoot && self.exe_on.get(*p) != Some(&ExeOn::NotRoot))
-            .map(|(p, _)| (p.clone(), self.rules_naming(p)))
+            .map(|(p, _)| {
+                let was_root = matches!(self.exe_on.get(p), Some(ExeOn::Fs(_)));
+                (p.clone(), was_root, self.rules_naming(p))
+            })
             .collect();
         let now_ms = k.wall_ms();
-        for (path, rules) in fresh {
-            self.raise_exe_on_not_root(&path, &rules, now_ms);
+        for (path, was_root, rules) in fresh {
+            if was_root && look == ExeOnLook::MountChange {
+                self.raise_exe_on_root_gone(&path, &rules, now_ms);
+            } else {
+                self.raise_exe_on_not_root(&path, &rules, now_ms);
+            }
         }
         let changed = now != self.exe_on;
         self.exe_on = now;
@@ -971,7 +997,7 @@ impl Daemon {
     /// daemon's mount table and every 5 s.
     pub fn filesystems_changed(&mut self, k: &mut dyn Kernel) {
         let before = self.exe_on.clone();
-        if self.check_exe_on(&*k) {
+        if self.look_at_exe_on(&*k, ExeOnLook::MountChange) {
             match k.swap_rules(&self.rules.tables) {
                 Ok(at) => {
                     self.kernel_rules.loaded(at, &self.rules);
@@ -1020,6 +1046,21 @@ impl Daemon {
              out of the kernel tables"
         );
         a.event = serde_json::json!({ "on": "rules", "exe_on": path, "rules": rules });
+        self.raise(a);
+    }
+
+    /// The medium `exe-on-root-gone` (review F5): a path that was a
+    /// filesystem root is none after a mount-table change. Its rules match
+    /// nothing there -- never the filesystem it now sits on -- until it is
+    /// a root again.
+    pub fn raise_exe_on_root_gone(&mut self, path: &str, rules: &[String], now_ms: u64) {
+        let mut a = self.blank_alert("exe-on-root-gone", "medium", "alerted");
+        a.ts = Self::format_ts(now_ms);
+        a.message = format!(
+            "exe_on path {path} is no longer the root of a filesystem (it was unmounted, or its \
+             subvolume removed): its rules match nothing there until it is one again"
+        );
+        a.event = serde_json::json!({ "on": "mount", "exe_on": path, "rules": rules });
         self.raise(a);
     }
 
@@ -3438,5 +3479,73 @@ match = { managed_home = true }
         assert_eq!(hits.len(), 1, "only an increase alerts");
         assert_eq!(hits[0].event["ring"], "commits");
         assert_eq!(hits[0].event["dropped"], 12);
+    }
+
+    fn shm(dev: u32) -> crate::plan::ExeOn {
+        crate::plan::ExeOn::Fs(sentinel_common::wire::FsId {
+            kind: sentinel_common::wire::FILE_ID_DEV,
+            dev,
+            id: dev as u64,
+        })
+    }
+
+    fn count_rule(d: &Daemon, rule: &str) -> Vec<crate::alert::Alert> {
+        d.store
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.rule == rule)
+            .collect()
+    }
+
+    #[test]
+    fn a_root_unmounted_after_the_load_is_a_medium_alert_not_a_critical_one() {
+        // Review F5: tmp.mount stops before the daemon at every shutdown.
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = dl_daemon(tmp.path());
+        d.check_exe_on(k.as_ref()); // the start: /home/x/dl is no root
+        assert_eq!(count_rule(&d, "exe-on-not-root").len(), 1);
+        k.exe_on
+            .insert("/dev/shm".to_string(), crate::plan::ExeOn::NotRoot);
+        let swaps = k.rule_swaps;
+        d.filesystems_changed(k.as_mut());
+        assert_eq!(k.rule_swaps, swaps + 1, "the rules are swapped in again");
+        assert_eq!(
+            count_rule(&d, "exe-on-not-root").len(),
+            1,
+            "no second critical"
+        );
+        let gone = count_rule(&d, "exe-on-root-gone");
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].severity, "medium");
+        assert_eq!(gone[0].event["exe_on"], "/dev/shm");
+        assert_eq!(gone[0].event["rules"], serde_json::json!(["dl"]));
+        assert!(gone[0]
+            .message
+            .contains("no longer the root of a filesystem"));
+        // Mounted again, and unmounted again: medium again, never critical.
+        k.exe_on.insert("/dev/shm".to_string(), shm(10));
+        d.filesystems_changed(k.as_mut());
+        k.exe_on
+            .insert("/dev/shm".to_string(), crate::plan::ExeOn::NotRoot);
+        d.filesystems_changed(k.as_mut());
+        assert_eq!(count_rule(&d, "exe-on-root-gone").len(), 2);
+        assert_eq!(count_rule(&d, "exe-on-not-root").len(), 1);
+    }
+
+    #[test]
+    fn a_path_that_never_was_a_root_is_critical_on_a_mount_change_too() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = dl_daemon(tmp.path());
+        k.exe_on
+            .insert("/dev/shm".to_string(), crate::plan::ExeOn::Missing);
+        d.check_exe_on(k.as_ref());
+        k.exe_on
+            .insert("/dev/shm".to_string(), crate::plan::ExeOn::NotRoot);
+        d.filesystems_changed(k.as_mut());
+        let crit = count_rule(&d, "exe-on-not-root");
+        assert_eq!(crit.len(), 2, "/home/x/dl at the start, /dev/shm now");
+        assert_eq!(crit[1].event["exe_on"], "/dev/shm");
+        assert!(count_rule(&d, "exe-on-root-gone").is_empty());
     }
 }

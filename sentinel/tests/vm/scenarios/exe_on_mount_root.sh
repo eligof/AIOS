@@ -10,7 +10,9 @@
 # The mount table changes after the start: a tmpfs mounted at
 # /tmp/emr/plain makes it a filesystem root, and the daemon re-resolves and
 # swaps the rule in with no LoadGeneration; unmounted, the path is no root
-# again (a second alert) and the binary underneath runs.
+# again and the binary underneath runs. A root that goes away after the load
+# -- tmp.mount stops before the daemon at every shutdown -- is a medium
+# exe-on-root-gone, not a second critical (review F5).
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 SENTINEL=$(cd "$HERE/../../.." && pwd)
@@ -96,5 +98,13 @@ sys.exit(0 if hits and hits[0]["event"].get("exe_on") == "/tmp/emr/plain"
          and hits[0]["event"].get("rules") == ["deny-plain"] else 1)
 PY
 echo "exe-on-not-root names /tmp/emr/plain and deny-plain"
-expect_criticals $D/alerts.json "exe-on-not-root 2"
+python3 - $D/alerts.json <<'PY' || { echo "ASSERT FAIL: no medium exe-on-root-gone for the unmounted path"; cat $D/alerts.json; exit 1; }
+import json, sys
+hits = [a for a in json.load(open(sys.argv[1])) if a["rule"] == "exe-on-root-gone"]
+sys.exit(0 if len(hits) == 1 and hits[0]["severity"] == "medium"
+         and hits[0]["event"].get("exe_on") == "/tmp/emr/plain"
+         and hits[0]["event"].get("rules") == ["deny-plain"] else 1)
+PY
+echo "unmounted: one medium exe-on-root-gone names /tmp/emr/plain and deny-plain"
+expect_criticals $D/alerts.json "exe-on-not-root 1"
 echo "exe_on_mount_root: PASS"

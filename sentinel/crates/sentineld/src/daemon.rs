@@ -1213,7 +1213,7 @@ impl Daemon {
         if kind == EventKind::Fork {
             // SAFETY: the kernel wrote the proc_ variant for a fork.
             let p = unsafe { ev.payload.proc_ };
-            self.table.on_fork(ev.hdr.pid, p.child_pid);
+            self.table.on_fork_at(ev.hdr.pid, p.child_pid, ev.hdr.ts_ns);
         }
 
         // 2. Resolve.
@@ -1260,7 +1260,7 @@ impl Daemon {
 
         // 6. An exit is processed last, so the alert above still saw the pid.
         if kind == EventKind::Exit {
-            self.table.on_exit(ev.hdr.pid);
+            self.table.on_exit_at(ev.hdr.pid, ev.hdr.ts_ns);
         }
     }
 
@@ -1276,8 +1276,14 @@ impl Daemon {
             let src = &*self.procs;
             let exe = crate::resolve::commit_exe(c, src);
             let argv = crate::resolve::commit_argv(c);
-            self.table
-                .on_commit(c.hdr.pid, c.hdr.ppid, src, exe.as_deref(), &argv)
+            self.table.on_commit(
+                c.hdr.pid,
+                c.hdr.ppid,
+                src,
+                exe.as_deref(),
+                &argv,
+                c.hdr.ts_ns,
+            )
         };
         let r = {
             let src = &*self.procs;
@@ -1289,7 +1295,7 @@ impl Daemon {
             self.apply(&r, d, now_ms, k);
         }
         if exited {
-            self.table.on_exit(r.pid);
+            self.table.retire(r.pid);
         }
     }
 

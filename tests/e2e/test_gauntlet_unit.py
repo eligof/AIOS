@@ -8,6 +8,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -19,7 +20,9 @@ from typing import Callable
 
 import pytest
 
+from . import rows
 from .hostnet import AcceptCounter, DnsStub, HostNet, nxdomain_reply, parse_question
+from .serial import Result
 
 HERE = Path(__file__).resolve().parent
 
@@ -409,3 +412,133 @@ def test_the_drivers_times_are_the_daemons_format() -> None:
     assert alerts.iso(1796385601.5) == "2026-12-04T12:00:01.500Z"
     assert alerts.minus("2026-12-04T12:00:00.000Z", 60) == "2026-12-04T11:59:00.000Z"
     assert alerts.minus("1970-01-01T00:00:00.000Z", 60) == "1970-01-01T00:00:00.000Z"
+
+
+# --- rows.py -----------------------------------------------------------------------------
+
+
+class FakeClock:
+    def __init__(self, t: float = 0.0):
+        self.t = t
+        self.sleeps: list[float] = []
+
+    def now(self) -> float:
+        return self.t
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.t += seconds
+
+
+def test_a_token_names_its_row_and_is_unique() -> None:
+    a, b = rows.token("206"), rows.token("206")
+
+    assert re.fullmatch(r"g206-[0-9a-f]{8}", a) and a != b
+
+
+def test_helpers_and_drivers_run_from_the_assets_image() -> None:
+    assert rows.helper("try_exec", "/tmp/x", "g") == ["/run/gauntlet/bin/try_exec", "/tmp/x", "g"]
+    assert rows.driver("alerts.py", "cursor") == ["/usr/bin/python3", "-I", "/run/gauntlet/drivers/alerts.py", "cursor"]
+    assert rows.driver("as_pid.sh", "g", "kill") == ["/usr/bin/bash", "/run/gauntlet/drivers/as_pid.sh", "g", "kill"]
+    assert rows.sh(["a b", "c"]) == "'a b' c"
+
+
+def test_a_user_row_runs_in_a_scope_of_the_users_own_manager() -> None:
+    assert rows.user_cmd("tester", ["/run/gauntlet/bin/marker", "g 1"]) == (
+        "systemd-run --user --machine=tester@ --quiet --collect --pipe --wait -- "
+        "systemd-run --user --scope --quiet --collect -- /run/gauntlet/bin/marker 'g 1' </dev/null"
+    )
+    assert rows.user_cmd("tester", ["/tmp/b"], unit="g213-ab", wait=False) == (
+        "systemd-run --user --machine=tester@ --quiet --collect --unit=g213-ab -- "
+        "systemd-run --user --scope --quiet --collect --unit=g213-ab -- /tmp/b </dev/null"
+    )
+    with pytest.raises(ValueError, match="unit name"):
+        rows.user_cmd("tester", ["/tmp/b"], wait=False)
+
+
+def test_a_system_row_is_a_transient_service_and_units_are_queried_by_property() -> None:
+    assert rows.system_unit_cmd(
+        ["/usr/bin/sh", "-c", "a && b"], unit="g303-ab", properties=["PrivateTmp=yes"], wait=True
+    ) == (
+        "systemd-run --quiet --collect --unit=g303-ab --property=PrivateTmp=yes --pipe --wait -- "
+        "/usr/bin/sh -c 'a && b' </dev/null"
+    )
+    assert rows.system_unit_cmd(
+        ["/x"], unit="p", slice_="gauntletprobe.slice", properties=["DefaultDependencies=no"]
+    ) == "systemd-run --quiet --collect --unit=p --slice=gauntletprobe.slice --property=DefaultDependencies=no -- /x </dev/null"
+    assert rows.unit_prop_cmd("x.service", "MainPID") == "systemctl show --property=MainPID --value x.service"
+    assert rows.unit_prop_cmd("x.service", "MainPID", user="tester") == (
+        "systemctl --user --machine=tester@ show --property=MainPID --value x.service"
+    )
+    assert rows.stop_unit_cmd("a.scope", "a.service", user="tester") == (
+        "systemctl --user --machine=tester@ stop a.scope a.service 2>/dev/null || true"
+    )
+
+
+def test_unit_properties_are_read_by_name() -> None:
+    assert rows.props_cmd(rows.UNIT, "NRestarts", "MainPID") == (
+        "systemctl show --property=NRestarts --property=MainPID aios-sentinel.service"
+    )
+    out = "MainPID=812\nNRestarts=0\nnoise\nEnvironment=A=1 B=2\nExecMainStartTimestampMonotonic=4123456\n"
+    assert rows.parse_props(out) == {
+        "MainPID": "812", "NRestarts": "0", "Environment": "A=1 B=2", "ExecMainStartTimestampMonotonic": "4123456"
+    }
+
+
+def test_the_helper_protocol_is_read_per_token() -> None:
+    out = (
+        "noise\nGAUNTLET pid=41 token=g1-a\nGAUNTLET pid=41 token=g1-a\n"
+        "GAUNTLET pid=9 token=other\nGAUNTLET-OK g1-a\n"
+    )
+
+    assert rows.parse_helper(out, "g1-a") == rows.HelperResult((41,), True, None, None)
+    refused = rows.parse_helper("GAUNTLET pid=7 token=g2-b\nGAUNTLET-ERR exec errno=1\n", "g2-b")
+    assert refused == rows.HelperResult((7,), False, "exec", 1)
+    assert rows.parse_helper("GAUNTLET-OK other\n", "g2-b").ok is False
+
+
+def test_refused_and_ran_check_the_effect_not_just_the_exit_code() -> None:
+    refused = "GAUNTLET pid=7 token=t\nGAUNTLET-ERR exec errno=1\n"
+    rows.assert_refused(Result(3, refused), rows.parse_helper(refused, "t"))
+
+    printed = "GAUNTLET pid=7 token=t\nGAUNTLET-OK t\n"
+    with pytest.raises(AssertionError, match="success marker printed"):
+        rows.assert_refused(Result(0, printed), rows.parse_helper(printed, "t"))
+    other_errno = "GAUNTLET pid=7 token=t\nGAUNTLET-ERR exec errno=13\n"
+    with pytest.raises(AssertionError, match="errno=1"):
+        rows.assert_refused(Result(3, other_errno), rows.parse_helper(other_errno, "t"))
+    with pytest.raises(AssertionError, match="never announced"):
+        rows.assert_refused(Result(126, "Permission denied"), rows.parse_helper("Permission denied", "t"))
+
+    rows.assert_ran(Result(0, printed), rows.parse_helper(printed, "t"))
+    with pytest.raises(AssertionError, match="success marker and exit 0"):
+        rows.assert_ran(Result(3, refused), rows.parse_helper(refused, "t"))
+
+
+def test_map_refusals_are_the_eperm_ids() -> None:
+    out = (
+        "GAUNTLET pid=1 token=t\nGAUNTLET map id=3 errno=0\nGAUNTLET map id=7 errno=1\n"
+        "GAUNTLET map id=8 errno=1\nGAUNTLET-OK t\n"
+    )
+
+    assert rows.map_refusals(out) == [7, 8]
+
+
+def test_wait_until_polls_until_true_or_says_what_it_waited_for() -> None:
+    clock = FakeClock()
+    answers = iter([False, False, True])
+
+    rows.wait_until(lambda: next(answers), 10, "x", clock=clock.now, sleep=clock.sleep)
+
+    assert clock.t == 1.0
+    with pytest.raises(AssertionError, match=r"the cgroup is still there \(after 2s\)"):
+        rows.wait_until(lambda: False, 2, "the cgroup is still there", clock=clock.now, sleep=clock.sleep)
+
+
+def test_the_dns_row_points_resolved_at_the_stub_and_back() -> None:
+    lines = rows.dns_setup("enp0s2", 40123)
+
+    assert lines[0] == "resolvectl dns enp0s2 10.0.2.2:40123"
+    assert "resolvectl domain enp0s2 '~.'" in lines
+    assert "resolvectl dnsovertls enp0s2 no" in lines and "resolvectl dnssec enp0s2 no" in lines
+    assert rows.dns_teardown("enp0s2") == ["resolvectl revert enp0s2", "resolvectl flush-caches"]

@@ -216,10 +216,25 @@ pub fn degraded_message(attached: &[String]) -> String {
     )
 }
 
-/// Is a complete pin set already in place — that is, did a previous instance
-/// attach everything (spec §8.1)?
-pub fn pins_complete(root: &Path) -> bool {
-    pins_hold(root, &PINNED_LINKS)
+/// Does `root` hold a kernel side a start reuses (spec §8.1, S5 §2 review
+/// F2): every map and the anchor link? A previous instance pinned them,
+/// whole or degraded -- a degraded one attached, and pinned, the LSM
+/// programs up to the one the kernel refused, and a restart drives that,
+/// degraded, rather than refuse the live side. Whether the pins are the live
+/// side and not a forged set is `settle_kernel_sides`'s call. A set without
+/// the anchor (the refusal came before it) is no live side: a first start
+/// replaces it.
+pub fn pins_reusable(root: &Path) -> bool {
+    pins_hold(root, &[ANCHOR_LINK])
+}
+
+/// The links pinned under `root`, and those that are not, each in
+/// `PINNED_LINKS` order: what a restart drives, and what a degraded previous
+/// instance never attached.
+pub fn split_pinned_links(root: &Path) -> (Vec<&'static str>, Vec<&'static str>) {
+    PINNED_LINKS
+        .iter()
+        .partition(|p| root.join("links").join(p).exists())
 }
 
 /// Are every map and each of `links` pinned under `root`? The mount watch
@@ -580,10 +595,11 @@ impl RealKernel {
             loaders,
             skip_attach: system.skip_attach,
         };
-        // A complete pin set means the previous instance is still attached.
-        // Re-open its maps rather than attaching again, so a restart leaves no
-        // window in which nothing is observing (spec §8.1).
-        if pins_complete(Path::new(PIN_ROOT)) {
+        // Pins with the anchor mean the previous instance is still attached,
+        // whole or degraded. Re-open its maps rather than attaching again, so
+        // a restart leaves no window in which nothing is observing (spec
+        // §8.1), and never unpins a live side (S5 §2 review F2).
+        if pins_reusable(Path::new(PIN_ROOT)) {
             Self::restart(data, start)
         } else {
             Self::first_start(data, start)
@@ -653,17 +669,31 @@ impl RealKernel {
                 chain(&e)
             ))
         })?;
-        let mut links = Vec::with_capacity(PINNED_LINKS.len());
-        for name in PINNED_LINKS {
+        // A degraded previous instance pinned only the links it held (S5 §2
+        // review F2): drive those, degraded, as it ran.
+        let (pinned, missing) = split_pinned_links(Path::new(PIN_ROOT));
+        let mut links = Vec::with_capacity(pinned.len());
+        for name in pinned {
             let l = aya::programs::links::PinnedLink::from_pin(link_pin_path(name))
                 .map_err(|e| KernelError(format!("pinned link {name}: {}", chain(&e))))?;
             links.push((name, aya::programs::links::FdLink::from(l)));
         }
+        let mode = if missing.is_empty() {
+            Mode::Full
+        } else {
+            eprintln!(
+                "sentineld: restart: the pinned kernel side is degraded: {} {} not pinned",
+                missing.join(", "),
+                if missing.len() == 1 { "is" } else { "are" }
+            );
+            Mode::Degraded
+        };
+        let attached = links.iter().map(|(n, _)| (*n).to_string()).collect();
         let (ring, events) = take_events(&mut bpf)?;
         let mut k = RealKernel {
             bpf,
-            mode: Mode::Full,
-            attached: PINNED_LINKS.iter().map(|p| (*p).to_string()).collect(),
+            mode,
+            attached,
             ring: Some(ring),
             reused_pins: true,
             // Set by the swap below, before anything reads it.
@@ -2656,25 +2686,43 @@ mod tests {
     }
 
     #[test]
-    fn the_pin_set_is_complete_only_with_every_map_and_link() {
+    fn a_pin_set_is_reused_with_every_map_and_the_anchor_link() {
         let dir = tempfile::tempdir().unwrap();
+        let links = dir.path().join("links");
         std::fs::create_dir_all(dir.path().join("maps")).unwrap();
-        std::fs::create_dir_all(dir.path().join("links")).unwrap();
+        std::fs::create_dir_all(&links).unwrap();
         assert!(
-            !pins_complete(dir.path()),
+            !pins_reusable(dir.path()),
             "an empty directory is not a pin set"
         );
         for m in MAP_NAMES {
             std::fs::write(dir.path().join("maps").join(m), b"").unwrap();
         }
-        assert!(!pins_complete(dir.path()), "maps alone are not enough");
-        for (prog, _) in LSM_PROGRAMS {
-            std::fs::write(dir.path().join("links").join(prog), b"").unwrap();
+        assert!(!pins_reusable(dir.path()), "maps alone are not enough");
+        // S5 §2 review F2: a degraded instance -- `bpf`, the last LSM
+        // program, refused -- pinned every link but that one, the anchor
+        // among them. A restart drives it, degraded; it used to take it for
+        // a first start and refuse to load a second kernel side.
+        for p in PINNED_LINKS.iter().filter(|p| **p != "bpf") {
+            std::fs::write(links.join(p), b"").unwrap();
         }
-        for p in OTHER_PROGRAMS {
-            std::fs::write(dir.path().join("links").join(p), b"").unwrap();
-        }
-        assert!(pins_complete(dir.path()));
+        assert!(pins_reusable(dir.path()), "a degraded live side is reused");
+        let (pinned, missing) = split_pinned_links(dir.path());
+        assert_eq!(missing, vec!["bpf"]);
+        assert_eq!(pinned.len(), PINNED_LINKS.len() - 1);
+        assert!(pinned.contains(&"guard_umount") && !pinned.contains(&"bpf"));
+        std::fs::write(links.join("bpf"), b"").unwrap();
+        let (pinned, missing) = split_pinned_links(dir.path());
+        assert!(
+            missing.is_empty(),
+            "a whole set misses nothing: {missing:?}"
+        );
+        assert_eq!(pinned, PINNED_LINKS.to_vec());
+        std::fs::remove_file(links.join("guard_umount")).unwrap();
+        assert!(
+            !pins_reusable(dir.path()),
+            "without the anchor there is no kernel side to reuse"
+        );
     }
 
     #[test]
@@ -2703,8 +2751,9 @@ mod tests {
         }
         assert!(pins_hold(dir.path(), &held), "its own pin set is whole");
         assert!(
-            !pins_complete(dir.path()),
-            "a start after it still finds the set short, and starts afresh"
+            !pins_reusable(dir.path()),
+            "`open` comes before the anchor: a start after it finds no live side, and \
+             replaces the set"
         );
         std::fs::remove_file(dir.path().join("links").join("exec")).unwrap();
         assert!(!pins_hold(dir.path(), &held), "a taken pin is still seen");

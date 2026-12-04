@@ -291,7 +291,7 @@ fn main() -> Result<()> {
         },
     };
     let restart =
-        sentineld::loader::pins_complete(std::path::Path::new(sentineld::loader::PIN_ROOT));
+        sentineld::loader::pins_reusable(std::path::Path::new(sentineld::loader::PIN_ROOT));
     if !restart {
         // A first start, as ever: an unusable config is fatal, and
         // `enable = false` exits before anything touches BPF or /run.

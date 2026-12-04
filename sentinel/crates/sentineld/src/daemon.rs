@@ -682,10 +682,15 @@ impl Daemon {
             let ns = ms(&next.lockdown_after)
                 .saturating_mul(1_000_000)
                 .max(crate::kernel::MIN_LOCKDOWN_AFTER_NS);
-            k.set_lockdown_after(ns)
-                .map_err(|e| format!("lockdown_after: {e}"))?;
+            // Only ever lower what the kernel holds: after a restart that
+            // lost its snapshot it may hold less than `config` says (S5 §2.4,
+            // amendment 4), already at least as strict as this.
+            if ns < self.lockdown_after_ns {
+                k.set_lockdown_after(ns)
+                    .map_err(|e| format!("lockdown_after: {e}"))?;
+                self.lockdown_after_ns = ns;
+            }
             self.config.lockdown_after = next.lockdown_after.clone();
-            self.lockdown_after_ns = ns;
         }
         if next.bpf_loaders != self.config.bpf_loaders {
             let keep: Vec<std::path::PathBuf> = next
@@ -1778,6 +1783,54 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
             .find(|a| a.rule == "live-config-failed")
             .expect("a failed live write is alerted");
         assert_eq!(a.severity, "critical");
+    }
+
+    #[test]
+    fn a_live_change_never_raises_what_the_kernel_holds() {
+        // After a restart that lost its snapshot the kernel keeps the pinned
+        // lockdown_after, shorter than the one the restart was told (S5 §2.4,
+        // amendment 4): a later load tightens against the kernel's.
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        d.config.lockdown_after = "30s".into();
+        d.config_latest = d.config.clone();
+        d.lockdown_after_ns = 10_000_000_000;
+        let kernel = kernel_arc();
+        let changes = d
+            .load_generation(
+                "gen-0050",
+                &same_pack(),
+                Some("lockdown_after = \"20s\"\n"),
+                None,
+                kernel.clone(),
+            )
+            .unwrap();
+        assert_eq!(changes, vec!["[sentinel] lockdown_after 30s → 20s (now)"]);
+        assert!(
+            !kernel
+                .lock()
+                .unwrap()
+                .recorded()
+                .iter()
+                .any(|c| c.starts_with("set_lockdown_after")),
+            "20 s would raise the kernel's 10 s"
+        );
+        assert_eq!(d.lockdown_after_ns, 10_000_000_000);
+        let kernel = kernel_arc();
+        d.load_generation(
+            "gen-0051",
+            &same_pack(),
+            Some("lockdown_after = \"5s\"\n"),
+            None,
+            kernel.clone(),
+        )
+        .unwrap();
+        assert!(kernel
+            .lock()
+            .unwrap()
+            .recorded()
+            .contains(&"set_lockdown_after 5000000000".to_string()));
+        assert_eq!(d.lockdown_after_ns, 5_000_000_000);
     }
 
     #[test]

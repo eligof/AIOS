@@ -3697,4 +3697,38 @@ mod tests {
         );
         assert!(c.note.is_some());
     }
+
+    /// S5 §3.6: the object the daemon embeds names no path of the machine
+    /// that built it -- not the repository, the build user's home, nor
+    /// cargo's or rustup's directories -- so two builds of one commit differ
+    /// in nothing a build host put there.
+    #[test]
+    fn the_embedded_object_names_no_build_host_path() {
+        let obj: &[u8] = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/sentinel-ebpf"));
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../..")
+            .canonicalize()
+            .unwrap();
+        let mut needles = vec![
+            repo.to_string_lossy().into_owned(),
+            env!("OUT_DIR").to_string(),
+        ];
+        needles.extend(
+            [
+                option_env!("HOME"),
+                option_env!("CARGO_HOME"),
+                option_env!("RUSTUP_HOME"),
+            ]
+            .into_iter()
+            .flatten()
+            .map(str::to_string),
+        );
+        // Too short a needle ("/root") would match unrelated bytes.
+        for n in needles.iter().filter(|n| n.len() >= 6) {
+            assert!(
+                !obj.windows(n.len()).any(|w| w == n.as_bytes()),
+                "the eBPF object names the build host's {n}"
+            );
+        }
+    }
 }

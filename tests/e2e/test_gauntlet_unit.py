@@ -5,10 +5,12 @@ against fake CLIs, fake systemctl scripts and fake /proc and /sys trees. Part of
 
 from __future__ import annotations
 
+import errno
 import importlib.util
 import json
 import os
 import re
+import signal
 import socket
 import struct
 import subprocess
@@ -623,6 +625,143 @@ def test_the_drivers_times_are_the_daemons_format() -> None:
     assert alerts.iso(1796385601.5) == "2026-12-04T12:00:01.500Z"
     assert alerts.minus("2026-12-04T12:00:00.000Z", 60) == "2026-12-04T11:59:00.000Z"
     assert alerts.minus("1970-01-01T00:00:00.000Z", 60) == "1970-01-01T00:00:00.000Z"
+
+
+def test_the_sysrq_probe_arms_with_its_controls_and_stamps_its_clock(tmp_path: Path) -> None:
+    counter = AcceptCounter()
+    try:
+        proc = run_driver(
+            "sysrq_probe.py", "--dir", str(tmp_path), "--host", "127.0.0.1", "--port", str(counter.port),
+            "--beats", "3", "--once",
+        )
+        wait_for(lambda: counter.accepted == 1)
+    finally:
+        counter.close()
+
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads((tmp_path / "state.json").read_text()) == {"controls": {"copy": 0, "usr": 0, "connect": 0}}
+    assert float((tmp_path / "alive").read_text()) > 0
+    assert os.access(tmp_path / "true", os.X_OK)
+    assert not (tmp_path / "result.json").exists()
+
+
+def test_the_sysrq_probe_reports_from_the_kill_time_it_recorded(tmp_path: Path) -> None:
+    probe = load_driver("sysrq_probe.py")
+    (tmp_path / "state.json").write_text(json.dumps({"controls": {"copy": 0, "usr": 0, "connect": 0}}))
+    (tmp_path / "alive").write_text("100.000")
+    printk, console = tmp_path / "printk", tmp_path / "console"
+    printk.write_text("8\t4\t1\t7")
+    console.write_text("")  # /dev/console exists; the probe opens it without O_CREAT
+    clock = {"t": 100.05}
+    counter = AcceptCounter()
+    port = counter.port
+    counter.close()
+
+    result = probe.report(
+        tmp_path, "127.0.0.1", port, 7.0, str(console),
+        now=lambda: clock["t"], sleep=lambda s: clock.update(t=clock["t"] + s), printk=printk,
+    )
+
+    # No lockdown on the host: the copy is missing (ENOENT), /usr runs, the port is closed.
+    assert (result["copy"], result["usr"], result["connect"]) == (errno.ENOENT, 0, errno.ECONNREFUSED)
+    assert result["probe_at"] == pytest.approx(7.0) and result["restarted_after"] == pytest.approx(0.05)
+    assert result["controls"] == {"copy": 0, "usr": 0, "connect": 0}
+    assert printk.read_text() == "1"  # the console quieted again
+    assert json.loads((tmp_path / "result.json").read_text()) == result
+    line = console.read_text()
+    assert line.startswith("GAUNTLET-SYSRQ ") and json.loads(line.removeprefix("GAUNTLET-SYSRQ ")) == result
+
+
+def test_a_sysrq_probe_with_a_result_only_idles(tmp_path: Path) -> None:
+    (tmp_path / "state.json").write_text('{"controls": {}}')
+    (tmp_path / "result.json").write_text('{"done": true}')
+
+    proc = run_driver("sysrq_probe.py", "--dir", str(tmp_path), "--host", "127.0.0.1", "--port", "9", "--once")
+
+    assert proc.returncode == 0
+    assert (tmp_path / "result.json").read_text() == '{"done": true}' and not (tmp_path / "alive").exists()
+
+
+def test_the_shutdown_probe_times_its_probes_from_the_first_sigterm(tmp_path: Path) -> None:
+    counter = AcceptCounter()
+    tty = tmp_path / "tty"
+    tty.write_text("")
+    probe = subprocess.Popen(
+        [
+            sys.executable, "-I", str(DRIVERS / "shutdown_probe.py"), "--dir", str(tmp_path), "--host", "127.0.0.1",
+            "--port", str(counter.port), "--tty", str(tty), "--early", "0.2", "--late", "0.5",
+            "--exitrd", str(tmp_path / "no-exitrd"),
+        ],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        wait_for(lambda: (tmp_path / "armed").exists())
+        probe.send_signal(signal.SIGHUP)  # ignored, as a tty hangup at the broadcast
+        time.sleep(0.3)
+        assert probe.poll() is None
+        probe.send_signal(signal.SIGTERM)
+        assert probe.wait(timeout=10) == 0, probe.stderr.read()
+    finally:
+        counter.close()
+        if probe.poll() is None:
+            probe.kill()
+
+    line = tty.read_bytes().decode()  # read_text() would turn the CR LF into LF
+    assert line.startswith("GAUNTLET-SHUTDOWN ") and line.endswith("\r\n")
+    r = json.loads(line.removeprefix("GAUNTLET-SHUTDOWN "))
+    # No lockdown on the host: every probe goes through, early and late.
+    assert {k: r["early"][k] for k in ("copy", "connect")} == {"copy": 0, "connect": 0}
+    assert {k: r["late"][k] for k in ("copy", "connect")} == {"copy": 0, "connect": 0}
+    assert 0.2 <= r["early"]["at"] < r["late"]["at"] and r["late"]["at"] >= 0.5
+    assert r["exitrd"] is False
+    assert counter.accepted == 2
+
+
+# A systemctl for the budget: MainPID 100, the unit's cgroup.
+FAKE_SYSTEMCTL = """
+import sys
+args = sys.argv[1:]
+if args[0] == "show":
+    prop = next(a.split("=", 1)[1] for a in args if a.startswith("--property="))
+    print({"MainPID": "100", "ControlGroup": "/aios_sentinel.slice/aios-sentinel.service"}[prop])
+    sys.exit(0)
+sys.exit(1)
+"""
+
+
+def test_the_budget_driver_reads_cpu_stat_and_the_rss_breakdown(tmp_path: Path) -> None:
+    systemctl = tmp_path / "systemctl"
+    systemctl.write_text(f"#!{sys.executable}\n{FAKE_SYSTEMCTL}")
+    systemctl.chmod(0o755)
+    unit_cgroup = tmp_path / "cgroup" / "aios_sentinel.slice" / "aios-sentinel.service"
+    unit_cgroup.mkdir(parents=True)
+    (unit_cgroup / "cpu.stat").write_text("usage_usec 123456\nuser_usec 100000\nsystem_usec 23456\n")
+    (tmp_path / "proc" / "100").mkdir(parents=True)
+    (tmp_path / "proc" / "100" / "status").write_text(
+        "Name:\tsentineld\nVmRSS:\t   40960 kB\nRssAnon:\t   12288 kB\nRssFile:\t   28672 kB\nRssShmem:\t       0 kB\n"
+    )
+
+    proc = run_driver(
+        "budget.py", "--systemctl", str(systemctl), "--cgroup-root", str(tmp_path / "cgroup"),
+        "--proc", str(tmp_path / "proc"), "--seconds", "0.2",
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    m = json.loads(proc.stdout.splitlines()[-1])
+    assert (m["pid0"], m["pid1"], m["usage_usec0"], m["usage_usec1"]) == (100, 100, 123456, 123456)
+    assert (m["rss_kib"], m["rss_anon_kib"], m["rss_file_kib"], m["rss_shmem_kib"]) == (40960, 12288, 28672, 0)
+    assert m["wall_s"] >= 0.2 and m["reader_pid"] > 0 and m["cgroup"] == str(unit_cgroup)
+
+
+def test_cpu_stat_and_status_parsing_name_what_is_missing() -> None:
+    budget = load_driver("budget.py")
+
+    assert budget.usage_usec("usage_usec 5\nuser_usec 3\n") == 5
+    assert budget.rss_kib("VmRSS:\t  7 kB\nRssFile:\t 3 kB\n") == {"VmRSS": 7, "RssFile": 3}
+    with pytest.raises(ValueError, match="usage_usec"):
+        budget.usage_usec("user_usec 3\n")
+    with pytest.raises(ValueError, match="VmRSS"):
+        budget.rss_kib("Name:\tx\n")
 
 
 # --- rows.py -----------------------------------------------------------------------------

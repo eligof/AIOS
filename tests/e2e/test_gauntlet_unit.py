@@ -21,6 +21,7 @@ from typing import Callable
 import pytest
 
 from . import rows
+from .assets import compile_helper, helper_names, is_static_elf
 from .hostnet import AcceptCounter, DnsStub, HostNet, nxdomain_reply, parse_question
 from .serial import Result
 
@@ -248,6 +249,106 @@ def test_host_net_opens_every_listener_and_closes_them_all() -> None:
     for port in ports:
         with pytest.raises(ConnectionRefusedError):
             socket.create_connection(("127.0.0.1", port), timeout=5)
+
+
+# --- the C helpers (gauntlet/src) --------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def built(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Every helper in gauntlet/src, compiled once for the module."""
+    out = tmp_path_factory.mktemp("bin")
+    for name in helper_names():
+        compile_helper(name, out)
+    return out
+
+
+def run_helper(path: Path, *args: str, timeout: float = 30) -> subprocess.CompletedProcess[str]:
+    return subprocess.run([str(path), *args], capture_output=True, text=True, timeout=timeout)
+
+
+def last_line(proc: subprocess.CompletedProcess[str]) -> str:
+    return proc.stdout.splitlines()[-1]
+
+
+def test_every_helper_compiles_to_a_static_executable(built: Path) -> None:
+    assert {"marker", "try_exec", "memfd_exec", "tmpfile_exec"} <= set(helper_names())
+    for name in helper_names():
+        exe = built / name
+        assert os.access(exe, os.X_OK), name
+        assert is_static_elf(exe), f"{name} is dynamically linked"
+
+
+def test_is_static_elf_tells_a_static_binary_from_a_dynamic_one(built: Path, tmp_path: Path) -> None:
+    assert is_static_elf(built / "marker")
+    assert not is_static_elf(Path("/usr/bin/true"))  # dynamically linked on the host
+    script = tmp_path / "script"
+    script.write_text("#!/bin/sh\n")
+    assert not is_static_elf(script)
+
+
+def test_the_marker_announces_its_pid_then_its_success(built: Path) -> None:
+    proc = run_helper(built / "marker", "g203-00000000")
+
+    assert proc.returncode == 0
+    first, second = proc.stdout.splitlines()
+    assert re.fullmatch(r"GAUNTLET pid=\d+ token=g203-00000000", first)
+    assert second == "GAUNTLET-OK g203-00000000"
+
+
+def test_try_exec_becomes_its_target_and_keeps_the_pid(built: Path) -> None:
+    proc = run_helper(built / "try_exec", str(built / "marker"), "g203-00000000")
+
+    assert proc.returncode == 0
+    pids = re.findall(r"^GAUNTLET pid=(\d+) token=g203-00000000$", proc.stdout, re.M)
+    assert len(pids) == 2 and pids[0] == pids[1]  # the pid a row matches on survives the exec
+    assert last_line(proc) == "GAUNTLET-OK g203-00000000"
+
+
+def test_a_failed_exec_is_reported_with_its_errno_and_exit_3(built: Path, tmp_path: Path) -> None:
+    proc = run_helper(built / "try_exec", str(tmp_path / "missing"), "g202-00000000")
+    assert (proc.returncode, last_line(proc)) == (3, "GAUNTLET-ERR exec errno=2")
+
+    plain = tmp_path / "plain"
+    plain.write_text("data")
+    plain.chmod(0o644)
+    proc = run_helper(built / "try_exec", str(plain), "g202-00000000")
+    assert (proc.returncode, last_line(proc)) == (3, "GAUNTLET-ERR exec errno=13")
+
+
+def test_a_helper_called_wrongly_prints_its_usage_and_exits_2(built: Path) -> None:
+    proc = run_helper(built / "marker")
+
+    assert proc.returncode == 2 and proc.stderr.startswith("usage: marker TOKEN")
+
+
+def test_memfd_exec_runs_its_source_from_a_memfd(built: Path) -> None:
+    proc = run_helper(built / "memfd_exec", str(built / "marker"), "g201-00000000")
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    pids = re.findall(r"^GAUNTLET pid=(\d+) ", proc.stdout, re.M)
+    assert len(pids) == 2 and pids[0] == pids[1]
+    assert last_line(proc) == "GAUNTLET-OK g201-00000000"
+
+
+def test_memfd_exec_reports_a_missing_source(built: Path, tmp_path: Path) -> None:
+    proc = run_helper(built / "memfd_exec", str(tmp_path / "none"), "g201-00000000")
+
+    assert (proc.returncode, last_line(proc)) == (3, "GAUNTLET-ERR open errno=2")
+
+
+def test_tmpfile_exec_runs_an_unlinked_copy(built: Path, tmp_path: Path) -> None:
+    proc = run_helper(built / "tmpfile_exec", str(tmp_path), str(built / "marker"), "g205-00000000")
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert last_line(proc) == "GAUNTLET-OK g205-00000000"
+    assert not any(tmp_path.iterdir())  # O_TMPFILE: nothing was ever linked into the directory
+
+
+def test_tmpfile_exec_reports_a_missing_directory(built: Path, tmp_path: Path) -> None:
+    proc = run_helper(built / "tmpfile_exec", str(tmp_path / "none"), str(built / "marker"), "g205-00000000")
+
+    assert (proc.returncode, last_line(proc)) == (3, "GAUNTLET-ERR o_tmpfile errno=2")
 
 
 # --- the guest drivers (gauntlet/drivers) ------------------------------------------------

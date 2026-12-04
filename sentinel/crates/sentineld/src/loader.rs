@@ -216,6 +216,37 @@ fn own_cgroup() -> Option<String> {
     own_cgroup_of(&std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default())
 }
 
+/// `CLOCK_BOOTTIME` now, in ns.
+fn boottime_ns_now() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: ts is a valid out-pointer.
+    unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+/// The subdirectories of `dir`, sorted: a cgroup's child cgroups.
+pub fn child_dirs(dir: &Path) -> std::io::Result<Vec<String>> {
+    let mut v = Vec::new();
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        if e.file_type()?.is_dir() {
+            if let Some(n) = e.file_name().to_str() {
+                v.push(n.to_string());
+            }
+        }
+    }
+    v.sort();
+    Ok(v)
+}
+
+/// The pids of a `cgroup.procs` body, one per line.
+pub fn parse_procs(body: &str) -> Vec<u32> {
+    body.lines().filter_map(|l| l.trim().parse().ok()).collect()
+}
+
 /// The cgroup2 mount the cgroup guard marks under (S5 §1.5).
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
@@ -2334,6 +2365,10 @@ impl Kernel for RealKernel {
             .unwrap_or(0)
     }
 
+    fn boottime_ns(&self) -> u64 {
+        boottime_ns_now()
+    }
+
     fn heartbeat(&mut self, ns: u64) -> Result<(), KernelError> {
         set_array(&mut self.bpf, "HEARTBEAT", 0, ns)
     }
@@ -2428,6 +2463,23 @@ impl Kernel for RealKernel {
         let body = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
             .map_err(|e| KernelError(format!("cgroup_of {pid}: {e}")))?;
         Ok(format!("/sys/fs/cgroup{}", cgroup_rel(&body)))
+    }
+
+    fn cgroup_children(&self, path: &str) -> Result<Vec<String>, KernelError> {
+        child_dirs(Path::new(path)).map_err(|e| KernelError(format!("cgroup_children {path}: {e}")))
+    }
+
+    fn cgroup_procs(&self, path: &str) -> Result<Vec<u32>, KernelError> {
+        std::fs::read_to_string(format!("{path}/cgroup.procs"))
+            .map(|b| parse_procs(&b))
+            .map_err(|e| KernelError(format!("cgroup_procs {path}: {e}")))
+    }
+
+    fn cgroup_id(&self, path: &str) -> Result<u64, KernelError> {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path)
+            .map(|m| m.ino())
+            .map_err(|e| KernelError(format!("cgroup_id {path}: {e}")))
     }
 
     fn destroy_sockets(&mut self, pids: &[u32]) -> Result<usize, KernelError> {
@@ -3056,5 +3108,29 @@ mod tests {
     fn the_heartbeat_handle_is_a_beat() {
         fn is_beat<T: crate::heartbeat::Beat>() {}
         is_beat::<HeartbeatWriter>();
+    }
+
+    #[test]
+    fn child_dirs_lists_only_directories_sorted() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("q-B")).unwrap();
+        std::fs::create_dir(d.path().join("q-A")).unwrap();
+        std::fs::write(d.path().join("cgroup.procs"), "").unwrap();
+        assert_eq!(child_dirs(d.path()).unwrap(), vec!["q-A", "q-B"]);
+        assert!(child_dirs(&d.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn parse_procs_reads_one_pid_per_line() {
+        assert_eq!(parse_procs("12\n345\n"), vec![12, 345]);
+        assert!(parse_procs("").is_empty());
+    }
+
+    #[test]
+    fn the_boot_clock_is_not_behind_the_monotonic_one() {
+        // Read the monotonic clock first: boottime is monotonic plus the
+        // time spent suspended, so it can only be ahead.
+        let mono = crate::heartbeat::monotonic_ns();
+        assert!(boottime_ns_now() >= mono);
     }
 }

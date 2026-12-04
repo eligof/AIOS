@@ -37,6 +37,9 @@ pub trait Kernel: Send {
     fn monotonic_ns(&self) -> u64;
     /// Wall clock in ms since the epoch, for an alert's `ts`.
     fn wall_ms(&self) -> u64;
+    /// `CLOCK_BOOTTIME` in ns: quarantine deadlines (S5 §2.3) keep counting
+    /// through a suspend, which `CLOCK_MONOTONIC` does not.
+    fn boottime_ns(&self) -> u64;
 
     fn heartbeat(&mut self, ns: u64) -> Result<(), KernelError>;
     fn heartbeat_value(&self) -> Result<u64, KernelError>;
@@ -62,6 +65,14 @@ pub trait Kernel: Send {
     /// The cgroup path of a live process, recorded before a freeze so
     /// `release` can put it back (spec §6).
     fn cgroup_of(&self, pid: u32) -> Result<String, KernelError>;
+    /// The names of the direct child cgroups of `path`, sorted (S5 §2.3:
+    /// the `q-*` quarantines a previous instance left). A missing `path`
+    /// is an error the caller reads as "none".
+    fn cgroup_children(&self, path: &str) -> Result<Vec<String>, KernelError>;
+    /// The pids in `path`'s `cgroup.procs`.
+    fn cgroup_procs(&self, path: &str) -> Result<Vec<u32>, KernelError>;
+    /// A cgroup's id (its inode): the key of the `QUARANTINE` map.
+    fn cgroup_id(&self, path: &str) -> Result<u64, KernelError>;
 
     /// Destroy the TCP and UDP sockets of these pids (spec §17.2). Returns how
     /// many were destroyed.
@@ -91,6 +102,8 @@ pub struct FakeKernel {
     pub killed: HashSet<String>,
     /// What `cgroup_of` answers, per pid.
     pub pid_cgroups: HashMap<u32, String>,
+    /// What `cgroup_procs` answers, per cgroup path.
+    pub cgroup_pids: HashMap<String, Vec<u32>>,
     pub heartbeat_ns: u64,
     pub drops_value: u64,
     pub lockdown: [u64; NHOOKS],
@@ -129,6 +142,9 @@ impl Kernel for FakeKernel {
     }
     fn wall_ms(&self) -> u64 {
         self.now_ms
+    }
+    fn boottime_ns(&self) -> u64 {
+        self.now_ms * 1_000_000
     }
     fn heartbeat(&mut self, ns: u64) -> Result<(), KernelError> {
         self.heartbeat_ns = ns;
@@ -199,6 +215,27 @@ impl Kernel for FakeKernel {
             .get(&pid)
             .cloned()
             .ok_or_else(|| KernelError(format!("no cgroup recorded for pid {pid}")))
+    }
+    fn cgroup_children(&self, path: &str) -> Result<Vec<String>, KernelError> {
+        let prefix = format!("{path}/");
+        let mut v: Vec<String> = self
+            .cgroups
+            .keys()
+            .filter_map(|p| p.strip_prefix(prefix.as_str()))
+            .filter(|rest| !rest.contains('/'))
+            .map(str::to_string)
+            .collect();
+        v.sort();
+        Ok(v)
+    }
+    fn cgroup_procs(&self, path: &str) -> Result<Vec<u32>, KernelError> {
+        Ok(self.cgroup_pids.get(path).cloned().unwrap_or_default())
+    }
+    fn cgroup_id(&self, path: &str) -> Result<u64, KernelError> {
+        self.cgroups
+            .get(path)
+            .copied()
+            .ok_or_else(|| KernelError(format!("no cgroup {path}")))
     }
     fn destroy_sockets(&mut self, pids: &[u32]) -> Result<usize, KernelError> {
         self.record(format!(
@@ -285,5 +322,27 @@ mod tests {
             .insert(42, "/user.slice/session-2.scope".to_string());
         assert_eq!(k.cgroup_of(42).unwrap(), "/user.slice/session-2.scope");
         assert!(k.cgroup_of(43).is_err());
+    }
+
+    #[test]
+    fn the_fake_lists_child_cgroups_with_their_pids_and_ids() {
+        let mut k = FakeKernel::default();
+        let a = k.cgroup_create("/s/q-A").unwrap();
+        k.cgroup_create("/s/q-B").unwrap();
+        k.cgroup_create("/s/q-B/inner").unwrap();
+        k.cgroup_pids.insert("/s/q-A".to_string(), vec![5, 6]);
+        assert_eq!(k.cgroup_children("/s").unwrap(), vec!["q-A", "q-B"]);
+        assert_eq!(k.cgroup_procs("/s/q-A").unwrap(), vec![5, 6]);
+        assert!(k.cgroup_procs("/s/q-B").unwrap().is_empty());
+        assert_eq!(k.cgroup_id("/s/q-A").unwrap(), a);
+        assert!(k.cgroup_id("/s/none").is_err());
+        assert!(k.cgroup_children("/nowhere").unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_fake_boot_clock_follows_the_fake_clock() {
+        let mut k = FakeKernel::default();
+        k.advance_ms(2_500);
+        assert_eq!(k.boottime_ns(), 2_500_000_000);
     }
 }

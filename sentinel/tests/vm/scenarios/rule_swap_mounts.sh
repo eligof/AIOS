@@ -2,8 +2,9 @@
 # Runs inside the VM as root.
 # A rule swap replaces the kernel tables exactly. Adding an exe_on rule in an
 # earlier-sorting file shifts every mount slot; the old loader OR-ed the new
-# bits into MOUNTS without clearing the old ones, so /tmp kept the slot the
-# exec-shm DENY rule now owns and every exec from /tmp was denied.
+# bits into the exe_on table (MOUNTS then, FILESYSTEMS since S5 §3.1) without
+# clearing the old ones, so /tmp kept the slot the exec-shm DENY rule now
+# owns and every exec from /tmp was denied.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 SENTINEL=$(cd "$HERE/../../.." && pwd)

@@ -48,7 +48,11 @@ pub struct ExecPayload {
     pub argv: [u8; ARGV_LEN],
     pub exe_len: u16,
     pub argv_len: u16,
+    /// The mount the image was reached through: the lockdown's check until
+    /// the daemon trusts `/usr`'s filesystem (S5 §3.1), and the detail.
     pub mnt_id: u32,
+    /// The image's filesystem (S5 §3.1): what `exe_on` matches.
+    pub fs: FsId,
 }
 
 #[repr(C)]
@@ -818,6 +822,7 @@ const _: () = {
     assert!(size_of::<FileId>() == 24);
     assert!(size_of::<FsId>() == 16);
     assert!(size_of::<FsKey>() == 24);
+    assert!(core::mem::offset_of!(ExecPayload, fs) == 520);
     assert!(core::mem::align_of::<FileId>() == 8);
     let m = size_of::<ExecPayload>();
     assert!(size_of::<NetPayload>() <= m);
@@ -1432,5 +1437,12 @@ mod tests {
         assert_eq!(core::mem::offset_of!(FsKey, _pad), 4);
         assert_eq!(core::mem::offset_of!(FsKey, fs), 8);
         assert_eq!(core::mem::offset_of!(FsId, id), 8);
+    }
+
+    #[test]
+    fn the_exec_payload_carries_the_images_filesystem() {
+        assert_eq!(core::mem::offset_of!(ExecPayload, fs), 520);
+        assert_eq!(size_of::<ExecPayload>(), 536);
+        assert_eq!(size_of::<RawEvent>(), 616);
     }
 }

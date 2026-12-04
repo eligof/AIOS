@@ -2,7 +2,7 @@
 //! without touching the kernel.
 //!
 //! A swap must replace the tables exactly: anything left over from the old
-//! set (a `MOUNTS` slot bit, a `used = 1` port entry) silently changes what the
+//! set (a `FILESYSTEMS` slot bit, a `used = 1` port entry) silently changes what the
 //! new rules match. So every map is described in full here -- unused tails
 //! included -- and every capacity check happens here, before the first write.
 //! The kernel holds two sets; a swap writes the one the hooks do not read and
@@ -14,10 +14,22 @@ use sentinel_common::facts::slot_bit;
 use sentinel_common::rule::{
     KRule, MAX_CIDRS, MAX_MOUNTS, MAX_PORT_SETS, MAX_RULES, MAX_UID_LITERALS,
 };
-use sentinel_common::wire::{CidrEntry, PortRange};
+use sentinel_common::wire::{CidrEntry, FsId, PortRange};
 use sentinel_rules::compile::Tables;
 
 use crate::kernel::{ActiveSet, KernelError};
+
+/// What an `exe_on` path names (S5 §3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExeOn {
+    /// The root of this filesystem identity: rules on the path match it.
+    Fs(FsId),
+    /// A directory inside a filesystem, or a bind of one: matching its
+    /// filesystem would widen the rule, so the path matches nothing.
+    NotRoot,
+    /// Not there, or unreadable: matches nothing until it is.
+    Missing,
+}
 
 /// Everything a rule swap writes, in the shape the maps hold it.
 #[derive(Debug, Clone)]
@@ -25,10 +37,10 @@ pub struct TableWrites {
     /// The set's rules `0..rules.len()`; the rest of the set is dead behind
     /// its `RULE_COUNT`.
     pub rules: Vec<KRule>,
-    /// The set's final `MOUNTS` contents: mnt_id -> exact slot bitmask.
-    pub mounts: BTreeMap<u64, u32>,
-    /// The set's existing mount ids that are not in the new rules.
-    pub mounts_delete: Vec<u64>,
+    /// The set's final `FILESYSTEMS` contents: filesystem -> exact slot bits.
+    pub filesystems: BTreeMap<FsId, u32>,
+    /// The set's existing filesystems that are not in the new rules.
+    pub filesystems_delete: Vec<FsId>,
     /// All `MAX_CIDRS` entries; unused ones have `used == 0`.
     pub cidrs: Vec<CidrEntry>,
     /// All `MAX_PORT_SETS` entries; unused ones have `used == 0`.
@@ -77,14 +89,14 @@ pub fn cidr_entry(net: &ipnet::IpNet, slot: usize) -> CidrEntry {
 
 /// Check every capacity, then build the full desired contents of every map.
 ///
-/// `mount_id_for` resolves an `exe_on` path to its mnt_id (`None`: not a mount
-/// point, so rules on it cannot match). `existing_mount_keys` are the mount
-/// ids `MOUNTS` holds now for the set being written; those not in the new
-/// rules come back in `mounts_delete`.
+/// `resolve` says what each `exe_on` path names (`ExeOn`): only a
+/// filesystem root contributes. `existing` are the filesystems
+/// `FILESYSTEMS` holds now for the set being written; those not in the new
+/// rules come back in `filesystems_delete`.
 pub fn plan_tables(
     t: &Tables,
-    mount_id_for: impl Fn(&str) -> Option<u64>,
-    existing_mount_keys: &[u64],
+    resolve: impl Fn(&str) -> ExeOn,
+    existing: &[FsId],
 ) -> Result<TableWrites, KernelError> {
     let over = |what: &str, n: usize, max: usize| {
         Err(KernelError(format!(
@@ -109,17 +121,17 @@ pub fn plan_tables(
         return over("literal uids", t.uid_lits.len(), MAX_UID_LITERALS);
     }
 
-    // Two paths on one mount share a key: OR their slot bits.
-    let mut mounts: BTreeMap<u64, u32> = BTreeMap::new();
+    // Two paths on one filesystem share a key: OR their slot bits.
+    let mut filesystems: BTreeMap<FsId, u32> = BTreeMap::new();
     for (slot, path) in t.mounts.iter().enumerate() {
-        if let Some(id) = mount_id_for(path) {
-            *mounts.entry(id).or_insert(0) |= slot_bit(slot);
+        if let ExeOn::Fs(fs) = resolve(path) {
+            *filesystems.entry(fs).or_insert(0) |= slot_bit(slot);
         }
     }
-    let mounts_delete = existing_mount_keys
+    let filesystems_delete = existing
         .iter()
         .copied()
-        .filter(|k| !mounts.contains_key(k))
+        .filter(|k| !filesystems.contains_key(k))
         .collect();
 
     let mut cidrs = vec![unused_cidr(); MAX_CIDRS];
@@ -147,8 +159,8 @@ pub fn plan_tables(
 
     Ok(TableWrites {
         rules: t.rules.clone(),
-        mounts,
-        mounts_delete,
+        filesystems,
+        filesystems_delete,
         cidrs,
         ports,
         uids,
@@ -191,10 +203,10 @@ pub trait TableSink {
     fn rcu_barrier(&mut self) -> Result<(), KernelError>;
     fn set_rule_count(&mut self, set: u32, n: u32) -> Result<(), KernelError>;
     fn set_rule(&mut self, set: u32, i: u32, r: &KRule) -> Result<(), KernelError>;
-    /// The mount ids `MOUNTS` holds for `set`.
-    fn mount_ids(&mut self, set: u32) -> Result<Vec<u64>, KernelError>;
-    fn mount_set(&mut self, set: u32, id: u64, bits: u32) -> Result<(), KernelError>;
-    fn mount_del(&mut self, set: u32, id: u64) -> Result<(), KernelError>;
+    /// The filesystems `FILESYSTEMS` holds for `set`.
+    fn fs_ids(&mut self, set: u32) -> Result<Vec<FsId>, KernelError>;
+    fn fs_set(&mut self, set: u32, fs: FsId, bits: u32) -> Result<(), KernelError>;
+    fn fs_del(&mut self, set: u32, fs: FsId) -> Result<(), KernelError>;
     fn set_cidr(&mut self, set: u32, i: u32, e: &CidrEntry) -> Result<(), KernelError>;
     fn set_port(&mut self, set: u32, i: u32, p: &PortRange) -> Result<(), KernelError>;
     fn set_uid(&mut self, set: u32, i: u32, v: u32) -> Result<(), KernelError>;
@@ -210,12 +222,12 @@ pub trait TableSink {
 pub fn apply_tables(
     sink: &mut dyn TableSink,
     t: &Tables,
-    mount_id_for: impl Fn(&str) -> Option<u64>,
+    resolve: impl Fn(&str) -> ExeOn,
 ) -> Result<ActiveSet, KernelError> {
     let active = sink.active_set()? & 1;
     let next = 1 - active;
-    let existing = sink.mount_ids(next)?;
-    let w = plan_tables(t, mount_id_for, &existing)?;
+    let existing = sink.fs_ids(next)?;
+    let w = plan_tables(t, resolve, &existing)?;
     // `next` was the active set before the previous flip: a hook that read
     // ACTIVE_SET then may still be walking it, if that swap's own wait
     // failed. Wait it out before writing over it.
@@ -251,12 +263,12 @@ pub fn apply_tables(
 
 fn write_planned(sink: &mut dyn TableSink, set: u32, w: &TableWrites) -> Result<(), KernelError> {
     sink.set_rule_count(set, 0)?;
-    // Stale keys first: MOUNTS has room for MAX_MOUNTS keys per set.
-    for id in &w.mounts_delete {
-        sink.mount_del(set, *id)?;
+    // Stale keys first: FILESYSTEMS has room for MAX_MOUNTS keys per set.
+    for fs in &w.filesystems_delete {
+        sink.fs_del(set, *fs)?;
     }
-    for (id, bits) in &w.mounts {
-        sink.mount_set(set, *id, *bits)?;
+    for (fs, bits) in &w.filesystems {
+        sink.fs_set(set, *fs, *bits)?;
     }
     for (i, e) in w.cidrs.iter().enumerate() {
         sink.set_cidr(set, i as u32, e)?;
@@ -276,7 +288,17 @@ fn write_planned(sink: &mut dyn TableSink, set: u32, w: &TableWrites) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sentinel_common::wire::{FsId, FILE_ID_DEV};
     use sentinel_common::{Action, EventKind, Mode};
+
+    /// A filesystem identified by its device alone, as tmpfs is.
+    fn fs(dev: u32) -> FsId {
+        FsId {
+            kind: FILE_ID_DEV,
+            dev,
+            id: dev as u64,
+        }
+    }
 
     fn tables(mounts: &[&str]) -> Tables {
         Tables {
@@ -285,13 +307,15 @@ mod tests {
         }
     }
 
-    fn resolver(path: &str) -> Option<u64> {
+    fn resolver(path: &str) -> ExeOn {
         match path {
-            "/dev/shm" => Some(10),
-            "/tmp" => Some(20),
-            "/var/tmp" => Some(30),
-            "/tmp-alias" => Some(20),
-            _ => None,
+            "/dev/shm" => ExeOn::Fs(fs(10)),
+            "/tmp" => ExeOn::Fs(fs(20)),
+            "/var/tmp" => ExeOn::Fs(fs(30)),
+            // A second path on the root of the same filesystem: a bind.
+            "/tmp-alias" => ExeOn::Fs(fs(20)),
+            "/home/x/dl" => ExeOn::NotRoot,
+            _ => ExeOn::Missing,
         }
     }
 
@@ -324,9 +348,9 @@ mod tests {
     fn a_slot_shift_replaces_the_mount_bits_exactly() {
         // Old pack: 0=/dev/shm 1=/tmp 2=/var/tmp.
         let old = plan_tables(&tables(&["/dev/shm", "/tmp", "/var/tmp"]), resolver, &[]).unwrap();
-        assert_eq!(old.mounts[&20], slot_bit(1));
+        assert_eq!(old.filesystems[&fs(20)], slot_bit(1));
         // A user file sorting first adds /tmp: every slot shifts by one.
-        let existing: Vec<u64> = old.mounts.keys().copied().collect();
+        let existing: Vec<FsId> = old.filesystems.keys().copied().collect();
         let new = plan_tables(
             &tables(&["/tmp", "/dev/shm", "/var/tmp"]),
             resolver,
@@ -334,33 +358,45 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            new.mounts[&20],
+            new.filesystems[&fs(20)],
             slot_bit(0),
             "no stale slot-1 or slot-2 bit"
         );
-        assert_eq!(new.mounts[&10], slot_bit(1));
-        assert_eq!(new.mounts[&30], slot_bit(2));
-        assert!(new.mounts_delete.is_empty());
+        assert_eq!(new.filesystems[&fs(10)], slot_bit(1));
+        assert_eq!(new.filesystems[&fs(30)], slot_bit(2));
+        assert!(new.filesystems_delete.is_empty());
     }
 
     #[test]
     fn mounts_that_are_gone_are_deleted() {
-        let w = plan_tables(&tables(&["/tmp"]), resolver, &[10, 20, 99]).unwrap();
-        assert_eq!(w.mounts.len(), 1);
-        assert_eq!(w.mounts_delete, vec![10, 99]);
+        let w = plan_tables(&tables(&["/tmp"]), resolver, &[fs(10), fs(20), fs(99)]).unwrap();
+        assert_eq!(w.filesystems.len(), 1);
+        assert_eq!(w.filesystems_delete, vec![fs(10), fs(99)]);
     }
 
     #[test]
     fn two_paths_on_one_mount_or_their_bits() {
         let w = plan_tables(&tables(&["/tmp", "/tmp-alias"]), resolver, &[]).unwrap();
-        assert_eq!(w.mounts[&20], slot_bit(0) | slot_bit(1));
+        assert_eq!(w.filesystems[&fs(20)], slot_bit(0) | slot_bit(1));
     }
 
     #[test]
     fn a_non_mount_path_contributes_nothing() {
         let w = plan_tables(&tables(&["/nope", "/tmp"]), resolver, &[]).unwrap();
-        assert_eq!(w.mounts.len(), 1);
-        assert_eq!(w.mounts[&20], slot_bit(1), "the slot number is still 1");
+        assert_eq!(w.filesystems.len(), 1);
+        assert_eq!(
+            w.filesystems[&fs(20)],
+            slot_bit(1),
+            "the slot number is still 1"
+        );
+    }
+
+    #[test]
+    fn a_path_that_is_no_filesystem_root_matches_nothing() {
+        // Its filesystem would be all of /home: it is left out, never widened.
+        let w = plan_tables(&tables(&["/home/x/dl", "/tmp"]), resolver, &[]).unwrap();
+        assert_eq!(w.filesystems.len(), 1);
+        assert_eq!(w.filesystems[&fs(20)], slot_bit(1));
     }
 
     #[test]
@@ -489,15 +525,15 @@ mod tests {
         fn set_rule(&mut self, set: u32, i: u32, _: &KRule) -> Result<(), KernelError> {
             self.op("rule", format!("rule {set} {i}"))
         }
-        fn mount_ids(&mut self, set: u32) -> Result<Vec<u64>, KernelError> {
+        fn fs_ids(&mut self, set: u32) -> Result<Vec<FsId>, KernelError> {
             self.op("ids", format!("ids {set}"))?;
-            Ok(vec![99])
+            Ok(vec![fs(99)])
         }
-        fn mount_set(&mut self, set: u32, id: u64, bits: u32) -> Result<(), KernelError> {
-            self.op("mount", format!("mount {set} {id} {bits}"))
+        fn fs_set(&mut self, set: u32, f: FsId, bits: u32) -> Result<(), KernelError> {
+            self.op("mount", format!("mount {set} {} {bits}", f.dev))
         }
-        fn mount_del(&mut self, set: u32, id: u64) -> Result<(), KernelError> {
-            self.op("del", format!("del {set} {id}"))
+        fn fs_del(&mut self, set: u32, f: FsId) -> Result<(), KernelError> {
+            self.op("del", format!("del {set} {}", f.dev))
         }
         fn set_cidr(&mut self, set: u32, i: u32, _: &CidrEntry) -> Result<(), KernelError> {
             self.op("cidr", format!("cidr {set} {i}"))

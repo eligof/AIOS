@@ -1,6 +1,6 @@
 use aya_ebpf::helpers::{bpf_get_current_cgroup_id, bpf_get_current_task};
 use core::ffi::c_void;
-use sentinel_common::wire::FileId;
+use sentinel_common::wire::{FileId, FsId};
 
 #[repr(C)]
 pub struct TaskCore {
@@ -14,11 +14,15 @@ pub struct TaskCore {
 
 #[repr(C)]
 pub struct ExecInfo {
+    /// The image's filesystem (S5 §3.1).
+    pub fs: FsId,
+    /// The mount it was reached through.
     pub mnt_id: u32,
     pub nlink: i32,
     pub is_memfd: i32,
-    pub name: [u8; 64],
-    pub name_len: i32,
+    /// Its superblock was mounted in a user namespace other than the
+    /// initial one (S5 §3.1, `exe_userns_fs`).
+    pub userns: i32,
 }
 
 #[repr(C)]

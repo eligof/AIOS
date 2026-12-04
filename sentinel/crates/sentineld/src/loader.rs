@@ -4,9 +4,9 @@
 use std::path::{Path, PathBuf};
 
 use crate::kernel::{ActiveSet, Kernel, KernelError, NHOOKS};
-use crate::plan::{apply_tables, TableSink};
-use sentinel_common::rule::{cidr_slot, mount_key, port_slot, rule_slot, uid_slot, KRule};
-use sentinel_common::wire::{CidrEntry, PortRange};
+use crate::plan::{apply_tables, ExeOn, TableSink};
+use sentinel_common::rule::{cidr_slot, fs_key, port_slot, rule_slot, uid_slot, KRule};
+use sentinel_common::wire::{CidrEntry, FsId, PortRange};
 use sentinel_sys::marks::FileIdKey;
 
 /// Where programs, links and maps are pinned (spec §8.1).
@@ -20,7 +20,7 @@ pub const MAP_NAMES: [&str; 26] = [
     "LOCKDOWN_COUNTS",
     "RULES",
     "RULE_COUNT",
-    "MOUNTS",
+    "FILESYSTEMS",
     "CIDRS",
     "PORTS",
     "UID_LITERALS",
@@ -353,6 +353,13 @@ unsafe impl aya::Pod for PodPort {}
 struct PodFileId(sentinel_common::wire::FileId);
 // SAFETY: FileId is repr(C), Copy, with an explicit pad that is always 0.
 unsafe impl aya::Pod for PodFileId {}
+
+/// A `FILESYSTEMS` key (S5 §3.1).
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub struct PodFsKey(pub sentinel_common::wire::FsKey);
+// SAFETY: FsKey is repr(C), Copy, with an explicit pad that is always 0.
+unsafe impl aya::Pod for PodFsKey {}
 
 /// Mark this process as the daemon in `TRUST`, through a pidfd-keyed update
 /// (S5 §1.1). Only the main thread is marked, so this runs while it is the
@@ -2419,28 +2426,28 @@ impl TableSink for BpfSink<'_> {
     fn set_rule(&mut self, set: u32, i: u32, r: &KRule) -> Result<(), KernelError> {
         set_array(self.0, "RULES", rule_slot(set, i), PodRule(*r))
     }
-    fn mount_ids(&mut self, set: u32) -> Result<Vec<u64>, KernelError> {
+    fn fs_ids(&mut self, set: u32) -> Result<Vec<FsId>, KernelError> {
         // Every key is read, or none is used: a stale one left behind would
         // keep its slot bits in the new set.
-        let keys = hash_map::<u64, u32>(self.0, "MOUNTS")?
+        let keys = hash_map::<PodFsKey, u32>(self.0, "FILESYSTEMS")?
             .keys()
-            .collect::<Result<Vec<u64>, _>>()
-            .map_err(|e| KernelError(format!("MOUNTS: {}", chain(&e))))?;
+            .collect::<Result<Vec<PodFsKey>, _>>()
+            .map_err(|e| KernelError(format!("FILESYSTEMS: {}", chain(&e))))?;
         Ok(keys
             .into_iter()
-            .filter(|k| k >> 32 == u64::from(set))
-            .map(|k| k & 0xffff_ffff)
+            .filter(|k| k.0.set == set)
+            .map(|k| k.0.fs)
             .collect())
     }
-    fn mount_set(&mut self, set: u32, id: u64, bits: u32) -> Result<(), KernelError> {
-        let mut m = hash_map::<u64, u32>(self.0, "MOUNTS")?;
-        m.insert(&mount_key(set, id), &bits, 0)
-            .map_err(|e| map_err("MOUNTS", mount_key(set, id), e))
+    fn fs_set(&mut self, set: u32, fs: FsId, bits: u32) -> Result<(), KernelError> {
+        let mut m = hash_map::<PodFsKey, u32>(self.0, "FILESYSTEMS")?;
+        m.insert(&PodFsKey(fs_key(set, fs)), &bits, 0)
+            .map_err(|e| map_err("FILESYSTEMS", format!("{set}/{fs:?}"), e))
     }
-    fn mount_del(&mut self, set: u32, id: u64) -> Result<(), KernelError> {
-        let mut m = hash_map::<u64, u32>(self.0, "MOUNTS")?;
-        m.remove(&mount_key(set, id))
-            .map_err(|e| map_err("MOUNTS", mount_key(set, id), e))
+    fn fs_del(&mut self, set: u32, fs: FsId) -> Result<(), KernelError> {
+        let mut m = hash_map::<PodFsKey, u32>(self.0, "FILESYSTEMS")?;
+        m.remove(&PodFsKey(fs_key(set, fs)))
+            .map_err(|e| map_err("FILESYSTEMS", format!("{set}/{fs:?}"), e))
     }
     fn set_cidr(&mut self, set: u32, i: u32, e: &CidrEntry) -> Result<(), KernelError> {
         set_array(self.0, "CIDRS", cidr_slot(set, i), PodCidr(*e))
@@ -2472,39 +2479,36 @@ fn rcu_barrier(bpf: &aya::Ebpf) -> Result<(), KernelError> {
         .map_err(|e| KernelError(format!("RCU_BARRIER: {e}")))
 }
 
-/// `mount_id_for`, warning about an `exe_on` path that is not a mount point.
-fn resolve_mount(path: &str) -> Option<u64> {
-    let id = mount_id_for(path);
-    if id.is_none() {
-        eprintln!("sentineld: exe_on path {path} is not a mount point; rules on it cannot match");
+/// What an `exe_on` path names now (S5 §3.1): the root of a filesystem
+/// identity, a directory inside one, or nothing.
+pub fn resolve_exe_on_path(path: &str) -> ExeOn {
+    match sentinel_sys::fileid::fs_root(Path::new(path)) {
+        Ok(Some(fs)) => ExeOn::Fs(fs),
+        Ok(None) => ExeOn::NotRoot,
+        Err(_) => ExeOn::Missing,
     }
-    id
+}
+
+/// `resolve_exe_on_path`, saying so when a path matches nothing.
+fn resolve_exe_on_logged(path: &str) -> ExeOn {
+    let r = resolve_exe_on_path(path);
+    match r {
+        ExeOn::Fs(_) => {}
+        ExeOn::NotRoot => eprintln!(
+            "sentineld: exe_on path {path} is not the root of a filesystem; rules on it match nothing"
+        ),
+        ExeOn::Missing => eprintln!(
+            "sentineld: exe_on path {path} does not exist; rules on it match nothing until it does"
+        ),
+    }
+    r
 }
 
 fn write_tables(
     bpf: &mut aya::Ebpf,
     t: &sentinel_rules::compile::Tables,
 ) -> Result<ActiveSet, KernelError> {
-    apply_tables(&mut BpfSink(bpf), t, resolve_mount)
-}
-
-/// mnt_id of the mount whose mount point is exactly `path` (`exe_on` needs an
-/// exact match; longest-prefix would map everything to `/`, §17.7).
-fn mount_id_for(path: &str) -> Option<u64> {
-    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
-    let canon = canon.to_string_lossy().into_owned();
-    let info = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
-    let mut found = None;
-    for line in info.lines() {
-        let f: Vec<&str> = line.split(' ').collect();
-        if f.len() < 5 {
-            continue;
-        }
-        if f[4].replace("\\040", " ") == canon {
-            found = f[0].parse::<u64>().ok();
-        }
-    }
-    found
+    apply_tables(&mut BpfSink(bpf), t, resolve_exe_on_logged)
 }
 
 impl Kernel for RealKernel {
@@ -2903,6 +2907,8 @@ mod tests {
         assert!(PINNED_LINKS.contains(&"guard_rlimit"));
         assert!(MAP_NAMES.contains(&"LOADER_GEN"));
         assert_eq!(MAP_NAMES.len(), 26);
+        assert!(MAP_NAMES.contains(&"FILESYSTEMS"));
+        assert!(!MAP_NAMES.contains(&"MOUNTS"));
         assert!(MAP_NAMES.contains(&"ACTIVE_SET"));
         assert!(PINNED_LINKS.contains(&"guard_pivotroot"));
         assert_eq!(PINNED_LINKS.len(), 47);

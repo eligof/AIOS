@@ -8,7 +8,7 @@ use sentinel_common::rule::{
     KRule, MAX_CIDRS, MAX_MOUNTS, MAX_PORT_SETS, MAX_RULES, MAX_UID_LITERALS, NSETS,
 };
 use sentinel_common::wire::{
-    CidrEntry, FileId, KConfig, PortRange, MAX_BPF_LOADERS, MAX_DENY_KFUNCS,
+    CidrEntry, FileId, FsKey, KConfig, PortRange, MAX_BPF_LOADERS, MAX_DENY_KFUNCS,
     MAX_GUARDED_BPF, MAX_GUARDED_SYSFILES,
 };
 
@@ -24,13 +24,16 @@ pub static HEARTBEAT: Array<u64> = Array::with_max_entries(1, 0);
 #[map]
 pub static LOCKDOWN_COUNTS: Array<u64> = Array::with_max_entries(NHOOKS, 0);
 // The rule tables, two sets of each (S5 §1.6): set `s`'s entries sit at
-// `rule_slot(s, i)` and the like, its `MOUNTS` keys are `mount_key(s, id)`.
+// `rule_slot(s, i)` and the like, its `FILESYSTEMS` keys `fs_key(s, fs)`.
 #[map]
 pub static RULES: Array<KRule> = Array::with_max_entries((MAX_RULES * NSETS) as u32, 0);
 #[map]
 pub static RULE_COUNT: Array<u32> = Array::with_max_entries(NSETS as u32, 0);
+/// `exe_on` slot bits by filesystem, per set (S5 §3.1): the identity a
+/// mount-namespace copy or a bind mount keeps.
 #[map]
-pub static MOUNTS: HashMap<u64, u32> = HashMap::with_max_entries((MAX_MOUNTS * NSETS) as u32, 0);
+pub static FILESYSTEMS: HashMap<FsKey, u32> =
+    HashMap::with_max_entries((MAX_MOUNTS * NSETS) as u32, 0);
 #[map]
 pub static CIDRS: Array<CidrEntry> = Array::with_max_entries((MAX_CIDRS * NSETS) as u32, 0);
 #[map]

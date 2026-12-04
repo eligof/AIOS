@@ -47,7 +47,10 @@ struct qstr { const unsigned char *name; };
 struct list_head { struct list_head *next, *prev; };
 struct inode;
 struct dentry { struct qstr d_name; struct inode *d_inode; struct dentry *d_parent; };
-struct super_block { unsigned int s_dev; unsigned long s_magic; };
+/* S5 §3.1: the user namespace a superblock was mounted in; level 0 is
+ * init_user_ns, the only one with no parent. */
+struct user_namespace { int level; };
+struct super_block { unsigned int s_dev; unsigned long s_magic; struct user_namespace *s_user_ns; };
 struct inode { unsigned short i_mode; unsigned int i_nlink; unsigned int i_rdev; unsigned long i_ino; struct super_block *i_sb; };
 /* S5 §1.2: the task a /proc/<pid>/ inode names, and a perf event's target. */
 struct pid { struct hlist_head tasks[4]; };

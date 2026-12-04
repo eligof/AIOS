@@ -236,6 +236,7 @@ impl Resolved {
                     facts.set(G_FLAGS, F_STDIO_SOCKET);
                 }
                 detail["mnt_id"] = x.mnt_id.into();
+                detail["fs"] = format!("{}:{}:{}", x.fs.kind, x.fs.dev, x.fs.id).into();
                 detail["memfd"] = facts.has(G_FLAGS, sentinel_common::facts::F_MEMFD).into();
                 detail["deleted"] = facts.has(G_FLAGS, sentinel_common::facts::F_DELETED).into();
                 detail["outside_usr"] = facts
@@ -395,6 +396,7 @@ mod tests {
                 exe_len: 0,
                 argv_len: 0,
                 mnt_id,
+                fs: sentinel_common::wire::FsId::NONE,
             },
         }
     }
@@ -484,6 +486,7 @@ mod tests {
                 exe_len: path.len() as u16,
                 argv_len: 0,
                 mnt_id: 0,
+                fs: sentinel_common::wire::FsId::NONE,
             },
         }
     }

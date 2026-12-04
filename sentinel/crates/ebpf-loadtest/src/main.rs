@@ -8,7 +8,7 @@ const MAP_NAMES: [&str; 26] = [
     "LOCKDOWN_COUNTS",
     "RULES",
     "RULE_COUNT",
-    "MOUNTS",
+    "FILESYSTEMS",
     "CIDRS",
     "PORTS",
     "UID_LITERALS",
@@ -111,6 +111,13 @@ struct PodFileId(sentinel_common::wire::FileId);
 // SAFETY: FileId is repr(C), Copy, with an explicit pad that is always 0.
 unsafe impl aya::Pod for PodFileId {}
 
+/// A `FILESYSTEMS` key (S5 §3.1).
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+struct PodFsKey(sentinel_common::wire::FsKey);
+// SAFETY: FsKey is repr(C), Copy, with an explicit pad that is always 0.
+unsafe impl aya::Pod for PodFsKey {}
+
 /// Load the embedded object. aya 0.16 refuses its task-storage map (`TRUST`)
 /// unless asked to keep it as `Map::Unsupported` (S5 §1 spike, finding 1).
 fn load_object(data: &[u8]) -> Result<aya::Ebpf> {
@@ -136,48 +143,32 @@ struct PodPort(sentinel_common::wire::PortRange);
 // SAFETY: PortRange is repr(C), Copy, explicit padding field.
 unsafe impl aya::Pod for PodPort {}
 
-/// Mount id of the mount whose mount point is exactly `path`, from
-/// /proc/self/mountinfo (field 1 = mount id, field 5 = mount point). When
-/// several mounts share a mount point the last (topmost) one wins.
-fn mount_id_for(path: &str) -> Result<Option<u64>> {
-    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
-    let canon = canon.to_string_lossy().into_owned();
-    let info = std::fs::read_to_string("/proc/self/mountinfo")?;
-    let mut found = None;
-    for line in info.lines() {
-        let f: Vec<&str> = line.split(' ').collect();
-        if f.len() < 5 {
-            continue;
-        }
-        // mountinfo escapes space as \040.
-        let mp = f[4].replace("\\040", " ");
-        if mp == canon {
-            found = f[0].parse::<u64>().ok();
-        }
-    }
-    Ok(found)
-}
-
-/// Write the runtime-resolved MOUNTS and the static CIDRS/PORTS/UID_LITERALS.
+/// Write the runtime-resolved FILESYSTEMS and the static
+/// CIDRS/PORTS/UID_LITERALS.
 fn populate_lookups(bpf: &mut aya::Ebpf, t: &sentinel_rules::compile::Tables) -> Result<()> {
     use sentinel_common::facts::slot_bit;
     use sentinel_common::rule::{MAX_CIDRS, MAX_PORT_SETS, MAX_UID_LITERALS};
     use sentinel_common::wire::{CidrEntry, PortRange};
     {
-        let mut m = aya::maps::HashMap::<_, u64, u32>::try_from(
-            bpf.map_mut("MOUNTS")
-                .ok_or_else(|| anyhow::anyhow!("MOUNTS missing"))?,
+        let mut m = aya::maps::HashMap::<_, PodFsKey, u32>::try_from(
+            bpf.map_mut("FILESYSTEMS")
+                .ok_or_else(|| anyhow::anyhow!("FILESYSTEMS missing"))?,
         )?;
         for (slot, path) in t.mounts.iter().enumerate() {
-            match mount_id_for(path)? {
-                Some(id) => {
-                    let cur = m.get(&id, 0).unwrap_or(0);
-                    m.insert(&id, &(cur | slot_bit(slot)), 0)?;
-                    eprintln!("mount slot {slot}: {path} -> mnt_id {id}");
+            match sentinel_sys::fileid::fs_root(std::path::Path::new(path)) {
+                Ok(Some(fs)) => {
+                    let key = PodFsKey(sentinel_common::rule::fs_key(0, fs));
+                    let cur = m.get(&key, 0).unwrap_or(0);
+                    m.insert(&key, &(cur | slot_bit(slot)), 0)?;
+                    eprintln!(
+                        "exe_on slot {slot}: {path} -> filesystem {}:{}:{}",
+                        fs.kind, fs.dev, fs.id
+                    );
                 }
-                None => eprintln!(
-                    "warning: exe_on path {path} is not a mount point; rules on it cannot match"
+                Ok(None) => eprintln!(
+                    "warning: exe_on path {path} is not the root of a filesystem; rules on it cannot match"
                 ),
+                Err(e) => eprintln!("warning: exe_on path {path}: {e}; rules on it cannot match"),
             }
         }
     }
@@ -554,7 +545,10 @@ fn event_json(ev: &sentinel_common::wire::RawEvent) -> String {
     } else if h.kind == EventKind::Exec as u8 {
         // SAFETY: for Exec events the kernel side wrote the exec variant.
         let x = unsafe { ev.payload.exec };
-        format!(",\"mnt_id\":{}", x.mnt_id)
+        format!(
+            ",\"mnt_id\":{},\"fs\":\"{}:{}:{}\"",
+            x.mnt_id, x.fs.kind, x.fs.dev, x.fs.id
+        )
     } else if h.kind == EventKind::Open as u8 {
         // SAFETY: for Open events the kernel side wrote the open variant.
         let o = unsafe { ev.payload.open };

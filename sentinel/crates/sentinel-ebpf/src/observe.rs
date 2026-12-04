@@ -9,8 +9,8 @@ use aya_ebpf::bindings::task_struct;
 use core::ffi::c_void;
 use sentinel_common::event::EventKind;
 use sentinel_common::facts::*;
-use sentinel_common::rule::mount_key;
-use sentinel_common::wire::{GuardReason, KVerdict, RawEvent, GM_GUARD};
+use sentinel_common::rule::fs_key;
+use sentinel_common::wire::{FsId, GuardReason, KVerdict, RawEvent, GM_GUARD};
 
 #[lsm(hook = "bprm_check_security")]
 pub fn exec(ctx: LsmContext) -> i32 {
@@ -30,11 +30,10 @@ unsafe fn try_exec(ctx: &LsmContext) -> Result<i32, i32> {
     let bprm: *const c_void = ctx.arg(0);
     // S5 §2.5: decide before the ring -- the lockdown, then the rules over
     // facts on the stack. The reservations below only record: a full ring
-    // loses the record, never the verdict. Scalars, not the ExecInfo, so
-    // its 64-byte name leaves the stack before the walk.
-    let (have, mnt_id, memfd, deleted) = match shim::exec_info(bprm) {
-        Some(i) => (true, i.mnt_id, i.is_memfd != 0, i.nlink == 0),
-        None => (false, 0, false, false),
+    // loses the record, never the verdict.
+    let (have, fs, mnt_id, memfd, deleted) = match shim::exec_info(bprm) {
+        Some(i) => (true, i.fs, i.mnt_id, i.is_memfd != 0, i.nlink == 0),
+        None => (false, FsId::NONE, 0, false, false),
     };
     // S5 §2.1: PID 1 running systemd-shutdown is exempt -- the exitrd's
     // shutdown must run however long ago the daemon stopped. PID 1 as the
@@ -50,7 +49,7 @@ unsafe fn try_exec(ctx: &LsmContext) -> Result<i32, i32> {
             match facts_kern::fill_header(p, EventKind::Exec as u8) {
                 Some(core) => {
                     facts_kern::set_uid_facts(p, core.uid);
-                    exec_payload(p, bprm, mnt_id);
+                    exec_payload(p, bprm, mnt_id, fs);
                     (*p).hdr.kverdict = KVerdict::Denied as u8;
                     e.submit(0);
                 }
@@ -66,8 +65,9 @@ unsafe fn try_exec(ctx: &LsmContext) -> Result<i32, i32> {
         } else if deleted {
             j.facts.0[G_FLAGS] |= F_DELETED;
         }
-        // exe_on: (set, mnt_id) -> slot bits of the set this event reads.
-        if let Some(bit) = crate::maps::MOUNTS.get(&mount_key(j.set, mnt_id as u64)) {
+        // exe_on: (set, filesystem) -> slot bits of the set this event
+        // reads. A namespace copy or a bind keeps the filesystem (S5 §3.1).
+        if let Some(bit) = crate::maps::FILESYSTEMS.get(&fs_key(j.set, fs)) {
             j.facts.0[G_MOUNT] |= *bit;
         }
         // env_ld / stdio_socket: 0 here; S3: enrich from /proc
@@ -77,7 +77,7 @@ unsafe fn try_exec(ctx: &LsmContext) -> Result<i32, i32> {
     if let Some(mut e) = emit::reserve() {
         let p = e.as_mut_ptr();
         if facts_kern::fill_header_judged(p, EventKind::Exec as u8, &j) {
-            exec_payload(p, bprm, mnt_id);
+            exec_payload(p, bprm, mnt_id, fs);
             crate::engine::record_verdict(p, &v, deny.is_some());
             e.submit(0);
         } else {
@@ -92,8 +92,9 @@ unsafe fn try_exec(ctx: &LsmContext) -> Result<i32, i32> {
 
 /// The exec payload: the path execve was given -- from bprm, since this
 /// hook runs before the new image is installed and a /proc read would name
-/// the caller's -- and its mount. argv still comes from /proc.
-unsafe fn exec_payload(p: *mut RawEvent, bprm: *const c_void, mnt_id: u32) {
+/// the caller's -- its mount and its filesystem (S5 §3.1). argv still comes
+/// from /proc.
+unsafe fn exec_payload(p: *mut RawEvent, bprm: *const c_void, mnt_id: u32, fs: FsId) {
     (*p).payload.exec.exe_len = shim::exec_path(
         bprm,
         (*p).payload.exec.exe.as_mut_ptr(),
@@ -101,6 +102,7 @@ unsafe fn exec_payload(p: *mut RawEvent, bprm: *const c_void, mnt_id: u32) {
     );
     (*p).payload.exec.argv_len = 0;
     (*p).payload.exec.mnt_id = mnt_id;
+    (*p).payload.exec.fs = fs;
 }
 
 /// A connect's or a listen's payload.

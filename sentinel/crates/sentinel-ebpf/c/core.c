@@ -24,27 +24,6 @@ static __always_inline int mount_id_of(const struct vfsmount *vfsmnt, unsigned i
     return e;
 }
 
-/* bprm->file: nlink (deleted), dentry name (memfd:), f_path.mnt mount id */
-int shim_exec_info(const void *bprm, struct sentinel_exec_info *o) {
-    const struct linux_binprm *b = bprm;
-    const struct file *f = 0;
-    const struct dentry *d = 0;
-    const struct vfsmount *mnt = 0;
-    const unsigned char *name = 0;
-    int e = 0;
-    e |= BPF_CORE_READ_INTO(&f, b, file);
-    if (!f) return -1;
-    e |= BPF_CORE_READ_INTO(&o->nlink, f, f_inode, i_nlink);
-    e |= BPF_CORE_READ_INTO(&d, f, f_path.dentry);
-    e |= BPF_CORE_READ_INTO(&name, d, d_name.name);
-    o->name_len = bpf_core_read_str(o->name, sizeof(o->name), name);
-    e |= BPF_CORE_READ_INTO(&mnt, f, f_path.mnt);
-    o->mnt_id = 0;
-    if (mnt) e |= mount_id_of(mnt, &o->mnt_id);
-    o->is_memfd = (o->name[0]=='m'&&o->name[1]=='e'&&o->name[2]=='m'&&o->name[3]=='f'&&o->name[4]=='d'&&o->name[5]==':');
-    return e;
-}
-
 /* bprm->filename: the path execve was given, as a string.
  *
  * The exec hook runs before the new image is installed, so /proc/<pid>/exe
@@ -329,6 +308,58 @@ static __always_inline int file_id_of(const struct inode *inode, struct sentinel
 		o->id = dev;
 		o->kind = SENTINEL_FILE_ID_DEV;
 	}
+	return e;
+}
+
+/* The filesystem a struct file* is on (S5 §3.1), the id of the mount it was
+ * reached through, and whether its superblock was mounted in a user
+ * namespace other than the initial one (s_user_ns->level != 0). */
+static __always_inline int file_fs_of(const struct file *f, struct sentinel_fs_id *fs,
+				      unsigned int *mnt_id, int *userns)
+{
+	const struct inode *inode = 0;
+	const struct vfsmount *mnt = 0;
+	const struct user_namespace *ns = 0;
+	struct sentinel_file_id id;
+	int level = 0, e = 0;
+
+	if (BPF_CORE_READ_INTO(&inode, f, f_inode) || !inode)
+		return -1;
+	if (file_id_of(inode, &id))
+		return -1;
+	fs->kind = id.kind;
+	fs->dev = id.dev;
+	fs->id = id.id;
+	*mnt_id = 0;
+	if (!BPF_CORE_READ_INTO(&mnt, f, f_path.mnt) && mnt)
+		e |= mount_id_of(mnt, mnt_id);
+	*userns = 0;
+	if (!BPF_CORE_READ_INTO(&ns, inode, i_sb, s_user_ns) && ns &&
+	    !BPF_CORE_READ_INTO(&level, ns, level))
+		*userns = level != 0;
+	return e;
+}
+
+/* bprm->file: its filesystem and mount (above), nlink (deleted) and
+ * whether its name is memfd:'s. Only the name's first six bytes are read. */
+int shim_exec_info(const void *bprm, struct sentinel_exec_info *o)
+{
+	const struct linux_binprm *b = bprm;
+	const struct file *f = 0;
+	const struct dentry *d = 0;
+	const unsigned char *name = 0;
+	unsigned char n[8] = {};
+	int e = 0;
+
+	if (BPF_CORE_READ_INTO(&f, b, file) || !f)
+		return -1;
+	e |= BPF_CORE_READ_INTO(&o->nlink, f, f_inode, i_nlink);
+	e |= BPF_CORE_READ_INTO(&d, f, f_path.dentry);
+	e |= BPF_CORE_READ_INTO(&name, d, d_name.name);
+	bpf_core_read_str(n, sizeof(n), name);
+	o->is_memfd = n[0] == 'm' && n[1] == 'e' && n[2] == 'm' && n[3] == 'f' && n[4] == 'd' &&
+		      n[5] == ':';
+	e |= file_fs_of(f, &o->fs, &o->mnt_id, &o->userns);
 	return e;
 }
 

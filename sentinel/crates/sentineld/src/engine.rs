@@ -724,6 +724,7 @@ match = { exe_deleted = true }
                     exe_len: 0,
                     argv_len: 0,
                     mnt_id: 0,
+                    fs: sentinel_common::wire::FsId::NONE,
                 },
             },
         }

@@ -12,8 +12,8 @@ pub mod wire;
 pub use event::{Action, EventKind, Mode, Severity};
 pub use facts::*;
 pub use rule::{
-    cidr_slot, eval, fs_key, mount_key, port_slot, rule_slot, uid_slot, KRule, MAX_CIDRS,
-    MAX_MOUNTS, MAX_PORT_SETS, MAX_RULES, MAX_UID_LITERALS, NSETS,
+    cidr_slot, eval, fs_key, port_slot, rule_slot, uid_slot, KRule, MAX_CIDRS, MAX_MOUNTS,
+    MAX_PORT_SETS, MAX_RULES, MAX_UID_LITERALS, NSETS,
 };
 pub use wire::{
     CidrEntry, EventHeader, EventPayload, FileId, FsId, FsKey, GuardReason, KConfig, KVerdict,

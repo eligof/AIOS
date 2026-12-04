@@ -540,6 +540,106 @@ impl Daemon {
         }
     }
 
+    /// Take over the quarantines a previous instance of this boot left (S5
+    /// §2.3): every `aios-sentinel.slice/q-*` cgroup, from its record when
+    /// there is one, deadline included. A cgroup without a record gets a
+    /// deadline of now + `service_freeze_timeout` and a critical alert. Each
+    /// is frozen and mapped again (both idempotent) unless it was killed.
+    /// Records whose cgroup is gone are dropped. Returns how many it adopted.
+    pub fn adopt_quarantines(&mut self, k: &mut dyn Kernel) -> usize {
+        let (mut records, warnings) = match self.run.as_ref() {
+            Some(run) => run.records(),
+            None => return 0,
+        };
+        for w in warnings {
+            eprintln!("sentineld: ignoring quarantine record {w}");
+        }
+        let names = k
+            .cgroup_children(action::QUARANTINE_SLICE)
+            .unwrap_or_default();
+        let now = k.boottime_ns();
+        let timeout = self.service_freeze_timeout_ns();
+        let mut adopted = 0;
+        for name in names {
+            let Some(id) = name.strip_prefix("q-") else {
+                continue;
+            };
+            if self.quarantines.get(id).is_some() {
+                continue;
+            }
+            let cgroup = format!("{}/{name}", action::QUARANTINE_SLICE);
+            let cgroup_id = match k.cgroup_id(&cgroup) {
+                Ok(i) => i,
+                Err(e) => {
+                    eprintln!("sentineld: cannot adopt {cgroup}: {e}");
+                    continue;
+                }
+            };
+            let pids = k.cgroup_procs(&cgroup).unwrap_or_default();
+            let (mut q, orphan) = match records.remove(id) {
+                Some(q) => (q, false),
+                None => (
+                    action::Quarantine {
+                        alert_id: id.to_string(),
+                        cgroup: cgroup.clone(),
+                        cgroup_id,
+                        pids: pids.clone(),
+                        original: std::collections::HashMap::new(),
+                        root_pid: pids.first().copied().unwrap_or(0),
+                        killed: false,
+                        frozen_at_ns: now,
+                        deadline_ns: Some(now.saturating_add(timeout)),
+                    },
+                    true,
+                ),
+            };
+            // The cgroup is the truth: one made again under the same name
+            // has a new id.
+            q.cgroup = cgroup;
+            q.cgroup_id = cgroup_id;
+            if !q.killed {
+                if let Err(e) = k.cgroup_freeze(&q.cgroup, true) {
+                    eprintln!("sentineld: adopting quarantine {id}: {e}");
+                }
+                if let Err(e) = k.quarantine_add(q.cgroup_id) {
+                    eprintln!("sentineld: adopting quarantine {id}: {e}");
+                }
+            }
+            eprintln!(
+                "sentineld: adopted quarantine {id} ({} pid(s){})",
+                pids.len(),
+                match q.deadline_ns {
+                    Some(d) if !q.killed =>
+                        format!(", killed in {} s", d.saturating_sub(now) / 1_000_000_000),
+                    _ => String::new(),
+                }
+            );
+            if orphan {
+                let mut a = self.blank_alert("quarantine-orphan", "critical", "frozen");
+                a.ts = Self::format_ts(k.wall_ms());
+                a.message = format!(
+                    "quarantine cgroup {} had no record: adopted, and killed in {} unless \
+                     released",
+                    q.cgroup, self.config.service_freeze_timeout
+                );
+                a.event = serde_json::json!({
+                    "on": "quarantine",
+                    "quarantine": id,
+                    "cgroup": q.cgroup,
+                    "pids": q.pids,
+                });
+                self.raise(a);
+            }
+            self.record_quarantine(&q);
+            self.quarantines.insert(q);
+            adopted += 1;
+        }
+        for id in records.keys() {
+            self.forget_quarantine(id);
+        }
+        adopted
+    }
+
     /// An alert that is not a rule hit: a lockdown report, a brake, an
     /// overflow, a configuration change.
     pub fn blank_alert(&self, rule: &str, severity: &str, outcome: &str) -> Alert {
@@ -1156,6 +1256,117 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
         let q = d.quarantines.get(&id).unwrap();
         assert!(!q.killed);
         assert_eq!(q.deadline_ns, None);
+    }
+
+    #[test]
+    fn a_restart_adopts_a_recorded_quarantine_with_its_deadline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d1, mut k) = daemon(tmp.path());
+        with_run(&mut d1, tmp.path());
+        k.pid_cgroups.insert(200, SERVICE.to_string());
+        d1.on_event(&exec_event(200), k.as_mut());
+        let q = d1.quarantines.list()[0].clone();
+        drop(d1);
+
+        // The next instance: the same kernel and run directory, its own store.
+        let tmp2 = tempfile::tempdir().unwrap();
+        let (mut d2, _unused) = daemon(tmp2.path());
+        with_run(&mut d2, tmp.path());
+        k.calls.clear();
+        k.advance_ms(3_000);
+        assert_eq!(d2.adopt_quarantines(k.as_mut()), 1);
+        let got = d2.quarantines.get(&q.alert_id).expect("adopted");
+        assert_eq!(
+            got.deadline_ns, q.deadline_ns,
+            "the deadline is kept, not restarted"
+        );
+        assert_eq!(got.original, q.original);
+        assert!(
+            k.calls.contains(&format!("cgroup_freeze {} on", q.cgroup)),
+            "{:?}",
+            k.calls
+        );
+        assert!(
+            k.calls.contains(&format!("quarantine_add {}", q.cgroup_id)),
+            "{:?}",
+            k.calls
+        );
+        assert!(!d2
+            .read_view()
+            .alerts
+            .iter()
+            .any(|a| a.rule == "quarantine-orphan"));
+    }
+
+    #[test]
+    fn a_quarantine_cgroup_without_a_record_is_adopted_with_a_fresh_deadline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        with_run(&mut d, tmp.path());
+        let slice = crate::action::QUARANTINE_SLICE;
+        let cg = format!("{slice}/q-ORPHAN");
+        k.cgroup_create(&cg).unwrap();
+        k.cgroup_pids.insert(cg.clone(), vec![300, 301]);
+        k.cgroup_create(&format!("{slice}/not-a-quarantine"))
+            .unwrap();
+        k.advance_ms(5_000);
+        assert_eq!(d.adopt_quarantines(k.as_mut()), 1);
+        let q = d.quarantines.get("ORPHAN").expect("adopted").clone();
+        assert_eq!(q.pids, vec![300, 301]);
+        assert_eq!(q.root_pid, 300);
+        assert_eq!(q.deadline_ns, Some(35_000_000_000), "now + 30 s");
+        assert!(q.original.is_empty());
+        let alerts = d.read_view().alerts;
+        let a = alerts
+            .iter()
+            .find(|a| a.rule == "quarantine-orphan")
+            .expect("an orphan is news");
+        assert_eq!(a.severity, "critical");
+        assert_eq!(
+            d.run.as_ref().unwrap().records().0["ORPHAN"],
+            q,
+            "and now it has a record"
+        );
+    }
+
+    #[test]
+    fn a_record_whose_cgroup_is_gone_is_dropped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        with_run(&mut d, tmp.path());
+        k.pid_cgroups.insert(200, SERVICE.to_string());
+        d.on_event(&exec_event(200), k.as_mut());
+        let q = d.quarantines.list()[0].clone();
+        k.cgroup_remove(&q.cgroup).unwrap();
+        let tmp2 = tempfile::tempdir().unwrap();
+        let (mut d2, _unused) = daemon(tmp2.path());
+        with_run(&mut d2, tmp.path());
+        assert_eq!(d2.adopt_quarantines(k.as_mut()), 0);
+        assert!(d2.run.as_ref().unwrap().records().0.is_empty());
+    }
+
+    #[test]
+    fn an_adopted_killed_quarantine_is_not_frozen_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        with_run(&mut d, tmp.path());
+        k.pid_cgroups.insert(200, SERVICE.to_string());
+        d.on_event(&exec_event(200), k.as_mut());
+        k.advance_ms(30_000);
+        d.expire_quarantines(k.as_mut());
+        let q = d.quarantines.list()[0].clone();
+        assert!(q.killed);
+        let tmp2 = tempfile::tempdir().unwrap();
+        let (mut d2, _unused) = daemon(tmp2.path());
+        with_run(&mut d2, tmp.path());
+        k.calls.clear();
+        assert_eq!(d2.adopt_quarantines(k.as_mut()), 1);
+        assert!(d2.quarantines.get(&q.alert_id).unwrap().killed);
+        assert!(
+            !k.calls.iter().any(|c| c.starts_with("cgroup_freeze")),
+            "{:?}",
+            k.calls
+        );
     }
 
     /// An event the kernel marked as a self-guard event. The zeroed exec

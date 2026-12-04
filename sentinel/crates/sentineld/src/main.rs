@@ -398,6 +398,17 @@ fn main() -> Result<()> {
     daemon.kernel_loaded(rules_at);
     daemon.seed_table();
     daemon.set_run_dir(run);
+    // Quarantines a previous instance of this boot left behind (S5 §2.3).
+    // Before the daemon is shared: no other thread uses the kernel yet.
+    {
+        let mut k = kernel
+            .lock()
+            .map_err(|_| anyhow::anyhow!("the kernel handle is poisoned"))?;
+        let n = daemon.adopt_quarantines(k.as_mut());
+        if n > 0 {
+            eprintln!("sentineld: adopted {n} quarantine(s)");
+        }
+    }
     match std::fs::read_to_string(&cli.generation_file)
         .map_err(|e| e.to_string())
         .and_then(|t| sentineld::daemon::parse_generation(&t))

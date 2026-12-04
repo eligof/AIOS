@@ -228,6 +228,16 @@ fn attach(k: &mut dyn Kernel, st: &mut Partial, pid: u32) -> Result<bool, Kernel
 /// Unfreeze, drop the quarantine map entry, put every process back in its
 /// original cgroup and remove the quarantine cgroup (spec §6 `release`).
 pub fn release(k: &mut dyn Kernel, q: &Quarantine) -> Result<(), KernelError> {
+    // A quarantine adopted without a record (S5 §2.3) does not know where its
+    // processes came from: thawing them would leave them running inside the
+    // quarantine slice. Refuse before changing anything.
+    if q.original.is_empty() && !q.pids.is_empty() {
+        return Err(KernelError(format!(
+            "quarantine {} was adopted without a record of where its processes came from: \
+             kill it, or let its deadline pass",
+            q.alert_id
+        )));
+    }
     k.quarantine_remove(q.cgroup_id)?;
     k.cgroup_freeze(&q.cgroup, false)?;
     for pid in &q.pids {
@@ -548,6 +558,29 @@ mod tests {
         assert!(text.contains("\"alertId\":\"S2\""), "{text}");
         assert!(text.contains("\"deadlineNs\":30000000005"), "{text}");
         assert_eq!(serde_json::from_str::<Quarantine>(&text).unwrap(), q);
+    }
+
+    #[test]
+    fn a_quarantine_without_origins_is_not_released() {
+        let mut k = FakeKernel::default();
+        let q = Quarantine {
+            alert_id: "O".to_string(),
+            cgroup: format!("{QUARANTINE_SLICE}/q-O"),
+            cgroup_id: 9,
+            pids: vec![300],
+            original: HashMap::new(),
+            root_pid: 300,
+            killed: false,
+            frozen_at_ns: 0,
+            deadline_ns: Some(1),
+        };
+        let e = release(&mut k, &q).unwrap_err();
+        assert!(e.to_string().contains("without a record"), "{e}");
+        assert!(
+            k.calls.is_empty(),
+            "nothing was thawed or moved: {:?}",
+            k.calls
+        );
     }
 
     /// A `/proc` that reveals one more process on each scan, which is what a

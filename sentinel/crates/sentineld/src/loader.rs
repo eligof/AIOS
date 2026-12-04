@@ -2516,6 +2516,10 @@ impl Kernel for RealKernel {
         crate::heartbeat::monotonic_ns()
     }
 
+    fn resolve_exe_on(&self, path: &str) -> ExeOn {
+        resolve_exe_on_path(path)
+    }
+
     fn wall_ms(&self) -> u64 {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

@@ -177,3 +177,19 @@ match={exe=["/usr/bin/[["]}"#
     )
     .contains("glob"));
 }
+
+#[test]
+fn an_exe_on_path_must_be_absolute_and_normal() {
+    for bad in ["tmp", "/tmp/", "/tmp/../etc", "/tmp/./x", "/tmp//x", ""] {
+        let e = msgs(&format!(
+            "[[rule]]\nid=\"x\"\non=\"exec\"\nseverity=\"low\"\nmatch={{ exe_on = [\"{bad}\"] }}\n"
+        ));
+        assert!(e.contains("exe_on"), "{bad:?}: {e}");
+    }
+    for good in ["/", "/dev/shm", "/var/tmp", "/home/u/my dir"] {
+        let e = msgs(&format!(
+            "[[rule]]\nid=\"x\"\non=\"exec\"\nseverity=\"low\"\nmatch={{ exe_on = [\"{good}\"] }}\n"
+        ));
+        assert!(e.is_empty(), "{good:?}: {e}");
+    }
+}

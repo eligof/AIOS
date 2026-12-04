@@ -62,6 +62,8 @@ pub struct Daemon {
     /// The restart snapshot (S5 §2.4 (A)), kept current by every
     /// `LoadGeneration`. `None` in tests that do not need it.
     pub snapshot: Option<crate::rundir::Snapshot>,
+    /// What each `exe_on` path of `rules` named at the last look (S5 §3.1).
+    pub exe_on: std::collections::BTreeMap<String, crate::plan::ExeOn>,
 }
 
 /// Parse and validate a rendered `sentinel.toml`; every problem is prefixed so
@@ -192,6 +194,7 @@ impl Daemon {
             run: None,
             lockdown_after_ns,
             snapshot: None,
+            exe_on: std::collections::BTreeMap::new(),
         }
     }
 
@@ -314,6 +317,10 @@ impl Daemon {
         };
         self.kernel_rules.loaded(at, &next);
         self.rules = next;
+        // S5 §3.1: what the new rules' exe_on paths name, said once.
+        if let Ok(k) = kernel.lock() {
+            self.check_exe_on(k.as_ref());
+        }
         if let Some(new) = new_config {
             self.config_latest = new;
         }
@@ -902,6 +909,63 @@ impl Daemon {
         a.ts = Self::format_ts(now_ms);
         a.message = what.to_string();
         a.event = serde_json::json!({ "on": "mount", "guard": "umount" });
+        self.raise(a);
+    }
+
+    /// Look at what every `exe_on` path of the loaded rules names now (S5
+    /// §3.1). A path that newly names no filesystem root is a critical
+    /// `exe-on-not-root`: the planner leaves it out of the kernel tables,
+    /// so its rules cannot widen to the filesystem it sits on. True when
+    /// anything differs from the last look (a mount-table change swaps the
+    /// rules in again then).
+    pub fn check_exe_on(&mut self, k: &dyn Kernel) -> bool {
+        use crate::plan::ExeOn;
+        let now: std::collections::BTreeMap<String, ExeOn> = self
+            .rules
+            .tables
+            .mounts
+            .iter()
+            .map(|p| (p.clone(), k.resolve_exe_on(p)))
+            .collect();
+        let fresh: Vec<(String, Vec<String>)> = now
+            .iter()
+            .filter(|(p, r)| **r == ExeOn::NotRoot && self.exe_on.get(*p) != Some(&ExeOn::NotRoot))
+            .map(|(p, _)| (p.clone(), self.rules_naming(p)))
+            .collect();
+        let now_ms = k.wall_ms();
+        for (path, rules) in fresh {
+            self.raise_exe_on_not_root(&path, &rules, now_ms);
+        }
+        let changed = now != self.exe_on;
+        self.exe_on = now;
+        changed
+    }
+
+    /// The ids of the loaded rules whose `match` or `except` names `path`
+    /// in `exe_on`.
+    fn rules_naming(&self, path: &str) -> Vec<String> {
+        let names = |v: &Option<sentinel_rules::model::OneOrMany<String>>| {
+            v.as_ref()
+                .is_some_and(|v| v.to_vec().iter().any(|x| x == path))
+        };
+        self.rules
+            .rules
+            .iter()
+            .filter(|r| names(&r.match_.exe_on) || names(&r.except.exe_on))
+            .map(|r| r.id.clone())
+            .collect()
+    }
+
+    /// The critical `exe-on-not-root` (S5 §3.1).
+    pub fn raise_exe_on_not_root(&mut self, path: &str, rules: &[String], now_ms: u64) {
+        let mut a = self.blank_alert("exe-on-not-root", "critical", "alerted");
+        a.ts = Self::format_ts(now_ms);
+        a.message = format!(
+            "exe_on path {path} is not the root of a filesystem (a mount of one, or a btrfs \
+             subvolume): its rules would cover the whole filesystem it is on, so they are left \
+             out of the kernel tables"
+        );
+        a.event = serde_json::json!({ "on": "rules", "exe_on": path, "rules": rules });
         self.raise(a);
     }
 
@@ -2884,5 +2948,86 @@ match = { dest = ["10.0.2.99/32"], port = [9] }
                 "{method} read the store"
             );
         }
+    }
+
+    const DL_PACK: &str = r#"
+[[rule]]
+id = "dl"
+on = "exec"
+severity = "high"
+action = "deny"
+match = { exe_on = ["/home/x/dl", "/dev/shm"] }
+"#;
+
+    fn dl_daemon(dir: &std::path::Path) -> (Daemon, Box<FakeKernel>) {
+        let (mut d, mut k) = daemon(dir);
+        let rules =
+            sentinel_rules::load_files(&[("dl.toml".to_string(), DL_PACK.to_string())].into())
+                .unwrap();
+        d.rules = crate::engine::RuleSet::compile(rules).unwrap();
+        k.exe_on
+            .insert("/home/x/dl".to_string(), crate::plan::ExeOn::NotRoot);
+        k.exe_on.insert(
+            "/dev/shm".to_string(),
+            crate::plan::ExeOn::Fs(sentinel_common::wire::FsId {
+                kind: sentinel_common::wire::FILE_ID_DEV,
+                dev: 10,
+                id: 10,
+            }),
+        );
+        (d, k)
+    }
+
+    #[test]
+    fn an_exe_on_path_that_is_no_filesystem_root_is_one_critical_alert() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, k) = dl_daemon(tmp.path());
+        assert!(
+            d.check_exe_on(k.as_ref()),
+            "the first look changes everything"
+        );
+        assert!(
+            !d.check_exe_on(k.as_ref()),
+            "the same answer again changes nothing"
+        );
+        let hits: Vec<_> = d
+            .store
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.rule == "exe-on-not-root")
+            .collect();
+        assert_eq!(hits.len(), 1, "reported once");
+        assert_eq!(hits[0].severity, "critical");
+        assert_eq!(hits[0].event["exe_on"], "/home/x/dl");
+        assert_eq!(hits[0].event["rules"], serde_json::json!(["dl"]));
+        assert!(hits[0].message.contains("not the root of a filesystem"));
+    }
+
+    #[test]
+    fn a_path_that_becomes_a_root_and_stops_being_one_is_reported_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = dl_daemon(tmp.path());
+        d.check_exe_on(k.as_ref());
+        k.exe_on.insert(
+            "/home/x/dl".to_string(),
+            crate::plan::ExeOn::Fs(sentinel_common::wire::FsId {
+                kind: sentinel_common::wire::FILE_ID_DEV,
+                dev: 11,
+                id: 11,
+            }),
+        );
+        assert!(d.check_exe_on(k.as_ref()));
+        k.exe_on
+            .insert("/home/x/dl".to_string(), crate::plan::ExeOn::NotRoot);
+        assert!(d.check_exe_on(k.as_ref()));
+        let n = d
+            .store
+            .read_all()
+            .unwrap()
+            .iter()
+            .filter(|a| a.rule == "exe-on-not-root")
+            .count();
+        assert_eq!(n, 2);
     }
 }

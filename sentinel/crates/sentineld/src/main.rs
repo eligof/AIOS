@@ -505,6 +505,11 @@ fn main() -> Result<()> {
     daemon.snapshot = Some(snap.clone());
     // Name kernel hits by the rules the kernel holds, and where (S5 §1.6).
     daemon.kernel_loaded(rules_at);
+    // exe_on paths that name no filesystem root were left out of the boot
+    // rules' tables (S5 §3.1): say so, once each.
+    if let Ok(k) = kernel.lock() {
+        daemon.check_exe_on(k.as_ref());
+    }
     daemon.seed_table();
     daemon.set_run_dir(run);
     // Quarantines a previous instance of this boot left behind (S5 §2.3).

@@ -57,6 +57,10 @@ pub trait Kernel: Send {
     /// daemon needs to name the rule of a kernel hit.
     fn swap_rules(&mut self, tables: &Tables) -> Result<ActiveSet, KernelError>;
 
+    /// What an `exe_on` path names now (S5 §3.1): what `swap_rules`'s
+    /// planner asks too, so the daemon reports exactly what it left out.
+    fn resolve_exe_on(&self, path: &str) -> crate::plan::ExeOn;
+
     /// Keep only these `bpf_loaders` in `BPF_LOADERS` and bump `LOADER_GEN`,
     /// so every loader mark already given stops counting (S5 §2.4). Called
     /// only when the list shrank.
@@ -137,6 +141,8 @@ pub struct FakeKernel {
     pub loader_gen: u32,
     /// The last `set_lockdown_after`.
     pub lockdown_after_ns: u64,
+    /// What `resolve_exe_on` answers, by path; `Missing` for any other.
+    pub exe_on: HashMap<String, crate::plan::ExeOn>,
     now_ms: u64,
     next_cgroup_id: u64,
 }
@@ -193,6 +199,12 @@ impl Kernel for FakeKernel {
             set: self.rules_set,
             since_ns: self.monotonic_ns(),
         })
+    }
+    fn resolve_exe_on(&self, path: &str) -> crate::plan::ExeOn {
+        self.exe_on
+            .get(path)
+            .copied()
+            .unwrap_or(crate::plan::ExeOn::Missing)
     }
     fn revoke_loaders(&mut self, keep: &[std::path::PathBuf]) -> Result<(), KernelError> {
         self.record(format!(

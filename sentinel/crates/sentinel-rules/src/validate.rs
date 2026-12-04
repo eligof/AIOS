@@ -312,6 +312,13 @@ fn validate_match(
     if let Some(v) = &m.exe {
         check_globs("exe", v, err, out);
     }
+    if let Some(v) = &m.exe_on {
+        for p in v.to_vec() {
+            if let Some(problem) = exe_on_path_problem(&p) {
+                out.push(err(problem));
+            }
+        }
+    }
     for (name, opt) in [
         ("argv", &m.argv),
         ("parent", &m.parent),
@@ -404,4 +411,23 @@ pub fn parse_port_range(s: &str) -> Option<(u16, u16)> {
     } else {
         None
     }
+}
+
+/// The problem with an `exe_on` path the compiler can see without the
+/// machine it will run on (S5 §3.1): it must be absolute, with no empty,
+/// `.` or `..` component and no trailing `/`. Whether it is the root of a
+/// filesystem is the daemon's to check, at every load: `aios bootstrap`
+/// validates inside the ISO, which is not the target.
+pub fn exe_on_path_problem(p: &str) -> Option<String> {
+    let normal = p == "/"
+        || (p.starts_with('/')
+            && p[1..]
+                .split('/')
+                .all(|c| !c.is_empty() && c != "." && c != ".."));
+    (!normal).then(|| {
+        format!(
+            "exe_on: {p:?} must be an absolute path with no empty, \".\" or \"..\" component \
+             and no trailing \"/\""
+        )
+    })
 }

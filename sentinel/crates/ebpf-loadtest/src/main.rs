@@ -326,6 +326,7 @@ fn heartbeat_selftest() -> Result<()> {
         flags: 0,
         usr_mnt_id: 0,
         mnt_ns_inum: 0,
+        usr_fs: sentinel_common::wire::FsId::NONE,
     };
     {
         let mut config = Array::<_, PodConfig>::try_from(
@@ -391,6 +392,7 @@ fn quarantine_selftest() -> Result<()> {
             flags: sentinel_common::wire::CFG_ENFORCE,
             usr_mnt_id: 0,
             mnt_ns_inum: 0,
+            usr_fs: sentinel_common::wire::FsId::NONE,
         };
         let mut config = aya::maps::Array::<_, PodConfig>::try_from(
             bpf.map_mut("CONFIG")
@@ -631,7 +633,12 @@ fn load(enforce: bool, selfguard: bool, guard_dir: Option<std::path::PathBuf>) -
     let btf = aya::Btf::from_sys_fs()?;
     {
         let usr = usr_mnt_id()?;
-        eprintln!("load: /usr mnt_id {usr}");
+        let usr_fs = sentinel_sys::fileid::fs_root(std::path::Path::new("/usr"))?
+            .unwrap_or(sentinel_common::wire::FsId::NONE);
+        eprintln!(
+            "load: /usr mnt_id {usr} filesystem {}:{}:{}",
+            usr_fs.kind, usr_fs.dev, usr_fs.id
+        );
         let cfg = sentinel_common::wire::KConfig {
             lockdown_after_ns: 1_500_000_000,
             daemon_tgid: 0,
@@ -646,6 +653,7 @@ fn load(enforce: bool, selfguard: bool, guard_dir: Option<std::path::PathBuf>) -
             }),
             usr_mnt_id: usr,
             mnt_ns_inum: 0,
+            usr_fs,
         };
         let mut config = aya::maps::Array::<_, PodConfig>::try_from(
             bpf.map_mut("CONFIG")

@@ -969,6 +969,19 @@ impl Daemon {
         self.raise(a);
     }
 
+    /// The critical `usr-identity` (S5 §3.1): the lockdown keeps comparing
+    /// mount ids, which a namespace copy renews.
+    pub fn raise_usr_identity(&mut self, why: &str, now_ms: u64) {
+        let mut a = self.blank_alert("usr-identity", "critical", "alerted");
+        a.ts = Self::format_ts(now_ms);
+        a.message = format!(
+            "the lockdown cannot trust /usr's filesystem identity ({why}); it allows exec only \
+             from /usr's mount, as before S5 §3"
+        );
+        a.event = serde_json::json!({ "on": "start", "why": why });
+        self.raise(a);
+    }
+
     /// `GUARDED_BPF`-shaped maps that hold objects but that no Sentinel
     /// program uses were seen at start (S5 §1.2): a decoy that would have
     /// blocked a start had the daemon trusted a name. Medium: it blocked
@@ -3029,5 +3042,22 @@ match = { exe_on = ["/home/x/dl", "/dev/shm"] }
             .filter(|a| a.rule == "exe-on-not-root")
             .count();
         assert_eq!(n, 2);
+    }
+
+    #[test]
+    fn an_untrusted_usr_is_a_critical_alert() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        d.raise_usr_identity("/usr is not the root of a filesystem", 1);
+        let a = d
+            .store
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.rule == "usr-identity")
+            .unwrap();
+        assert_eq!(a.severity, "critical");
+        assert!(a.message.contains("allows exec only from /usr's mount"));
+        assert_eq!(a.event["why"], "/usr is not the root of a filesystem");
     }
 }

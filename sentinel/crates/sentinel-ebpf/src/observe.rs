@@ -42,12 +42,13 @@ unsafe fn try_exec(ctx: &LsmContext) -> Result<i32, i32> {
         ),
         None => (false, FsId::NONE, 0, false, false, false),
     };
+    let usr = have && crate::engine::on_usr(&fs, mnt_id);
     // S5 §2.1: PID 1 running systemd-shutdown is exempt -- the exitrd's
     // shutdown must run however long ago the daemon stopped. PID 1 as the
     // manager is not, nor anything else running that file.
     if have
         && crate::engine::lockdown_active()
-        && mnt_id != crate::engine::usr_mnt_id()
+        && !usr
         && !crate::guard::pid1_shutting_down()
     {
         crate::engine::count_lockdown(1);
@@ -75,6 +76,10 @@ unsafe fn try_exec(ctx: &LsmContext) -> Result<i32, i32> {
         // exe_userns_fs: a filesystem mounted in a user namespace (S5 §3.1).
         if userns {
             j.facts.0[G_FLAGS] |= F_USERNS_FS;
+        }
+        // exe_outside_usr: the same comparison the lockdown makes.
+        if !usr {
+            j.facts.0[G_FLAGS] |= F_OUTSIDE_USR;
         }
         // exe_on: (set, filesystem) -> slot bits of the set this event
         // reads. A namespace copy or a bind keeps the filesystem (S5 §3.1).

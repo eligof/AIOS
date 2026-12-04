@@ -418,6 +418,104 @@ pub fn restart_config(
     }
 }
 
+/// What the lockdown's `/usr` check compares (S5 §3.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsrCheck {
+    /// `/usr`'s filesystem, or `FsId::NONE` to keep the mount-id check.
+    pub fs: FsId,
+    /// The mount `/usr` is reached through.
+    pub mnt_id: u32,
+    /// Why `/usr`'s filesystem is not trusted: a critical `usr-identity`.
+    pub alert: Option<String>,
+    /// A line for the log when there was nothing to cross-check.
+    pub note: Option<String>,
+}
+
+/// Decide the `/usr` check (S5 §3.1) from what was read: `usr` is
+/// `fs_root` of `usr_dir`, `init` the path of PID 1's executable and
+/// `init_dir` the identity of the directory holding it. `/usr`'s filesystem
+/// is trusted when it is a filesystem root and PID 1's executable, under
+/// it, is on it; a PID 1 outside it vouches for nothing (the VM's
+/// virtme-ng-init). Anything else keeps the mount-id check, with the reason.
+pub fn usr_check(
+    usr_dir: &Path,
+    usr: Result<Option<FsId>, String>,
+    init: Option<&Path>,
+    init_dir: Result<FsId, String>,
+    mnt_id: u32,
+) -> UsrCheck {
+    let keep = |why: String| UsrCheck {
+        fs: FsId::NONE,
+        mnt_id,
+        alert: Some(why),
+        note: None,
+    };
+    let fs = match usr {
+        Ok(Some(fs)) => fs,
+        Ok(None) => {
+            return keep(format!(
+                "{} is not the root of a filesystem",
+                usr_dir.display()
+            ))
+        }
+        Err(e) => return keep(format!("cannot identify {}: {e}", usr_dir.display())),
+    };
+    let Some(init) = init else {
+        return keep("PID 1's executable cannot be read".to_string());
+    };
+    if !init.starts_with(usr_dir) {
+        return UsrCheck {
+            fs,
+            mnt_id,
+            alert: None,
+            note: Some(format!(
+                "PID 1 runs {}, outside {}: nothing to cross-check /usr's filesystem with",
+                init.display(),
+                usr_dir.display()
+            )),
+        };
+    }
+    match init_dir {
+        Ok(d) if d == fs => UsrCheck {
+            fs,
+            mnt_id,
+            alert: None,
+            note: None,
+        },
+        Ok(d) => keep(format!(
+            "{} is filesystem {}:{}:{}, but PID 1's {} is on {}:{}:{}",
+            usr_dir.display(),
+            fs.kind,
+            fs.dev,
+            fs.id,
+            init.display(),
+            d.kind,
+            d.dev,
+            d.id
+        )),
+        Err(e) => keep(format!(
+            "cannot identify the directory of PID 1's {}: {e}",
+            init.display()
+        )),
+    }
+}
+
+/// `usr_check` from the system: `fs_root` of `usr_dir`, and the identity
+/// of the directory holding PID 1's executable -- a directory, whose
+/// `statx` identity is the kernel's even on overlayfs (§1 spike row f).
+pub fn read_usr_check(usr_dir: &Path) -> Result<UsrCheck, KernelError> {
+    let mnt_id = usr_mnt_id(usr_dir)?;
+    let usr = sentinel_sys::fileid::fs_root(usr_dir).map_err(|e| e.to_string());
+    let init = std::fs::read_link("/proc/1/exe").ok();
+    let init_dir = match init.as_deref().and_then(Path::parent) {
+        Some(d) => sentinel_sys::fileid::of_path(d)
+            .map(|id| id.fs())
+            .map_err(|e| e.to_string()),
+        None => Err("it has no directory".to_string()),
+    };
+    Ok(usr_check(usr_dir, usr, init.as_deref(), init_dir, mnt_id))
+}
+
 /// The start-up warning for an executable on overlayfs (S5 §1 spike row f).
 pub fn trust_warning(on_overlayfs: bool) -> Option<String> {
     on_overlayfs.then(|| {
@@ -480,6 +578,9 @@ pub struct RealKernel {
     /// The `FileId` of systemd-shutdown, when it was found: PID 1 running it
     /// may signal the daemon (S5 §1.2).
     pub shutdown_exe: Option<sentinel_common::wire::FileId>,
+    /// Why `/usr`'s filesystem is not trusted at this start (S5 §3.1), for
+    /// a critical `usr-identity`.
+    pub usr_alert: Option<String>,
     /// The single-instance lock on the pin directory, held for the
     /// daemon's lifetime (taken again when the pins move to a new bpffs).
     _instance_lock: std::os::fd::OwnedFd,
@@ -542,6 +643,15 @@ impl RealKernel {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return ke(format!("cannot identify {}: {e}", shutdown_exe.display())),
         };
+        // S5 §3.1: the lockdown compares /usr's filesystem, cross-checked
+        // with PID 1's executable; failing that, its mount, as before.
+        let usr = read_usr_check(system.usr_dir)?;
+        if let Some(n) = &usr.note {
+            eprintln!("sentineld: {n}");
+        }
+        if let Some(a) = &usr.alert {
+            eprintln!("sentineld: /usr: {a}; the lockdown keeps the mount-id check");
+        }
         let cfg = sentinel_common::wire::KConfig {
             lockdown_after_ns,
             daemon_tgid: std::process::id(),
@@ -554,8 +664,9 @@ impl RealKernel {
             } else {
                 0
             }),
-            usr_mnt_id: usr_mnt_id()?,
+            usr_mnt_id: usr.mnt_id,
             mnt_ns_inum,
+            usr_fs: usr.fs,
         };
 
         for sub in ["maps", "links"] {
@@ -587,6 +698,7 @@ impl RealKernel {
         let data = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/sentinel-ebpf"));
         let start = Start {
             cfg,
+            usr,
             shutdown: shutdown.unwrap_or(sentinel_common::wire::FileId::NONE),
             sysfiles: guarded_sysfiles(root_dir, etc_dir, run_dir)?,
             system_dirs: vec![
@@ -709,6 +821,7 @@ impl RealKernel {
                 since_ns: 0,
             },
             shutdown_exe: st.shutdown.is_set().then_some(st.shutdown),
+            usr_alert: st.usr.alert.clone(),
             trust_warning: trust_warning(st.on_overlayfs),
             decoys: sides.decoys,
             _instance_lock: lock,
@@ -929,6 +1042,7 @@ impl RealKernel {
             reused_pins: false,
             rules_at,
             shutdown_exe: st.shutdown.is_set().then_some(st.shutdown),
+            usr_alert: st.usr.alert.clone(),
             trust_warning: trust_warning(st.on_overlayfs),
             decoys: sides.decoys,
             _instance_lock: lock,
@@ -1356,6 +1470,10 @@ pub struct SystemPaths<'a> {
     pub run_dir: &'a Path,
     /// The directory of `lib64`, `lib`, `bin`, `sbin`, `usr`, `etc`, `run`.
     pub root_dir: &'a Path,
+    /// The directory whose filesystem is `/usr`'s generation subvolume for
+    /// the lockdown and the module source check (S5 §3.1, §3.5). `/usr`,
+    /// except for a debug build's `--usr-dir`.
+    pub usr_dir: &'a Path,
     /// Debug builds only (`--test-skip-attach`): this LSM program is not
     /// attached, as if the kernel had refused it -- a degraded start for the
     /// VM scenarios. A release build always passes `None`.
@@ -1365,6 +1483,8 @@ pub struct SystemPaths<'a> {
 /// What both start paths need.
 struct Start<'a> {
     cfg: sentinel_common::wire::KConfig,
+    /// The `/usr` check `cfg` holds (S5 §3.1).
+    usr: UsrCheck,
     shutdown: sentinel_common::wire::FileId,
     sysfiles: Vec<(sentinel_common::wire::FileId, u32)>,
     exe: sentinel_common::wire::FileId,
@@ -2371,12 +2491,14 @@ fn settle_kernel_sides(pinned: Option<Pinned>) -> Result<Sides, KernelError> {
     }
 }
 
-/// mnt_id of the mount holding `/usr/bin` (longest matching mount point).
-/// Copied from the reference loader; lockdown allows exec only from here.
-fn usr_mnt_id() -> Result<u32, KernelError> {
+/// mnt_id of the mount holding `<usr_dir>/bin` (longest matching mount
+/// point): the lockdown's check when `/usr`'s filesystem is not trusted.
+fn usr_mnt_id(usr_dir: &Path) -> Result<u32, KernelError> {
     let info = std::fs::read_to_string("/proc/self/mountinfo")
         .map_err(|e| KernelError(format!("mountinfo: {e}")))?;
-    let target = "/usr/bin";
+    let target = usr_dir.join("bin");
+    let target = target.to_string_lossy();
+    let target: &str = &target;
     let mut best: Option<(usize, u32)> = None;
     for line in info.lines() {
         let f: Vec<&str> = line.split_whitespace().collect();
@@ -2394,7 +2516,7 @@ fn usr_mnt_id() -> Result<u32, KernelError> {
         }
     }
     best.map(|(_, id)| id)
-        .ok_or_else(|| KernelError("no mount found for /usr".to_string()))
+        .ok_or_else(|| KernelError(format!("no mount found for {}", usr_dir.display())))
 }
 
 /// The swap's map writes against the loaded object -- on a restart, the
@@ -3431,6 +3553,7 @@ mod tests {
             flags,
             usr_mnt_id: 3,
             mnt_ns_inum: 4,
+            usr_fs: sentinel_common::wire::FsId::NONE,
         };
         let pinned = cfg(CFG_ENFORCE | CFG_SELFGUARD, 5_000_000_000);
         let wanted = KConfig {
@@ -3451,5 +3574,93 @@ mod tests {
             restart_config(&never_written, &wanted).lockdown_after_ns,
             30_000_000_000
         );
+    }
+
+    fn usr_fs(dev: u32, id: u64) -> FsId {
+        FsId {
+            kind: sentinel_common::wire::FILE_ID_BTRFS,
+            dev,
+            id,
+        }
+    }
+
+    #[test]
+    fn usr_is_trusted_when_pid_1s_directory_is_on_it() {
+        let usr = usr_fs(45, 256);
+        let c = usr_check(
+            Path::new("/usr"),
+            Ok(Some(usr)),
+            Some(Path::new("/usr/lib/systemd/systemd")),
+            Ok(usr),
+            7,
+        );
+        assert_eq!(
+            c,
+            UsrCheck {
+                fs: usr,
+                mnt_id: 7,
+                alert: None,
+                note: None
+            }
+        );
+    }
+
+    #[test]
+    fn a_mismatch_keeps_the_mount_id_check_and_says_why() {
+        let c = usr_check(
+            Path::new("/usr"),
+            Ok(Some(usr_fs(45, 256))),
+            Some(Path::new("/usr/lib/systemd/systemd")),
+            Ok(usr_fs(46, 256)),
+            7,
+        );
+        assert_eq!((c.fs, c.mnt_id), (FsId::NONE, 7));
+        assert!(c.alert.as_deref().unwrap().contains("PID 1's"), "{c:?}");
+    }
+
+    #[test]
+    fn a_usr_that_is_no_filesystem_root_keeps_the_mount_id_check() {
+        let c = usr_check(
+            Path::new("/usr"),
+            Ok(None),
+            Some(Path::new("/usr/lib/systemd/systemd")),
+            Ok(usr_fs(45, 256)),
+            7,
+        );
+        assert_eq!(c.fs, FsId::NONE);
+        assert!(c.alert.unwrap().contains("not the root of a filesystem"));
+        let c = usr_check(
+            Path::new("/usr"),
+            Err("EIO".into()),
+            None,
+            Err("x".into()),
+            7,
+        );
+        assert_eq!(c.fs, FsId::NONE);
+        assert!(c.alert.unwrap().contains("EIO"));
+    }
+
+    #[test]
+    fn a_pid_1_outside_usr_vouches_for_nothing() {
+        // The VM: PID 1 is virtme-ng-init, from the root filesystem.
+        let usr = usr_fs(45, 256);
+        let c = usr_check(
+            Path::new("/usr"),
+            Ok(Some(usr)),
+            Some(Path::new("/home/u/.local/bin/virtme-ng-init")),
+            Ok(usr_fs(30, 5)),
+            7,
+        );
+        assert_eq!((c.fs, c.alert), (usr, None));
+        assert!(c.note.unwrap().contains("nothing to cross-check"));
+        // A sibling path is no child: /usrx is not under /usr.
+        let c = usr_check(
+            Path::new("/usr"),
+            Ok(Some(usr)),
+            Some(Path::new("/usrx/init")),
+            Ok(usr_fs(30, 5)),
+            7,
+        );
+        assert!(c.note.is_some());
     }
 }

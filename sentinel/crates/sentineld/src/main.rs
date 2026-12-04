@@ -82,6 +82,13 @@ struct Cli {
     #[cfg(debug_assertions)]
     #[arg(long, default_value = ROOT_DIR, hide = true)]
     root_dir: PathBuf,
+    /// Debug builds only: the directory whose filesystem the lockdown and
+    /// the module source check take for /usr's (S5 §3.1, §3.5). The VM
+    /// scenarios name a btrfs subvolume of a loop image, so the btrfs
+    /// identity is the one they compare.
+    #[cfg(debug_assertions)]
+    #[arg(long, default_value = sentineld::loader::USR_DIR, hide = true)]
+    usr_dir: PathBuf,
     /// Debug builds only: exit at once, as a crash would, when this path
     /// appears. The VM scenarios need the daemon dead with its guard on, and
     /// nothing else may kill it.
@@ -119,6 +126,7 @@ struct SystemFiles {
     etc_dir: PathBuf,
     run_dir: PathBuf,
     root_dir: PathBuf,
+    usr_dir: PathBuf,
     skip_attach: Option<String>,
 }
 
@@ -129,6 +137,7 @@ impl SystemFiles {
             etc_dir: &self.etc_dir,
             run_dir: &self.run_dir,
             root_dir: &self.root_dir,
+            usr_dir: &self.usr_dir,
             skip_attach: self.skip_attach.as_deref(),
         }
     }
@@ -142,6 +151,7 @@ fn system_paths(cli: &Cli) -> SystemFiles {
         etc_dir: cli.etc_dir.clone(),
         run_dir: cli.run_dir.clone(),
         root_dir: cli.root_dir.clone(),
+        usr_dir: cli.usr_dir.clone(),
         skip_attach: cli.test_skip_attach.clone(),
     }
 }
@@ -154,6 +164,7 @@ fn system_paths(_cli: &Cli) -> SystemFiles {
         etc_dir: PathBuf::from(ETC_DIR),
         run_dir: PathBuf::from(RUN_DIR),
         root_dir: PathBuf::from(ROOT_DIR),
+        usr_dir: PathBuf::from(sentineld::loader::USR_DIR),
         skip_attach: None,
     }
 }
@@ -434,6 +445,7 @@ fn main() -> Result<()> {
     let attached = real.attached.clone();
     let trust_warning = real.trust_warning.clone();
     let decoys = real.decoys.clone();
+    let usr_alert = real.usr_alert.clone();
     if let Some(w) = &trust_warning {
         eprintln!("sentineld: warning: {w}");
     }
@@ -571,6 +583,9 @@ fn main() -> Result<()> {
             daemon.raise_snapshot_missing(why, now);
         }
         daemon.raise_decoys(&decoys, now);
+        if let Some(why) = &usr_alert {
+            daemon.raise_usr_identity(why, now);
+        }
     }
 
     // 6. The Status snapshot the varlink thread serves. Its live fields are
@@ -738,7 +753,13 @@ mod tests {
 
     #[test]
     fn the_system_path_flags_parse_only_in_debug_builds() {
-        for flag in ["--shutdown-exe", "--etc-dir", "--run-dir", "--root-dir"] {
+        for flag in [
+            "--shutdown-exe",
+            "--etc-dir",
+            "--run-dir",
+            "--root-dir",
+            "--usr-dir",
+        ] {
             let parsed = Cli::try_parse_from(["sentineld", flag, "/x"]);
             assert_eq!(parsed.is_ok(), cfg!(debug_assertions), "{flag}");
         }
@@ -748,6 +769,7 @@ mod tests {
         assert_eq!(p.etc_dir, PathBuf::from("/etc"));
         assert_eq!(p.run_dir, PathBuf::from("/run"));
         assert_eq!(p.root_dir, PathBuf::from("/"));
+        assert_eq!(p.usr_dir, PathBuf::from("/usr"));
     }
 
     #[test]

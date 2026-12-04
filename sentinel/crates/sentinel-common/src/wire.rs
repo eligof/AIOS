@@ -181,13 +181,18 @@ pub struct KConfig {
     /// inode or a perf event names is not one. 0 = not set.
     pub daemon_tgid: u32,
     pub flags: u32,
-    /// mnt_id of the read-only /usr mount (lockdown allows exec only from it).
+    /// The mount `/usr` is reached through (S5 §3.1): what the lockdown and
+    /// the module source check compare when `usr_fs` is `FsId::NONE`.
     pub usr_mnt_id: u32,
     /// nsfs inode of the daemon's mount namespace -- PID 1's (S5 §1.2): a
     /// mount moved within it may carry the pins' bpffs away, and a mount
     /// over Sentinel's files that reaches it is reported (S5 §1.4). 0 = not
     /// set.
     pub mnt_ns_inum: u32,
+    /// `/usr`'s filesystem (S5 §3.1): the lockdown allows exec only from
+    /// it, a namespace copy and a bind included. `FsId::NONE`: the daemon
+    /// did not trust it, and `usr_mnt_id` decides, as before §3.
+    pub usr_fs: FsId,
 }
 
 /// `statx` mask bit for `stx_ino` (stable kernel ABI value).
@@ -818,7 +823,7 @@ const _: () = {
     use core::mem::size_of;
     assert!(size_of::<EventHeader>() == 80);
     assert!(size_of::<RawEvent>() % 8 == 0);
-    assert!(size_of::<KConfig>() == 24);
+    assert!(size_of::<KConfig>() == 40);
     assert!(size_of::<FileId>() == 24);
     assert!(size_of::<FsId>() == 16);
     assert!(size_of::<FsKey>() == 24);
@@ -1076,7 +1081,7 @@ mod tests {
         assert_eq!(size_of::<BpfPayload>(), 16);
         assert!(size_of::<BpfPayload>() <= size_of::<ExecPayload>());
         assert_eq!(core::mem::offset_of!(BpfPayload, id), 8);
-        assert_eq!(size_of::<KConfig>(), 24);
+        assert_eq!(size_of::<KConfig>(), 40);
         assert_eq!(core::mem::offset_of!(KConfig, mnt_ns_inum), 20);
     }
 
@@ -1444,5 +1449,13 @@ mod tests {
         assert_eq!(core::mem::offset_of!(ExecPayload, fs), 520);
         assert_eq!(size_of::<ExecPayload>(), 536);
         assert_eq!(size_of::<RawEvent>(), 616);
+    }
+
+    #[test]
+    fn the_config_carries_usrs_filesystem() {
+        assert_eq!(core::mem::offset_of!(KConfig, usr_mnt_id), 16);
+        assert_eq!(core::mem::offset_of!(KConfig, mnt_ns_inum), 20);
+        assert_eq!(core::mem::offset_of!(KConfig, usr_fs), 24);
+        assert_eq!(size_of::<KConfig>(), 40);
     }
 }

@@ -729,6 +729,36 @@ def test_the_shutdown_probe_times_its_probes_from_the_first_sigterm(tmp_path: Pa
     assert counter.accepted == 2
 
 
+def test_the_shutdown_probe_opens_its_tty_only_to_write_the_line(tmp_path: Path) -> None:
+    # Gauntlet run 2: serial-getty@ttyS0 stops at the shutdown and its TTYVHangup=yes hangs the
+    # tty up, so an fd the probe opened at the start writes EIO and the line is lost. Here the
+    # path is replaced after the probe arms; an fd held from the start writes to the old file.
+    counter = AcceptCounter()
+    tty = tmp_path / "tty"
+    tty.write_text("")
+    probe = subprocess.Popen(
+        [
+            sys.executable, "-I", str(DRIVERS / "shutdown_probe.py"), "--dir", str(tmp_path), "--host", "127.0.0.1",
+            "--port", str(counter.port), "--tty", str(tty), "--early", "0.1", "--late", "0.2",
+            "--exitrd", str(tmp_path / "no-exitrd"),
+        ],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        wait_for(lambda: (tmp_path / "armed").exists())
+        fresh = tmp_path / "tty.fresh"
+        fresh.write_text("")
+        fresh.replace(tty)  # the hangup: what was open before is no longer the terminal
+        probe.send_signal(signal.SIGTERM)
+        assert probe.wait(timeout=10) == 0, probe.stderr.read()
+    finally:
+        counter.close()
+        if probe.poll() is None:
+            probe.kill()
+
+    assert tty.read_bytes().decode().startswith("GAUNTLET-SHUTDOWN ")
+
+
 # A systemctl for the budget: MainPID 100, the unit's cgroup.
 FAKE_SYSTEMCTL = """
 import sys

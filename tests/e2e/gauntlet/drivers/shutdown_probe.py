@@ -2,13 +2,15 @@
 
 It runs as gauntlet-shutdown-probe.service with DefaultDependencies=no in
 gauntletprobe.slice (DefaultDependencies=no too), so the manager never stops it and it
-lives until systemd-shutdown's final broadcast. It opens --tty first and holds it, copies
-/usr/bin/true to DIR/true, writes DIR/armed, ignores SIGHUP, and takes the first SIGTERM —
-that broadcast; the daemon gets its own and exits — as time zero. At --early seconds a copy
-of /usr/bin/true runs and a connect to HOST:PORT opens: the daemon's last beat is under
-1.5 s old. At --late seconds both fail with EPERM: lockdown_after (5 s) has passed. It also
-records whether --exitrd exists (an exitrd built for this shutdown). Then it writes one line
-"GAUNTLET-SHUTDOWN <json>" to the tty and exits, so systemd-shutdown goes on.
+lives until systemd-shutdown's final broadcast. It copies /usr/bin/true to DIR/true, writes
+DIR/armed, ignores SIGHUP, and takes the first SIGTERM — that broadcast; the daemon gets its
+own and exits — as time zero. At --early seconds a copy of /usr/bin/true runs and a connect
+to HOST:PORT opens: the daemon's last beat is under 1.5 s old. At --late seconds both fail
+with EPERM: lockdown_after (5 s) has passed. It also records whether --exitrd exists (an
+exitrd built for this shutdown). Then it opens --tty, writes one line
+"GAUNTLET-SHUTDOWN <json>" and exits, so systemd-shutdown goes on. The tty is opened only to
+write: serial-getty@ttyS0 stops during the shutdown and its TTYVHangup=yes hangs the tty up,
+after which an fd opened before writes EIO (gauntlet run 2).
 
     shutdown_probe.py --dir DIR --host H --port P [--tty /dev/ttyS0] [--early 1] [--late 7]
                       [--exitrd /run/initramfs/shutdown]
@@ -62,7 +64,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--exitrd", default="/run/initramfs/shutdown")
     args = parser.parse_args(argv)
 
-    tty = os.open(args.tty, os.O_WRONLY | os.O_APPEND | os.O_NOCTTY)
     shutil.copyfile(TRUE, args.dir / "true")
     os.chmod(args.dir / "true", 0o755)
     times: list[float] = []
@@ -89,8 +90,11 @@ def main(argv: list[str] | None = None) -> int:
     exitrd = Path(args.exitrd).exists()
     late = probe_at(args.late)
     result = {"early": early, "late": late, "exitrd": exitrd}
-    os.write(tty, f"GAUNTLET-SHUTDOWN {json.dumps(result)}\r\n".encode())
-    os.close(tty)
+    tty = os.open(args.tty, os.O_WRONLY | os.O_APPEND | os.O_NOCTTY)
+    try:
+        os.write(tty, f"GAUNTLET-SHUTDOWN {json.dumps(result)}\r\n".encode())
+    finally:
+        os.close(tty)
     return 0
 
 

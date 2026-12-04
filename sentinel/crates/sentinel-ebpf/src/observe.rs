@@ -664,7 +664,9 @@ unsafe fn try_module(ctx: &LsmContext, has_file: bool) -> Result<i32, i32> {
         e.discard(0);
         return Ok(0);
     };
-    facts_kern::set_uid_facts(p, core.uid);
+    // Module events judge the effective uid (review F6): the privileges the
+    // load or the request runs with -- a setuid-root helper's are root's.
+    facts_kern::set_uid_facts(p, core.euid);
     let mut i = 0;
     while i < 64 {
         (*p).payload.module.name[i] = 0;
@@ -716,7 +718,9 @@ unsafe fn emit_module_request(name: *const u8) {
         e.discard(0);
         return;
     };
-    facts_kern::set_uid_facts(p, core.uid);
+    // The effective uid (review F6): fusermount3, setuid root, asking for
+    // fuse on a user's first mount is root's request, not the user's.
+    facts_kern::set_uid_facts(p, core.euid);
     let mut i = 0;
     while i < 64 {
         (*p).payload.module.name[i] = 0;

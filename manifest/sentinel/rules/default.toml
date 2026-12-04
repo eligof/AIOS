@@ -104,7 +104,7 @@ match    = { module_outside_usr = true }
 
 [[rule]]
 id       = "module-autoload-user"
-desc     = "A non-root process caused a kernel module autoload"
+desc     = "A process without root's effective uid caused a kernel module autoload"
 on       = "module"
 severity = "medium"
 action   = "alert"

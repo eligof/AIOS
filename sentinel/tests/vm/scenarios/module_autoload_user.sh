@@ -2,7 +2,10 @@
 # Runs inside the VM as root. S5 §3.5, with the default pack: a module
 # autoload caused by a non-root process (here socket() of families no module
 # provides) raises module-autoload-user, named after the requester; the same
-# requests from root raise nothing. The old code had no observer.
+# requests from root raise nothing, and neither do those of a setuid-root
+# helper a user runs (fusermount3's shape: real uid 1000, effective uid 0 --
+# the request runs with root's privileges; review F6). The old code had no
+# observer, and then keyed on the real uid.
 # Family 4 (net-pf-4) is the marker: no module provides it and it is not
 # built in, so every socket(4, ...) requests it again. (net-pf-43 is smc's:
 # the first request loads it, and the family then needs no module.) Alerts
@@ -70,13 +73,20 @@ sys.exit(0 if hits and requests and uid and named else 1)
 PY
 echo "uid 1000 autoload: module-autoload-user ($n alerts, source request, net-pf-*, uid 1000)"
 
-# Root's requests, then one more uid-1000 request as the marker that root's
-# were drained: the count grows by the marker alone.
+# Root's requests, a setuid-root copy run by uid 1000, then one more
+# uid-1000 request as the marker that both were drained: the count grows by
+# the marker alone.
+cp $D/autoload $D/autoload-suid
+chmod 4755 $D/autoload-suid
 timeout 20 $D/autoload
+as_user $D/autoload-suid
 as_user $D/autoload 4
 wait_markers 3 "the marker request raised nothing"
 m=$(count)
-[ "$m" -eq $((n + 1)) ] || { echo "ASSERT FAIL: root's autoloads raised module-autoload-user ($n -> $m)"; exit 1; }
-echo "root autoload: no alert ($n -> $m, the marker only)"
+[ "$m" -eq $((n + 1)) ] || {
+    echo "ASSERT FAIL: root's or the setuid-root helper's autoloads raised module-autoload-user ($n -> $m)"
+    exit 1
+}
+echo "root and setuid-root autoloads: no alert ($n -> $m, the marker only)"
 expect_criticals $D/a.json
 echo "module_autoload_user: PASS"

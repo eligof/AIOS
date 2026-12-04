@@ -102,7 +102,7 @@ the first failure, prints PASS/FAIL/SKIP per scenario and exits non-zero on fail
 | `memfd` | `memfd_create` emits a Memfd event with the memfd name. |
 | `module` | A module load attempt emits a Module event with a module name. |
 | `module_sources` | With the default pack and a btrfs stand-in for `/usr` (`--usr-dir`): `insmod` of `dummy.ko` from the stand-in's subvolume raises no `module-load`; `init_module` from memory raises one (source `memory`), and `insmod` of the same file from another subvolume of the same btrfs another (source `file`). No critical alert. |
-| `module_autoload_user` | With the default pack, `socket()` of families no module provides, run as uid 1000, raises `module-autoload-user` (source `request`, `net-pf-*`, process uid 1000); the same run as root raises nothing (a uid-1000 marker request adds exactly one). No critical alert. |
+| `module_autoload_user` | With the default pack, `socket()` of families no module provides, run as uid 1000, raises `module-autoload-user` (source `request`, `net-pf-*`, process uid 1000); the same run as root raises nothing, and so does a setuid-root copy run by uid 1000 (review F6: module events judge the effective uid); a uid-1000 marker request adds exactly one. No critical alert. |
 | `open` | Opening camera and input device nodes emits Open events; a regular file does not. |
 | `proctree` | Fork and Exit events are emitted, with an exit matching a fork's child pid. |
 | `ptrace` | `PTRACE_ATTACH` of an unrelated pid emits a Ptrace event with `p_non_descendant` true, of its own child one with it false; procfs reads of PID 1 (`environ`, `fd`, `exe`) emit none. |

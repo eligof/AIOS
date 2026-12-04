@@ -11,8 +11,15 @@
 # shutdown) and limits of their own. This one sits directly under -.slice,
 # which is never stopped, and holds only the daemon: the cgroup guard refuses
 # every write in it but PID 1's (sentinel_common::wire::DAEMON_SLICE).
+#
+# RefuseManualStop (S5 §4.0): `systemctl stop aios_sentinel.slice` carried a
+# stop to the unit, which refuses only a stop asked for it by name; the
+# manager's SIGTERM and SIGKILL were refused, so the unit ended failed with
+# the daemon running on unsupervised. systemd still runs a stop that another
+# unit's start pulls in (Conflicts=): see S5 §4.5.
 
 [Unit]
 Description=AIOS: Sentinel's slice, kept until the final shutdown
 DefaultDependencies=no
 IgnoreOnIsolate=yes
+RefuseManualStop=yes

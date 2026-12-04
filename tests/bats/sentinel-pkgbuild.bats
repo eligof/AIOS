@@ -140,6 +140,14 @@ namespace_lines() {
     [ "$status" -eq 1 ] || { echo "status $status: $output"; return 1; }
 }
 
+@test "the daemon's slice refuses a manual stop, as its unit does" {
+    # S5 §4.0: a stop of the slice reached the unit as a dependency; the
+    # manager's signals are refused, so the unit ended failed with the
+    # daemon running on unsupervised.
+    grep -Eqx 'RefuseManualStop=yes' "$SLICE"
+    grep -Eqx 'RefuseManualStop=yes' "$UNIT"
+}
+
 @test "package() installs the daemon's slice next to its unit" {
     grep -Fq 'packaging/aios-sentinel/aios_sentinel.slice' "$PKGBUILD"
     grep -Fq '/usr/lib/systemd/system/aios_sentinel.slice' "$PKGBUILD"

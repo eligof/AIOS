@@ -1454,6 +1454,7 @@ GAUNTLET_ROWS = [
     "test_306_live_config_tightens_now_and_loosens_after_reboot",
     "test_400_every_tamper_path_is_refused_and_the_daemon_untouched",
     "test_500_the_idle_daemon_stays_within_its_budget",
+    "test_600_sysrq_kills_the_daemon_and_the_lockdown_holds_until_its_restart",
 ]
 
 

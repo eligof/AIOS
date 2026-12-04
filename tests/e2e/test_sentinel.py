@@ -884,3 +884,83 @@ def test_500_the_idle_daemon_stays_within_its_budget(g: Gauntlet, net: HostNet) 
     problems = budget_problems(m)
     assert not problems, "\n".join(problems)
     g.watch.absent(row)
+
+
+# --- 6. Crash → lockdown → unclean restart -------------------------------------------------
+
+
+def test_600_sysrq_kills_the_daemon_and_the_lockdown_holds_until_its_restart(g: Gauntlet, net: HostNet) -> None:
+    """(4.3 step 6) The one real kill of the release daemon: SysRq-i SIGKILLs every process but
+    PID 1 and passes no task_kill hook (S5 §1.8's physical-access residual, used on purpose:
+    root raises kernel.sysrq to 64 and QEMU presses alt+SysRq+i). A /run drop-in holds the
+    restart off for 20 s. The probe (PrivateTmp, ProtectSystem: a namespace copy) ran its
+    positive controls before the kill, came back at once, and at 7 s after the kill found its
+    copy of /usr/bin/true and a connect to the host refused with EPERM and /usr/bin/true itself
+    allowed; the host accepted only the control. After the restart — from this boot's snapshot
+    — a critical unclean-restart and a lockdown-gap with both counts, and sentinel verify
+    passes. The harness logs in again over serial; the global invariants end here."""
+    shell = g.shell
+    g.invariants = None
+    old = g.daemon_props()
+    assert old["NRestarts"] == "0", old
+    row = g.begin("600")
+    g.install_restart_dropin()
+    shell.check(f"rm -rf {PROBE_DIR} && mkdir -p {PROBE_DIR} && install -m 0644 {DRIVERS}/sysrq_probe.py {PROBE_DIR}/")
+    probe = [
+        "/usr/bin/python3", "-I", f"{PROBE_DIR}/sysrq_probe.py", "--dir", PROBE_DIR, "--host", HOST_IP,
+        "--port", str(net.probe.port), "--probe-at", "7",
+    ]
+    shell.check(
+        system_unit_cmd(
+            probe,
+            unit=SYSRQ_PROBE.removesuffix(".service"),
+            properties=["Restart=always", "RestartSec=0", "PrivateTmp=yes", "ProtectSystem=strict", f"ReadWritePaths={PROBE_DIR}"],
+        )
+    )
+    wait_until(lambda: shell.run(f"test -s {PROBE_DIR}/alive").rc == 0, 30, "the SysRq probe never armed")
+    controls = json.loads(shell.check(f"cat {PROBE_DIR}/state.json"))["controls"]
+    assert controls == {"copy": 0, "usr": 0, "connect": 0}, controls
+    assert net.probe.accepted == 1
+    assert shell.check("sysctl -n kernel.sysrq") == "0", "the hardening default (base/sysctl.d)"
+    shell.check("sysctl -w kernel.sysrq=64")
+    assert shell.check("sysctl -n kernel.sysrq") == "64", "kernel.sysrq is not writable"
+
+    qmp = g.machine.vm.qmp()
+    try:
+        qmp.send_key("alt", "sysrq", "i")
+    finally:
+        qmp.close()
+    g.machine.shell = None
+    g.machine.serial.expect(r"GAUNTLET-SYSRQ \{[^\r\n]*\}", 120)
+    shell = g.relogin()
+
+    def back() -> bool:
+        props = g.daemon_props()
+        return (
+            props["MainPID"] not in ("0", old["MainPID"])
+            and props["ActiveState"] == "active"
+            and shell.run(f"cat {STATE}").output == "ok"
+        )
+
+    wait_until(back, 90, f"sentineld did not come back {RESTART_SEC} s after the kill")
+    result = json.loads(shell.check(f"cat {PROBE_DIR}/result.json"))
+    problems = sysrq_problems(result, restart_sec=RESTART_SEC)
+    assert not problems, "\n".join(problems) + f"\n{result}"
+    assert net.probe.accepted == 1, "the host accepted a connection during the gap"
+    hits = g.watch.wait(
+        row,
+        [Expect("unclean-restart", where=since_beat_in(15_000, 90_000)), Expect("lockdown-gap", where=gap_in(15_000, 90_000))],
+        timeout=60,
+    )
+    counts = hits["lockdown-gap"][0]["event"]["counts"]
+    assert counts["connect"] >= 1 and counts["exec"] >= 1, counts
+    assert g.daemon_props()["NRestarts"] == "1"
+    journal = shell.check(f"journalctl -b -u {UNIT} --no-pager -o cat")
+    assert f"sentineld: restart: running from this boot's snapshot (generation {GEN})" in journal, journal[-2000:]
+    g.watch.absent(
+        row,
+        [Expect(rule, where=lambda a: True) for rule in ("restart-snapshot-missing", "restart-config-ignored")],
+        settle=0,
+    )
+    assert "alert chain is intact" in shell.check("sentinel verify")
+    shell.run(f"systemctl stop {SYSRQ_PROBE}; rm -f {DROPIN}; systemctl daemon-reload; sysctl -w kernel.sysrq=0")

@@ -172,18 +172,37 @@ fn block_sigterm() -> libc::sigset_t {
     }
 }
 
-fn take_sigterm(set: libc::sigset_t, shutdown: Option<sentinel_common::wire::FileId>) {
+fn take_sigterm(
+    set: libc::sigset_t,
+    shutdown: Option<sentinel_common::wire::FileId>,
+    state: PathBuf,
+) {
     loop {
         let mut sig = 0;
         // SAFETY: `set` is an initialised sigset_t; `sig` a valid out-pointer.
         if unsafe { libc::sigwait(&set, &mut sig) } != 0 || sig != libc::SIGTERM {
             continue;
         }
-        if sentineld::loader::pid1_is_shutdown(shutdown) {
-            eprintln!("sentineld: SIGTERM from systemd-shutdown; exiting");
-            std::process::exit(0);
+        let pid1 = sentinel_sys::fileid::of_path(std::path::Path::new("/proc/1/exe")).ok();
+        match sentineld::lifecycle::on_sigterm(
+            pid1,
+            shutdown,
+            std::path::Path::new(sentineld::action::QUARANTINE_SLICE),
+            &state,
+        ) {
+            sentineld::lifecycle::Sigterm::Final(failed) => {
+                for f in &failed {
+                    eprintln!("sentineld: final SIGTERM: {f}");
+                }
+                eprintln!("sentineld: SIGTERM from systemd-shutdown; exiting");
+                // SAFETY: _exit ends the process at once -- no destructor,
+                // no join, no lock: the end of a shutdown (S5 §2.2).
+                unsafe { libc::_exit(0) };
+            }
+            sentineld::lifecycle::Sigterm::Ignored => {
+                eprintln!("sentineld: SIGTERM ignored: PID 1 is not systemd-shutdown")
+            }
         }
-        eprintln!("sentineld: SIGTERM ignored: PID 1 is not systemd-shutdown");
     }
 }
 
@@ -257,7 +276,8 @@ fn main() -> Result<()> {
     .map_err(|e| anyhow::anyhow!("cannot start the kernel side: {e}"))?;
     {
         let shutdown = real.shutdown_exe;
-        sentineld::threads::start("sigterm", move || take_sigterm(sigterm, shutdown))?;
+        let state = cli.state.clone();
+        sentineld::threads::start("sigterm", move || take_sigterm(sigterm, shutdown, state))?;
     }
     #[cfg(debug_assertions)]
     if let Some(path) = cli.test_crash_on.clone() {

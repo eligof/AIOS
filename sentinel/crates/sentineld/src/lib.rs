@@ -11,6 +11,7 @@ pub mod engine;
 pub mod handover;
 pub mod heartbeat;
 pub mod kernel;
+pub mod lifecycle;
 pub mod loader;
 pub mod lockdown;
 pub mod pinwatch;

@@ -58,6 +58,14 @@ pub fn write_state(path: &Path, h: Health) -> std::io::Result<()> {
     std::fs::write(path, h.as_str())
 }
 
+/// What the daemon writes on its way out of a shutdown (S5 §2.2).
+pub const STOPPED: &str = "stopped";
+
+/// Write `stopped` where `aios-health.sh` reads the daemon's verdict.
+pub fn write_stopped(path: &Path) -> std::io::Result<()> {
+    std::fs::write(path, STOPPED)
+}
+
 /// Milliseconds since the last heartbeat. A heartbeat at or after `now`
 /// reads as 0, never as an enormous gap from wrapping.
 pub fn heartbeat_age_ms(now_ns: u64, beat_ns: u64) -> u64 {
@@ -151,6 +159,16 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "ok");
         write_state(&path, Health::Degraded).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "degraded");
+    }
+
+    #[test]
+    fn the_last_state_written_is_stopped() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("state");
+        write_state(&p, Health::Ok).unwrap();
+        write_stopped(&p).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), STOPPED);
+        assert_eq!(STOPPED, "stopped");
     }
 
     #[test]

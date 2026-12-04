@@ -1043,7 +1043,8 @@ pub unsafe fn deny_quarantined(hook: u32) -> i32 {
 }
 
 /// socket_sendmsg(sock, msg, size, ret@3): quarantined cgroups cannot send
-/// (closes connectionless UDP during the SOCK_DESTROY race).
+/// (closes connectionless UDP during the SOCK_DESTROY race), and a send that
+/// names its destination is judged as a connect to it (S5 §2 review, F1).
 #[lsm(hook = "socket_sendmsg")]
 pub fn sendmsg(ctx: LsmContext) -> i32 {
     unsafe {
@@ -1054,7 +1055,8 @@ pub fn sendmsg(ctx: LsmContext) -> i32 {
         if quarantined() {
             return deny_quarantined(2);
         }
-        0
+        let msg: *const c_void = ctx.arg(1);
+        crate::observe::judge_send(msg)
     }
 }
 

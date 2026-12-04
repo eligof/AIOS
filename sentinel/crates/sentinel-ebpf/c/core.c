@@ -123,6 +123,19 @@ int shim_sockaddr(const void *address, struct sentinel_addr *o) {
     return e;
 }
 
+/* The destination a send names (struct msghdr*): msg_name, the kernel's
+ * copy of what sendto(2), sendmsg(2), sendmmsg(2) or io_uring was given --
+ * read as shim_sockaddr reads a connect's, an IPv4-mapped address as IPv4.
+ * 1 when the send names none (a connected socket's), 0 when read, -1 when
+ * it cannot be read. */
+int shim_msg_dest(const void *msg, struct sentinel_addr *o) {
+    const struct msghdr *m = msg;
+    const void *name = 0;
+    if (BPF_CORE_READ_INTO(&name, m, msg_name)) return -1;
+    if (!name) return 1;
+    return shim_sockaddr(name, o) ? -1 : 0;
+}
+
 /* Bound local address of a struct socket*. Port is returned big-endian
  * (skc_num is host order) so it shares the SockAddr convention; an
  * IPv4-mapped address comes back as the IPv4 one. */

@@ -104,6 +104,9 @@ struct sock_common {
 };
 struct sock { struct sock_common __sk_common; };
 struct socket { struct sock *sk; };
+/* msg_name: the kernel's copy of the destination a send names, NULL on a
+ * connected socket's send. */
+struct msghdr { void *msg_name; };
 /* do_filp_open args. In newer kernels filename.name sits in an anonymous
  * __filename_head; CO-RE matches the member by name through it. */
 struct filename { const char *name; };

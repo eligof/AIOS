@@ -154,17 +154,27 @@ unsafe fn try_connect(ctx: &LsmContext) -> Result<i32, i32> {
     if a.family == AF_UNIX || is_loopback(&a) {
         return Ok(0);
     }
+    decide_dest(&a, 0, true)
+}
+
+/// The verdict on traffic to `a`, not loopback (S5 §2.5: the lockdown, then
+/// the rules, before the ring), for a connect and for a send that names its
+/// destination. `slot` is the hook's `LOCKDOWN_COUNTS` slot. `record_all`
+/// records an attempt no rule matched too, as every connect is; a send
+/// records only what a rule matched or what is refused -- a busy UDP server
+/// sends to every peer.
+#[inline(always)]
+unsafe fn decide_dest(a: &shim::SockAddr, slot: u32, record_all: bool) -> Result<i32, i32> {
     let port = u16::from_be(a.port_be);
-    // S5 §2.5: the lockdown, then the rules, before the ring. S5 §2.1:
-    // systemd-shutdown's NFS and iSCSI unmounts reach the network.
+    // S5 §2.1: systemd-shutdown's NFS and iSCSI unmounts reach the network.
     if crate::engine::lockdown_active() && !crate::guard::pid1_shutting_down() {
-        crate::engine::count_lockdown(0);
+        crate::engine::count_lockdown(slot);
         if let Some(mut e) = emit::reserve() {
             let p = e.as_mut_ptr();
             match facts_kern::fill_header(p, EventKind::Connect as u8) {
                 Some(core) => {
                     facts_kern::set_uid_facts(p, core.uid);
-                    net_payload(p, &a, port);
+                    net_payload(p, a, port);
                     (*p).hdr.kverdict = KVerdict::Denied as u8;
                     e.submit(0);
                 }
@@ -174,23 +184,50 @@ unsafe fn try_connect(ctx: &LsmContext) -> Result<i32, i32> {
         return Err(-1);
     }
     let mut j = facts_kern::judge();
-    facts_kern::dest_facts(&mut j.facts, j.set, &a);
+    facts_kern::dest_facts(&mut j.facts, j.set, a);
     facts_kern::port_facts(&mut j.facts, j.set, port);
     let v = crate::engine::evaluate(EventKind::Connect as u8, &j.facts, j.set);
     let deny = crate::engine::deny_of(&v);
-    if let Some(mut e) = emit::reserve() {
-        let p = e.as_mut_ptr();
-        if facts_kern::fill_header_judged(p, EventKind::Connect as u8, &j) {
-            net_payload(p, &a, port);
-            crate::engine::record_verdict(p, &v, deny.is_some());
-            e.submit(0);
-        } else {
-            e.discard(0);
+    if record_all || deny.is_some() || v.matched >= 0 {
+        if let Some(mut e) = emit::reserve() {
+            let p = e.as_mut_ptr();
+            if facts_kern::fill_header_judged(p, EventKind::Connect as u8, &j) {
+                net_payload(p, a, port);
+                crate::engine::record_verdict(p, &v, deny.is_some());
+                e.submit(0);
+            } else {
+                e.discard(0);
+            }
         }
     }
     match deny {
         Some(err) => Err(err),
         None => Ok(0),
+    }
+}
+
+/// socket_sendmsg's destination check (S5 §2 review, F1). A send that names
+/// its destination -- UDP's sendto(2), sendmsg(2) and sendmmsg(2), TCP's
+/// MSG_FASTOPEN, which connects without socket_connect, and io_uring's sends
+/// -- is judged as a connect to it, and recorded as one: the lockdown, then
+/// the connect rules' destinations and ports. A connected socket's send
+/// names none and passes. Only IPv4 and IPv6 are judged: a netlink or packet
+/// socket's address names no network destination, and refusing netlink
+/// during the lockdown would stop systemd. Fails closed: a destination
+/// that cannot be read is refused.
+#[inline(always)]
+pub unsafe fn judge_send(msg: *const c_void) -> i32 {
+    let a = match shim::msg_dest(msg) {
+        Ok(Some(a)) => a,
+        Ok(None) => return 0,
+        Err(()) => return -1, // -EPERM
+    };
+    if (a.family != AF_INET && a.family != AF_INET6) || is_loopback(&a) {
+        return 0;
+    }
+    match decide_dest(&a, 2, false) {
+        Ok(v) => v,
+        Err(v) => v,
     }
 }
 

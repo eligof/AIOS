@@ -1446,8 +1446,37 @@ GAUNTLET_ROWS = [
     "test_211_a_write_through_a_symlink_into_a_home_bind_alerts",
     "test_212_high_entropy_lookups_raise_the_dns_tunnel_detector",
     "test_213_the_simulated_beacon_raises_exec_tmp_and_the_beacon_detector",
+    "test_301_an_exec_from_a_nested_subvolume_under_var_tmp_still_matches",
+    "test_302_a_dev_shm_exec_in_a_user_namespace_is_denied",
+    "test_303_a_private_tmp_service_matches_its_tmp_and_runs_usr_silently",
+    "test_304_a_usr_module_load_is_silent_and_a_users_autoload_alerts",
+    "test_305_a_frozen_system_service_is_killed_at_its_deadline",
+    "test_306_live_config_tightens_now_and_loosens_after_reboot",
 ]
 
 
 def test_the_gauntlet_runs_spec_4_3s_rows_in_order() -> None:
     assert gauntlet_tests() == GAUNTLET_ROWS
+
+
+def test_the_live_config_edit_tightens_one_field_and_loosens_another(tmp_path: Path) -> None:
+    import tomllib
+
+    from .test_sentinel import LATER_LINE, LIVE_CONFIG_EDIT, NOW_LINE
+
+    # The rendered file as aios-render writes it (toml::to_string_pretty after the header).
+    rendered = tmp_path / "sentinel.toml"
+    rendered.write_text(
+        '# Written by aios. Do not edit.\nenable = true\nrules = "sentinel/rules"\nlockdown_after = "5s"\n'
+        'storm_brake = 5\nnever_act_on = [\n    "systemd-*.service",\n    "dbus-broker.service",\n]\n'
+        'bpf_loaders = []\nservice_freeze_timeout = "30s"\n\n[beacon]\nmin_connects = 6\n'
+    )
+
+    out = subprocess.run(["sh", "-c", f"{LIVE_CONFIG_EDIT} {rendered}"], capture_output=True, text=True, check=True).stdout
+
+    parsed = tomllib.loads(out)
+    assert (parsed["lockdown_after"], parsed["service_freeze_timeout"], parsed["storm_brake"]) == ("10s", "10s", 5)
+    assert len(out.splitlines()) == len(rendered.read_text().splitlines())
+    # sentinel_rules::diff::config_summary, in field order: lockdown_after first.
+    assert LATER_LINE == "[sentinel] lockdown_after 5s → 10s (after reboot)"
+    assert NOW_LINE == "[sentinel] service_freeze_timeout 30s → 10s (now)"

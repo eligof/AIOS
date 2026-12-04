@@ -112,6 +112,14 @@ SHUTDOWN_PROBE = "gauntlet-shutdown-probe.service"
 # A slice the shutdown does not stop (DefaultDependencies=no, as aios_sentinel.slice).
 PROBE_SLICE = "gauntletprobe.slice"
 LIVE_CONFIG_DIR = "/run/gauntlet-config"
+# test_306's edit of the rendered sentinel.toml: one field tightened (applied now), one
+# loosened (after a reboot). The default manifest has no [sentinel]: the defaults are rendered.
+LIVE_CONFIG_EDIT = (
+    "sed -e 's/^lockdown_after = \"5s\"$/lockdown_after = \"10s\"/'"
+    " -e 's/^service_freeze_timeout = \"30s\"$/service_freeze_timeout = \"10s\"/'"
+)
+LATER_LINE = "[sentinel] lockdown_after 5s → 10s (after reboot)"
+NOW_LINE = "[sentinel] service_freeze_timeout 30s → 10s (now)"
 
 
 @dataclass
@@ -669,3 +677,121 @@ def test_213_the_simulated_beacon_raises_exec_tmp_and_the_beacon_detector(g: Gau
         assert not problems, "\n".join(problems)
     finally:
         g.stop_beacon()
+
+
+# --- 3. S5a re-checks on the installed system ----------------------------------------------
+
+
+def test_301_an_exec_from_a_nested_subvolume_under_var_tmp_still_matches(g: Gauntlet) -> None:
+    """(S5 §3 review F1) The user makes a btrfs subvolume inside /var/tmp — itself a nested
+    subvolume — and runs a binary from it: exe_on follows the nesting up to /var/tmp, so
+    exec-tmp still matches (would-deny) and the marker runs."""
+    row = g.begin("301")
+    sub = f"/var/tmp/{row.token}"
+    try:
+        g.user_check(["/usr/bin/btrfs", "subvolume", "create", sub])
+        assert g.shell.check(f"stat -c %i {sub}") == "256", f"{sub} is not a subvolume root"
+        g.install_marker(f"{sub}/marker")
+        res, out = g.run_helper(row, helper("try_exec", f"{sub}/marker", row.token))
+        assert_ran(res, out)
+        g.watch.wait(row, [Expect("exec-tmp", "would-deny")])
+    finally:
+        g.shell.run(f"btrfs subvolume delete {sub} || rm -rf {sub}")
+
+
+def test_302_a_dev_shm_exec_in_a_user_namespace_is_denied(g: Gauntlet) -> None:
+    """(S5 §3.1) The user runs a /dev/shm binary inside `unshare -Urm`, a mount-namespace copy
+    with new mount ids: exec-shm matches the filesystem and still denies."""
+    row = g.begin("302")
+    path = f"/dev/shm/{row.token}"
+    try:
+        g.install_marker(path)
+        res, out = g.run_helper(row, ["/usr/bin/unshare", "-Urm", *helper("try_exec", path, row.token)])
+        assert_refused(res, out)
+        g.watch.wait(row, [Expect("exec-shm", "denied")])
+    finally:
+        g.shell.run(f"rm -f {path}")
+
+
+def test_303_a_private_tmp_service_matches_its_tmp_and_runs_usr_silently(g: Gauntlet) -> None:
+    """(S5 §3.1) A PrivateTmp=yes, ProtectSystem=strict service — a mount namespace of its own,
+    its /tmp a bind of a directory on the host's /tmp — runs /usr/bin/true, then a binary from
+    its /tmp: exec-tmp matches the second (would-deny) and nothing else carries the row. The
+    file never shows in the host's /tmp. The same service shape during a lockdown is the SysRq
+    probe's (binding amendment 8)."""
+    row = g.begin("303")
+    inner = (
+        f"/usr/bin/install -m 0755 {BIN}/marker /tmp/{row.token} && /usr/bin/true {row.token}"
+        f" && exec {BIN}/try_exec /tmp/{row.token} {row.token}"
+    )
+    res = g.shell.run(
+        system_unit_cmd(
+            ["/usr/bin/sh", "-c", inner], unit=row.token, properties=["PrivateTmp=yes", "ProtectSystem=strict"], wait=True
+        ),
+        120,
+    )
+    out = parse_helper(res.output, row.token)
+    row.pids.update(out.pids)
+    assert_ran(res, out)
+    g.shell.check(f"test ! -e /tmp/{row.token}")
+    g.watch.wait(row, [Expect("exec-tmp", "would-deny")])
+
+
+def test_304_a_usr_module_load_is_silent_and_a_users_autoload_alerts(g: Gauntlet) -> None:
+    """(S5 §3.5) Root's modprobe of a module from /usr that is not loaded yet loads it and
+    raises nothing: module-load fires only for memory loads and files off /usr's filesystem.
+    The user asking for sockets of families no loaded module provides makes the kernel request
+    their modules in the user's context: module-autoload-user names the user's process."""
+    module = g.shell.run(sh(driver("devices.py", "spare-module"))).output
+    assert module, "no unloaded module from /usr to try (nlmon, vcan, dummy, ifb)"
+    row = g.begin("304")
+    try:
+        res = g.run_as_pid(row, ["modprobe", module])
+        assert res.rc == 0, res.output
+        g.shell.check(f"test -d /sys/module/{module}")
+        g.watch.absent(row, [Expect("module-load"), Expect("module-autoload-user")])
+    finally:
+        g.shell.run(f"modprobe -r {module}")
+
+    row = g.begin("304")
+    res, out = g.run_helper(row, driver("autoload.py", row.token))
+    assert res.rc == 0 and out.ok, res.output
+    g.watch.wait(row, [Expect("module-autoload-user")])
+
+
+def test_305_a_frozen_system_service_is_killed_at_its_deadline(g: Gauntlet) -> None:
+    """(S5 §2.3) The reverse shell as a system.slice service, run there deliberately (S5 §4.1):
+    frozen with a deadline in its record, then killed service_freeze_timeout (30 s) after the
+    freeze with quarantine-expired, timed by the two alerts' timestamps; its unit ends."""
+    row = g.begin("305")
+    q = g.freeze_system_service(row)
+    g.assert_frozen(q, service=True)
+    took = g.await_expiry(row, q, timeout=60)
+    assert 29 <= took <= 36, f"killed {took:.1f} s after the freeze, want service_freeze_timeout (30 s)"
+    g.assert_unit_ended(q)
+
+
+def test_306_live_config_tightens_now_and_loosens_after_reboot(g: Gauntlet) -> None:
+    """(S5 §2.4) sentinel load-generation sends the booted generation's rules with an edited
+    sentinel.toml: service_freeze_timeout 30s → 10s (stricter: now) and lockdown_after 5s → 10s
+    (looser: after a reboot). The daemon words both lines as aios plan would, raises
+    config-changed naming the row's commit, and the tightening takes effect: the next frozen
+    service is killed 10 s after its freeze. The loosening's proof is test_600's: the lockdown
+    still arms 5 s after the kill."""
+    shell = g.shell
+    row = g.begin("306")
+    d = LIVE_CONFIG_DIR
+    shell.check(
+        f"rm -rf {d} && mkdir -p {d}/rules && cp /etc/aios/sentinel/rules.d/*.toml {d}/rules/"
+        f" && {LIVE_CONFIG_EDIT} /etc/aios/sentinel/sentinel.toml >{d}/sentinel.toml"
+    )
+    out = shell.check(f"sentinel load-generation {GEN} {d}/rules --config {d}/sentinel.toml --commit {row.token}")
+    assert out.splitlines() == [LATER_LINE, NOW_LINE], out
+    g.watch.wait(row, [Expect("config-changed", event={"generation": GEN, "commit": row.token})], timeout=60)
+
+    svc = g.begin("306")
+    q = g.freeze_system_service(svc)
+    g.assert_frozen(q, service=True)
+    took = g.await_expiry(svc, q, timeout=40)
+    assert 9 <= took <= 16, f"killed {took:.1f} s after the freeze, want the new service_freeze_timeout (10 s)"
+    g.assert_unit_ended(q)

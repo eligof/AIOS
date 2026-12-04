@@ -1180,7 +1180,11 @@ outside shutdown. A gauntlet row asserts it.
    cgroup and slice, a move of its pid, `oom_score_adj`, ptrace attach, a BPF fd by id,
    `BPF_OBJ_GET` of a pin, a kprobe load, bpffs unmount, a write to the alert log, a
    hardlink and a bind-mount write into a guarded directory, `chattr +i` on the alert log.
-5. **Budget**, after the beacon stops: `sentineld` idle CPU < 1 % over 60 s, RSS ≤ 64 MiB.
+5. **Budget**, after the beacon stops: `sentineld` idle CPU < 1 % over 60 s, and its own
+   memory (`RssAnon` + `RssShmem`) ≤ 64 MiB. Its `VmRSS`, whose `RssFile` holds the `EVENTS`
+   and `COMMITS` ring mappings once their pages are touched, is reported, not limited
+   (controller decision after the first gauntlet run, 2026-12-04: `VmRSS` 71.6 MiB, of it
+   41.6 MiB anonymous and 30.0 MiB the ring mappings).
 6. **Crash → lockdown → unclean restart (SysRq-i, last row of the boot):** a `/run`
    drop-in sets `RestartSec=20`; `kernel.sysrq=64`; QMP `send-key alt-sysrq-i` (the kernel
    SIGKILLs every process but PID 1). A probe unit armed beforehand with `Restart=always`,

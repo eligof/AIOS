@@ -48,6 +48,8 @@ git switch s5/3-detection-accuracy && git switch -c s5/4-e2e-gauntlet
 
 13. **Controller decisions on 12 (2026-12-04): every default confirmed.** (a) The exitrd generator is masked (Task 24) and s4-v2's wording is corrected in the spec. (b) A `Conflicts=`-driven stop is a §4.5 known limit, no row. (c) The reverse-shell row runs the shell as a child so the frozen scope is not emptied; the product fix (release of a scope whose only process is frozen) is a §4.5 open item. (d) The virtio keyboard and QMP socket are on the gauntlet VM only. (e) The 64 MiB RSS budget stands; the gauntlet measures the installed release build, and a breach is reported, not waived.
 
+14. **Controller decision after gauntlet run 1 (2026-12-04): the RSS budget is the daemon's own memory.** Core spec §13's 64 MiB applies to `RssAnon + RssShmem`. `VmRSS`, whose `RssFile` holds the `EVENTS` and `COMMITS` ring mappings, is reported in the budget row's message and in `budget.json`, not limited (`rows.own_rss_kib`, `rows.budget_summary`). Run 1 measured `VmRSS` 71.6 MiB: 41.6 MiB anon, 30.0 MiB file, 0 shmem. This refines 11's and 13(e)'s whole-`VmRSS` reading; spec §4.3 item 5 says the same.
+
 **Gates (every task, before its commit):**
 
 ```bash

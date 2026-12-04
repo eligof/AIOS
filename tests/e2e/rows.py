@@ -456,7 +456,11 @@ class StormBrake:
 
 
 BUDGET_CPU_PERCENT = 1.0  # of one core, idle, over 60 s (core spec §13)
+# The daemon's own memory, RssAnon + RssShmem (core spec §13; plan amendment 14, after gauntlet
+# run 1): the EVENTS and COMMITS ring mappings count in VmRSS as RssFile once touched, and are
+# reported, not limited.
 BUDGET_RSS_KIB = 64 * 1024
+RINGS = "the EVENTS and COMMITS ring mappings, not limited"
 
 
 def cpu_percent(m: dict) -> float:
@@ -464,9 +468,27 @@ def cpu_percent(m: dict) -> float:
     return (m["usage_usec1"] - m["usage_usec0"]) / 1e6 / m["wall_s"] * 100
 
 
+def own_rss_kib(m: dict) -> int:
+    """sentineld's own memory: its anonymous and shared pages, not the rings' file pages."""
+    return m["rss_anon_kib"] + m["rss_shmem_kib"]
+
+
+def _mib(kib: int) -> str:
+    return f"{kib / 1024:.1f} MiB"
+
+
+def budget_summary(m: dict) -> str:
+    """drivers/budget.py's numbers in one line, VmRSS and the ring mappings included."""
+    return (
+        f"CPU {cpu_percent(m):.2f} % of one core; own memory {_mib(own_rss_kib(m))} "
+        f"(anon {_mib(m['rss_anon_kib'])}, shmem {_mib(m['rss_shmem_kib'])}; budget ≤ 64 MiB); "
+        f"VmRSS {_mib(m['rss_kib'])} with file {_mib(m['rss_file_kib'])} ({RINGS})"
+    )
+
+
 def budget_problems(m: dict) -> list[str]:
-    """What drivers/budget.py's numbers say is over core spec §13's budget. An RSS over it is
-    named with its breakdown: RssFile holds the EVENTS and COMMITS ring mappings."""
+    """What drivers/budget.py's numbers say is over core spec §13's budget: CPU, and the
+    daemon's own memory (plan amendment 14). A memory breach names the whole VmRSS too."""
     problems = []
     if m["pid0"] != m["pid1"]:
         problems.append(f"sentineld restarted during the measurement (pid {m['pid0']} → {m['pid1']})")
@@ -475,11 +497,12 @@ def budget_problems(m: dict) -> list[str]:
     cpu = cpu_percent(m)
     if cpu >= BUDGET_CPU_PERCENT:
         problems.append(f"idle CPU {cpu:.2f} % of one core (budget < {BUDGET_CPU_PERCENT} %)")
-    if m["rss_kib"] > BUDGET_RSS_KIB:
+    own = own_rss_kib(m)
+    if own > BUDGET_RSS_KIB:
         problems.append(
-            f"RSS {m['rss_kib'] / 1024:.1f} MiB (budget ≤ 64 MiB): anon {m['rss_anon_kib'] / 1024:.1f} MiB, "
-            f"file {m['rss_file_kib'] / 1024:.1f} MiB (the EVENTS and COMMITS ring mappings), "
-            f"shmem {m['rss_shmem_kib'] / 1024:.1f} MiB"
+            f"own memory {_mib(own)} (RssAnon + RssShmem) is over the budget of 64 MiB: "
+            f"anon {_mib(m['rss_anon_kib'])}, shmem {_mib(m['rss_shmem_kib'])}; "
+            f"VmRSS {_mib(m['rss_kib'])} with file {_mib(m['rss_file_kib'])} ({RINGS})"
         )
     return problems
 

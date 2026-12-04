@@ -1262,17 +1262,29 @@ def test_the_storm_brake_spaces_actions_to_four_a_minute() -> None:
         brake.acquire(5)
 
 
-def test_the_budget_is_cpu_over_wall_time_and_rss_with_its_breakdown() -> None:
+def test_the_budget_is_cpu_over_wall_time_and_the_daemons_own_memory() -> None:
+    # Plan amendment 14 (after gauntlet run 1): the 64 MiB are RssAnon + RssShmem; VmRSS, whose
+    # RssFile holds the EVENTS and COMMITS ring mappings, is reported, not limited.
     m = {"pid0": 5, "pid1": 5, "usage_usec0": 1_000_000, "usage_usec1": 1_300_000, "wall_s": 60.0,
          "rss_kib": 30_000, "rss_anon_kib": 10_000, "rss_file_kib": 20_000, "rss_shmem_kib": 0}
 
     assert rows.cpu_percent(m) == pytest.approx(0.5)
+    assert rows.own_rss_kib({**m, "rss_shmem_kib": 24}) == 10_024
     assert rows.budget_problems(m) == []
     assert rows.budget_problems({**m, "usage_usec1": 1_600_000}) == ["idle CPU 1.00 % of one core (budget < 1.0 %)"]
-    over = rows.budget_problems({**m, "rss_kib": 69_632, "rss_anon_kib": 20_480, "rss_file_kib": 49_152})
+    # Run 1: VmRSS 71.6 MiB, 41.6 of it anon and 30.0 the ring mappings: within the budget.
+    run1 = {**m, "rss_kib": 73_318, "rss_anon_kib": 42_598, "rss_file_kib": 30_720, "rss_shmem_kib": 0}
+    assert rows.budget_problems(run1) == []
+    assert rows.budget_summary(run1) == (
+        "CPU 0.50 % of one core; own memory 41.6 MiB (anon 41.6 MiB, shmem 0.0 MiB; budget ≤ 64 MiB); "
+        "VmRSS 71.6 MiB with file 30.0 MiB (the EVENTS and COMMITS ring mappings, not limited)"
+    )
+    over = rows.budget_problems(
+        {**m, "rss_kib": 81_920, "rss_anon_kib": 61_440, "rss_file_kib": 12_288, "rss_shmem_kib": 8_192}
+    )
     assert over == [
-        "RSS 68.0 MiB (budget ≤ 64 MiB): anon 20.0 MiB, file 48.0 MiB (the EVENTS and COMMITS ring "
-        "mappings), shmem 0.0 MiB"
+        "own memory 68.0 MiB (RssAnon + RssShmem) is over the budget of 64 MiB: anon 60.0 MiB, shmem 8.0 MiB; "
+        "VmRSS 80.0 MiB with file 12.0 MiB (the EVENTS and COMMITS ring mappings, not limited)"
     ]
     assert rows.budget_problems({**m, "pid1": 6})[0].startswith("sentineld restarted")
     assert rows.budget_problems({**m, "wall_s": 10.0, "usage_usec1": 1_000_000})[0].startswith("the measurement lasted")

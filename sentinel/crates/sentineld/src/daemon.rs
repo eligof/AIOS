@@ -186,11 +186,24 @@ impl Daemon {
         self.kernel_rules.loaded(at, &self.rules);
     }
 
-    /// The snapshot the read methods answer from.
-    pub fn read_view(&self) -> crate::varlink::ReadView {
-        crate::varlink::ReadView {
+    /// Everything the read methods answer from, read here: tests only. The
+    /// daemon reads the store with its lock released ([`Daemon::read_source`]).
+    #[cfg(test)]
+    pub(crate) fn read_view(&self) -> crate::varlink::ReadView {
+        self.read_source(crate::varlink::StoreRead::Chain).view()
+    }
+
+    /// What a read method needs, under the daemon lock: the Status
+    /// snapshot, the quarantine list and, when it reads the store, the
+    /// store's files as they are now -- read after the lock is released
+    /// (S5 §2.6, review).
+    pub fn read_source(&self, store: crate::varlink::StoreRead) -> crate::varlink::ReadSource {
+        use crate::varlink::StoreRead;
+        crate::varlink::ReadSource {
             status: self.status.clone(),
-            alerts: self.store.read_all().unwrap_or_default(),
+            store: (store != StoreRead::Nothing)
+                .then(|| self.store.snapshot().map_err(|e| e.to_string())),
+            verify: store == StoreRead::Chain,
             quarantines: self
                 .quarantines
                 .list()
@@ -205,7 +218,6 @@ impl Daemon {
                     })
                 })
                 .collect(),
-            chain: self.store.verify().map_err(|e| e.to_string()),
         }
     }
 
@@ -1773,5 +1785,63 @@ match = { dest = ["10.0.2.99/32"], port = [9] }
             d.store.read_all().unwrap().is_empty(),
             "an unknown kind must not be dispatched as an exec"
         );
+    }
+
+    // S5 §2.6 (review): a read method holds the daemon lock only to copy
+    // what it needs; the store is read with the lock released, so a big
+    // store cannot stall the drain, and with it the heartbeat.
+    #[test]
+    fn a_read_method_reads_the_store_with_the_daemon_lock_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(dir.path());
+        d.raise_unguarded(true, false, 1_700_000_000_000);
+        let id = d.store.read_all().unwrap()[0].id.clone();
+        let daemon = std::sync::Arc::new(std::sync::Mutex::new(d));
+        let handover = crate::handover::Handover::default();
+        for (method, params, want) in [
+            (
+                "ListAlerts",
+                serde_json::json!({}),
+                "unguarded-start".to_string(),
+            ),
+            ("GetAlert", serde_json::json!({ "id": id }), id.clone()),
+            (
+                "VerifyChain",
+                serde_json::json!({}),
+                r#""ok":true"#.to_string(),
+            ),
+        ] {
+            let free = std::rc::Rc::new(std::cell::Cell::new(None));
+            {
+                let (free, daemon) = (free.clone(), daemon.clone());
+                crate::alert::READ_HOOK.set(Some(Box::new(move || {
+                    free.set(Some(daemon.try_lock().is_ok()))
+                })));
+            }
+            let out = crate::varlink::read_reply(method, &params, &daemon, &handover);
+            assert_eq!(
+                free.get(),
+                Some(true),
+                "{method}: the store was read under the lock"
+            );
+            let out = String::from_utf8_lossy(&out);
+            assert!(out.contains(&want), "{method}: {out}");
+        }
+    }
+
+    #[test]
+    fn status_and_the_quarantine_list_read_no_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _k) = daemon(dir.path());
+        let daemon = std::sync::Mutex::new(d);
+        let handover = crate::handover::Handover::default();
+        for method in ["Status", "ListQuarantine"] {
+            crate::alert::READ_HOOK.set(Some(Box::new(|| panic!("the store was read"))));
+            crate::varlink::read_reply(method, &serde_json::json!({}), &daemon, &handover);
+            assert!(
+                crate::alert::READ_HOOK.take().is_some(),
+                "{method} read the store"
+            );
+        }
     }
 }

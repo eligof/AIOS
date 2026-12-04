@@ -86,8 +86,8 @@ fn next_event(
 /// release build): when that path appears the drain stops iterating,
 /// holding no lock, as a wedged daemon would -- seen before every batch, so
 /// a backlog left by a flood does not put it off. A poisoned lock -- a thread
-/// panicked holding the daemon -- stops it too, so the heartbeat stops and
-/// the lockdown arms, as it did when the heartbeat took the daemon lock.
+/// panicked holding the daemon, which the panic hook should already have
+/// prevented -- ends the daemon ([`threads::fatal`]), for systemd to restart.
 pub fn drain(
     ring: &mut aya::maps::RingBuf<aya::maps::MapData>,
     daemon: std::sync::Arc<std::sync::Mutex<daemon::Daemon>>,
@@ -100,7 +100,7 @@ pub fn drain(
     use std::os::fd::AsRawFd;
     use std::sync::atomic::Ordering;
 
-    const POISONED: &str = "sentineld: the daemon's state is poisoned; the drain stops";
+    const POISONED: &str = "the daemon's state is poisoned";
     let fd = ring.as_raw_fd();
     let mut quiet_rounds = 0u32;
     while !stop.load(Ordering::Relaxed) {
@@ -125,8 +125,7 @@ pub fn drain(
             handover.yield_to_waiters();
             let n = {
                 let (Ok(mut d), Ok(mut k)) = (daemon.lock(), kernel.lock()) else {
-                    eprintln!("{POISONED}");
-                    return;
+                    threads::fatal(POISONED);
                 };
                 let t0 = std::time::Instant::now();
                 take_batch(
@@ -144,8 +143,7 @@ pub fn drain(
             quiet_rounds = 0;
             handover.yield_to_waiters();
             let (Ok(mut d), Ok(mut k)) = (daemon.lock(), kernel.lock()) else {
-                eprintln!("{POISONED}");
-                return;
+                threads::fatal(POISONED);
             };
             d.check_drops(k.as_mut());
         }

@@ -155,6 +155,76 @@ pub struct ReadView {
     pub chain: Result<usize, String>,
 }
 
+/// What a read method reads from the alert store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreRead {
+    /// Nothing: `Status`, `ListQuarantine`.
+    Nothing,
+    /// The records: `ListAlerts`, `GetAlert`.
+    Alerts,
+    /// The records and the chain walk: `VerifyChain`.
+    Chain,
+}
+
+impl StoreRead {
+    pub fn of(method: &str) -> StoreRead {
+        match method {
+            "ListAlerts" | "GetAlert" => StoreRead::Alerts,
+            "VerifyChain" => StoreRead::Chain,
+            _ => StoreRead::Nothing,
+        }
+    }
+}
+
+/// What a read method needs, copied under the daemon lock; the store is
+/// read and verified by [`ReadSource::view`], after it is released.
+pub struct ReadSource {
+    pub status: Option<crate::status::Status>,
+    pub quarantines: Vec<serde_json::Value>,
+    pub store: Option<Result<crate::alert::Snapshot, String>>,
+    pub verify: bool,
+}
+
+impl ReadSource {
+    /// Read (and walk) the store's snapshot: the slow part, lock-free.
+    pub fn view(self) -> ReadView {
+        let read = self
+            .store
+            .map(|s| s.and_then(|s| s.read_all().map_err(|e| e.to_string())));
+        let chain = match (&read, self.verify) {
+            (Some(Ok(all)), true) => crate::alert::verify_chain(all).map_err(|e| e.to_string()),
+            (Some(Err(e)), true) => Err(e.clone()),
+            _ => Ok(0),
+        };
+        ReadView {
+            status: self.status,
+            alerts: read.and_then(Result::ok).unwrap_or_default(),
+            quarantines: self.quarantines,
+            chain,
+        }
+    }
+}
+
+/// Answer a read method (S5 §2.6, review). The daemon lock is held only to
+/// copy what the method needs -- Status reads its snapshot, kept by the
+/// upkeep thread, and no store at all; the store is read and verified
+/// after the lock is released, so however big it grows (an unprivileged
+/// user can grow it) the drain goes on, and with it the heartbeat.
+pub fn read_reply(
+    method: &str,
+    params: &serde_json::Value,
+    daemon: &Mutex<crate::daemon::Daemon>,
+    handover: &crate::handover::Handover,
+) -> Vec<u8> {
+    let source = {
+        let Ok(d) = handover.lock(daemon) else {
+            return encode_error("Internal", serde_json::json!({"error": "state poisoned"}));
+        };
+        d.read_source(StoreRead::of(method))
+    };
+    dispatch_read(method, params, &source.view())
+}
+
 impl Default for ReadView {
     fn default() -> ReadView {
         ReadView {
@@ -492,6 +562,10 @@ fn stream_alerts(stream: &mut UnixStream, svc: &Arc<Service>) {
 fn handle(method: &str, params: &serde_json::Value, svc: &Arc<Service>) -> Vec<u8> {
     use crate::action;
 
+    if !requires_root(method) {
+        // It changes nothing: a read, mostly without the lock.
+        return read_reply(method, params, &svc.daemon, &svc.handover);
+    }
     let mut d = match svc.handover.lock(&svc.daemon) {
         Ok(d) => d,
         Err(_) => return encode_error("Internal", serde_json::json!({"error": "state poisoned"})),
@@ -554,10 +628,7 @@ fn handle(method: &str, params: &serde_json::Value, svc: &Arc<Service>) -> Vec<u
                 svc.kernel.clone(),
             ))
         }
-        other => {
-            let view = d.read_view();
-            dispatch_read(other, params, &view)
-        }
+        other => encode_error("MethodNotFound", serde_json::json!({ "method": other })),
     }
 }
 

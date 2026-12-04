@@ -93,6 +93,11 @@ struct Cli {
     #[cfg(debug_assertions)]
     #[arg(long, hide = true)]
     test_wedge_drain_on: Option<PathBuf>,
+    /// Debug builds only: a thread that holds no lock panics when this path
+    /// appears (S5 §2.6, review): the daemon must exit, not lose the thread.
+    #[cfg(debug_assertions)]
+    #[arg(long, hide = true)]
+    test_panic_on: Option<PathBuf>,
 }
 
 /// Where PID 1's files are on the system (S5 §1.2).
@@ -185,6 +190,8 @@ fn take_sigterm(set: libc::sigset_t, shutdown: Option<sentinel_common::wire::Fil
 fn main() -> Result<()> {
     // Before any thread exists, so every thread inherits the mask.
     let sigterm = block_sigterm();
+    // A panic in any thread ends the daemon, for systemd to restart it.
+    sentineld::threads::exit_on_panic();
     let cli = Cli::parse();
 
     // 1. Configuration. An absent file means the documented defaults (§11.1).
@@ -259,6 +266,15 @@ fn main() -> Result<()> {
                 eprintln!("sentineld: test crash ({} appeared)", path.display());
                 // SAFETY: _exit ends the process at once, as a crash would.
                 unsafe { libc::_exit(137) };
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        })?;
+    }
+    #[cfg(debug_assertions)]
+    if let Some(path) = cli.test_panic_on.clone() {
+        sentineld::threads::start("test-panic", move || loop {
+            if path.exists() {
+                panic!("test panic ({} appeared)", path.display());
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         })?;
@@ -549,5 +565,11 @@ mod tests {
         assert_eq!(parsed.is_ok(), cfg!(debug_assertions));
         let none = Cli::try_parse_from(["sentineld"]).unwrap();
         assert_eq!(wedge_trigger(&none), None);
+    }
+
+    #[test]
+    fn the_panic_trigger_parses_only_in_debug_builds() {
+        let parsed = Cli::try_parse_from(["sentineld", "--test-panic-on", "/x"]);
+        assert_eq!(parsed.is_ok(), cfg!(debug_assertions));
     }
 }

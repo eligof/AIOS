@@ -502,6 +502,14 @@ fn main() -> Result<()> {
         sentineld::threads::start("upkeep", move || {
             while !stop.load(Ordering::Relaxed) {
                 std::thread::sleep(HEARTBEAT_INTERVAL);
+                // Quarantine deadlines (S5 §2.3): through the hand-over, so
+                // no flood holds one off. Daemon before kernel, the one lock
+                // order.
+                if let Ok(mut d) = handover.lock(&daemon) {
+                    if let Ok(mut k) = kernel.lock() {
+                        d.expire_quarantines(k.as_mut());
+                    }
+                }
                 // Daemon before kernel, the one lock order.
                 if let Some(mut d) = handover.try_lock(&daemon) {
                     if let Ok(k) = kernel.try_lock() {

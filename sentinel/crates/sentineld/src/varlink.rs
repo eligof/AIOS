@@ -593,10 +593,15 @@ fn handle(method: &str, params: &serde_json::Value, svc: &Arc<Service>) -> Vec<u
                 Ok(()) => {
                     if method == "Kill" {
                         // A killed quarantine stays listed until its cgroup is
-                        // gone, so put it back with the flag set.
+                        // gone, so put it back with the flag set, and record
+                        // that, so a restart does not freeze it again.
                         let mut q = q;
                         q.killed = true;
+                        q.deadline_ns = None;
+                        d.record_quarantine(&q);
                         d.quarantines.insert(q);
+                    } else {
+                        d.forget_quarantine(id);
                     }
                     quarantine_result(Ok(()), id)
                 }

@@ -445,6 +445,101 @@ impl Daemon {
         self.run = Some(run);
     }
 
+    /// `service_freeze_timeout` in force, in ns (validated at load).
+    pub fn service_freeze_timeout_ns(&self) -> u64 {
+        sentinel_rules::validate::parse_duration_ms(&self.config.service_freeze_timeout)
+            .unwrap_or(30_000)
+            .saturating_mul(1_000_000)
+    }
+
+    /// Write a quarantine's record (S5 §2.3). A failure is logged: the
+    /// quarantine itself stands, only a restart would not know it.
+    pub fn record_quarantine(&self, q: &action::Quarantine) {
+        if let Some(run) = &self.run {
+            if let Err(e) = run.save_record(q) {
+                eprintln!("sentineld: cannot record quarantine {}: {e}", q.alert_id);
+            }
+        }
+    }
+
+    /// Drop a released quarantine's record.
+    pub fn forget_quarantine(&self, id: &str) {
+        if let Some(run) = &self.run {
+            if let Err(e) = run.remove_record(id) {
+                eprintln!("sentineld: cannot drop the record of quarantine {id}: {e}");
+            }
+        }
+    }
+
+    /// Register a new quarantine (S5 §2.3): stamp its freeze time, give it a
+    /// deadline when it holds a service's process, and record it.
+    fn add_quarantine(&mut self, mut q: action::Quarantine, k: &dyn Kernel) {
+        q.frozen_at_ns = k.boottime_ns();
+        if !q.killed && q.holds_a_service() {
+            q.deadline_ns = Some(
+                q.frozen_at_ns
+                    .saturating_add(self.service_freeze_timeout_ns()),
+            );
+        }
+        self.record_quarantine(&q);
+        self.quarantines.insert(q);
+    }
+
+    /// Kill every quarantine past its deadline, with an alert each (S5
+    /// §2.3). Called every upkeep tick. The deadline is dropped whatever the
+    /// kill did, so a failed kill is one critical alert, not one per tick.
+    pub fn expire_quarantines(&mut self, k: &mut dyn Kernel) {
+        let now = k.boottime_ns();
+        let due: Vec<String> = self
+            .quarantines
+            .list()
+            .into_iter()
+            .filter(|q| !q.killed && q.deadline_ns.is_some_and(|d| now >= d))
+            .map(|q| q.alert_id.clone())
+            .collect();
+        for id in due {
+            let Some(mut q) = self.quarantines.take(&id) else {
+                continue;
+            };
+            let result = action::kill_quarantine(k, &q);
+            q.deadline_ns = None;
+            q.killed = result.is_ok();
+            let (severity, outcome, message) = match &result {
+                Ok(()) => (
+                    "high",
+                    "killed",
+                    format!(
+                        "quarantine {id} held a service's process past service_freeze_timeout \
+                         ({}): killed",
+                        self.config.service_freeze_timeout
+                    ),
+                ),
+                Err(e) => (
+                    "critical",
+                    "failed",
+                    format!(
+                        "quarantine {id} is past service_freeze_timeout and could not be \
+                         killed: {e}"
+                    ),
+                ),
+            };
+            let mut a = self.blank_alert("quarantine-expired", severity, outcome);
+            a.ts = Self::format_ts(k.wall_ms());
+            a.action = "kill".to_string();
+            a.message = message;
+            a.event = serde_json::json!({
+                "on": "quarantine",
+                "quarantine": id,
+                "cgroup": q.cgroup,
+                "pids": q.pids,
+                "timeout": self.config.service_freeze_timeout,
+            });
+            self.record_quarantine(&q);
+            self.quarantines.insert(q);
+            self.raise(a);
+        }
+    }
+
     /// An alert that is not a rule hit: a lockdown report, a brake, an
     /// overflow, a configuration change.
     pub fn blank_alert(&self, rule: &str, severity: &str, outcome: &str) -> Alert {
@@ -778,7 +873,7 @@ impl Daemon {
         }
         self.raise(a);
         if let Some(q) = quarantine {
-            self.quarantines.insert(q);
+            self.add_quarantine(q, k);
         }
     }
 
@@ -825,7 +920,7 @@ impl Daemon {
         }
         self.raise(a);
         if let Some(q) = quarantine {
-            self.quarantines.insert(q);
+            self.add_quarantine(q, k);
         }
     }
 }
@@ -946,6 +1041,121 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
                 },
             },
         }
+    }
+
+    fn with_run(d: &mut Daemon, dir: &std::path::Path) {
+        d.set_run_dir(crate::rundir::RunDir::open(&dir.join("run")).unwrap());
+    }
+
+    const SERVICE: &str = "/sys/fs/cgroup/system.slice/foo.service";
+
+    #[test]
+    fn a_frozen_service_gets_a_deadline_and_a_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        with_run(&mut d, tmp.path());
+        k.pid_cgroups.insert(200, SERVICE.to_string());
+        k.advance_ms(1_000);
+        d.on_event(&exec_event(200), k.as_mut());
+        let q = d.quarantines.list()[0].clone();
+        assert_eq!(q.frozen_at_ns, 1_000_000_000);
+        assert_eq!(
+            q.deadline_ns,
+            Some(31_000_000_000),
+            "1 s + the 30 s default"
+        );
+        let (records, warnings) = d.run.as_ref().unwrap().records();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(records[&q.alert_id], q);
+    }
+
+    #[test]
+    fn a_frozen_session_process_gets_no_deadline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        with_run(&mut d, tmp.path());
+        d.on_event(&exec_event(200), k.as_mut());
+        let q = d.quarantines.list()[0].clone();
+        assert_eq!(q.deadline_ns, None, "session-2.scope is not a service");
+        assert!(d
+            .run
+            .as_ref()
+            .unwrap()
+            .records()
+            .0
+            .contains_key(&q.alert_id));
+    }
+
+    #[test]
+    fn a_quarantine_past_its_deadline_is_killed_once_with_an_alert() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        with_run(&mut d, tmp.path());
+        k.pid_cgroups.insert(200, SERVICE.to_string());
+        d.on_event(&exec_event(200), k.as_mut());
+        let id = d.quarantines.list()[0].alert_id.clone();
+        let cgroup = d.quarantines.list()[0].cgroup.clone();
+
+        k.advance_ms(29_999);
+        d.expire_quarantines(k.as_mut());
+        assert!(!k.killed.contains(&cgroup), "not before the deadline");
+
+        k.advance_ms(1);
+        d.expire_quarantines(k.as_mut());
+        assert!(k.killed.contains(&cgroup));
+        let q = d.quarantines.get(&id).unwrap().clone();
+        assert!(q.killed);
+        assert_eq!(q.deadline_ns, None);
+        assert_eq!(
+            d.run.as_ref().unwrap().records().0[&id],
+            q,
+            "the record says killed"
+        );
+        let expired: Vec<Alert> = d
+            .read_view()
+            .alerts
+            .into_iter()
+            .filter(|a| a.rule == "quarantine-expired")
+            .collect();
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].severity, "high");
+        assert_eq!(expired[0].outcome, "killed");
+        assert_eq!(expired[0].event["quarantine"], id.as_str());
+
+        k.advance_ms(10_000);
+        d.expire_quarantines(k.as_mut());
+        let again = d
+            .read_view()
+            .alerts
+            .iter()
+            .filter(|a| a.rule == "quarantine-expired")
+            .count();
+        assert_eq!(again, 1, "an expired quarantine is killed once");
+    }
+
+    #[test]
+    fn a_failed_expiry_kill_is_one_critical_alert() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        k.pid_cgroups.insert(200, SERVICE.to_string());
+        d.on_event(&exec_event(200), k.as_mut());
+        let id = d.quarantines.list()[0].alert_id.clone();
+        k.fail_all_prefixed = Some("cgroup_kill".to_string());
+        k.advance_ms(30_000);
+        d.expire_quarantines(k.as_mut());
+        d.expire_quarantines(k.as_mut());
+        let failed: Vec<Alert> = d
+            .read_view()
+            .alerts
+            .into_iter()
+            .filter(|a| a.rule == "quarantine-expired")
+            .collect();
+        assert_eq!(failed.len(), 1, "a failed kill is not retried every tick");
+        assert_eq!(failed[0].severity, "critical");
+        assert_eq!(failed[0].outcome, "failed");
+        let q = d.quarantines.get(&id).unwrap();
+        assert!(!q.killed);
+        assert_eq!(q.deadline_ns, None);
     }
 
     /// An event the kernel marked as a self-guard event. The zeroed exec

@@ -333,34 +333,35 @@ Measured on the e2e VM (4 GiB RAM) after the gauntlet: `sentineld` idle CPU belo
 | Kernel build | `cargo xtask build` in `make check` | The kernel object builds; the verifier only runs in the VM |
 | `aios-cli` | existing golden tests | `[sentinel]` validation, rule-file validation through `sentinel-rules`, plan diff summary, rendered `/etc/aios/sentinel/`, the `LoadGeneration` call after apply (fake runner) |
 | Shell | bats | `aios-health.sh` with Sentinel enabled/disabled, active/inactive/degraded |
-| E2E | `tests/e2e/test_sentinel.py`, same VM run, after the Base ISO tests | below |
+| E2E | `tests/e2e/test_sentinel.py`, a suite of its own on a fresh install (`make e2e` after the Base ISO tests, `make e2e-gauntlet` alone) | below |
 
-**E2E gauntlet.** The harness builds a read-only CD-ROM image (xorriso) holding the gauntlet scripts, small test payloads and a Sliver implant, and attaches it to the VM. Each technique runs as the test user unless noted, and the test then asserts the alert (rule id, outcome) through `sentinel alerts --json`:
+**E2E gauntlet** (S5 §4). `tests/e2e/test_sentinel.py` is a suite of its own: it installs the newest ISO into a VM of its own (`build/e2e/gauntlet/`, with a virtio keyboard and a QMP socket), attaches a read-only CD-ROM image (xorriso) holding static test helpers built on the host, the simulated beacon and guest drivers, and runs every row in that installation. Each row asserts its alert by rule id and its own pid or token, after a cursor, and its effect; after every row until the SysRq row the daemon it started with must still run, never restarted. User rows run in a scope of the test user's own manager.
 
 | Technique | Expected |
 |---|---|
+| Quiet start: Secure Boot `enabled (user)`, lockdown `[integrity]`; a benign workload (`git clone` of the manifest repo, `journalctl`, `usbguard list-rules`) | no alert of severity `medium` or above in this boot |
 | memfd loader (`memfd_create` + `fexecve`) | `exec-memfd`, denied |
-| Binary copied to `/dev/shm` and run | `exec-shm`, denied |
-| Binary run from `/tmp` | `exec-tmp`, would-deny, still runs |
+| Binary copied to `/dev/shm` and run; the same inside `unshare -Urm` | `exec-shm`, denied |
+| Binary run from `/tmp`, from `/var/tmp`, from a btrfs subvolume nested under `/var/tmp` | `exec-tmp`, would-deny, still runs |
 | Unlinked `O_TMPFILE` executed through `/proc/self/fd` | `exec-deleted`, denied |
-| `bash -i` with stdio on a TCP socket to the host (`/dev/tcp`), and a Python pty shell | `reverse-shell`, frozen; quarantine cgroup frozen; `release` and `kill` work |
-| `LD_PRELOAD=… /usr/bin/true` | `ld-preload` |
+| `bash -i` with stdio on a TCP socket to the host (`/dev/tcp`), and a Python pty shell | `reverse-shell`, frozen (no deadline: a scope); `release` and `kill` work |
+| `LD_PRELOAD=…` and `LD_AUDIT=…` (a library outside `/usr`) on `/usr/bin/true` | `ld-preload` |
 | Root ptrace attach to an unrelated process | `ptrace-other` |
-| Open `/dev/input/event*` (QEMU adds a virtio keyboard), `/dev/uinput` | `input-read`, `uinput-open` |
+| Open `/dev/input/event*` (QEMU's virtio keyboard), `/dev/uinput` | `input-read`, `uinput-open` |
 | Listener on `0.0.0.0` as the user | `user-listener` |
-| Write attempt on `~/.bashrc` (a read-only bind the user can't dodge, Base ISO §4.4) | `persistence-write` |
-| Script that connects to the host every 5 s ± 10 % | beacon detector |
-| 50 high-entropy subdomain lookups | dns_tunnel detector |
-| **Sliver** implant (beacon mode, mTLS to `sliver-server` on the host via QEMU user networking, 5 s interval), run from `/tmp` | `exec-tmp` (would-deny) and the beacon detector, both within 2 minutes |
-| Tamper as root: `kill -9 $(pidof sentineld)` | refused, critical alert |
-| Tamper: load a kprobe program (a static test loader on the image) | refused, critical alert |
-| Tamper: `systemctl stop aios-sentinel` | refused by systemd (`RefuseManualStop`) |
-| Tamper: write to `/var/log/aios/sentinel/alerts.jsonl` | refused |
-| Tamper: `systemctl kill -s SIGKILL aios-sentinel` | during the gap: a connect to the host and running a binary from `/home` both fail; after the restart: lockdown alert with both counts; `sentinel verify` passes |
-| Benign workload before the gauntlet: `aios apply` of a package, `git clone` of the manifest repo, `usbguard list-rules`, `journalctl`, `man` | no alert of severity `medium` or above |
-| Budget | CPU and RSS within §13 |
+| Write through a symlink into `~/.config/autostart/` (a read-only bind) | `persistence-write` |
+| 50 high-entropy subdomain lookups, resolved pointed at a host stub | `dns-tunnel` |
+| Simulated beacon (a static binary from the repository, run from `/tmp`, one connect to the host every 5 s ± 10 %) | `exec-tmp` (would-deny) and the beacon detector; the host accepted ≥ 6 connections |
+| A `PrivateTmp=yes`, `ProtectSystem=strict` service: exec from its `/tmp`, from `/usr` | `exec-tmp` would-deny; nothing |
+| `modprobe` of a `/usr` module as root; a user's socket of an unloaded family | nothing; `module-autoload-user` |
+| A reverse shell as a `system.slice` service | frozen, killed at `service_freeze_timeout` (`quarantine-expired`) |
+| `sentinel load-generation` shortening `service_freeze_timeout`, lengthening `lockdown_after` | `(now)` and `(after reboot)`; `config-changed`; the next frozen service dies at the new timeout |
+| Refusal sweep (23 cases): `kill -9`; `systemctl kill -s KILL`/`TERM`; `systemctl stop` of the unit and its slice; `cgroup.kill`/`cgroup.freeze`/`memory.max` on its cgroup and slice; moving it; `oom_score_adj`; ptrace attach; a BPF fd by id; `BPF_OBJ_GET`; a kprobe load, and libbpf's two-instruction feature probe; bpffs unmount; a write to, a hardlink of, a bind-mount write into, and `chattr +i` on the alert store | each refused: with a critical `self-guard` alert (the ptrace attach `ptrace-other` too), the feature probe with a low `bpf-probe-refused`, the stops by systemd with none; the daemon untouched |
+| Budget, idle, after the beacon stops | CPU < 1 % of one core over 60 s; own memory (`RssAnon + RssShmem`) ≤ 64 MiB (§13, §17.11); `VmRSS` reported |
+| SysRq-i through QMP (`kernel.sysrq=64`), the restart held off 20 s | during the gap a connect to the host and an exec off `/usr` fail with EPERM and `/usr` runs in a namespace copy; systemd restarts the daemon; after the restart `unclean-restart` and `lockdown-gap` with both counts; `sentinel verify` passes |
+| Clean reboot, a probe outliving the daemon to `systemd-shutdown`'s broadcast | at ~1 s an exec off `/usr` and a connect succeed, at ~7 s both fail with EPERM; no exitrd; no stall; the next boot quiet |
 
-The Sliver server is a pinned release (version and SHA-256 in the Makefile, fetched by `make tools` into `build/tools/`). The harness starts it on a free port and generates the implant through its operator interface before the VM boots.
+Nothing is fetched: the simulated beacon replaces the Sliver implant and its `make tools` download (S5 §0).
 
 ## 15. Repository layout additions
 
@@ -370,7 +371,7 @@ AIOS/
 ├─ manifest/sentinel/rules/      default.toml (§5.5)
 ├─ packaging/aios-sentinel/      PKGBUILD
 ├─ base/aios-health.sh           + Sentinel check (§11.5)
-└─ tests/e2e/                    test_sentinel.py, gauntlet/ (scripts, payload sources, image builder)
+└─ tests/e2e/                    test_sentinel.py, rows.py, hostnet.py, assets.py, gauntlet/ (src/: static helpers, drivers/: guest drivers)
 ```
 
 ## 16. Follow-ups (tracked, not blocking v0.1)
@@ -548,3 +549,41 @@ Recorded at the end of S4. Where S4 differs from its plan, the reason is the evi
 - aya-build's inner cargo build is not `--frozen`, so on a clean build host `-Z build-std` may fetch; and the embedded eBPF object keeps build paths, because the path remaps do not reach that build.
 - Home-bind matching is lexical: a path reached through a symlink, or seen from another mount namespace, is not resolved.
 - The file self-guard is keyed by mount: a bind mount of a guarded directory, a new mount namespace or a detached mount clone gets a new `mnt_id` and writes through it are not refused. All need `CAP_SYS_ADMIN`; refusing `mount`, `move_mount` and `open_tree` on the guarded directories would close it.
+
+### 17.11 S5 outcomes (hardening and the end-to-end gauntlet)
+
+Recorded at the end of S5 (spec `2026-12-02-sentinel-s5-design.md`; plans
+`docs/superpowers/plans/2026-12-02-sentinel-s5-1-self-protection.md`,
+`2026-12-03-sentinel-s5-2-daemon-lifecycle.md`, `2026-12-04-sentinel-s5-3-detection-accuracy.md`,
+`2026-12-04-sentinel-s5-4-e2e-gauntlet.md`). Each section records its own notes and limits
+(S5 §1.8, §2.8, §3.9, §4.5); this is what S5 changed here.
+
+- §8.2's self-guard keys every exemption on an exec-time trust mark, guards Sentinel's BPF
+  objects, bpffs, its cgroup and its slice, and keys files by inode storage, so hardlinks,
+  bind mounts and mount namespaces cannot dodge it; the kill switches and the kill routes
+  past task_kill are refused (S5 §1). §8.3's lockdown exempts PID 1 as systemd-shutdown; a
+  manual stop of the unit and, since S5 §4.0, of its slice is refused (a stop another
+  unit's start pulls in is not: S5 §4.5), SIGTERM is obeyed only from systemd-shutdown,
+  quarantines survive restarts and a service's is killed at a deadline, a restart runs from
+  its boot's snapshot, and live config only tightens (S5 §2). `exe_on` and the lockdown
+  match filesystems, exec rules run on one exec-commit record, refused writes match the
+  refusing mount, `/var/tmp` is a subvolume of its own, and `/usr` module loads are silent
+  (S5 §3).
+- The gauntlet on the installed system found three bugs the VM suite could not, fixed in
+  S5 §4 (S5 §4.5): the cgroup guard refused `systemd-executor`'s attach to the unit's
+  cgroup, so systemd could not restart a dead daemon and a crash held the lockdown until a
+  reboot (the attach is now let through from a direct child of PID 1 running
+  `systemd-executor` while no daemon beats); a refused write-open is seen at `vfs_open`, not
+  `mnt_get_write_access`, so a read of a home bind, which asks for atime write access, raises
+  nothing; a refused BPF
+  load that can only be a feature probe is the low `bpf-probe-refused`, not a critical
+  `self-guard`.
+- §13's RSS budget is the daemon's own memory, `RssAnon + RssShmem`, at most 64 MiB;
+  `VmRSS`, whose `RssFile` holds the `EVENTS` and `COMMITS` ring mappings, is reported, not
+  limited. The CPU budget is unchanged.
+- §14's gauntlet is a suite of its own on a fresh install, not in the Base ISO suite's VM; the
+  simulated beacon replaces the Sliver implant and nothing is fetched; the release daemon's
+  one real kill is SysRq-i, which the gauntlet uses on purpose (S5 §0, §4).
+- The default manifest masks mkinitcpio's exitrd generator (S5 §4.5).
+- The gauntlet's runs on the installed system, under Secure Boot and `lockdown=integrity`,
+  and §13's budget as measured there, are recorded in S5 §4.5.

@@ -1215,3 +1215,144 @@ outside shutdown. A gauntlet row asserts it.
 `man` leaves the benign workload; the virtio keyboard and QMP become explicit; the new
 rows are added. §17 gets the S5 amendments.
 
+### 4.5 Known limits and accepted costs
+
+Recorded at the end of S5b (plan `docs/superpowers/plans/2026-12-04-sentinel-s5-4-e2e-gauntlet.md`)
+and checked against the code at the end of §4 (`250461c`). Where the harness differs from
+4.1–4.4, the reason is here; so are the product bugs the gauntlet found on the installed
+system, which the VM suite could not see, and what their fixes leave open.
+
+*As built.*
+
+- **A fresh install per run.** The gauntlet's module fixture installs the newest ISO into
+  `build/e2e/gauntlet/` through the base suite's install (`install_from_iso`), then runs rows
+  1–6 in its first boot and row 7 across one reboot. Only the install is retried, and only
+  at a step that downloads (below). No row touches the package mirrors.
+- **The gauntlet's VM** has a virtio keyboard and a QMP socket on every boot; the base
+  suite's command line is unchanged (plan amendment 13(d)).
+- **Alerts are read through `sentinel alerts --json`**: since §2.6 `ListAlerts` serves the
+  whole store, so a restart forgets nothing. A guest driver asks from a minute before the
+  cursor's timestamp (alerts are stamped when raised and may be stored a little out of time
+  order) and keeps what follows the cursor's hash, one compact line each. Alerts carry no
+  boot id: "this boot" is `ts ≥` the boot's start (`btime`), the shutdown the window from the
+  guest's clock before `systemctl reboot` to the next boot's start.
+- **User rows run in a scope** of the user's own manager: a transient user service runs
+  `systemd-run --user --scope`, so a frozen row has no §2.3 deadline (its record shows the
+  scope and `deadlineNs: null`); the quiet start checks the line lands there.
+- **The live-config row uses `sentinel load-generation`** with the booted generation's rules
+  and an edited `sentinel.toml`: `aios apply` would `pacman -Syu`. The daemon words
+  `[sentinel] lockdown_after 5s → 10s (after reboot)` and
+  `[sentinel] service_freeze_timeout 30s → 10s (now)`, and the next frozen service dies at
+  10 s. The CLI's output also holds the daemon's broadcast of its critical `config-changed`
+  to every pty, the harness's shell among them; the row compares the `[sentinel]` lines.
+- **The PrivateTmp-from-`/usr` re-check during a lockdown is the SysRq probe's**
+  (`PrivateTmp=yes`, `ProtectSystem=strict`): `/usr/bin/true` ran during the gap, its copy in
+  `/run` was refused. Outside a lockdown the same service shape matches `exec-tmp` from its
+  `/tmp` and raises nothing from `/usr`.
+- **The global invariants** (`NRestarts=0`, the same `MainPID` and start time, no
+  `unclean-restart`, `sensor-overflow` or `lockdown-gap`) are checked in every row's
+  teardown until the SysRq row; a breach fails that row once. The quiet start sets them and
+  starts the beacon before it reports the boot's alerts, so a loud boot fails that row
+  alone.
+- **The refusal sweep has 23 cases**: 4.3's 22, the kprobe load three instructions (a
+  program: the critical `bpf-load` refusal), and libbpf's two-instruction feature probe as a
+  case of its own, refused with the low `bpf-probe-refused` (P3, below). A root ptrace
+  attach to anything matches `ptrace-other` too, so the sweep's attach raises both.
+- **The exitrd generator is masked** in the default manifest's `[services] mask` (plan
+  amendment 13(a)): mkinitcpio 42 builds `/run/initramfs/shutdown` at every reboot, where
+  PID 1 runs a copy of systemd-shutdown that neither the guard nor the lockdown exempts.
+  Masked, `systemd-shutdown` stays PID 1 to the end and §2.8's "AIOS ships no exitrd" holds;
+  the reboot row's probe asserts no exitrd at the broadcast, so one added later trips it.
+- **§13's RSS budget is the daemon's own memory** (plan amendment 14, decided after run 1):
+  `RssAnon + RssShmem` ≤ 64 MiB. `VmRSS` is reported in the row's message and in
+  `budget.json`, not limited: its `RssFile` holds the `EVENTS` and `COMMITS` ring mappings
+  once their pages are touched (§3.9). The CPU budget is unchanged: under 1 % of one core,
+  idle, over 60 s.
+
+*Runs on the installed ISO.*
+
+- **Run 1** (`18035c0`, 2026-12-04): the Base ISO suite 9 of 9, the gauntlet 16 of 24. P1–P3
+  (below) failed rows 100, 206, 600 and 700, and row 213, whose beacon row 100 never
+  started; row 306 misread the CLI's output and row 400 did not expect `ptrace-other`
+  (harness, fixed); row 500 measured `VmRSS` over 64 MiB, which led to amendment 14. Idle
+  budget: CPU 0.08 % of one core over 60 s; `VmRSS` 71.6 MiB, of it 41.6 MiB anonymous,
+  30.0 MiB file (the ring mappings), no shmem.
+- **Run 2** (final, on the fixes): <!-- gauntlet run 2: TO FILL -->
+
+*Found by the gauntlet, and fixed.* The VM suite runs the daemon with no systemd, no login
+and no user manager; these three needed the installed system.
+
+- **P1, critical: systemd could not restart a dead daemon** (`fbe7e44`). systemd 262 spawns
+  `systemd-executor` into the unit's cgroup (PID 1's `CLONE_INTO_CGROUP`, exempt), and the
+  executor then writes its own pid to the unit's `cgroup.procs` (`cg_attach`). §1.5's guard
+  refused that write (the dead daemon's cgroup marks stay in the pinned maps, and the
+  writer is not PID 1), so after SysRq-i every restart failed with `219/CGROUP` and a crash
+  meant a lockdown until the next boot. The VM suite has no systemd and never took this
+  path. The guard now lets that write-open, and the migration's check of the cgroup the
+  executor is already in, through when the writer is a direct child of PID 1 running
+  `systemd-executor` (by `FileId`, in a new pinned map `EXECUTOR_EXE` that every start
+  records, as `SHUTDOWN_EXE`) and no daemon beats (`HEARTBEAT` older than 750 ms). VM
+  scenario `guard_cgroup_restart`, with a stand-in executor.
+- **P2: a read of a home bind raised `persistence-write`** (`ea0cc77`; §3.3 *As built*).
+  `touch_atime` asks `mnt_get_write_access` for write access on every read whose atime is
+  due; a read-only bind refuses it with `-EROFS`, which the kernel drops, and the fexit on
+  `mnt_get_write_access` took it for a refused write. Every login raised medium alerts for
+  its zsh rc files, the `environment.d` and xdg-autostart generators and the user
+  manager's unit directories, and `bash -i` one for `.bashrc`. The fexit is on `vfs_open`
+  now. VM scenario `write_refused_identity`: reads of a bound file and an exec of a bound
+  script raise nothing.
+- **P3: libbpf's feature probes raised critical alerts** (`f2134bf`). `systemd --user`
+  probes BPF features at every login: three refused tracepoint loads, three critical
+  `self-guard` alerts per login. Still refused, but a refused load of at most two
+  instructions of a kprobe, tracepoint or perf_event program can only be a feature probe
+  (it can neither observe nor blind) and raises the low `bpf-probe-refused`. VM scenario
+  `guard_bpf_calls`.
+
+*Known limits and accepted costs.*
+
+- **The restart window (P1's fix).** While no daemon beats, the unit's `cgroup.procs` takes
+  a write from any direct child of PID 1 running `systemd-executor` (an orphan is one): root,
+  running a crafted `systemd-executor` invocation, can plant a process of its own in
+  `aios-sentinel.service`'s cgroup before systemd starts the daemon there. Root only, and
+  only after the daemon died. `cgroup.kill`, `cgroup.freeze`, the limits and every other
+  cgroup of the slice stay refused, and the same attach is refused while the daemon beats.
+- **Dependency stop jobs.** `RefuseManualStop` refuses a stop asked for by name — of the unit,
+  and since 4.0 of its slice — not one another unit's start pulls in: a transient unit with
+  `Conflicts=aios-sentinel.service` (or the slice) still enqueues the stop, so 4.0's "nor any
+  dependency stop job" does not hold. The manager's SIGTERM and SIGKILL are refused, the
+  unit ends `failed`, and the daemon runs on guarding but unsupervised: a later crash is not
+  restarted, and the lockdown then holds until a reboot. Root only; no row runs it (it would
+  leave the unit failed for every later row). systemd has no "refuse any stop" (plan
+  amendment 13(b)).
+- **A scope's only process cannot be released.** A freeze empties the scope, systemd stops it
+  and removes its cgroup, and `Release` has nowhere to return the process: it thaws it, fails
+  to move it, and fails to remove the quarantine. The gauntlet's reverse shells are children
+  of their scope's first process, as from a terminal, so the row tests release where it
+  works. Open product item: release into the origin's nearest existing ancestor, or make
+  the scope again (plan amendment 13(c)).
+- **SysRq.** Once root raises `kernel.sysrq` to include 64, SysRq-i — a keyboard's, or a
+  hypervisor's — kills the release daemon with no hook: §1.8's physical-access residual,
+  which the gauntlet uses on purpose, as the one real kill of the release daemon.
+  `/proc/sysrq-trigger` stays refused.
+- **Feature probes are low.** A refused load of at most two instructions of a kprobe,
+  tracepoint or perf_event program raises the low `bpf-probe-refused`, not a critical
+  `self-guard`: still refused, one low alert each.
+- **The install needs the package mirrors**, through QEMU's user networking, which flakes:
+  installs have failed at the preflight's mirror check (DNS: `no network:
+  https://geo.mirror.pkgbuild.com is unreachable`) and in the bootstrap's package retrieval
+  (pacstrap: `failed to retrieve some files`). An install that fails at either step (1 and
+  9) starts over on a fresh disk, at most three attempts, each failed transcript kept as
+  `serial-attempt<N>.log`; any other failure and any timeout fail at once, and no row is
+  retried. Three network failures in a row fail the suite before any row runs.
+- **Boot filtering by timestamp.** A clock step between a boot's start and a read misfiles the
+  alerts at the boundary.
+- **One `ListAlerts` reply is at most 16 MiB** (`MAX_REPLY`): a store past that cannot be
+  listed whole; the driver narrows every read with `--since`.
+- **The DNS row** sets link DNS by hand; NetworkManager may rewrite it on a DHCP renewal in
+  the middle of the row (not observed).
+- **The shutdown probe** relies on the network staying configured after NetworkManager stops
+  and on `systemd-shutdown` waiting for the processes it signalled (up to 90 s).
+- **The user's module autoloads** load whatever `net-pf-N` modules the kernel finds; each run
+  installs afresh, so they do not accumulate.
+- **The gauntlet's VM differs from the base suite's** by its keyboard and QMP socket; the base
+  suite's boots are not covered by the input rows.

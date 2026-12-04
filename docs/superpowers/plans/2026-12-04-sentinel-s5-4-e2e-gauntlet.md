@@ -6940,7 +6940,7 @@ If a row fails: read `build/e2e/gauntlet/dumps/<test>.txt` and `build/e2e/gauntl
 Run: `make e2e-gauntlet 2>&1 | tail -n 40`
 Expected: `24 passed` on a fresh install.
 
-- [ ] **Step 6: Record §4.5 in the S5 spec**
+- [x] **Step 6: Record §4.5 in the S5 spec**
 
 Print the measured budget:
 
@@ -7023,7 +7023,7 @@ reason is here.
   suite's boots are not covered by the input rows.
 ```
 
-- [ ] **Step 7: Update the core spec — §14, §15, §17.11**
+- [x] **Step 7: Update the core spec — §14, §15, §17.11**
 
 Write `build/s5-4-section14.md` (the new §14 gauntlet paragraph and table):
 

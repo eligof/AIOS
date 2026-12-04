@@ -155,19 +155,75 @@ fn field_str(buf: &[u8], len: usize) -> String {
     String::from_utf8_lossy(&buf[..n]).into_owned()
 }
 
-/// The executable a commit names, as exec rules match it: the kernel's
-/// path, canonicalised unless it is a memfd or deleted image (no path worth
-/// resolving); `None` for a relative path.
-pub fn commit_exe(c: &ExecCommit, src: &dyn ProcSource) -> Option<String> {
-    let raw = field_str(&c.exe, c.exe_len as usize);
-    if !raw.starts_with('/') {
-        return None;
+/// `p` with `.`, `..` and repeated `/` resolved lexically.
+fn lexical(p: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for c in p.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            c => parts.push(c),
+        }
     }
+    format!("/{}", parts.join("/"))
+}
+
+/// Does the absolute path `p` name the reader's own files -- its fds, its
+/// executable? Followed in the daemon, `/dev/fd/N` is the daemon's fd N and
+/// `/proc/self/exe` its binary (review F3).
+fn reader_relative(p: &str) -> bool {
+    let p = lexical(p);
+    let under = |dir: &str| p == dir || p.starts_with(&format!("{dir}/"));
+    under("/dev/fd")
+        || under("/proc/self")
+        || under("/proc/thread-self")
+        || matches!(p.as_str(), "/dev/stdin" | "/dev/stdout" | "/dev/stderr")
+}
+
+/// The executable a commit names, as exec rules match it, and whether it is
+/// resolved -- the file the exec ran -- or only the kernel's spelling
+/// (review F3: `execveat(AT_EMPTY_PATH)` arrives as `/dev/fd/N`, and
+/// followed in the daemon that named the daemon's own fd). `prev` is the
+/// image the table holds for the pid: what `/proc/self/exe` re-runs. Every
+/// candidate is checked against the image's `FileId`, when the kernel read
+/// one:
+/// 1. `/proc/<pid>/exe`, while the process still runs that image -- the
+///    kernel's own name for it, from any mount namespace;
+/// 2. the path as spelled, followed here, unless it names the reader's own
+///    files (a symlink to one fails the check);
+/// 3. `prev`.
+///
+/// A memfd or deleted image keeps the kernel's string: there is no path,
+/// and the facts say what it is. Otherwise, past the three, the kernel's
+/// string is kept and marked unresolved.
+pub fn commit_exe(c: &ExecCommit, src: &dyn ProcSource, prev: Option<&str>) -> (String, bool) {
+    let raw = field_str(&c.exe, c.exe_len as usize);
     let f = Facts(c.hdr.facts);
     if f.has(G_FLAGS, F_MEMFD) || f.has(G_FLAGS, F_DELETED) {
-        return Some(raw);
+        return (raw, true);
     }
-    Some(src.canonical_path(&raw).unwrap_or(raw))
+    let id = c.exe_id;
+    let is_it = |path: &str| !id.is_set() || src.is_file(path, &id);
+    if let Some(p) = src.exe_link(c.hdr.pid) {
+        if is_it(&format!("/proc/{}/exe", c.hdr.pid)) {
+            return (p, true);
+        }
+    }
+    if raw.starts_with('/') && !reader_relative(&raw) {
+        if let Some(p) = src.canonical_path(&raw) {
+            if is_it(&p) {
+                return (p, true);
+            }
+        }
+    }
+    if id.is_set() {
+        if let Some(p) = prev.filter(|p| p.starts_with('/') && src.is_file(p, &id)) {
+            return (p.to_string(), true);
+        }
+    }
+    (raw, false)
 }
 
 /// A commit's argv, NUL-separated in the record, joined with spaces.
@@ -411,14 +467,24 @@ impl Resolved {
     /// the record, read in the kernel as the exec happened; the chain from
     /// the table (`Daemon::on_commit` has already put this exec in it).
     pub fn from_commit(c: &ExecCommit, table: &Table, src: &dyn ProcSource) -> Resolved {
+        let prev = table.get_any(c.hdr.pid).map(|p| p.exe.clone());
+        let (exe, resolved) = commit_exe(c, src, prev.as_deref());
+        Self::from_commit_with(c, &exe, resolved, table)
+    }
+
+    /// [`Resolved::from_commit`] with the executable already resolved
+    /// ([`commit_exe`], before the table took this exec in).
+    pub fn from_commit_with(c: &ExecCommit, exe: &str, resolved: bool, table: &Table) -> Resolved {
         let h = &c.hdr;
         let mut facts = Facts(h.facts);
         // A pid whose exit was handled first is a tombstone or gone: its
         // entry is still what the commit names.
         let me = table.get_any(h.pid);
-        let exe = commit_exe(c, src)
-            .or_else(|| me.map(|p| p.exe.clone()))
-            .unwrap_or_default();
+        let exe = if exe.is_empty() {
+            me.map(|p| p.exe.clone()).unwrap_or_default()
+        } else {
+            exe.to_string()
+        };
         let argv = commit_argv(c);
         let unit = me.map(|p| p.unit.clone()).unwrap_or_default();
         let chain = table.ancestors(h.pid);
@@ -433,6 +499,7 @@ impl Resolved {
             "commit": true,
             "argv": argv,
             "exe_id": file_id_json(&c.exe_id),
+            "exe_unresolved": !resolved,
             "memfd": facts.has(G_FLAGS, F_MEMFD),
             "deleted": facts.has(G_FLAGS, F_DELETED),
             "outside_usr": facts.has(G_FLAGS, F_OUTSIDE_USR),
@@ -989,5 +1056,96 @@ mod tests {
         let r = Resolved::from_raw(&ev, &t, &src, &HomeBinds::default()).unwrap();
         assert_eq!(r.detail["source"], "memory");
         assert_eq!(r.detail["outside_usr"], true);
+    }
+
+    fn image(ino: u64) -> FileId {
+        FileId::dev(0, 30, ino)
+    }
+
+    // Review F3: followed in the daemon, /dev/fd/7 is the daemon's own fd 7.
+    #[test]
+    fn a_fexecve_is_named_by_the_image_the_live_process_runs() {
+        let (t, mut src) = fixture();
+        let mut c = test_commit(200, "/dev/fd/7", b"", true);
+        c.exe_id = image(42);
+        src.canonical
+            .insert("/dev/fd/7".to_string(), "/run/aios-sentinel".to_string());
+        src.exes.insert(200, "/usr/bin/bash".to_string());
+        src.files.insert("/proc/200/exe".to_string(), image(42));
+        let r = Resolved::from_commit(&c, &t, &src);
+        assert_eq!(r.exe, "/usr/bin/bash");
+        assert_eq!(r.detail["exe_unresolved"], false);
+    }
+
+    #[test]
+    fn a_path_that_means_the_readers_own_files_is_never_followed_here() {
+        let (t, mut src) = fixture();
+        for raw in [
+            "/dev/fd/7",
+            "/proc/self/exe",
+            "/proc/thread-self/exe",
+            "/proc/./self/exe",
+            "//dev/fd/3",
+            "/dev/stdin",
+        ] {
+            // What the daemon would find there -- even its own files, were
+            // they the image -- is never looked at.
+            src.canonical
+                .insert(raw.to_string(), "/usr/lib/aios/sentineld".to_string());
+            src.files
+                .insert("/usr/lib/aios/sentineld".to_string(), image(42));
+            let mut c = test_commit(4242, raw, b"", false);
+            c.exe_id = image(42);
+            let r = Resolved::from_commit(&c, &t, &src);
+            assert_eq!(r.exe, raw, "kept as spelled");
+            assert_eq!(r.detail["exe_unresolved"], true, "{raw}");
+        }
+    }
+
+    #[test]
+    fn proc_self_exe_names_the_image_the_process_ran_before() {
+        let (t, mut src) = fixture(); // the table: 200 runs /usr/bin/bash
+        src.files.insert("/usr/bin/bash".to_string(), image(42));
+        let mut c = test_commit(200, "/proc/self/exe", b"", false);
+        c.exe_id = image(42);
+        let r = Resolved::from_commit(&c, &t, &src);
+        assert_eq!(r.exe, "/usr/bin/bash");
+        assert_eq!(r.detail["exe_unresolved"], false);
+        // Not when that earlier image is another file.
+        c.exe_id = image(43);
+        let r = Resolved::from_commit(&c, &t, &src);
+        assert_eq!(r.exe, "/proc/self/exe");
+        assert_eq!(r.detail["exe_unresolved"], true);
+    }
+
+    #[test]
+    fn a_symlink_into_the_daemons_own_files_fails_the_identity_check() {
+        let (t, mut src) = fixture();
+        // /tmp/l -> /proc/self/exe: followed here, the daemon's binary.
+        src.canonical
+            .insert("/tmp/l".to_string(), "/usr/lib/aios/sentineld".to_string());
+        src.files
+            .insert("/usr/lib/aios/sentineld".to_string(), image(99));
+        let mut c = test_commit(4242, "/tmp/l", b"", false);
+        c.exe_id = image(42);
+        let r = Resolved::from_commit(&c, &t, &src);
+        assert_eq!(r.exe, "/tmp/l");
+        assert_eq!(r.detail["exe_unresolved"], true);
+    }
+
+    #[test]
+    fn a_process_that_ran_on_is_named_by_its_path_not_its_new_image() {
+        let (t, mut src) = fixture();
+        // 200 has exec'd again since: /proc/200/exe is another file.
+        src.exes.insert(200, "/usr/bin/python3".to_string());
+        src.files.insert("/proc/200/exe".to_string(), image(7));
+        src.canonical
+            .insert("/bin/sh".to_string(), "/usr/bin/bash".to_string());
+        src.files.insert("/usr/bin/bash".to_string(), image(42));
+        let mut c = test_commit(200, "/bin/sh", b"", false);
+        c.exe_id = image(42);
+        let r = Resolved::from_commit(&c, &t, &src);
+        assert_eq!(r.exe, "/usr/bin/bash");
+        assert_eq!(r.detail["exe_unresolved"], false);
     }
 }

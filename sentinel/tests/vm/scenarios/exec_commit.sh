@@ -9,7 +9,13 @@
 #      and LD_LIBRARY_PATH alone, do not (S5 §3.2's narrowing).
 #   3. An environment padded past the window reports env_truncated and hides
 #      what follows the padding (the documented limit).
-#   4. A storm of commits with no daemon running fills COMMITS: the commits
+#   4. Review F3: a commit's executable is resolved in the process's
+#      context, never the daemon's. A fexecve'd bash (the kernel names it
+#      /dev/fd/N) with stdio on TCP is /usr/bin/bash while it runs, and
+#      matches a reverse-shell-shaped rule; an exec of /proc/self/exe names
+#      the binary it re-runs. (Followed in the daemon, they named its own
+#      fd and its own binary.)
+#   5. A storm of commits with no daemon running fills COMMITS: the commits
 #      are dropped and counted, and every kernel-rule refusal made meanwhile
 #      is still on EVENTS for the restarted daemon.
 set -eu
@@ -42,6 +48,22 @@ action   = "alert"
 match    = { exe = ["/usr/bin/true"], argv = ["*ecm-*"] }
 
 [[rule]]
+id       = "ecm-revshell"
+desc     = "bash with stdio on a socket (reverse-shell's shape)"
+on       = "exec"
+severity = "low"
+action   = "alert"
+match    = { exe = ["/usr/bin/bash"], stdio_socket = true }
+
+[[rule]]
+id       = "ecm-self"
+desc     = "the self-exec, by the binary it re-runs"
+on       = "exec"
+severity = "low"
+action   = "alert"
+match    = { exe = ["/tmp/ecm/ecm-self"], argv = ["exec_chain 0"] }
+
+[[rule]]
 id       = "deny-shm"
 desc     = "no exec from /dev/shm"
 on       = "exec"
@@ -52,6 +74,9 @@ TOML
 printf 'lockdown_after = "30s"\n' >$D/sentinel.toml
 CC=$(command -v cc || command -v clang)
 "$CC" -O2 -o $D/exec_chain tests/vm/payloads/exec_chain.c
+"$CC" -O2 -o $D/stdio_exec tests/vm/payloads/stdio_exec.c
+# exec_chain 1 under another name: it execs /proc/self/exe once.
+cp $D/exec_chain $D/ecm-self
 cp /bin/true /dev/shm/ecm-t
 
 start() {
@@ -71,6 +96,18 @@ rule, marker, key, path = sys.argv[1:5]
 hits = [a for a in json.load(open(path))
         if a["rule"] == rule and marker in a["event"].get("argv", "")]
 print(json.dumps(hits[-1]["event"].get(key)) if hits else "none")
+PY
+}
+# proc_exe RULE MARKER: the alert's process exe, as event() reads a field.
+proc_exe() {
+    timeout 20 $CLI --socket $D/sock alerts --json >$D/a.json 2>&1 || {
+        echo "ASSERT FAIL: alerts failed"; cat $D/a.json; exit 1; }
+    python3 - "$1" "$2" $D/a.json <<'PY'
+import json, sys
+rule, marker, path = sys.argv[1:4]
+hits = [a for a in json.load(open(path))
+        if a["rule"] == rule and marker in a["event"].get("argv", "")]
+print(json.dumps((hits[-1].get("process") or {}).get("exe")) if hits else "none")
 PY
 }
 expect() { # expect WANT DESC GOT
@@ -112,7 +149,19 @@ expect true "a padded environment is env_truncated" "$(event commit-marker ecm-p
 expect false "the variable past the window is not seen" "$(event commit-marker ecm-padded env_ld)"
 expect none "no ld-preload for the padded exec" "$(event ld-preload ecm-padded env_ld)"
 
-# 4. The storm, with no daemon: 5000 chained execs fill COMMITS; 50
+# 4. A fexecve'd bash, alive while the daemon reads its commit (a reverse
+#    shell stays connected), and an exec of /proc/self/exe.
+$D/stdio_exec tcp -f /usr/bin/bash -c 'sleep 3; :' ecm-fexec &
+FEXEC=$!
+$D/ecm-self 1
+/usr/bin/true ecm-f3-done
+settle ecm-f3-done
+expect '"/usr/bin/bash"' "a fexecve'd bash with stdio on TCP" "$(proc_exe ecm-revshell ecm-fexec)"
+expect false "its exe_unresolved" "$(event ecm-revshell ecm-fexec exe_unresolved)"
+expect '"/tmp/ecm/ecm-self"' "an exec of /proc/self/exe" "$(proc_exe ecm-self 'exec_chain 0')"
+wait "$FEXEC" || true
+
+# 5. The storm, with no daemon: 5000 chained execs fill COMMITS; 50
 #    refused execs from /dev/shm in the meantime put 50 records on EVENTS.
 kill -9 "$DAEMON"
 wait "$DAEMON" 2>/dev/null || true

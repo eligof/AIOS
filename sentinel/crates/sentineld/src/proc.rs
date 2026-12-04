@@ -27,6 +27,17 @@ pub trait ProcSource: Send {
     fn canonical_path(&self, _path: &str) -> Option<String> {
         None
     }
+    /// The path `/proc/<pid>/exe` shows: the kernel's own name for the image
+    /// a live process runs (review F3); `None` once it is gone.
+    fn exe_link(&self, _pid: u32) -> Option<String> {
+        None
+    }
+    /// Whether `path`, followed here, is the file `id` names: the same
+    /// `FileId`, or on overlayfs the same inode -- `statx` reports another
+    /// device there than the kernel's (S5 §1 spike row f).
+    fn is_file(&self, _path: &str, _id: &sentinel_common::wire::FileId) -> bool {
+        false
+    }
 }
 
 /// The cgroup v2 (unified-hierarchy) line out of the full contents of
@@ -243,6 +254,25 @@ impl ProcSource for RealProc {
             .ok()
             .map(|p| p.to_string_lossy().into_owned())
     }
+
+    fn exe_link(&self, pid: u32) -> Option<String> {
+        std::fs::read_link(format!("/proc/{pid}/exe"))
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned())
+    }
+
+    fn is_file(&self, path: &str, id: &sentinel_common::wire::FileId) -> bool {
+        let p = std::path::Path::new(path);
+        match sentinel_sys::fileid::of_path(p) {
+            Ok(f) if f == *id => true,
+            Ok(f) => {
+                f.ino == id.ino
+                    && id.kind == sentinel_common::wire::FILE_ID_DEV
+                    && sentinel_sys::fileid::on_overlayfs(p).unwrap_or(false)
+            }
+            Err(_) => false,
+        }
+    }
 }
 
 /// A `ProcSource` built from literals, for tests.
@@ -251,6 +281,10 @@ pub struct FakeProc {
     pub procs: HashMap<u32, Proc>,
     /// Spelling -> canonical path, for `canonical_path`.
     pub canonical: HashMap<String, String>,
+    /// pid -> what `/proc/<pid>/exe` shows, for `exe_link`.
+    pub exes: HashMap<u32, String>,
+    /// path -> the file it names, for `is_file`.
+    pub files: HashMap<String, sentinel_common::wire::FileId>,
 }
 
 impl FakeProc {
@@ -270,6 +304,12 @@ impl ProcSource for FakeProc {
     }
     fn canonical_path(&self, path: &str) -> Option<String> {
         self.canonical.get(path).cloned()
+    }
+    fn exe_link(&self, pid: u32) -> Option<String> {
+        self.exes.get(&pid).cloned()
+    }
+    fn is_file(&self, path: &str, id: &sentinel_common::wire::FileId) -> bool {
+        self.files.get(path) == Some(id)
     }
 }
 

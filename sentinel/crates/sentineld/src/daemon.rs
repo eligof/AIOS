@@ -1272,23 +1272,24 @@ impl Daemon {
     pub fn on_commit(&mut self, c: &sentinel_common::wire::ExecCommit, k: &mut dyn Kernel) {
         let now_ms = k.wall_ms();
         self.last_wall_ms = now_ms;
-        let exited = {
+        // The executable is resolved against what the table holds for the
+        // pid before this exec (`/proc/self/exe` re-runs it).
+        let (exe, resolved, exited) = {
             let src = &*self.procs;
-            let exe = crate::resolve::commit_exe(c, src);
+            let prev = self.table.get_any(c.hdr.pid).map(|p| p.exe.clone());
+            let (exe, resolved) = crate::resolve::commit_exe(c, src, prev.as_deref());
             let argv = crate::resolve::commit_argv(c);
-            self.table.on_commit(
+            let exited = self.table.on_commit(
                 c.hdr.pid,
                 c.hdr.ppid,
                 src,
-                exe.as_deref(),
+                (!exe.is_empty()).then_some(exe.as_str()),
                 &argv,
                 c.hdr.ts_ns,
-            )
+            );
+            (exe, resolved, exited)
         };
-        let r = {
-            let src = &*self.procs;
-            Resolved::from_commit(c, &self.table, src)
-        };
+        let r = Resolved::from_commit_with(c, &exe, resolved, &self.table);
         self.table.record_context(r.pid, r.detail.clone(), now_ms);
         let decisions = self.rules.decide(&r, &self.policy, now_ms);
         for d in decisions {

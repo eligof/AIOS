@@ -1,10 +1,13 @@
 /* stdio_exec: run PROGRAM with fds 0-2 on a socket (S5 §3.2).
- *   stdio_exec tcp|tcp6|unix PROGRAM [ARGS...]
+ *   stdio_exec tcp|tcp6|unix [-f] PROGRAM [ARGS...]
  * tcp, tcp6: a connected loopback TCP socket (the listener is this process's
  * own, left open and never accepted); unix: one end of an AF_UNIX socketpair,
- * like journald's stream. Exit 2 on a setup error. */
+ * like journald's stream. -f: exec through execveat(open(PROGRAM, O_PATH),
+ * "", AT_EMPTY_PATH), as fexecve does -- the kernel then names the program
+ * /dev/fd/N (review F3). Exit 2 on a setup error. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <stdio.h>
 #include <string.h>
@@ -39,12 +42,18 @@ static int tcp_client(int family)
 	return c;
 }
 
+extern char **environ;
+
 int main(int argc, char **argv)
 {
-	int s = -1, sv[2];
+	int s = -1, sv[2], fd_exec = 0, first = 2;
 
-	if (argc < 3) {
-		fprintf(stderr, "usage: stdio_exec tcp|tcp6|unix PROGRAM [ARGS...]\n");
+	if (argc > 2 && !strcmp(argv[2], "-f")) {
+		fd_exec = 1;
+		first = 3;
+	}
+	if (argc < first + 1) {
+		fprintf(stderr, "usage: stdio_exec tcp|tcp6|unix [-f] PROGRAM [ARGS...]\n");
 		return 2;
 	}
 	if (!strcmp(argv[1], "tcp"))
@@ -60,6 +69,14 @@ int main(int argc, char **argv)
 	for (int fd = 0; fd < 3; fd++)
 		if (dup2(s, fd) < 0)
 			return 2;
-	execv(argv[2], argv + 2);
+	if (fd_exec) {
+		int fd = open(argv[first], O_PATH | O_CLOEXEC);
+
+		if (fd < 0)
+			return 2;
+		execveat(fd, "", argv + first, environ, AT_EMPTY_PATH);
+		return 2;
+	}
+	execv(argv[first], argv + first);
 	return 2;
 }

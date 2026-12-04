@@ -25,7 +25,8 @@ INSTALLER_SCRIPTS := installer/aios-install installer/gen-keys.sh
 SH_SCRIPTS := initrd/aios-root.sh base/aios-health.sh
 BASH_SCRIPTS := initrd/install/aios tests/bats/fakes/btrfs tests/bats/fakes/record \
 	tests/bats/fakes/findmnt tests/bats/fakes/installer iso/profiledef.sh iso/build-profile.sh \
-	$(INSTALLER_LIBS)
+	tests/e2e/gauntlet/drivers/as_pid.sh tests/e2e/gauntlet/drivers/revshell_bash.sh \
+	tests/e2e/gauntlet/drivers/revshell_py.sh $(INSTALLER_LIBS)
 BATS_FILES := tests/bats/aios-root.bats tests/bats/install-hook.bats tests/bats/aios-health.bats \
 	tests/bats/installer-config.bats tests/bats/installer-disk.bats \
 	tests/bats/installer-target.bats tests/bats/installer-keys.bats \

@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import errno
 import importlib.util
+import io
 import json
 import os
+import random
 import re
 import signal
 import socket
@@ -762,6 +764,121 @@ def test_cpu_stat_and_status_parsing_name_what_is_missing() -> None:
         budget.usage_usec("user_usec 3\n")
     with pytest.raises(ValueError, match="VmRSS"):
         budget.rss_kib("Name:\tx\n")
+
+
+def test_the_beacon_report_lists_every_attempt(tmp_path: Path) -> None:
+    log = tmp_path / "beacon.log"
+    log.write_text("# pid=4242 token=g213-ab\n1 1000 ok\n2 6010 ok\n3 11000 errno=111\n")
+
+    proc = run_driver("beacon_report.py", str(log))
+
+    assert json.loads(proc.stdout) == {
+        "pid": 4242, "token": "g213-ab", "attempts": [[1, 1000, 0], [2, 6010, 0], [3, 11000, 111]]
+    }
+
+
+def test_dns_burst_asks_unique_high_entropy_names_under_its_domain() -> None:
+    dns = load_driver("dns_burst.py")
+    asked: list[str] = []
+
+    def resolve(name: str, port: object) -> None:
+        asked.append(name)
+        raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+
+    result = dns.run(50, "g212-ab12cd34.test", resolve=resolve, rng=random.Random(7))
+
+    assert (result["sent"], result["answered"], result["failed"]) == (50, 0, 50)
+    assert len(set(asked)) == 50 and all(n.endswith(".g212-ab12cd34.test") for n in asked)
+    assert all(len(n.split(".")[0]) == 24 for n in asked)
+    assert result["min_bits"] > 3.5  # the detector's default entropy threshold
+    assert dns.shannon("aaaa") == 0.0 and dns.shannon("ab") == 1.0
+
+
+def test_the_virtio_keyboard_is_found_by_its_name(tmp_path: Path) -> None:
+    devices = load_driver("devices.py")
+    for n, name in ((0, "Power Button"), (3, "QEMU Virtio Keyboard")):
+        node = tmp_path / "class" / "input" / f"event{n}" / "device"
+        node.mkdir(parents=True)
+        (node / "name").write_text(name + "\n")
+
+    assert devices.keyboard(tmp_path) == "/dev/input/event3"
+    assert devices.keyboard(tmp_path / "none") is None
+
+
+def test_a_spare_module_is_not_loaded_and_comes_from_usr(tmp_path: Path) -> None:
+    devices = load_driver("devices.py")
+    (tmp_path / "module" / "nlmon").mkdir(parents=True)  # loaded already
+    paths = {
+        "vcan": None,  # not built
+        "dummy": "/lib/modules/7.3.5/kernel/drivers/net/dummy.ko.zst",
+        "ifb": "/usr/lib/modules/7.3.5/kernel/drivers/net/ifb.ko.zst",
+    }
+
+    assert devices.spare_module(sys_root=tmp_path, modinfo=paths.get) == "dummy"
+    assert devices.spare_module(("nlmon", "vcan"), sys_root=tmp_path, modinfo=paths.get) is None
+
+
+def test_autoload_asks_for_every_family_and_counts_the_refusals() -> None:
+    autoload = load_driver("autoload.py")
+    asked: list[int] = []
+
+    class Sock:
+        def close(self) -> None:
+            pass
+
+    def make_socket(family: int, kind: int, proto: int) -> Sock:
+        asked.append(family)
+        if family % 2:
+            raise OSError(errno.EAFNOSUPPORT, "Address family not supported by protocol")
+        return Sock()
+
+    out = io.StringIO()
+    autoload.run("g304-ab", make_socket=make_socket, out=out)
+
+    text = out.getvalue().splitlines()
+    assert re.fullmatch(r"GAUNTLET pid=\d+ token=g304-ab", text[0])
+    assert asked == list(autoload.FAMILIES)
+    refused = sum(1 for f in autoload.FAMILIES if f % 2)
+    assert text[1] == f"GAUNTLET autoload refused={refused} of={len(autoload.FAMILIES)}"
+    assert text[2] == "GAUNTLET-OK g304-ab"
+
+
+def test_as_pid_announces_the_pid_its_command_keeps() -> None:
+    proc = subprocess.run(
+        ["bash", str(DRIVERS / "as_pid.sh"), "g400-00000000", "sh", "-c", "echo self=$$"],
+        capture_output=True, text=True, timeout=10,
+    )
+
+    announced = re.search(r"^GAUNTLET pid=(\d+) token=g400-00000000$", proc.stdout, re.M).group(1)
+    assert f"self={announced}" in proc.stdout
+
+
+def test_the_shell_drivers_parse() -> None:
+    for name in ("as_pid.sh", "revshell_bash.sh", "revshell_py.sh"):
+        subprocess.run(["bash", "-n", str(DRIVERS / name)], check=True)
+
+
+def test_the_bash_reverse_shell_puts_its_stdio_on_the_socket_and_its_token_in_argv() -> None:
+    shells = AcceptCounter(hold=True)
+    proc = subprocess.Popen(
+        ["bash", str(DRIVERS / "revshell_bash.sh"), "127.0.0.1", str(shells.port), "g206-00000000"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        def argv() -> list[str]:
+            return Path(f"/proc/{proc.pid}/cmdline").read_bytes().decode(errors="replace").split("\0")
+
+        deadline = time.monotonic() + 10
+        while shells.accepted < 1 or argv()[1:2] != ["-i"]:  # connected, then became bash -i
+            assert time.monotonic() < deadline, "the reverse shell never connected and became bash -i"
+            time.sleep(0.05)
+        assert "g206-00000000" in argv()
+        stdin = os.readlink(f"/proc/{proc.pid}/fd/0")
+        assert stdin.startswith("socket:"), stdin  # what reverse-shell's stdio_socket sees
+        assert os.readlink(f"/proc/{proc.pid}/fd/1") == stdin
+    finally:
+        shells.close()  # EOF on the socket: bash -i exits
+        proc.wait(timeout=10)
 
 
 # --- rows.py -----------------------------------------------------------------------------

@@ -943,6 +943,20 @@ impl Daemon {
         self.raise(a);
     }
 
+    /// What the pins' mount watch found (S5 §1.2), raised as `raise_bpffs`
+    /// unless `final_shutdown`: PID 1 runs systemd-shutdown, whose first act
+    /// makes every mount private (`MS_REC|MS_PRIVATE` on `/`) before its
+    /// SIGTERM broadcast. The kernel side lets it; the watch has already
+    /// guarded the mounts as they are, and this raises nothing (S5 §4.5).
+    pub fn on_pin_watch(&mut self, what: &str, now_ms: u64, final_shutdown: bool) {
+        if final_shutdown {
+            eprintln!("sentineld: mount watch, at the final shutdown (no alert): {what}");
+            return;
+        }
+        eprintln!("sentineld: mount watch: {what}");
+        self.raise_bpffs(what, now_ms);
+    }
+
     /// The pins' mount watch found Sentinel's bpffs taken, or the mounts it
     /// hangs on changed (S5 §1.2): critical, as every self-guard event.
     pub fn raise_bpffs(&mut self, what: &str, now_ms: u64) {
@@ -2281,6 +2295,31 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
         let (mut d, mut k) = daemon(tmp.path());
         d.on_commit(&commit_event(200), k.as_mut());
         assert!(!d.read_view().alerts.iter().any(|a| a.rule == "self-guard"));
+    }
+
+    // Gauntlet run 2: systemd-shutdown makes every mount private
+    // (`MS_REC|MS_PRIVATE` on `/`) before its SIGTERM broadcast. The kernel
+    // lets PID 1 as systemd-shutdown change propagation; the pin watch,
+    // which sees the change while the daemon still runs, raises nothing then.
+    #[test]
+    fn the_pin_watch_raises_nothing_for_the_final_shutdowns_mount_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(dir.path());
+        d.on_pin_watch("the mounts Sentinel's pins hang on changed", 1000, true);
+        assert!(!d
+            .read_view()
+            .alerts
+            .iter()
+            .any(|a| a.rule == "bpffs-tamper"));
+        d.on_pin_watch("the mounts Sentinel's pins hang on changed", 2000, false);
+        let t: Vec<_> = d
+            .read_view()
+            .alerts
+            .into_iter()
+            .filter(|a| a.rule == "bpffs-tamper")
+            .collect();
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].severity, "critical");
     }
 
     #[test]

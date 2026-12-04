@@ -427,10 +427,11 @@ fn main() -> Result<()> {
     let kconfig = real
         .kconfig()
         .map_err(|e| anyhow::anyhow!("cannot read CONFIG back: {e}"))?;
+    // systemd-shutdown's identity, for the SIGTERM thread and the pin watch.
+    let shutdown_id = real.shutdown_exe;
     {
-        let shutdown = real.shutdown_exe;
         let state = boot.state.clone();
-        sentineld::threads::start("sigterm", move || take_sigterm(sigterm, shutdown, state))?;
+        sentineld::threads::start("sigterm", move || take_sigterm(sigterm, shutdown_id, state))?;
     }
     #[cfg(debug_assertions)]
     if let Some(path) = cli.test_crash_on.clone() {
@@ -687,7 +688,7 @@ fn main() -> Result<()> {
         let handover = handover.clone();
         let stop = stop.clone();
         sentineld::threads::start("pinwatch", move || {
-            sentineld::pinwatch::run(daemon, kernel, handover, stop)
+            sentineld::pinwatch::run(daemon, kernel, handover, stop, shutdown_id)
         })?
     };
 

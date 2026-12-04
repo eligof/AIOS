@@ -406,6 +406,7 @@ unsafe fn try_open(ctx: &LsmContext) -> Result<i32, i32> {
             (*p).payload.open.dev_class = class;
             (*p).payload.open._pad = 0;
             (*p).payload.open.mode = d.mode;
+            (*p).payload.open.mount_root = sentinel_common::wire::FileId::NONE;
             (*p).payload.open.path_len = len as u16;
             let mut i = 0;
             while i < 64 {
@@ -775,6 +776,7 @@ unsafe fn try_write_refused(ctx: &FExitContext) -> Result<(), ()> {
     path.dev_class = 0;
     path._pad = 0;
     path.mode = 0;
+    path.mount_root = sentinel_common::wire::FileId::NONE;
     if shim::nd_filename(nd, path.path.as_mut_ptr(), path.path.len() as i32) {
         let mut n = 0;
         while n < path.path.len() && path.path[n] != 0 {
@@ -782,6 +784,60 @@ unsafe fn try_write_refused(ctx: &FExitContext) -> Result<(), ()> {
         }
         path.path_len = n as u16;
     }
+    (*p).hdr.matched_rule = crate::engine::evaluate_event(p).matched;
+    e.submit(0);
+    Ok(())
+}
+
+/// fexit mnt_get_write_access(struct vfsmount *m) -> int (S5 §3.3): a write
+/// refused because the mount is read-only.
+#[fexit(function = "mnt_get_write_access")]
+pub fn write_refused_mount(ctx: FExitContext) -> i32 {
+    unsafe {
+        let _ = try_write_refused_mount(&ctx);
+    }
+    0
+}
+
+/// fexit mnt_want_write(struct vfsmount *m) -> int (S5 §3.3, binding
+/// amendment 10): the same, where `mnt_get_write_access` may be inlined --
+/// create, unlink, rename, chmod. The daemon merges a refusal both report.
+#[fexit(function = "mnt_want_write")]
+pub fn write_refused_want(ctx: FExitContext) -> i32 {
+    unsafe {
+        let _ = try_write_refused_mount(&ctx);
+    }
+    0
+}
+
+/// Report a `-EROFS` whose refusing mount's root is a home bind
+/// (`HOME_BINDS`), whatever path, symlink or mount namespace led there.
+/// Observe only.
+unsafe fn try_write_refused_mount(ctx: &FExitContext) -> Result<(), ()> {
+    // An int return: only the low 32 bits of the slot are the value.
+    let ret: i64 = ctx.arg(1);
+    if ret as i32 != EROFS_RET as i32 {
+        return Err(());
+    }
+    let m: *const c_void = ctx.arg(0);
+    let id = shim::mount_root_id(m).ok_or(())?;
+    if crate::maps::HOME_BINDS.get(&id).is_none() {
+        return Err(());
+    }
+    let mut e = emit::reserve().ok_or(())?;
+    let p = e.as_mut_ptr();
+    let Some(core) = facts_kern::fill_header(p, EventKind::WriteRefused as u8) else {
+        e.discard(0);
+        return Err(());
+    };
+    facts_kern::set_uid_facts(p, core.uid);
+    let o = &mut (*p).payload.open;
+    o.path[0] = 0;
+    o.path_len = 0;
+    o.dev_class = 0;
+    o._pad = 0;
+    o.mode = 0;
+    o.mount_root = id;
     (*p).hdr.matched_rule = crate::engine::evaluate_event(p).matched;
     e.submit(0);
     Ok(())

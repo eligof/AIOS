@@ -109,6 +109,7 @@ unsafe extern "C" {
     fn shim_sb_magic(sb: *const c_void, magic: *mut u64) -> i32;
     fn shim_path_marks(path: *const c_void) -> i32;
     fn shim_path_own_marks(path: *const c_void) -> i32;
+    fn shim_mount_root_id(vfsmnt: *const c_void, out: *mut FileId) -> i32;
 }
 
 /// Core ids of the current task (pid/tid/ppid/uid/euid + cgroup id).
@@ -497,6 +498,12 @@ pub unsafe fn dentry_file_id(dentry: *const c_void) -> Option<FileId> {
     } else {
         None
     }
+}
+
+/// `FileId` of the root of the mount behind a `struct vfsmount*` (S5 §3.3).
+pub unsafe fn mount_root_id(vfsmnt: *const c_void) -> Option<FileId> {
+    let mut o = FileId::NONE;
+    (shim_mount_root_id(vfsmnt, &mut o) == 0 && o.is_set()).then_some(o)
 }
 
 /// The `NAME_*` classes of a dentry's name; `None` when unreadable.

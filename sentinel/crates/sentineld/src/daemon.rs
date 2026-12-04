@@ -64,6 +64,9 @@ pub struct Daemon {
     pub snapshot: Option<crate::rundir::Snapshot>,
     /// What each `exe_on` path of `rules` named at the last look (S5 §3.1).
     pub exe_on: std::collections::BTreeMap<String, crate::plan::ExeOn>,
+    /// The last refused write by mount identity per thread (S5 §3.3), to
+    /// merge one refusal the two write-access fexits both report.
+    refusals: std::collections::HashMap<(u32, sentinel_common::wire::FileId), u64>,
 }
 
 /// Parse and validate a rendered `sentinel.toml`; every problem is prefixed so
@@ -195,6 +198,7 @@ impl Daemon {
             lockdown_after_ns,
             snapshot: None,
             exe_on: std::collections::BTreeMap::new(),
+            refusals: std::collections::HashMap::new(),
         }
     }
 
@@ -317,9 +321,11 @@ impl Daemon {
         };
         self.kernel_rules.loaded(at, &next);
         self.rules = next;
-        // S5 §3.1: what the new rules' exe_on paths name, said once.
-        if let Ok(k) = kernel.lock() {
+        // S5 §3.1: what the new rules' exe_on paths name, said once; S5
+        // §3.3: the binds in place.
+        if let Ok(mut k) = kernel.lock() {
             self.check_exe_on(k.as_ref());
+            self.refresh_binds(k.as_mut());
         }
         if let Some(new) = new_config {
             self.config_latest = new;
@@ -969,6 +975,8 @@ impl Daemon {
             Ok(None) => {}
             Err(e) => eprintln!("sentineld: /usr re-resolve failed: {e}"),
         }
+        // S5 §3.3: a home bind mounted, unmounted or replaced since.
+        self.refresh_binds(k);
     }
 
     /// The ids of the loaded rules whose `match` or `except` names `path`
@@ -1050,6 +1058,45 @@ impl Daemon {
         self.raise(a);
     }
 
+    /// Whether thread `tid`'s refusal on the mount whose root is `root`, at
+    /// `ts_ns`, repeats one reported less than 1 ms before (S5 §3.3).
+    fn repeated_refusal(
+        &mut self,
+        tid: u32,
+        root: sentinel_common::wire::FileId,
+        ts_ns: u64,
+    ) -> bool {
+        const SAME_REFUSAL_NS: u64 = 1_000_000;
+        if self.refusals.len() > 256 {
+            self.refusals
+                .retain(|_, t| ts_ns.saturating_sub(*t) < SAME_REFUSAL_NS);
+        }
+        let prev = self.refusals.insert((tid, root), ts_ns);
+        prev.is_some_and(|t| ts_ns.saturating_sub(t) < SAME_REFUSAL_NS)
+    }
+
+    /// Which home binds are in place, by identity (S5 §3.3): at start, on
+    /// `LoadGeneration` and on every mount-table change.
+    pub fn refresh_binds(&mut self, k: &mut dyn Kernel) {
+        let targets = self.binds.targets();
+        if targets.is_empty() {
+            return;
+        }
+        match k.refresh_home_binds(&targets) {
+            Ok(found) => {
+                if found.len() != self.binds.in_place() {
+                    eprintln!(
+                        "sentineld: {} of {} home binds in place, watched by identity",
+                        found.len(),
+                        targets.len()
+                    );
+                }
+                self.binds.set_ids(found);
+            }
+            Err(e) => eprintln!("sentineld: home binds: {e}"),
+        }
+    }
+
     fn action_name(a: Action) -> &'static str {
         match a {
             Action::Alert => "alert",
@@ -1118,6 +1165,17 @@ impl Daemon {
         let Some(kind) = EventKind::from_u8(ev.hdr.kind) else {
             return;
         };
+        // S5 §3.3: one refused write can be refused twice on its way -- an
+        // open's lookup (mnt_want_write), then its file (do_dentry_open) --
+        // and both fexits report it: a thread's second record for the same
+        // mount within 1 ms is the same refusal.
+        if kind == EventKind::WriteRefused {
+            // SAFETY: the kernel wrote the open variant for this kind.
+            let root = unsafe { ev.payload.open }.mount_root;
+            if root.is_set() && self.repeated_refusal(ev.hdr.tid, root, ev.hdr.ts_ns) {
+                return;
+            }
+        }
         match kind {
             EventKind::Exec => {
                 let src = &*self.procs;
@@ -3141,5 +3199,53 @@ match = { exe_on = ["/home/x/dl", "/dev/shm"] }
             .filter(|a| a.rule == "usr-identity")
             .count();
         assert_eq!(n, 1, "said once, when it changed");
+    }
+
+    const PW_PACK: &str = r#"
+[[rule]]
+id = "persistence-write"
+on = "write_refused"
+severity = "medium"
+action = "alert"
+match = { managed_home = true }
+"#;
+
+    fn refused(tid: u32, root: sentinel_common::wire::FileId, ts_ns: u64) -> RawEvent {
+        let mut ev = exec_event(200);
+        ev.hdr.kind = EventKind::WriteRefused as u8;
+        ev.hdr.tid = tid;
+        ev.hdr.ts_ns = ts_ns;
+        // SAFETY: plain data; the open variant is written whole here.
+        unsafe {
+            ev.payload.open = std::mem::zeroed();
+            ev.payload.open.mount_root = root;
+        }
+        ev
+    }
+
+    #[test]
+    fn one_refusal_reported_twice_within_a_millisecond_is_one_alert() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        let rules =
+            sentinel_rules::load_files(&[("pw.toml".to_string(), PW_PACK.to_string())].into())
+                .unwrap();
+        d.rules = crate::engine::RuleSet::compile(rules).unwrap();
+        let id = sentinel_common::wire::FileId::dev(0, 40, 7);
+        d.binds = crate::resolve::HomeBinds::parse("/home/u/.bashrc\n");
+        k.home_binds.insert("/home/u/.bashrc".to_string(), id);
+        d.refresh_binds(k.as_mut());
+        d.on_event(&refused(200, id, 1_000_000), k.as_mut());
+        d.on_event(&refused(200, id, 1_400_000), k.as_mut()); // the same refusal
+        d.on_event(&refused(201, id, 1_500_000), k.as_mut()); // another thread
+        d.on_event(&refused(200, id, 9_000_000), k.as_mut()); // a later write
+        let n = d
+            .store
+            .read_all()
+            .unwrap()
+            .iter()
+            .filter(|a| a.rule == "persistence-write")
+            .count();
+        assert_eq!(n, 3);
     }
 }

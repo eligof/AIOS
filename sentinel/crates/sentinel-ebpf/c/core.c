@@ -933,3 +933,20 @@ int shim_mount_group(const void *vfsmnt, unsigned int *group)
 	*group = (unsigned int)g;
 	return 0;
 }
+
+/* ---- refused writes (S5 §3.3) ---- */
+
+/* The FileId of the root of the mount behind a struct vfsmount*: for a bind
+ * mount, the inode of its source -- the same in every namespace's copy. */
+int shim_mount_root_id(const void *vfsmnt, struct sentinel_file_id *o)
+{
+	const struct vfsmount *m = vfsmnt;
+	const struct dentry *d = 0;
+	const struct inode *inode = 0;
+
+	if (BPF_CORE_READ_INTO(&d, m, mnt_root) || !d)
+		return -1;
+	if (BPF_CORE_READ_INTO(&inode, d, d_inode) || !inode)
+		return -1;
+	return file_id_of(inode, o);
+}

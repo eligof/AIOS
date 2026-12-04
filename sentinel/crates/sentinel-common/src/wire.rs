@@ -73,6 +73,10 @@ pub struct OpenPayload {
     pub dev_class: u8, // 0 none,1 camera,2 mic,3 input,4 uinput,5 hidraw
     pub _pad: u8,
     pub mode: u32,
+    /// A refused write's refusing mount, by the `FileId` of its root (S5
+    /// §3.3): set by `write_refused_mount` and `write_refused_want`,
+    /// `FileId::NONE` on every other record.
+    pub mount_root: FileId,
 }
 
 #[repr(C)]
@@ -429,6 +433,9 @@ pub const BPF_KIND_MOUNT: u32 = 4;
 pub const MAX_GUARDED_BPF: usize = 256;
 /// Capacity of `BPF_LOADERS` (`[sentinel] bpf_loaders`, S5 §1.3).
 pub const MAX_BPF_LOADERS: usize = 16;
+
+/// Capacity of `HOME_BINDS` (S5 §3.3): the home binds watched by identity.
+pub const MAX_HOME_BINDS: usize = 64;
 
 /// The `bpf_prog_type`s a `bpf_loaders` executable may load (S5 §1.3):
 /// kprobe (2), tracepoint (5), perf event (7) and raw tracepoint (17).
@@ -859,6 +866,17 @@ mod tests {
         assert_eq!(core::mem::offset_of!(EventHeader, set), 3);
         assert_eq!(core::mem::offset_of!(EventHeader, matched_rule), 4);
         assert_eq!(size_of::<EventHeader>(), 80);
+    }
+    #[test]
+    fn a_refused_write_carries_the_refusing_mounts_root() {
+        assert_eq!(core::mem::offset_of!(OpenPayload, mount_root), 264);
+        assert_eq!(size_of::<OpenPayload>(), 288);
+        assert!(size_of::<OpenPayload>() <= size_of::<ExecPayload>());
+        // The exec variant stays the largest: RawEvent does not grow.
+        assert_eq!(
+            size_of::<RawEvent>(),
+            size_of::<EventHeader>() + size_of::<ExecPayload>()
+        );
     }
     #[test]
     fn exec_is_the_largest_payload() {

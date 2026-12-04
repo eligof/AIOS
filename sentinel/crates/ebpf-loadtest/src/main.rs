@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
-const MAP_NAMES: [&str; 26] = [
+const MAP_NAMES: [&str; 27] = [
     "EVENTS",
     "DROPS",
     "HEARTBEAT",
@@ -28,6 +28,7 @@ const MAP_NAMES: [&str; 26] = [
     "RCU_INNER",
     "CGROUP_MOVE",
     "LOADER_GEN",
+    "HOME_BINDS",
 ];
 
 #[derive(Parser)]
@@ -610,7 +611,11 @@ fn event_json(ev: &sentinel_common::wire::RawEvent) -> String {
         let o = unsafe { ev.payload.open };
         let n = (o.path_len as usize).min(o.path.len());
         let path = String::from_utf8_lossy(&o.path[..n]).replace(['"', '\\'], "?");
-        format!(",\"path\":\"{}\"", path)
+        format!(
+            ",\"path\":\"{}\",\"mount_root\":{}",
+            path,
+            o.mount_root.is_set()
+        )
     } else if h.kind == EventKind::Ptrace as u8 {
         use sentinel_common::facts::{G_PTRACE, P_ANY, P_NON_DESCENDANT, P_OTHER_UID};
         // SAFETY: for Ptrace events the kernel side wrote the ptrace variant.

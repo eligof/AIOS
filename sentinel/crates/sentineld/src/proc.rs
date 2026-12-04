@@ -35,11 +35,6 @@ pub trait ProcSource: Send {
     fn canonical_path(&self, _path: &str) -> Option<String> {
         None
     }
-    /// The process's current directory (`/proc/<pid>/cwd`), best effort:
-    /// `None` when the process is gone or unreadable.
-    fn cwd(&self, _pid: u32) -> Option<String> {
-        None
-    }
 }
 
 /// The cgroup v2 (unified-hierarchy) line out of the full contents of
@@ -282,12 +277,6 @@ impl ProcSource for RealProc {
         }
     }
 
-    fn cwd(&self, pid: u32) -> Option<String> {
-        std::fs::read_link(format!("/proc/{pid}/cwd"))
-            .ok()
-            .map(|p| p.to_string_lossy().into_owned())
-    }
-
     fn canonical_path(&self, path: &str) -> Option<String> {
         std::fs::canonicalize(path)
             .ok()
@@ -341,8 +330,6 @@ pub struct FakeProc {
     pub stdio_socket: HashSet<u32>,
     /// Spelling -> canonical path, for `canonical_path`.
     pub canonical: HashMap<String, String>,
-    /// pid -> current directory, for `cwd`.
-    pub cwds: HashMap<u32, String>,
 }
 
 impl FakeProc {
@@ -368,9 +355,6 @@ impl ProcSource for FakeProc {
     }
     fn canonical_path(&self, path: &str) -> Option<String> {
         self.canonical.get(path).cloned()
-    }
-    fn cwd(&self, pid: u32) -> Option<String> {
-        self.cwds.get(&pid).cloned()
     }
 }
 
@@ -606,16 +590,6 @@ mod tests {
         }
         assert_eq!(RealProc.canonical_path("/nonexistent/sentineld/x"), None);
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn real_proc_reads_its_own_cwd() {
-        let want = std::env::current_dir().unwrap();
-        assert_eq!(
-            RealProc.cwd(std::process::id()).as_deref(),
-            Some(want.to_string_lossy().as_ref())
-        );
-        assert_eq!(RealProc.cwd(u32::MAX), None);
     }
 
     #[test]

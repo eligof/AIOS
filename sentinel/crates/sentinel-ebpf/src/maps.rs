@@ -9,7 +9,7 @@ use sentinel_common::rule::{
 };
 use sentinel_common::wire::{
     CidrEntry, FileId, FsKey, KConfig, PortRange, MAX_BPF_LOADERS, MAX_DENY_KFUNCS,
-    MAX_GUARDED_BPF, MAX_GUARDED_SYSFILES,
+    MAX_GUARDED_BPF, MAX_GUARDED_SYSFILES, MAX_HOME_BINDS,
 };
 
 pub const RING_BYTES: u32 = 8 * 1024 * 1024;
@@ -98,6 +98,11 @@ pub static GUARDED_MNTPTS: HashMap<FileId, u8> = HashMap::with_max_entries(8, 0)
 /// matching image `MARK_LOADER`.
 #[map]
 pub static BPF_LOADERS: HashMap<FileId, u8> = HashMap::with_max_entries(MAX_BPF_LOADERS as u32, 0);
+/// The home binds in place, by the `FileId` of each bind's root -- its
+/// source (S5 §3.3): a write the mount refuses is reported as
+/// `write_refused` whatever path, symlink or namespace led there.
+#[map]
+pub static HOME_BINDS: HashMap<FileId, u8> = HashMap::with_max_entries(MAX_HOME_BINDS as u32, 0);
 /// vmlinux BTF ids of the kfuncs no program but the daemon's may call
 /// (`DENY_KFUNC_NAMES`, plan amendment 15), resolved by the daemon at
 /// start; `DENY_KFUNCS_RESOLVED` says it did. Until then every kfunc call

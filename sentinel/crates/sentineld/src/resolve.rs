@@ -4,25 +4,23 @@ use std::collections::HashSet;
 
 use sentinel_common::event::EventKind;
 use sentinel_common::facts::{Facts, F_DELETED, F_ENV_LD, F_MEMFD, F_STDIO_SOCKET, G_FLAGS};
-use sentinel_common::wire::{EventHeader, KVerdict, RawEvent};
+use sentinel_common::wire::{EventHeader, FileId, KVerdict, RawEvent};
 use sentinel_rules::matcher::ResolvedEvent;
 
 use crate::proc::ProcSource;
 use crate::table::Table;
 
-/// The manifest-managed home targets (Base ISO §4.4), which `sentineld` fills
-/// from the rendered home binds. `managed_home = true` holds for these paths
-/// (spec amendment 5).
-///
-/// A file entry matches exactly. A directory entry (written with a trailing
-/// `/`) matches the directory itself and everything beneath it: persistence is
-/// the creation of a new file inside a bound directory, which fails with
-/// EROFS on a path the list never names exactly.
+/// The manifest-managed home targets (Base ISO §4.4), from the rendered home
+/// binds file, and the identity each has while its bind is in place (S5
+/// §3.3): `managed_home = true` holds for a write the mount with that root
+/// refused, whatever path, symlink or namespace led there.
 #[derive(Debug, Clone, Default)]
 pub struct HomeBinds {
     files: HashSet<String>,
     /// Directory entries without their trailing slash.
     dirs: Vec<String>,
+    /// Each target whose bind is in place, by its root's identity.
+    ids: std::collections::HashMap<FileId, String>,
 }
 
 impl HomeBinds {
@@ -36,7 +34,7 @@ impl HomeBinds {
             }
             match line.strip_suffix('/') {
                 Some(dir) if !dir.is_empty() => b.dirs.push(dir.to_string()),
-                Some(_) => {} // a bare "/" would match every path
+                Some(_) => {} // a bare "/" is no bind
                 None => {
                     b.files.insert(line.to_string());
                 }
@@ -45,44 +43,27 @@ impl HomeBinds {
         b
     }
 
-    pub fn contains(&self, path: &str) -> bool {
-        self.files.contains(path)
-            || self.dirs.iter().any(|d| {
-                path.strip_prefix(d.as_str())
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-            })
+    /// Every target, sorted: what the kernel side looks up (S5 §3.3).
+    pub fn targets(&self) -> Vec<String> {
+        let mut t: Vec<String> = self.files.iter().chain(&self.dirs).cloned().collect();
+        t.sort();
+        t
     }
-}
 
-/// `path` as an absolute, lexically normalised path: a relative one is
-/// joined onto `cwd`, then `//` collapses, `.` drops and `..` pops a
-/// component (never above `/`). The filesystem is not touched: the file a
-/// write was refused on may not exist. `None` for a relative path with no
-/// known cwd (it cannot be placed, so it must not match anything) and for
-/// an empty one.
-pub fn normalize_path(path: &str, cwd: Option<&str>) -> Option<String> {
-    if path.is_empty() {
-        return None;
+    /// The binds in place now, as `(target, identity of its root)`.
+    pub fn set_ids(&mut self, found: Vec<(String, FileId)>) {
+        self.ids = found.into_iter().map(|(t, id)| (id, t)).collect();
     }
-    let joined;
-    let full = if path.starts_with('/') {
-        path
-    } else {
-        let cwd = cwd.filter(|c| c.starts_with('/'))?;
-        joined = format!("{cwd}/{path}");
-        &joined
-    };
-    let mut parts: Vec<&str> = Vec::new();
-    for c in full.split('/') {
-        match c {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            c => parts.push(c),
-        }
+
+    /// The target whose bind's root has identity `id`.
+    pub fn bind_of(&self, id: &FileId) -> Option<&str> {
+        self.ids.get(id).map(String::as_str)
     }
-    Some(format!("/{}", parts.join("/")))
+
+    /// How many binds are in place now.
+    pub fn in_place(&self) -> usize {
+        self.ids.len()
+    }
 }
 
 /// An event with every string resolved and every fact filled.
@@ -145,6 +126,11 @@ fn device_name(c: u8) -> &'static str {
     }
 }
 
+/// A `FileId` in an alert's detail, every field (S5 §3.3).
+fn file_id_json(id: &FileId) -> serde_json::Value {
+    serde_json::json!({ "kind": id.kind, "dev": id.dev, "id": id.id, "ino": id.ino })
+}
+
 /// `addr` as text: dotted quad for family 2, bracketed groups for family 10.
 fn render_addr(family: u16, addr: &[u8; 16]) -> String {
     if family == 2 {
@@ -199,6 +185,7 @@ impl Resolved {
 
         let mut detail = serde_json::json!({ "on": kind_name(kind) });
         let mut path = String::new();
+        let mut bind: Option<String> = None;
         let mut net = None;
 
         match kind {
@@ -271,6 +258,13 @@ impl Resolved {
                 detail["path"] = path.clone().into();
                 detail["device"] = device_name(o.dev_class).into();
                 detail["mode"] = o.mode.into();
+                if o.mount_root.is_set() {
+                    detail["mount_root"] = file_id_json(&o.mount_root);
+                    bind = binds.bind_of(&o.mount_root).map(str::to_string);
+                    if let Some(b) = &bind {
+                        detail["bind"] = b.clone().into();
+                    }
+                }
             }
             EventKind::Memfd => {
                 // SAFETY: the kernel wrote the memfd variant for this kind.
@@ -320,13 +314,10 @@ impl Resolved {
             EventKind::Dns => {}
         }
 
-        // The bind list is absolute and canonical, but a process says
-        // `open("evil.desktop")` from inside the bound directory, or
-        // `//home/u/./x`, so the path is placed (cwd) and normalised first.
-        // The recorded `path` stays as the process spelled it.
-        let managed_home = matches!(kind, EventKind::WriteRefused | EventKind::Open)
-            && normalize_path(&path, src.cwd(h.pid).as_deref())
-                .is_some_and(|abs| binds.contains(&abs));
+        // S5 §3.3: a refused write is on a home bind when the mount that
+        // refused it has a bind's root -- matched by identity, never by the
+        // path the writer spelled (a symlink, another namespace).
+        let managed_home = kind == EventKind::WriteRefused && bind.is_some();
 
         Some(Resolved {
             kind,
@@ -414,6 +405,7 @@ mod tests {
                 dev_class,
                 _pad: 0,
                 mode: 0,
+                mount_root: FileId::NONE,
             },
         }
     }
@@ -656,39 +648,47 @@ mod tests {
         assert_eq!(r.detail["device"], "camera");
     }
 
+    fn refused_by(root: FileId) -> RawEvent {
+        let mut p = open_payload(b"", 0);
+        // A write to a union field is safe; open_payload built this variant.
+        p.open.mount_root = root;
+        RawEvent {
+            hdr: hdr(EventKind::WriteRefused, 200),
+            payload: p,
+        }
+    }
+
     #[test]
-    fn write_refused_sets_managed_home_for_a_bind_target() {
+    fn a_refusal_by_a_home_binds_mount_is_managed_home_and_names_the_bind() {
+        let (t, src) = fixture();
+        let mut binds = HomeBinds::parse("/home/user/.config/autostart/\n/home/user/.bashrc\n");
+        let id = FileId::dev(0, 40, 7);
+        binds.set_ids(vec![("/home/user/.bashrc".to_string(), id)]);
+        let r = Resolved::from_raw(&refused_by(id), &t, &src, &binds).unwrap();
+        assert!(r.managed_home);
+        assert_eq!(r.detail["bind"], "/home/user/.bashrc");
+        let other =
+            Resolved::from_raw(&refused_by(FileId::dev(0, 41, 7)), &t, &src, &binds).unwrap();
+        assert!(!other.managed_home, "another read-only mount");
+    }
+
+    #[test]
+    fn a_path_record_matches_no_bind_by_its_spelling() {
+        // The mount-identity record is what says managed_home (S5 §3.3): the
+        // path_openat record of the same refusal carries the path only.
         let (t, src) = fixture();
         let binds = HomeBinds::parse("/home/user/.bashrc\n");
         let ev = RawEvent {
             hdr: hdr(EventKind::WriteRefused, 200),
             payload: open_payload(b"/home/user/.bashrc", 0),
         };
-        let r = Resolved::from_raw(&ev, &t, &src, &binds).expect("a known kind");
-        assert!(r.managed_home);
-
-        let other = RawEvent {
-            hdr: hdr(EventKind::WriteRefused, 200),
-            payload: open_payload(b"/home/user/notes.txt", 0),
-        };
-        let r2 = Resolved::from_raw(&other, &t, &src, &binds).expect("a known kind");
-        assert!(!r2.managed_home);
+        let r = Resolved::from_raw(&ev, &t, &src, &binds).unwrap();
+        assert!(!r.managed_home);
+        assert_eq!(r.path, "/home/user/.bashrc");
     }
 
     #[test]
-    fn write_refused_under_a_bound_directory_is_managed_home() {
-        let (t, src) = fixture();
-        let binds = HomeBinds::parse("/home/user/.config/autostart/\n");
-        let ev = RawEvent {
-            hdr: hdr(EventKind::WriteRefused, 200),
-            payload: open_payload(b"/home/user/.config/autostart/evil.desktop", 0),
-        };
-        let r = Resolved::from_raw(&ev, &t, &src, &binds).expect("a known kind");
-        assert!(r.managed_home);
-    }
-
-    #[test]
-    fn a_refused_create_in_a_bound_directory_reaches_persistence_write() {
+    fn a_refusal_on_a_bind_reaches_persistence_write() {
         let rules_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../manifest/sentinel/rules");
         let rules = sentinel_rules::load_dir(&rules_dir).expect("default pack");
@@ -697,113 +697,20 @@ mod tests {
             .iter()
             .find(|u| rules[u.index as usize].id == "persistence-write")
             .expect("persistence-write is a user rule");
-
         let (t, src) = fixture();
-        let binds =
-            HomeBinds::parse("# Written by aios. Do not edit.\n/home/user/.config/autostart/\n");
-        let hit = RawEvent {
-            hdr: hdr(EventKind::WriteRefused, 200),
-            payload: open_payload(b"/home/user/.config/autostart/evil.desktop", 0),
-        };
-        let r = Resolved::from_raw(&hit, &t, &src, &binds).expect("a known kind");
+        let mut binds = HomeBinds::parse("/home/user/.config/autostart/\n");
+        let id = FileId::dev(0, 40, 9);
+        binds.set_ids(vec![("/home/user/.config/autostart".to_string(), id)]);
+        let r = Resolved::from_raw(&refused_by(id), &t, &src, &binds).unwrap();
         assert!(rule.matches(&r.as_event()));
-
-        let miss = RawEvent {
-            hdr: hdr(EventKind::WriteRefused, 200),
-            payload: open_payload(b"/home/user/Documents/x.txt", 0),
-        };
-        let r = Resolved::from_raw(&miss, &t, &src, &binds).expect("a known kind");
-        assert!(!rule.matches(&r.as_event()));
-    }
-
-    fn managed(path: &[u8], cwd: Option<&str>) -> bool {
-        let (t, mut src) = fixture();
-        if let Some(c) = cwd {
-            src.cwds.insert(200, c.to_string());
-        }
-        let binds = HomeBinds::parse("/home/user/.config/autostart/\n/home/user/.bashrc\n");
-        let ev = RawEvent {
-            hdr: hdr(EventKind::WriteRefused, 200),
-            payload: open_payload(path, 0),
-        };
-        Resolved::from_raw(&ev, &t, &src, &binds)
-            .expect("a known kind")
-            .managed_home
     }
 
     #[test]
-    fn a_relative_path_is_joined_onto_the_actors_cwd() {
-        let cwd = Some("/home/user/.config/autostart");
-        assert!(managed(b"evil.desktop", cwd));
-        assert!(managed(b"./evil.desktop", cwd));
-        assert!(managed(b"../autostart/evil.desktop", cwd));
-        assert!(!managed(b"../other/x", cwd));
-        assert!(managed(b".bashrc", Some("/home/user")));
-        assert!(!managed(b"notes.txt", Some("/home/user")));
-    }
-
-    #[test]
-    fn slashes_dots_and_dotdots_are_normalised() {
-        let p: &[u8] = b"//home/user//.config/./autostart/x/../evil.desktop";
-        assert!(managed(p, None));
-        assert!(managed(b"/home/user/Documents/../.bashrc", None));
-        assert!(managed(b"/home/user/.config/autostart/./", None));
-        assert!(!managed(b"/home/user/.config/autostart/../x", None));
-        assert!(!managed(b"/../home/user/Documents", None));
-    }
-
-    #[test]
-    fn a_relative_path_with_no_known_cwd_matches_nothing() {
-        assert!(!managed(b"evil.desktop", None));
-        assert!(!managed(b"../autostart/evil.desktop", None));
-        assert!(!managed(b"", None));
-    }
-
-    #[test]
-    fn the_recorded_path_stays_as_spelled() {
-        let (t, mut src) = fixture();
-        src.cwds
-            .insert(200, "/home/user/.config/autostart".to_string());
-        let binds = HomeBinds::parse("/home/user/.config/autostart/\n");
-        let ev = RawEvent {
-            hdr: hdr(EventKind::WriteRefused, 200),
-            payload: open_payload(b"evil.desktop", 0),
-        };
-        let r = Resolved::from_raw(&ev, &t, &src, &binds).expect("a known kind");
-        assert_eq!(r.path, "evil.desktop");
-        assert!(r.managed_home);
-    }
-
-    #[test]
-    fn normalize_path_never_climbs_above_root() {
-        assert_eq!(normalize_path("/a/../../b", None).as_deref(), Some("/b"));
-        assert_eq!(normalize_path("/", None).as_deref(), Some("/"));
-        assert_eq!(normalize_path("x", Some("relative")), None);
-    }
-
-    #[test]
-    fn home_binds_parse_skips_comments_and_blanks() {
-        let b =
-            HomeBinds::parse("# Written by aios. Do not edit.\n\n  /home/u/.bashrc  \n   # x\n");
-        assert!(b.contains("/home/u/.bashrc"));
-        assert!(!b.contains("# Written by aios. Do not edit."));
-        assert!(!b.contains(""));
-    }
-
-    #[test]
-    fn home_binds_directory_entries_match_by_prefix() {
-        let b = HomeBinds::parse("/home/u/.local/bin/\n/home/u/.bashrc\n");
-        assert!(b.contains("/home/u/.local/bin"), "the directory itself");
-        assert!(b.contains("/home/u/.local/bin/evil"));
-        assert!(b.contains("/home/u/.local/bin/a/b/c"), "any depth");
-        assert!(!b.contains("/home/u/.local/binx"), "sibling prefix");
-        assert!(!b.contains("/home/u/.local"));
-        assert!(b.contains("/home/u/.bashrc"), "exact file");
-        assert!(
-            !b.contains("/home/u/.bashrc/x"),
-            "a file entry is not a prefix"
+    fn home_binds_list_their_targets_without_comments_or_slashes() {
+        let b = HomeBinds::parse(
+            "# Written by aios. Do not edit.\n\n  /home/u/.local/bin/  \n/home/u/.bashrc\n   # x\n/\n",
         );
-        assert!(!b.contains("/home/u/.bashrcx"));
+        assert_eq!(b.targets(), vec!["/home/u/.bashrc", "/home/u/.local/bin"]);
     }
 
     #[test]

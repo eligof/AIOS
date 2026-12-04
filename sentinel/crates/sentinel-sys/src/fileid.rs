@@ -209,6 +209,27 @@ pub fn fs_root(path: &Path) -> io::Result<Option<FsId>> {
     Ok(is_root_of_identity(magic, sx.stx_ino, is_mount_root, shows.as_deref()).then(|| id.fs()))
 }
 
+/// The `FileId` a home-bind target has while its bind is in place (S5
+/// §3.3): `path` itself, not followed, must be the root of a mount -- then
+/// its identity is the bind's source, which the kernel reads from the
+/// refusing mount's root in every namespace's copy. `Ok(None)` when it is
+/// no mount root: not mounted (yet), or a planted symlink.
+pub fn bind_root(path: &Path) -> io::Result<Option<FileId>> {
+    let c = cpath(path)?;
+    let sx = statx_at(
+        libc::AT_FDCWD,
+        &c,
+        libc::AT_SYMLINK_NOFOLLOW,
+        libc::STATX_INO,
+    )?;
+    let attr = libc::STATX_ATTR_MOUNT_ROOT as u64;
+    if sx.stx_attributes_mask & attr == 0 || sx.stx_attributes & attr == 0 {
+        return Ok(None);
+    }
+    // A mount root is never a symlink: following it opens the same inode.
+    of_path(path).map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -346,5 +367,16 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         assert_eq!(fs_root(d.path()).unwrap(), None);
         assert!(fs_root(Path::new("/nonexistent/sentinel-exe-on")).is_err());
+    }
+
+    #[test]
+    fn a_bind_root_is_a_mount_root_and_never_a_symlink_to_one() {
+        assert!(bind_root(Path::new("/proc")).unwrap().is_some());
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(bind_root(d.path()).unwrap(), None);
+        let l = d.path().join("l");
+        std::os::unix::fs::symlink("/proc", &l).unwrap();
+        assert_eq!(bind_root(&l).unwrap(), None, "a planted symlink is no bind");
+        assert!(bind_root(&d.path().join("missing")).is_err());
     }
 }

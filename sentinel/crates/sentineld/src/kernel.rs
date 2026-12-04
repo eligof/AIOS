@@ -116,6 +116,14 @@ pub trait Kernel: Send {
     fn check_pins(&mut self) -> Result<Option<String>, KernelError> {
         Ok(None)
     }
+
+    /// The home binds in place now (S5 §3.3): each target that is a mount
+    /// root, by the identity of its root -- the bind's source -- written to
+    /// `HOME_BINDS`. Returns `(target, identity)` for each.
+    fn refresh_home_binds(
+        &mut self,
+        targets: &[String],
+    ) -> Result<Vec<(String, sentinel_common::wire::FileId)>, KernelError>;
 }
 
 /// A `Kernel` that records calls instead of making them.
@@ -152,6 +160,8 @@ pub struct FakeKernel {
     pub exe_on: HashMap<String, crate::plan::ExeOn>,
     /// What the next `refresh_usr` answers (then `None`).
     pub usr_alert: Option<String>,
+    /// The home binds in place, by target (S5 §3.3).
+    pub home_binds: HashMap<String, sentinel_common::wire::FileId>,
     now_ms: u64,
     next_cgroup_id: u64,
 }
@@ -235,6 +245,16 @@ impl Kernel for FakeKernel {
         self.record(format!("set_lockdown_after {ns}"))?;
         self.lockdown_after_ns = ns.max(MIN_LOCKDOWN_AFTER_NS);
         Ok(())
+    }
+    fn refresh_home_binds(
+        &mut self,
+        targets: &[String],
+    ) -> Result<Vec<(String, sentinel_common::wire::FileId)>, KernelError> {
+        self.record(format!("refresh_home_binds {}", targets.len()))?;
+        Ok(targets
+            .iter()
+            .filter_map(|t| self.home_binds.get(t).map(|id| (t.clone(), *id)))
+            .collect())
     }
     #[cfg(test)]
     fn recorded(&self) -> Vec<String> {

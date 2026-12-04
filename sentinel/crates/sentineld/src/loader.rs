@@ -13,7 +13,7 @@ use sentinel_sys::marks::FileIdKey;
 pub const PIN_ROOT: &str = "/sys/fs/bpf/aios-sentinel";
 
 /// Every map the daemon binds, from the S2 ABI and S5 §1.
-pub const MAP_NAMES: [&str; 26] = [
+pub const MAP_NAMES: [&str; 27] = [
     "EVENTS",
     "DROPS",
     "HEARTBEAT",
@@ -40,6 +40,7 @@ pub const MAP_NAMES: [&str; 26] = [
     "RCU_INNER",
     "CGROUP_MOVE",
     "LOADER_GEN",
+    "HOME_BINDS",
 ];
 
 /// LSM programs as `(program name, kernel hook name)`. `Lsm::load` takes the
@@ -93,7 +94,7 @@ pub const LSM_PROGRAMS: [(&str, &str); 39] = [
 
 /// The non-LSM programs: two BTF tracepoints, the fentry/fexit programs of
 /// `TRACING_PROGRAMS`, one tracepoint.
-pub const OTHER_PROGRAMS: [&str; 9] = [
+pub const OTHER_PROGRAMS: [&str; 11] = [
     "fork",
     "exit",
     "write_refused",
@@ -103,6 +104,8 @@ pub const OTHER_PROGRAMS: [&str; 9] = [
     "cgroup_move_v1_procs",
     "cgroup_move_v1_tasks",
     "memfd",
+    "write_refused_mount",
+    "write_refused_want",
 ];
 
 /// The fentry/fexit programs as `(program name, kernel function, fexit?)`.
@@ -110,13 +113,18 @@ pub const OTHER_PROGRAMS: [&str; 9] = [
 /// `cgroup.threads` moves, for `guard_cgroup_move` to refuse a move of the
 /// daemon; the four on the write ops themselves end the move -- on 7.3
 /// `cgroup_procs_write_finish` is inlined into cgroup2's (S5 §1.5).
-pub const TRACING_PROGRAMS: [(&str, &str, bool); 6] = [
+pub const TRACING_PROGRAMS: [(&str, &str, bool); 8] = [
     ("write_refused", "path_openat", true),
     ("cgroup_move_start", "cgroup_procs_write_start", true),
     ("cgroup_move_procs", "cgroup_procs_write", true),
     ("cgroup_move_threads", "cgroup_threads_write", true),
     ("cgroup_move_v1_procs", "cgroup1_procs_write", true),
     ("cgroup_move_v1_tasks", "cgroup1_tasks_write", true),
+    // S5 §3.3: a refused write by the refusing mount's identity, from both
+    // write-access checks (binding amendment 10: mnt_want_write may inline
+    // mnt_get_write_access); the daemon merges a refusal both report.
+    ("write_refused_mount", "mnt_get_write_access", true),
+    ("write_refused_want", "mnt_want_write", true),
 ];
 
 /// The programs whose links can be pinned, and so survive a restart.
@@ -125,7 +133,7 @@ pub const TRACING_PROGRAMS: [(&str, &str, bool); 6] = [
 /// gives no `FdLink` for a `TracePointLink`, so there is nothing to pin. A
 /// restart that reuses the pins therefore re-attaches that one program —
 /// cheap, and the alternative is losing memfd events after every restart.
-pub const PINNED_LINKS: [&str; 47] = [
+pub const PINNED_LINKS: [&str; 49] = [
     "exec_commit",
     "task_alloc",
     "exec",
@@ -168,6 +176,8 @@ pub const PINNED_LINKS: [&str; 47] = [
     "fork",
     "exit",
     "write_refused",
+    "write_refused_mount",
+    "write_refused_want",
     "cgroup_move_start",
     "cgroup_move_procs",
     "cgroup_move_threads",
@@ -2676,6 +2686,45 @@ impl Kernel for RealKernel {
         Ok(newly)
     }
 
+    fn refresh_home_binds(
+        &mut self,
+        targets: &[String],
+    ) -> Result<Vec<(String, sentinel_common::wire::FileId)>, KernelError> {
+        use sentinel_common::wire::MAX_HOME_BINDS;
+        let mut found = Vec::new();
+        for t in targets {
+            match sentinel_sys::fileid::bind_root(Path::new(t)) {
+                Ok(Some(id)) => found.push((t.clone(), id)),
+                Ok(None) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => eprintln!("sentineld: home bind {t}: {e}"),
+            }
+        }
+        if found.len() > MAX_HOME_BINDS {
+            eprintln!(
+                "sentineld: {} home binds in place; the first {MAX_HOME_BINDS} are watched by identity",
+                found.len()
+            );
+            found.truncate(MAX_HOME_BINDS);
+        }
+        // As the BPF_LOADERS reseed: insert, then clear what is gone.
+        let mut m = hash_map::<PodFileId, u8>(&mut self.bpf, "HOME_BINDS")?;
+        for (_, id) in &found {
+            m.insert(&PodFileId(*id), &1u8, 0)
+                .map_err(|e| map_err("HOME_BINDS", show_file_id(id), chain(&e)))?;
+        }
+        let stale: Vec<PodFileId> = m
+            .keys()
+            .filter_map(Result::ok)
+            .filter(|k| !found.iter().any(|(_, id)| *id == k.0))
+            .collect();
+        for k in stale {
+            m.remove(&k)
+                .map_err(|e| KernelError(format!("HOME_BINDS: clear: {}", chain(&e))))?;
+        }
+        Ok(found)
+    }
+
     fn wall_ms(&self) -> u64 {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3066,12 +3115,25 @@ mod tests {
         assert!(PINNED_LINKS.contains(&"guard_sigio"));
         assert!(PINNED_LINKS.contains(&"guard_rlimit"));
         assert!(MAP_NAMES.contains(&"LOADER_GEN"));
-        assert_eq!(MAP_NAMES.len(), 26);
+        assert_eq!(MAP_NAMES.len(), 27);
         assert!(MAP_NAMES.contains(&"FILESYSTEMS"));
         assert!(!MAP_NAMES.contains(&"MOUNTS"));
         assert!(MAP_NAMES.contains(&"ACTIVE_SET"));
         assert!(PINNED_LINKS.contains(&"guard_pivotroot"));
-        assert_eq!(PINNED_LINKS.len(), 47);
+        assert_eq!(PINNED_LINKS.len(), 49);
+    }
+
+    #[test]
+    fn a_refused_write_is_reported_from_both_write_access_checks() {
+        assert!(TRACING_PROGRAMS.contains(&("write_refused_mount", "mnt_get_write_access", true)));
+        assert!(TRACING_PROGRAMS.contains(&("write_refused_want", "mnt_want_write", true)));
+        for p in ["write_refused_mount", "write_refused_want"] {
+            assert!(
+                OTHER_PROGRAMS.contains(&p) && PINNED_LINKS.contains(&p),
+                "{p}"
+            );
+        }
+        assert!(MAP_NAMES.contains(&"HOME_BINDS"));
     }
 
     #[test]

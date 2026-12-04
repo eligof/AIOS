@@ -779,6 +779,8 @@ from .test_e2e import (  # noqa: E402
     bad_gens,
     expect_install,
     has_option,
+    install_from_iso,
+    is_network_failure,
     leaked_aios_mounts,
     should_delete_vm,
 )
@@ -865,6 +867,98 @@ def test_the_install_wait_returns_on_progress_and_the_next_wait_sees_a_later_err
         expect_install(serial, r"aios-install: installation complete", 5)
     serial.close()
     console.join()
+
+
+def test_only_a_failure_at_a_step_that_downloads_is_retried() -> None:
+    tail = " (while waiting for 'gen-0001 built'); last output:\n..."
+    for line in (
+        "aios-install: error: no network: https://geo.mirror.pkgbuild.com is unreachable (Wi-Fi: iwctl)",
+        "aios-install: error: no CachyOS mirror answered (tried the first 3 https Servers in /etc/x)",
+        "aios-install: error: the package mirrors are unreachable",
+        "aios-install: step 9 (bootstrap) failed (exit 1)",
+    ):
+        assert is_network_failure(line + tail), line
+    for line in (
+        "aios-install: step 3 (partition) failed (exit 1)",
+        "aios-install: error: /dev/vda is 10 GiB; AIOS needs at least 20 GiB",
+        "aios-install: step 10 (bootloader) failed (exit 1)",
+    ):
+        assert not is_network_failure(line + tail), line
+
+
+# QEMU for the install: the ISO's boot menu, then a first install that fails at the mirror
+# check and a second that completes; a boot from the disk shows the LUKS prompt.
+FAKE_QEMU_FLAKY = """
+import json, os, socket, sys
+argv = sys.argv
+chardevs = [argv[i + 1] for i, a in enumerate(argv) if a == "-chardev"]
+def path(name):
+    spec = next(c for c in chardevs if f"id={name}," in c)
+    return dict(kv.split("=", 1) for kv in spec.split(",")[1:])["path"]
+workdir = os.path.dirname(path("serial0"))
+with open(os.path.join(workdir, "qemu-starts.jsonl"), "a") as f:
+    f.write(json.dumps(argv) + "\\n")
+tpm = socket.socket(socket.AF_UNIX)
+tpm.connect(path("chrtpm"))
+server = socket.socket(socket.AF_UNIX)
+server.bind(path("serial0"))
+server.listen(1)
+conn, _ = server.accept()
+if "-no-reboot" not in argv:
+    conn.sendall(b"Please enter passphrase for disk aios: ")
+    conn.recv(1)
+    sys.exit(0)
+counter = os.path.join(workdir, "installs")
+n = int(open(counter).read()) + 1 if os.path.exists(counter) else 1
+open(counter, "w").write(str(n))
+conn.sendall(b"AIOS install medium (x86_64, UEFI, serial console)\\r\\n")
+while b"\\r" not in conn.recv(64):
+    pass
+conn.sendall(b"aios-install: step 1/13: preflight\\r\\n")
+if n == 1:
+    conn.sendall(b"aios-install: error: no network: https://geo.mirror.pkgbuild.com is unreachable (Wi-Fi: iwctl)\\r\\n")
+    conn.recv(1)  # until the harness powers it off
+    sys.exit(0)
+conn.sendall(
+    b"gen-0001 built in /mnt/aios-top\\r\\naios-install: installation complete\\r\\n"
+    b"aios-install: rebooting into AIOS\\r\\n"
+)
+"""
+
+
+def test_an_install_that_failed_at_the_mirror_check_starts_over_on_a_fresh_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, text in (("qemu", FAKE_QEMU_FLAKY), ("swtpm", FAKE_SWTPM)):
+        (bin_dir / name).write_text(f"#!{sys.executable}\n{text}")
+        (bin_dir / name).chmod(0o755)
+    (bin_dir / "qemu-img").write_text('#!/bin/sh\n: > "$5"\n')
+    (bin_dir / "qemu-img").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    (tmp_path / "VARS.fd").write_bytes(b"vars")
+    cfg = VmConfig(
+        workdir=tmp_path / "vm",
+        iso=tmp_path / "aios.iso",
+        ovmf_code=tmp_path / "CODE.fd",
+        ovmf_vars=tmp_path / "VARS.fd",
+        qemu=str(bin_dir / "qemu"),
+        swtpm=str(bin_dir / "swtpm"),
+    )
+    vm = Vm(cfg)
+    vm.prepare(E2E_INSTALL)
+    machine = Machine(vm)
+
+    with vm:
+        vm.start(install=True)
+        install_from_iso(machine)
+        machine.serial.expect(r"Please enter passphrase", 5)
+
+    starts = [json.loads(line) for line in (cfg.workdir / "qemu-starts.jsonl").read_text().splitlines()]
+    assert starts == [qemu_argv(cfg, install=True)] * 2 + [qemu_argv(cfg, install=False)]
+    assert "no network" in (cfg.workdir / "serial-attempt1.log").read_text()
+    assert "installation complete" in cfg.transcript.read_text()
 
 
 def test_the_serial_entry_is_the_second_in_the_iso_boot_menu() -> None:

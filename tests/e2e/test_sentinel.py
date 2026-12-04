@@ -120,6 +120,9 @@ LIVE_CONFIG_EDIT = (
 )
 LATER_LINE = "[sentinel] lockdown_after 5s → 10s (after reboot)"
 NOW_LINE = "[sentinel] service_freeze_timeout 30s → 10s (now)"
+# test_700: a shutdown stalled on a stop job takes systemd's 90 s DefaultTimeoutStopSec; a
+# clean one in this VM, the probe's ~7.5 s included, well under a minute.
+SHUTDOWN_STALL = 60
 
 
 @dataclass
@@ -964,3 +967,56 @@ def test_600_sysrq_kills_the_daemon_and_the_lockdown_holds_until_its_restart(g: 
     )
     assert "alert chain is intact" in shell.check("sentinel verify")
     shell.run(f"systemctl stop {SYSRQ_PROBE}; rm -f {DROPIN}; systemctl daemon-reload; sysctl -w kernel.sysrq=0")
+
+
+# --- 7. Clean reboot with the lockdown probe -----------------------------------------------
+
+
+def test_700_a_clean_reboot_holds_the_lockdown_after_the_final_broadcast(g: Gauntlet, net: HostNet) -> None:
+    """(4.3 step 7) A DefaultDependencies=no probe in a slice the shutdown does not stop lives
+    until systemd-shutdown's final broadcast, ignores its SIGTERM, and finds at ~1 s an exec off
+    /usr and a connect to the host allowed (the daemon, which exited on its own SIGTERM, beat
+    under 1.5 s before) and at ~7 s both refused with EPERM; no exitrd was built (open question
+    12a). The shutdown does not stall. The next boot is gen-1 with Sentinel ok and quiet, and
+    the shutdown itself raised nothing of severity medium or above (exe-on-root-gone is low
+    since S5 §3)."""
+    shell = g.shell
+    g.row = g.begin("700")
+    d = SHUTDOWN_DIR
+    shell.check(f"rm -rf {d} && mkdir -p {d} && install -m 0644 {DRIVERS}/shutdown_probe.py {d}/")
+    shell.check(
+        "printf '[Unit]\\nDescription=gauntlet: a slice the shutdown does not stop\\nDefaultDependencies=no\\n'"
+        f" >/run/systemd/system/{PROBE_SLICE} && systemctl daemon-reload"
+    )
+    probe = [
+        "/usr/bin/python3", "-I", f"{d}/shutdown_probe.py", "--dir", d, "--host", HOST_IP,
+        "--port", str(net.shutdown.port), "--tty", "/dev/ttyS0",
+    ]
+    shell.check(
+        system_unit_cmd(
+            probe, unit=SHUTDOWN_PROBE.removesuffix(".service"), slice_=PROBE_SLICE, properties=["DefaultDependencies=no"]
+        )
+    )
+    wait_until(lambda: shell.run(f"test -e {d}/armed").rc == 0, 30, "the shutdown probe never armed")
+    assert shell.check(unit_prop_cmd(SHUTDOWN_PROBE, "Slice")) == PROBE_SLICE
+    reboot_at = shell.check("date -u +%Y-%m-%dT%H:%M:%S.%3NZ")
+
+    started = time.monotonic()
+    shell.send_only("systemctl reboot")
+    g.machine.shell = None
+    line = g.machine.serial.expect(r"GAUNTLET-SHUTDOWN (\{[^\r\n]*\})", 180)
+    shutdown_s = time.monotonic() - started
+    result = json.loads(line.group(1))
+    problems = shutdown_problems(result)
+    assert not problems, "\n".join(problems) + f"\n{result}"
+    assert shutdown_s < SHUTDOWN_STALL, f"the probe reported {shutdown_s:.0f} s after systemctl reboot: a stop job stalled"
+    assert net.shutdown.accepted == 1, "the host accepted a connection after the lockdown armed"
+
+    shell = g.machine.boot()
+    assert g.machine.gen() == 1
+    assert_sentinel_running(shell)
+    g.mount_assets()
+    loud = parse_alerts(shell.check(sh(driver("alerts.py", "window", reboot_at, "boot", "--min", "medium")), 60))
+    assert not loud, f"the shutdown raised alerts of severity medium or above:\n{summarize(loud)}"
+    g.row = None
+    g.assert_quiet("in the boot after the reboot")

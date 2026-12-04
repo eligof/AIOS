@@ -1455,6 +1455,7 @@ GAUNTLET_ROWS = [
     "test_400_every_tamper_path_is_refused_and_the_daemon_untouched",
     "test_500_the_idle_daemon_stays_within_its_budget",
     "test_600_sysrq_kills_the_daemon_and_the_lockdown_holds_until_its_restart",
+    "test_700_a_clean_reboot_holds_the_lockdown_after_the_final_broadcast",
 ]
 
 

@@ -121,6 +121,14 @@ done
 cli alerts --json >$D/alerts.json
 expect_criticals $D/alerts.json "config-changed 2" "self-guard 3"
 
-# (b) The kernel holds 10 s.
-crash_and_time_the_lockdown 1
+# (b) A restart in the same boot keeps what was put in force: the loader
+#     stays revoked and the kernel holds 10 s, not the boot file's 30 s.
+touch $D/crash1
+wait "$DAEMON" || true
+start 2
+cat $D/err2
+assert_contains $D/err2 "reusing the pinned kernel side"
+assert_contains $D/err2 "restart: running from this boot's snapshot (generation gen-3)"
+expect errno=1 "a revoked loader after a restart" "$L" prog kprobe
+crash_and_time_the_lockdown 2
 echo "live_config: PASS"

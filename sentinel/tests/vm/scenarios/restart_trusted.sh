@@ -229,7 +229,7 @@ echo "(e) a decoy GUARDED_BPF is bound to LSM program $OTHER"
 
 # (b) the restart, on the pins, with the guard on
 $BIN --config $D/sentinel.toml --rules $D/rules --alerts $D/alerts \
-    --socket $D/sock2 --state $D/state >$D/out2 2>$D/err2 &
+    --socket $D/sock1 --state $D/state >$D/out2 2>$D/err2 &
 D2=$!
 ready 2
 cat $D/err2
@@ -413,7 +413,7 @@ echo "(e) the trusted binary in a private mount namespace did not start"
 # (c) the refusals, the one made in the gap included, are in the new
 # daemon's store, each a critical self-guard alert
 sleep 1
-$CLI --socket $D/sock2 alerts --json >$D/alerts.json 2>&1 || {
+$CLI --socket $D/sock1 alerts --json >$D/alerts.json 2>&1 || {
     echo "ASSERT FAIL: alerts failed"; cat $D/alerts.json; exit 1; }
 assert_contains $D/alerts.json '"rule": "self-guard"'
 assert_contains $D/alerts.json '"rule": "guard-decoy"'
@@ -449,7 +449,7 @@ PY
 echo "(c) the gap's refusal and every refusal since are critical self-guard alerts"
 
 alive "$D2" || { echo "ASSERT FAIL: the daemon is gone"; exit 1; }
-$CLI --socket $D/sock2 status >$D/status 2>&1 || { echo "ASSERT FAIL: status failed"; cat $D/status; exit 1; }
+$CLI --socket $D/sock1 status >$D/status 2>&1 || { echo "ASSERT FAIL: status failed"; cat $D/status; exit 1; }
 assert_contains $D/status "health         ok"
 # D2 stays up: the self-guard refuses our signals; VM teardown reaps it.
 echo "restart_trusted: PASS"

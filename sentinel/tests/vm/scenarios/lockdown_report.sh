@@ -37,7 +37,7 @@ start() { # n [flags]
         --config /nonexistent/sentinel.toml \
         --rules /tmp/lk/rules \
         --alerts /tmp/lk/alerts \
-        --socket "/tmp/lk/sock$n" \
+        --socket /tmp/lk/sock \
         --state /tmp/lk/state \
         >"/tmp/lk/out$n" 2>"/tmp/lk/err$n" &
     echo $!
@@ -72,14 +72,14 @@ D2=$(start 2 --shutdown-exe /proc/1/exe)
 wait_ready /tmp/lk/err2
 grep -qF "sentineld: ready" /tmp/lk/err2 || { echo "ASSERT FAIL: second daemon not ready"; cat /tmp/lk/err2; exit 1; }
 
-"$CLI" --socket /tmp/lk/sock2 alerts --json >/tmp/lk/alerts.json 2>&1
+"$CLI" --socket /tmp/lk/sock alerts --json >/tmp/lk/alerts.json 2>&1
 cat /tmp/lk/alerts.json
 assert_contains /tmp/lk/alerts.json "lockdown-gap"
 assert_contains /tmp/lk/alerts.json "critical"
 assert_contains /tmp/lk/alerts.json '"rule": "unclean-restart"'
 
 # The chain spans both daemons.
-"$CLI" --socket /tmp/lk/sock2 verify >/tmp/lk/verify 2>&1 || {
+"$CLI" --socket /tmp/lk/sock verify >/tmp/lk/verify 2>&1 || {
     echo "ASSERT FAIL: chain broken across the restart"; cat /tmp/lk/verify; exit 1; }
 assert_contains /tmp/lk/verify "alert chain is intact"
 

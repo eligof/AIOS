@@ -373,6 +373,29 @@ fn restart_needs_self_mark(marked_at_exec: bool, on_overlayfs: bool) -> Result<b
     )
 }
 
+/// The `CONFIG` a restart writes (S5 §2.4 (A)): what it was told, never
+/// looser than what the pinned kernel side holds -- a set `CFG_SELFGUARD` or
+/// `CFG_ENFORCE` stays set, `lockdown_after_ns` never rises. Its own tgid,
+/// `/usr` mount and namespace are taken as they are now. The snapshot says
+/// the same as the pin; this is what holds when the snapshot was lost.
+pub fn restart_config(
+    pinned: &sentinel_common::wire::KConfig,
+    wanted: &sentinel_common::wire::KConfig,
+) -> sentinel_common::wire::KConfig {
+    use sentinel_common::wire::{CFG_ENFORCE, CFG_SELFGUARD};
+    let keep = pinned.flags & (CFG_ENFORCE | CFG_SELFGUARD);
+    let after = if pinned.lockdown_after_ns != 0 {
+        wanted.lockdown_after_ns.min(pinned.lockdown_after_ns)
+    } else {
+        wanted.lockdown_after_ns
+    };
+    sentinel_common::wire::KConfig {
+        flags: wanted.flags | keep,
+        lockdown_after_ns: after,
+        ..*wanted
+    }
+}
+
 /// The start-up warning for an executable on overlayfs (S5 §1 spike row f).
 pub fn trust_warning(on_overlayfs: bool) -> Option<String> {
     on_overlayfs.then(|| {
@@ -658,7 +681,16 @@ impl RealKernel {
             system_dirs: st.system_dirs.clone(),
             mounts: Vec::new(),
         };
-        k.config(st.cfg)?;
+        // S5 §2.4 (A): never looser than the pinned kernel side.
+        let pinned = array::<PodConfig>(&mut k.bpf, "CONFIG")?
+            .get(&0, 0)
+            .map_err(|e| KernelError(format!("pinned CONFIG: {e}")))?
+            .0;
+        let cfg = restart_config(&pinned, &st.cfg);
+        if cfg.flags != st.cfg.flags || cfg.lockdown_after_ns != st.cfg.lockdown_after_ns {
+            eprintln!("sentineld: restart: CONFIG kept no looser than the pinned kernel side");
+        }
+        k.config(cfg)?;
         set_array(&mut k.bpf, "SHUTDOWN_EXE", 0, PodFileId(st.shutdown))?;
         reseed_sysfiles(&mut k.bpf, &st.sysfiles)?;
         k.rules_at = k.swap_rules(st.tables)?;
@@ -921,6 +953,15 @@ impl RealKernel {
             ids,
             held: sentinel_sys::marks::HeldMarks::default(),
         }))
+    }
+
+    /// The `CONFIG` the kernel holds now: after a restart, what
+    /// `restart_config` made of this start's (S5 §2.4).
+    pub fn kconfig(&mut self) -> Result<sentinel_common::wire::KConfig, KernelError> {
+        array::<PodConfig>(&mut self.bpf, "CONFIG")?
+            .get(&0, 0)
+            .map(|c| c.0)
+            .map_err(|e| KernelError(format!("CONFIG: {e}")))
     }
 
     /// A handle on `HEARTBEAT` for the heartbeat thread, taken before this
@@ -3320,5 +3361,36 @@ mod tests {
         // time spent suspended, so it can only be ahead.
         let mono = crate::heartbeat::monotonic_ns();
         assert!(boottime_ns_now() >= mono);
+    }
+
+    #[test]
+    fn a_restart_never_writes_a_looser_config_than_the_pinned_one() {
+        use sentinel_common::wire::{KConfig, CFG_ENFORCE, CFG_SELFGUARD};
+        let cfg = |flags, after| KConfig {
+            lockdown_after_ns: after,
+            daemon_tgid: 7,
+            flags,
+            usr_mnt_id: 3,
+            mnt_ns_inum: 4,
+        };
+        let pinned = cfg(CFG_ENFORCE | CFG_SELFGUARD, 5_000_000_000);
+        let wanted = KConfig {
+            daemon_tgid: 8,
+            ..cfg(0, 30_000_000_000)
+        };
+        let got = restart_config(&pinned, &wanted);
+        assert_eq!(got.flags, CFG_ENFORCE | CFG_SELFGUARD);
+        assert_eq!(got.lockdown_after_ns, 5_000_000_000);
+        assert_eq!(got.daemon_tgid, 8, "this instance's own tgid");
+        let tighter = cfg(CFG_ENFORCE | CFG_SELFGUARD, 2_000_000_000);
+        assert_eq!(
+            restart_config(&pinned, &tighter).lockdown_after_ns,
+            2_000_000_000
+        );
+        let never_written = cfg(0, 0);
+        assert_eq!(
+            restart_config(&never_written, &wanted).lockdown_after_ns,
+            30_000_000_000
+        );
     }
 }

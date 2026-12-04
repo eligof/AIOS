@@ -59,6 +59,9 @@ pub struct Daemon {
     /// What `CONFIG.lockdown_after_ns` holds (S5 §2.4): lowered by a live
     /// change, read by the status snapshot.
     pub lockdown_after_ns: u64,
+    /// The restart snapshot (S5 §2.4 (A)), kept current by every
+    /// `LoadGeneration`. `None` in tests that do not need it.
+    pub snapshot: Option<crate::rundir::Snapshot>,
 }
 
 /// Parse and validate a rendered `sentinel.toml`; every problem is prefixed so
@@ -188,6 +191,7 @@ impl Daemon {
             last_wall_ms: 0,
             run: None,
             lockdown_after_ns,
+            snapshot: None,
         }
     }
 
@@ -255,14 +259,23 @@ impl Daemon {
                 None
             }
         };
-        let loaded = match source {
-            RuleSource::Files(files) => sentinel_rules::load_files(files),
-            RuleSource::Dir(dir) => sentinel_rules::load_dir(dir),
+        // The rule files themselves: the restart snapshot keeps them (S5 §2.4).
+        let files = match source {
+            RuleSource::Files(files) => Ok(files.clone()),
+            RuleSource::Dir(dir) => match sentinel_rules::read_files(dir) {
+                Ok((files, errs)) if errs.is_empty() => Ok(files),
+                Ok((_, errs)) | Err(errs) => Err(errs),
+            },
         }
         .map_err(|errs| errs.iter().map(|e| e.to_string()).collect::<Vec<_>>());
-        let next = match loaded.and_then(|rules| {
-            crate::engine::RuleSet::compile(rules)
+        let next = match files.and_then(|files| {
+            sentinel_rules::load_files(&files)
                 .map_err(|errs| errs.iter().map(|e| e.to_string()).collect::<Vec<_>>())
+                .and_then(|rules| {
+                    crate::engine::RuleSet::compile(rules)
+                        .map(|n| (files, n))
+                        .map_err(|errs| errs.iter().map(|e| e.to_string()).collect::<Vec<_>>())
+                })
         }) {
             Ok(n) => Some(n),
             Err(mut e) => {
@@ -270,7 +283,7 @@ impl Daemon {
                 None
             }
         };
-        let Some(next) = next.filter(|_| errors.is_empty()) else {
+        let Some((files, next)) = next.filter(|_| errors.is_empty()) else {
             return Err(errors);
         };
 
@@ -305,6 +318,8 @@ impl Daemon {
             self.config_latest = new;
         }
         self.generation = generation.to_string();
+        // What is in force now, for a restart in this boot (S5 §2.4 (A)).
+        self.save_snapshot(Some(files), Some(generation));
 
         if !changes.is_empty() {
             let commit = commit.filter(|c| !c.is_empty());
@@ -720,6 +735,8 @@ impl Daemon {
 
     /// A stricter setting could not be written to the kernel (S5 §2.4).
     fn live_config_failed(&mut self, generation: &str, e: &str) {
+        // What was applied before the failure must survive a restart too.
+        self.save_snapshot(None, None);
         let mut a = self.blank_alert("live-config-failed", "critical", "failed");
         a.ts = Self::format_ts(self.last_wall_ms);
         a.message = format!(
@@ -731,6 +748,58 @@ impl Daemon {
             "generation": generation,
             "error": e,
         });
+        self.raise(a);
+    }
+
+    /// Keep what is in force for a restart in this boot (S5 §2.4 (A)): the
+    /// enforced and latest configs, and the rules and generation when they
+    /// changed. A failure is logged; the snapshot on disk stays the last good one.
+    fn save_snapshot(
+        &mut self,
+        rules: Option<std::collections::BTreeMap<String, String>>,
+        generation: Option<&str>,
+    ) {
+        let (Some(run), Some(s)) = (&self.run, &mut self.snapshot) else {
+            return;
+        };
+        if let Some(r) = rules {
+            s.rules = r;
+        }
+        if let Some(g) = generation {
+            s.generation = g.to_string();
+        }
+        s.config = self.config.clone();
+        s.latest = self.config_latest.clone();
+        if let Err(e) = run.save_snapshot(s) {
+            eprintln!("sentineld: cannot keep the restart snapshot: {e}");
+        }
+    }
+
+    /// A restart was told other settings than the boot's first start (S5
+    /// §2.4 (A)): they are ignored until a reboot -- a unit drop-in plus a
+    /// crash cannot lower the protection.
+    pub fn raise_restart_ignored(&mut self, fields: &[&str], now_ms: u64) {
+        let mut a = self.blank_alert("restart-config-ignored", "critical", "alerted");
+        a.ts = Self::format_ts(now_ms);
+        a.message = format!(
+            "this restart was told other settings than the first start of this boot ({}); \
+             it runs from that start's snapshot, and the change takes a reboot",
+            fields.join(", ")
+        );
+        a.event = serde_json::json!({ "on": "start", "ignored": fields });
+        self.raise(a);
+    }
+
+    /// A restart found no usable snapshot (S5 §2.4 (A)): it runs from its
+    /// own settings, CONFIG kept no looser than the pinned kernel side.
+    pub fn raise_snapshot_missing(&mut self, why: &str, now_ms: u64) {
+        let mut a = self.blank_alert("restart-snapshot-missing", "critical", "alerted");
+        a.ts = Self::format_ts(now_ms);
+        a.message = format!(
+            "this restart found no usable snapshot of the boot's first start ({why}): it runs \
+             from its own command line and /etc, with CONFIG no looser than the pinned one"
+        );
+        a.event = serde_json::json!({ "on": "start", "error": why });
         self.raise(a);
     }
 
@@ -1709,6 +1778,77 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
             .find(|a| a.rule == "live-config-failed")
             .expect("a failed live write is alerted");
         assert_eq!(a.severity, "critical");
+    }
+
+    #[test]
+    fn a_load_updates_the_restart_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        with_run(&mut d, tmp.path());
+        d.snapshot = Some(
+            crate::rundir::Snapshot::first(&crate::rundir::test_settings(), "gen-0001").unwrap(),
+        );
+        d.load_generation(
+            "gen-0040",
+            &files("p.toml", NEW_PACK),
+            Some("lockdown_after = \"3s\"\n"),
+            None,
+            kernel_arc(),
+        )
+        .unwrap();
+        d.load_generation(
+            "gen-0041",
+            &files("p.toml", NEW_PACK),
+            Some("lockdown_after = \"8s\"\n"),
+            None,
+            kernel_arc(),
+        )
+        .unwrap();
+        let s = d
+            .run
+            .as_ref()
+            .unwrap()
+            .snapshot()
+            .expect("saved")
+            .expect("valid");
+        assert_eq!(s.generation, "gen-0041");
+        assert_eq!(s.rules["p.toml"], NEW_PACK);
+        assert_eq!(
+            s.config.lockdown_after, "3s",
+            "the tightened config in force"
+        );
+        assert_eq!(s.latest.lockdown_after, "8s");
+        assert_eq!(
+            s.boot,
+            crate::rundir::test_settings(),
+            "the boot settings never change"
+        );
+    }
+
+    #[test]
+    fn a_restart_told_otherwise_and_a_lost_snapshot_are_critical_alerts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        d.raise_restart_ignored(&["--no-selfguard", "sentinel.toml"], 1_000);
+        d.raise_snapshot_missing("no snapshot", 1_000);
+        let alerts = d.read_view().alerts;
+        let a = alerts
+            .iter()
+            .find(|a| a.rule == "restart-config-ignored")
+            .expect("alerted");
+        assert_eq!(a.severity, "critical");
+        assert!(
+            a.message.contains("--no-selfguard, sentinel.toml"),
+            "{}",
+            a.message
+        );
+        assert_eq!(a.event["ignored"][0], "--no-selfguard");
+        let m = alerts
+            .iter()
+            .find(|a| a.rule == "restart-snapshot-missing")
+            .expect("alerted");
+        assert_eq!(m.severity, "critical");
+        assert!(m.message.contains("no snapshot"), "{}", m.message);
     }
 
     /// An event the kernel marked as a self-guard event. The zeroed exec

@@ -119,6 +119,7 @@ unsafe extern "C" {
     fn shim_dentry_marks(dentry: *const c_void) -> i32;
     fn shim_open_marks(dentry: *const c_void) -> i32;
     fn shim_inode_cg_self(inode: *const c_void) -> i32;
+    fn shim_cg_service_procs(dentry: *const c_void) -> i32;
     fn shim_sb_magic(sb: *const c_void, magic: *mut u64) -> i32;
     fn shim_path_marks(path: *const c_void) -> i32;
     fn shim_path_own_marks(path: *const c_void) -> i32;
@@ -564,6 +565,12 @@ pub unsafe fn open_marks(dentry: *const c_void) -> u32 {
 /// one of the daemon's cgroup's files (S5 §1.5)?
 pub unsafe fn inode_cg_self(inode: *const c_void) -> bool {
     shim_inode_cg_self(inode) == 1
+}
+
+/// Is a `struct dentry*` the daemon's unit's own `cgroup.procs`
+/// (`DAEMON_SLICE/DAEMON_SERVICE/cgroup.procs`, S5 §4 gauntlet P1)?
+pub unsafe fn cg_service_procs(dentry: *const c_void) -> bool {
+    shim_cg_service_procs(dentry) == 1
 }
 
 /// `s_magic` of a `struct super_block*`; `None` when unreadable.

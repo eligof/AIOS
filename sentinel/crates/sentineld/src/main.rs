@@ -66,6 +66,12 @@ struct Cli {
     #[cfg(debug_assertions)]
     #[arg(long, default_value = SHUTDOWN_EXE, hide = true)]
     shutdown_exe: PathBuf,
+    /// systemd-executor, which as a child of PID 1 places a restarted
+    /// daemon in its unit's cgroup (S5 §4 gauntlet, P1); a stand-in in the
+    /// VM scenarios, which have no systemd.
+    #[cfg(debug_assertions)]
+    #[arg(long, default_value = EXECUTOR_EXE, hide = true)]
+    executor_exe: PathBuf,
     /// The directory whose ld.so.preload and ld.so.cache PID 1's dynamic
     /// loader reads (S5 §1.2). The VM scenarios name a stand-in: their /etc
     /// is read-only.
@@ -117,6 +123,7 @@ struct Cli {
 
 /// Where PID 1's files are on the system (S5 §1.2).
 const SHUTDOWN_EXE: &str = "/usr/lib/systemd/systemd-shutdown";
+const EXECUTOR_EXE: &str = "/usr/lib/systemd/systemd-executor";
 const ETC_DIR: &str = "/etc";
 const RUN_DIR: &str = "/run";
 const ROOT_DIR: &str = "/";
@@ -124,6 +131,7 @@ const ROOT_DIR: &str = "/";
 /// The paths `RealKernel::load` guards, owned.
 struct SystemFiles {
     shutdown_exe: PathBuf,
+    executor_exe: PathBuf,
     etc_dir: PathBuf,
     run_dir: PathBuf,
     root_dir: PathBuf,
@@ -135,6 +143,7 @@ impl SystemFiles {
     fn as_paths(&self) -> sentineld::loader::SystemPaths<'_> {
         sentineld::loader::SystemPaths {
             shutdown_exe: &self.shutdown_exe,
+            executor_exe: &self.executor_exe,
             etc_dir: &self.etc_dir,
             run_dir: &self.run_dir,
             root_dir: &self.root_dir,
@@ -149,6 +158,7 @@ impl SystemFiles {
 fn system_paths(cli: &Cli) -> SystemFiles {
     SystemFiles {
         shutdown_exe: cli.shutdown_exe.clone(),
+        executor_exe: cli.executor_exe.clone(),
         etc_dir: cli.etc_dir.clone(),
         run_dir: cli.run_dir.clone(),
         root_dir: cli.root_dir.clone(),
@@ -162,6 +172,7 @@ fn system_paths(cli: &Cli) -> SystemFiles {
 fn system_paths(_cli: &Cli) -> SystemFiles {
     SystemFiles {
         shutdown_exe: PathBuf::from(SHUTDOWN_EXE),
+        executor_exe: PathBuf::from(EXECUTOR_EXE),
         etc_dir: PathBuf::from(ETC_DIR),
         run_dir: PathBuf::from(RUN_DIR),
         root_dir: PathBuf::from(ROOT_DIR),
@@ -771,6 +782,7 @@ mod tests {
             "--run-dir",
             "--root-dir",
             "--usr-dir",
+            "--executor-exe",
         ] {
             let parsed = Cli::try_parse_from(["sentineld", flag, "/x"]);
             assert_eq!(parsed.is_ok(), cfg!(debug_assertions), "{flag}");
@@ -778,6 +790,7 @@ mod tests {
         // Without them: the system's own.
         let p = system_paths(&Cli::try_parse_from(["sentineld"]).unwrap());
         assert_eq!(p.shutdown_exe, PathBuf::from(SHUTDOWN_EXE));
+        assert_eq!(p.executor_exe, PathBuf::from(EXECUTOR_EXE));
         assert_eq!(p.etc_dir, PathBuf::from("/etc"));
         assert_eq!(p.run_dir, PathBuf::from("/run"));
         assert_eq!(p.root_dir, PathBuf::from("/"));

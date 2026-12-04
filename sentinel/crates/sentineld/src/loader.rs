@@ -13,7 +13,7 @@ use sentinel_sys::marks::FileIdKey;
 pub const PIN_ROOT: &str = "/sys/fs/bpf/aios-sentinel";
 
 /// Every map the daemon binds, from the S2 ABI and S5 §1.
-pub const MAP_NAMES: [&str; 28] = [
+pub const MAP_NAMES: [&str; 29] = [
     "EVENTS",
     "DROPS",
     "HEARTBEAT",
@@ -32,6 +32,7 @@ pub const MAP_NAMES: [&str; 28] = [
     "GUARDED_BPF",
     "GUARDED_MNTPTS",
     "SHUTDOWN_EXE",
+    "EXECUTOR_EXE",
     "GUARDED_SYSFILES",
     "BPF_LOADERS",
     "DENY_KFUNCS",
@@ -668,6 +669,21 @@ impl RealKernel {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return ke(format!("cannot identify {}: {e}", shutdown_exe.display())),
         };
+        // systemd-executor (S5 §4 gauntlet, P1): it attaches a restarted
+        // daemon to the unit's cgroup, which this instance's marks guard
+        // once it is gone. Absent (no systemd 255 or later), nothing may.
+        let executor = match sentinel_sys::fileid::of_path(system.executor_exe) {
+            Ok(id) => id,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                sentinel_common::wire::FileId::NONE
+            }
+            Err(e) => {
+                return ke(format!(
+                    "cannot identify {}: {e}",
+                    system.executor_exe.display()
+                ))
+            }
+        };
         // S5 §3.1: the lockdown compares /usr's filesystem, cross-checked
         // with PID 1's executable; failing that, its mount, as before.
         let usr = read_usr_check(system.usr_dir)?;
@@ -726,6 +742,7 @@ impl RealKernel {
             usr,
             usr_dir: system.usr_dir.to_path_buf(),
             shutdown: shutdown.unwrap_or(sentinel_common::wire::FileId::NONE),
+            executor,
             sysfiles: guarded_sysfiles(root_dir, etc_dir, run_dir)?,
             system_dirs: vec![
                 PathBuf::from(USR_DIR),
@@ -873,6 +890,7 @@ impl RealKernel {
         }
         k.config(cfg)?;
         set_array(&mut k.bpf, "SHUTDOWN_EXE", 0, PodFileId(st.shutdown))?;
+        set_array(&mut k.bpf, "EXECUTOR_EXE", 0, PodFileId(st.executor))?;
         reseed_sysfiles(&mut k.bpf, &st.sysfiles)?;
         k.rules_at = k.swap_rules(st.tables)?;
         // The file guard, read afresh: OR-ed into what the previous
@@ -929,6 +947,7 @@ impl RealKernel {
         // 1. CONFIG, before attaching anything.
         set_array(&mut bpf, "CONFIG", 0, PodConfig(st.cfg))?;
         set_array(&mut bpf, "SHUTDOWN_EXE", 0, PodFileId(st.shutdown))?;
+        set_array(&mut bpf, "EXECUTOR_EXE", 0, PodFileId(st.executor))?;
         reseed_sysfiles(&mut bpf, &st.sysfiles)?;
 
         // 2. Rules and lookup tables: ACTIVE_SET is 0 in a fresh object, so
@@ -1526,6 +1545,9 @@ fn reseed_sysfiles(
 pub struct SystemPaths<'a> {
     /// systemd-shutdown: PID 1 running it may signal the daemon.
     pub shutdown_exe: &'a Path,
+    /// systemd-executor: what places a restarted daemon in its unit's
+    /// cgroup (S5 §4 gauntlet, P1).
+    pub executor_exe: &'a Path,
     /// The directory of `ld.so.preload`, `ld.so.cache` and `systemd/`.
     pub etc_dir: &'a Path,
     /// The directory of `systemd/system.conf.d`.
@@ -1550,6 +1572,7 @@ struct Start<'a> {
     usr_dir: PathBuf,
     shutdown: sentinel_common::wire::FileId,
     sysfiles: Vec<(sentinel_common::wire::FileId, u32)>,
+    executor: sentinel_common::wire::FileId,
     exe: sentinel_common::wire::FileId,
     on_overlayfs: bool,
     tables: &'a sentinel_rules::compile::Tables,
@@ -3156,7 +3179,8 @@ mod tests {
         assert!(PINNED_LINKS.contains(&"guard_sigio"));
         assert!(PINNED_LINKS.contains(&"guard_rlimit"));
         assert!(MAP_NAMES.contains(&"LOADER_GEN"));
-        assert_eq!(MAP_NAMES.len(), 28);
+        assert_eq!(MAP_NAMES.len(), 29);
+        assert!(MAP_NAMES.contains(&"EXECUTOR_EXE"));
         assert!(MAP_NAMES.contains(&"FILESYSTEMS"));
         assert!(!MAP_NAMES.contains(&"MOUNTS"));
         assert!(MAP_NAMES.contains(&"ACTIVE_SET"));

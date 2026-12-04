@@ -447,8 +447,9 @@ unsafe fn try_open(ctx: &LsmContext) -> Result<i32, i32> {
                     return Err(crate::guard::refuse(GuardReason::File));
                 }
                 // The cgroup guard (S5 §1.5): any file in the daemon's
-                // cgroup, and cgroup.kill/cgroup.freeze of a parent of it.
-                if crate::guard::cgroup_write_refused(m) {
+                // cgroup, and cgroup.kill/cgroup.freeze of a parent of it --
+                // but systemd's executor placing the daemon at a restart.
+                if crate::guard::cgroup_open_refused(m, dentry) {
                     return Err(crate::guard::refuse(GuardReason::Cgroup));
                 }
             }

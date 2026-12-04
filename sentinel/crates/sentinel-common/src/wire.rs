@@ -669,6 +669,44 @@ pub const GM_CG: u32 = GM_CG_SELF | GM_CG_ANCESTOR | GM_CG_CTL;
 /// shutdown, with limits of their own -- above it; this one sits directly
 /// under `-.slice`.
 pub const DAEMON_SLICE: &str = "aios_sentinel.slice";
+/// The daemon's unit (packaging/aios-sentinel), whose cgroup sits directly
+/// in `DAEMON_SLICE`: the one cgroup systemd's executor may attach itself to
+/// at a restart (`executor_may_attach`).
+pub const DAEMON_SERVICE: &str = "aios-sentinel.service";
+
+/// How old the heartbeat is when no daemon beats any more (S5 §4 gauntlet,
+/// P1): the daemon beats every 500 ms, and the unit restarts it
+/// `RestartSec=1` after it died, so the restart always finds the beat
+/// older than this. Keep it between the two.
+pub const DAEMON_GONE_NS: u64 = 750_000_000;
+
+/// Does a daemon beat (`HEARTBEAT[0]` is `hb_ns`, the clock `now_ns`)? Never
+/// beaten: no daemon.
+pub const fn daemon_beating(hb_ns: u64, now_ns: u64) -> bool {
+    hb_ns != 0 && now_ns.saturating_sub(hb_ns) <= DAEMON_GONE_NS
+}
+
+/// Is the writer systemd's executor placing the daemon at a restart (S5 §4
+/// gauntlet, P1)? systemd 262 starts a unit by posix-spawning
+/// `systemd-executor` from PID 1 -- into the unit's cgroup with
+/// `CLONE_INTO_CGROUP` where it can -- and the executor then writes its own
+/// pid to the unit's `cgroup.procs` (`cg_attach`, `exec_invoke`). Without
+/// this, a dead daemon's marks refused that write and the unit could never
+/// start again (status 219/CGROUP). Only a direct child of PID 1 running
+/// `systemd-executor` (by `FileId`), and only while no daemon beats: the
+/// live daemon's cgroup stays its own.
+pub const fn executor_attach(ppid: u32, exe_is_executor: bool, daemon_beating: bool) -> bool {
+    ppid == 1 && exe_is_executor && !daemon_beating
+}
+
+/// May a write the cgroup guard would refuse go through as the executor's
+/// attach (`executor_attach`): `marks` met, the file being the service's
+/// own `cgroup.procs` (`<DAEMON_SLICE>/<DAEMON_SERVICE>/cgroup.procs`) --
+/// never another cgroup of the slice, another file, or `cgroup.kill` and
+/// `cgroup.freeze`.
+pub const fn executor_may_attach(marks: u32, executor_attach: bool, service_procs: bool) -> bool {
+    marks & GM_CG_CTL == 0 && executor_attach && service_procs
+}
 
 /// The cgroup guard's verdict on a write in a cgroup that met the marks
 /// `marks` (S5 §1.5): refused under `GM_CG_SELF` -- to PID 1 only for
@@ -1426,6 +1464,57 @@ mod tests {
         assert_eq!(slice, DAEMON_SLICE);
         assert!(!DAEMON_SLICE.contains('-'), "a dash makes a parent slice");
         assert!(DAEMON_SLICE.ends_with(".slice"));
+    }
+
+    #[test]
+    fn the_daemon_s_service_cgroup_is_the_unit_s() {
+        // The executor's cg_attach names <slice>/<unit>/cgroup.procs: the unit
+        // file's own name (this include fails to build without it).
+        let unit = include_str!("../../../../packaging/aios-sentinel/aios-sentinel.service");
+        assert!(unit.contains("ExecStart=/usr/bin/sentineld"));
+        assert_eq!(DAEMON_SERVICE, "aios-sentinel.service");
+    }
+
+    #[test]
+    fn a_daemon_is_beating_only_with_a_fresh_heartbeat() {
+        // (heartbeat, now): beats every 500 ms; gone past DAEMON_GONE_NS, which
+        // stays below the unit's RestartSec (1 s), so the restart finds it gone.
+        let s = 1_000_000_000u64;
+        assert!(daemon_beating(10 * s, 10 * s + 500_000_000));
+        assert!(daemon_beating(10 * s, 10 * s + DAEMON_GONE_NS));
+        assert!(!daemon_beating(10 * s, 10 * s + DAEMON_GONE_NS + 1));
+        assert!(
+            !daemon_beating(10 * s, 11 * s),
+            "the restart, RestartSec after"
+        );
+        assert!(!daemon_beating(0, 10 * s), "never beat: no daemon");
+        const _: () = assert!(DAEMON_GONE_NS > 500_000_000 && DAEMON_GONE_NS < 1_000_000_000);
+    }
+
+    #[test]
+    fn systemd_s_executor_may_attach_itself_to_the_service_only_while_no_daemon_beats() {
+        // (writer's parent tgid, writer runs systemd-executor, a daemon beats)
+        assert!(executor_attach(1, true, false));
+        assert!(
+            !executor_attach(1, true, true),
+            "the live daemon's cgroup is its own"
+        );
+        assert!(
+            !executor_attach(2, true, false),
+            "not PID 1's child: not its spawn"
+        );
+        assert!(!executor_attach(1, false, false), "another image");
+        // (marks, the executor attaching, the file is the service's cgroup.procs)
+        assert!(executor_may_attach(GM_CG_SELF, true, true));
+        assert!(
+            !executor_may_attach(GM_CG_SELF, true, false),
+            "another file or cgroup"
+        );
+        assert!(!executor_may_attach(GM_CG_SELF, false, true));
+        assert!(
+            !executor_may_attach(GM_CG_SELF | GM_CG_CTL, true, true),
+            "never cgroup.kill or cgroup.freeze"
+        );
     }
 
     #[test]

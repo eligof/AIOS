@@ -1089,28 +1089,117 @@ Collected over the §3 tasks and its review, and checked against the code at the
 
 ## 4. End-to-end gauntlet (S5b)
 
-`tests/e2e/test_sentinel.py`, in the same VM session after the existing nine tests;
-`make e2e` runs both files.
+**Council (2026-12-02).** The gauntlet runs in its own suite, never after the nine base
+tests in their session (module-scoped fixture, per-file xfail, and the state the nine
+leave: a lowered `persistence-write`, a `config-changed` alert, a pending generation).
+False passes named then: an alert asserted without its effect, beacon connects counted on
+attempt. Rows match by rule id **and** a per-row token; timing rows run as guest-side
+drivers. Strongest dissent (Pragmatist): move kernel-mechanism rows to the VM suite —
+rejected: the gauntlet is the proof on the shipped unit, kernel, Secure Boot and
+`lockdown=integrity`.
 
-- **Assets.** A read-only CD-ROM image built on the host (xorriso) and attached on every
-  post-install boot: scripts, small static C helpers built on the host (the installed
-  system has no compiler), the simulated beacon.
-- **Host side.** pytest fixtures run TCP listeners reachable from the VM at `10.0.2.2`
-  and a stub DNS server answering NXDOMAIN; the DNS-tunnel row points `resolved` at it,
-  so random lookups never leave the host.
-- **Assertions.** Each row asserts rule id and outcome from `sentinel alerts --json`
-  after a cursor taken just before the row.
-- **Order.**
-  1. Quiet start: zero alerts of severity `medium`+ since boot; a benign workload
-     (`git clone`, `journalctl`, `usbguard list-rules`, the earlier apply) adds none.
-  2. The §14 detection rows (the simulated beacon replaces Sliver).
-  3. New rows for S5a: BPF fd refused, bind-mount / foreign-namespace write refused,
-     `/var/tmp` exec raises `exec-tmp`, live config change takes effect, frozen system
-     service killed after `system_freeze_timeout`, SIGTERM outside shutdown ignored.
-  4. The §14 tamper rows.
-  5. Budget: `sentineld` idle CPU < 1 % over 60 s, RSS ≤ 64 MiB.
-  6. Lockdown (SIGKILL gap) last.
-  7. Clean reboot: the exitrd is reached with no stall and no lockdown counts; the next
-     boot is `ok`.
-- **Spec updates.** §14's table replaces the Sliver row and its `make tools` fetch,
-  drops `man` from the benign workload, and gains the new rows; §17 gets S5 amendments.
+**Council re-run after §1–§3 (2026-12-04).** §1 made the daemon unkillable outside
+shutdown (every signal refused unless PID 1 is `systemd-shutdown`; cgroup kill, freeze,
+limits and migration refused; release builds have no crash hook), so the old lockdown row
+("SIGKILL the daemon") and its second-kill reboot cannot run, the `systemctl stop` row
+hits `RefuseManualStop` before any signal. (The plan found that mkinitcpio's
+shutdown-ramfs generator does build an exitrd at every shutdown, whose programs run from
+`/run` and are not exempt from the lockdown; §4 masks the generator, so `systemd-shutdown`
+stays PID 1 to the end.) The Critic found a real §1 hole: `systemctl stop aios_sentinel.slice` carries a
+stop to the unit (the slice has no `RefuseManualStop`), which ends `failed` while the
+daemon keeps running unsupervised, and a later `start` loops on the instance lock. The
+Critic also showed per-row token checks pass a daemon that crashes and restarts in 1 s,
+that a golden qcow2 without its OVMF vars and TPM state boots in Setup Mode, and that the
+host's UDP 5353 is taken by mDNS. The Skeptic proved the lockdown on the shipped system
+at shutdown (a probe service that outlives the daemon); the Critic found the one real kill
+of the release daemon: QEMU's `sysrq-i` (kernel-sent SIGKILL, no `task_kill` hook, enabled
+by `kernel.sysrq=64` — the §1.8 physical-access residual, used on purpose). Strongest
+dissent (Pragmatist): SysRq-i kills the serial shell and every service, heavy and
+flake-prone — accepted as a risk; the row runs last and the harness logs back in. The
+golden disk is dropped (Pragmatist): the gauntlet installs its own system (about 2 min).
+
+### 4.0 Fix first: the slice refuses a manual stop
+
+`aios_sentinel.slice` gets `RefuseManualStop=yes` (and the unit keeps its own), so neither
+`systemctl stop aios_sentinel.slice` nor any dependency stop job reaches the daemon
+outside shutdown. A gauntlet row asserts it.
+
+### 4.1 Harness
+
+- **Own suite, own install.** `tests/e2e/test_sentinel.py` has its own module fixture: a
+  fresh unattended install from the newest ISO (the base suite's installer path), then
+  the gauntlet rows in one boot, then the reboot rows. `make e2e` runs the base suite then
+  the gauntlet; `make e2e-gauntlet` runs only the gauntlet.
+- **Assets.** A read-only CD-ROM image (xorriso) with static C helpers built on the host,
+  the simulated beacon, and guest-side driver scripts.
+- **QEMU** gains `-device virtio-keyboard-pci` (input-device rows) and a QMP socket
+  (`sysrq-i`).
+- **Host side.** TCP listeners that count accepted connections; a stub DNS server on a
+  free host port (never 5353) answering NXDOMAIN, wired with `resolvectl dns <link>
+  10.0.2.2:<port>` and routing domain `~.`; the row asserts the stub saw its queries.
+- **User context.** User rows run in the user's own slice through `systemd-run --user
+  --scope` (a `.service` would get §2.3's 30 s deadline mid-row); one row runs
+  deliberately as a `system.slice` service to exercise that deadline.
+
+### 4.2 Assertions
+
+- **Cursor and match.** The hash of the last alert before the row; poll until the expected
+  alert appears, settle, then check no other alert carried the row's token. Match by rule
+  id and the row's pid or argv token, never by rule id alone.
+- **Effect.** A denied row asserts the helper's errno and that its success marker never
+  printed; a would-deny row asserts the marker printed; a freeze row asserts
+  `cgroup.freeze` reads 1, then `release` thaws and `kill` empties it.
+- **Global invariants after every row** (until the SysRq row): `NRestarts=0`, the
+  daemon's MainPID and start time unchanged, and no `unclean-restart`, `sensor-overflow`
+  or `lockdown-gap` alert since the gauntlet started.
+- **Lockdown probes** exec a `/usr` binary from a writable path's copy and connect to the
+  host, each with a positive control before the lockdown and an exact errno after.
+- **Failure dump.** `sentinel alerts --json`, `sentinel status` and the journal since the
+  row's cursor.
+- **Storm brake.** At most four automatic actions in any minute.
+
+### 4.3 Order
+
+1. **Quiet start** (boot id filtered): Secure Boot `enabled (user)` and lockdown
+   `[integrity]` re-asserted; zero alerts of severity `medium`+ in this boot; a benign
+   workload adds none. The simulated beacon starts in the background.
+2. **Detection rows**, each its own test: memfd, `/dev/shm`, `/tmp`, `/var/tmp` and
+   deleted-file execs; reverse shell (frozen, released, killed); `ld-preload`/`LD_AUDIT`
+   on a short-lived binary; ptrace attach; input device and `uinput`; user listener;
+   `persistence-write` through a symlinked path; DNS tunnel; and last the beacon detector
+   (host counted ≥ 6 accepts).
+3. **S5a re-checks on the installed system:** exec from a nested subvolume under
+   `/var/tmp` still matches; `/dev/shm` exec inside `unshare -Urm` matches; a
+   `PrivateTmp` service exec from `/usr` is allowed while the lockdown checks run; module
+   sources (a `/usr` module load silent); a frozen `system.slice` service killed after
+   `service_freeze_timeout`; a tighten-only config change applied live, a loosening one
+   reported "(after reboot)".
+4. **Refusal sweep** (one table-driven test, each case refused with its alert and the
+   daemon untouched): `kill -9`, `systemctl kill -s KILL`/`TERM`, `systemctl stop` of the
+   unit and of `aios_sentinel.slice`, `cgroup.kill`/`cgroup.freeze`/`memory.max` on its
+   cgroup and slice, a move of its pid, `oom_score_adj`, ptrace attach, a BPF fd by id,
+   `BPF_OBJ_GET` of a pin, a kprobe load, bpffs unmount, a write to the alert log, a
+   hardlink and a bind-mount write into a guarded directory, `chattr +i` on the alert log.
+5. **Budget**, after the beacon stops: `sentineld` idle CPU < 1 % over 60 s, RSS ≤ 64 MiB.
+6. **Crash → lockdown → unclean restart (SysRq-i, last row of the boot):** a `/run`
+   drop-in sets `RestartSec=20`; `kernel.sysrq=64`; QMP `send-key alt-sysrq-i` (the kernel
+   SIGKILLs every process but PID 1). A probe unit armed beforehand with `Restart=always`,
+   `RestartSec=0` comes back first, reads the kill time it recorded, and at ~7 s after it
+   checks that an exec off `/usr` and a connect to the host fail with EPERM (positive
+   controls ran before the kill); it writes one JSON line to the console. After the
+   daemon's restart: a critical `unclean-restart` and `lockdown-gap` with both counts, the
+   restart ran from its snapshot, and `sentinel verify` passes. The harness logs back in
+   over serial; the global invariants end here.
+7. **Clean reboot with the lockdown probe:** a `DefaultDependencies=no` transient service
+   that ignores SIGTERM and holds `/dev/ttyS0` probes after `systemd-shutdown`'s broadcast:
+   at ~1 s exec off `/usr` and a connect succeed, at ~7 s both fail with EPERM; it prints
+   one JSON line. Assert no stall, `/run/initramfs/shutdown` absent (the generator is masked; an exitrd
+   added later trips this), the next boot is the expected generation with Sentinel `ok`, and the only
+   `medium`+ alerts of the shutdown are none (`exe-on-root-gone` is `low` since §3).
+
+### 4.4 Spec updates
+
+§14's table: the simulated beacon replaces the Sliver row and its `make tools` fetch;
+`man` leaves the benign workload; the virtio keyboard and QMP become explicit; the new
+rows are added. §17 gets the S5 amendments.
+

@@ -597,7 +597,9 @@ class Refusal:
       command  a stock command under as_pid.sh: it fails, `output` in what it printed
       manager  systemctl kill: PID 1 sends the signal, so the alert's process is PID 1
       systemd  refused by systemd before anything reaches the daemon: no alert
-    `guard` is the critical self-guard alert's event.guard (None: systemd refuses first)."""
+    `guard` is the critical self-guard alert's event.guard (None: systemd refuses first);
+    `also` the alerts the case raises besides it, keyed by the row the same way (a root ptrace
+    of anything matches the ptrace-other rule too)."""
 
     name: str
     kind: str
@@ -607,6 +609,7 @@ class Refusal:
     output: str = ""
     setup: str = ""
     cleanup: str = ""
+    also: tuple[Expect, ...] = ()
 
 
 def _write(target: str) -> tuple[str, ...]:
@@ -632,7 +635,8 @@ REFUSALS: tuple[Refusal, ...] = (
     Refusal("a move of its pid", "helper", (f"{BIN}/try_write", "write", "{dest}/cgroup.procs", "{token}", "{pid}"),
             "cgroup", "write", setup="mkdir {dest}", cleanup="rmdir {dest}"),
     Refusal("oom_score_adj", "helper", _write("/proc/{pid}/oom_score_adj"), "oom-adj", "open"),
-    Refusal("ptrace attach", "helper", (f"{BIN}/ptrace_attach", "{pid}", "{token}"), "ptrace", "attach"),
+    Refusal("ptrace attach", "helper", (f"{BIN}/ptrace_attach", "{pid}", "{token}"), "ptrace", "attach",
+            also=(Expect("ptrace-other", "alerted"),)),
     Refusal("a BPF fd by id", "maps", (f"{BIN}/bpf_tamper", "map-ids", "{token}"), "bpf-fd"),
     Refusal("BPF_OBJ_GET of a pin", "helper", (f"{BIN}/bpf_tamper", "obj-get", "{pin}", "{token}"), "bpf-fd", "obj-get"),
     Refusal("a kprobe load", "helper", (f"{BIN}/bpf_tamper", "prog-kprobe", "{token}"), "bpf-load", "prog-load"),

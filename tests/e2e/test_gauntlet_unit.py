@@ -1342,6 +1342,10 @@ def test_the_refusal_table_is_s4_v2s_sweep() -> None:
             assert r.guard is not None, r.name
         if r.kind == "helper":
             assert r.step and "{token}" in r.argv and r.argv[0].startswith("/run/gauntlet/bin/"), r.name
+    # Alerts a case raises besides its self-guard refusal, keyed by the row like the refusal: a
+    # root ptrace of anything also matches the ptrace-other rule (S5 §4 run 1).
+    also = {r.name: [(e.rule, e.outcome) for e in r.also] for r in rows.REFUSALS if r.also}
+    assert also == {"ptrace attach": [("ptrace-other", "alerted")]}
 
 
 def test_every_refusal_placeholder_is_one_the_sweep_fills() -> None:

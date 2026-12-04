@@ -835,7 +835,7 @@ def refuse(g: Gauntlet, row: Row, case: Refusal, values: dict[str, str]) -> None
     else:
         res, out = g.run_helper(row, argv, user=False)
         assert_refused(res, out, case.step)
-    g.watch.wait(row, [Expect("self-guard", "denied", event={"guard": case.guard})])
+    g.watch.wait(row, [Expect("self-guard", "denied", event={"guard": case.guard}), *case.also])
 
 
 def test_400_every_tamper_path_is_refused_and_the_daemon_untouched(g: Gauntlet) -> None:

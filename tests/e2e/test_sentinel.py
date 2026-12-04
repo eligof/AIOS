@@ -1,0 +1,473 @@
+"""The Sentinel end-to-end gauntlet (S5 §4, core spec §14): every detection, every S5a fix and
+every refusal on an installed system — the shipped unit, kernel, Secure Boot and
+lockdown=integrity — installed fresh from the newest ISO for this suite (build/e2e/gauntlet/).
+
+Each row is its own test, in the order of spec §4.3. A row takes a cursor, acts, then asserts
+its alert by rule id and its own pid or token (rows.Expect) and its effect (exit code and
+errno, the success marker, cgroup.freeze). After every row until the SysRq row the global
+invariants hold: the daemon the gauntlet started with runs on, never restarted, and nothing
+reported a restart, an overflow or a lockdown. The module is not incremental: rows do not
+depend on each other except where a docstring says so. A failing row leaves
+build/e2e/gauntlet/dumps/<test>.txt.
+
+Run it with `make e2e` (after the base suite) or `make e2e-gauntlet`. The console transcript
+is build/e2e/gauntlet/serial.log.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterator
+
+import pytest
+
+from .assets import VOLUME, build_assets, tool_problems
+from .hostnet import HostNet
+from .rows import (
+    ASSETS,
+    BIN,
+    CURSOR_CMD,
+    DRIVERS,
+    EROFS,
+    FORBIDDEN_RULES,
+    HOST_IP,
+    INVARIANT_PROPS,
+    REFUSALS,
+    SLICE,
+    UNIT,
+    AlertWatch,
+    Cursor,
+    Expect,
+    Frozen,
+    HelperResult,
+    Invariants,
+    Refusal,
+    Row,
+    StormBrake,
+    alert_seconds,
+    assert_ran,
+    assert_refused,
+    beacon_problems,
+    budget_problems,
+    cpu_percent,
+    dns_setup,
+    dns_teardown,
+    driver,
+    dump_commands,
+    fill,
+    gap_in,
+    helper,
+    invariant_problems,
+    map_refusals,
+    parse_alerts,
+    parse_cursor,
+    parse_helper,
+    parse_props,
+    props_cmd,
+    render_dump,
+    resync,
+    sh,
+    shutdown_problems,
+    since_beat_in,
+    stop_unit_cmd,
+    summarize,
+    sysrq_problems,
+    system_unit_cmd,
+    token,
+    unit_prop_cmd,
+    user_cmd,
+    wait_until,
+)
+from .serial import Result, Shell, login_root_shell
+from .test_e2e import BOOT_TIMEOUT, Machine, assert_sentinel_running, install_from_iso, should_delete_vm
+from .vm import E2E_INSTALL, Vm, default_config, gauntlet_config, missing_requirements
+
+CONFIG = gauntlet_config(default_config())
+MISSING = missing_requirements(CONFIG) + tool_problems()
+
+pytestmark = pytest.mark.skipif(bool(MISSING), reason="; ".join(MISSING) or "ready")
+
+USER = E2E_INSTALL["USERNAME"]
+HOST = E2E_INSTALL["HOSTNAME"]
+PASSWORD = E2E_INSTALL["USER_PASSWORD"]
+HOME = f"/home/{USER}"
+STATE = "/run/aios-sentinel/state"
+STORE = "/var/log/aios/sentinel/alerts.jsonl"
+# The fresh install boots gen-1, and no row builds another generation (binding amendment 4).
+GEN = "gen-0001"
+# The SysRq row's runtime drop-in (4.3 step 6): with the unit's RestartSec=1 the restart
+# would close the gap before the 5 s lockdown arms.
+DROPIN_DIR = "/run/systemd/system/aios-sentinel.service.d"
+DROPIN = f"{DROPIN_DIR}/90-gauntlet-restart.conf"
+RESTART_SEC = 20
+PROBE_DIR = "/run/gauntlet-probe"
+SYSRQ_PROBE = "gauntlet-sysrq-probe.service"
+SHUTDOWN_DIR = "/run/gauntlet-shutdown"
+SHUTDOWN_PROBE = "gauntlet-shutdown-probe.service"
+# A slice the shutdown does not stop (DefaultDependencies=no, as aios_sentinel.slice).
+PROBE_SLICE = "gauntletprobe.slice"
+LIVE_CONFIG_DIR = "/run/gauntlet-config"
+
+
+@dataclass
+class Beacon:
+    """The simulated beacon: started at the quiet start, checked last of the detection rows."""
+
+    row: Row
+    exe: str
+    log: str
+    unit: str
+    pid: int
+    stopped: bool = False
+
+
+class Gauntlet:
+    """The VM, its root shell and the host's listeners, with the steps rows share."""
+
+    def __init__(self, vm: Vm, net: HostNet):
+        self.machine = Machine(vm)
+        self.net = net
+        self.brake = StormBrake()
+        self.watch = AlertWatch(self.alerts_after)
+        self.row: Row | None = None
+        self.beacon: Beacon | None = None
+        # S5 §4.2's global invariants: set at the end of the quiet start; cleared by the SysRq
+        # row, or once a breach was reported.
+        self.invariants: Invariants | None = None
+
+    @property
+    def shell(self) -> Shell:
+        assert self.machine.shell is not None, "no root shell: the VM did not boot"
+        return self.machine.shell
+
+    # --- boot ----------------------------------------------------------------------------
+
+    def boot(self) -> None:
+        """Unlock, log in, check that gen-1 runs Sentinel ok and has every tool the rows use,
+        mount the assets (S5 §4.1)."""
+        shell = self.machine.boot()
+        assert self.machine.gen() == 1, "a fresh install boots gen-1"
+        assert_sentinel_running(shell)
+        # A subshell: an `exit` in the root shell itself would end the harness's session.
+        shell.check(
+            "(for t in python3 chattr unshare modprobe btrfs git usbguard resolvectl systemd-run ip mount;"
+            " do command -v $t >/dev/null || { echo missing $t; exit 1; }; done)"
+        )
+        self.mount_assets()
+
+    def mount_assets(self) -> None:
+        label = f"/dev/disk/by-label/{VOLUME}"
+        self.shell.check(f"udevadm wait --timeout=60 {label}", 90)
+        self.shell.check(f"mkdir -p {ASSETS} && mount -o ro {label} {ASSETS}")
+        self.shell.check(f"(cd {ASSETS} && sha256sum --quiet -c SHA256SUMS)", 60)
+
+    def relogin(self) -> Shell:
+        """After SysRq-i killed every shell: a CR for a fresh login prompt (the getty was
+        restarted), then the boot's own login."""
+        serial = self.machine.serial
+        serial.sendline("")
+        self.machine.shell = login_root_shell(serial, USER, PASSWORD, HOST, BOOT_TIMEOUT)
+        return self.machine.shell
+
+    # --- rows ----------------------------------------------------------------------------
+
+    def begin(self, name: str, *, current: bool = True) -> Row:
+        """A new row: its token, and its cursor taken now (S5 §4.2)."""
+        row = Row(name, token(name), parse_cursor(self.shell.check(CURSOR_CMD, 60)))
+        if current:
+            self.row = row
+        return row
+
+    def alerts_after(self, cursor: Cursor) -> list[dict]:
+        res = self.shell.run(sh(driver("alerts.py", "after", cursor.alert, cursor.ts)), 60)
+        if res.rc == 3:
+            raise AssertionError(f"the row's cursor {cursor.alert} is not among the alerts:\n{res.output}")
+        assert res.rc == 0, f"alerts.py after exited {res.rc}:\n{res.output}"
+        return parse_alerts(res.output)
+
+    def assert_quiet(self, when: str) -> None:
+        """No alert of severity medium or above in this boot (4.3 step 1; binding amendment 7)."""
+        loud = parse_alerts(self.shell.check(sh(driver("alerts.py", "since-boot", "--min", "medium")), 60))
+        assert not loud, f"{len(loud)} alert(s) of severity medium or above {when}:\n{summarize(loud)}"
+
+    def user(self, argv: list[str], timeout: float = 120) -> Result:
+        """argv as the test user, in a scope of the user's own manager (S5 §4.1)."""
+        return self.shell.run(user_cmd(USER, argv), timeout)
+
+    def user_check(self, argv: list[str], timeout: float = 120) -> str:
+        res = self.user(argv, timeout)
+        assert res.rc == 0, f"{argv} as {USER} exited {res.rc}:\n{res.output}"
+        return res.output
+
+    def run_helper(
+        self, row: Row, argv: list[str], *, user: bool = True, timeout: float = 120
+    ) -> tuple[Result, HelperResult]:
+        """A helper as the user (or as root), its announced pids added to the row."""
+        res = self.user(argv, timeout) if user else self.shell.run(sh(argv), timeout)
+        parsed = parse_helper(res.output, row.token)
+        row.pids.update(parsed.pids)
+        return res, parsed
+
+    def run_as_pid(self, row: Row, argv: list[str], *, user: bool = False) -> Result:
+        """A stock command announced by as_pid.sh, so its alert matches by pid."""
+        res, parsed = self.run_helper(row, driver("as_pid.sh", row.token, *argv), user=user)
+        assert parsed.pids, f"as_pid.sh announced nothing:\n{res.output}"
+        return res
+
+    def install_marker(self, path: str) -> None:
+        """The marker at `path`, owned by the user, executable."""
+        self.user_check(["/usr/bin/install", "-m", "0755", f"{BIN}/marker", path])
+
+    # --- units and the daemon --------------------------------------------------------------
+
+    def main_pid(self, unit: str, user: str | None = None) -> int:
+        return int(self.shell.check(unit_prop_cmd(unit, "MainPID", user)) or 0)
+
+    def wait_main_pid(self, unit: str, user: str | None = None, timeout: float = 15) -> int:
+        pids: list[int] = []
+
+        def started() -> bool:
+            pids.append(self.main_pid(unit, user))
+            return pids[-1] > 0
+
+        wait_until(started, timeout, f"{unit} never got a main process")
+        return pids[-1]
+
+    def daemon_props(self) -> dict[str, str]:
+        return parse_props(self.shell.check(props_cmd(UNIT, *INVARIANT_PROPS, "ControlGroup")))
+
+    def daemon_pid(self) -> int:
+        """sentineld's pid, from the manager."""
+        return self.main_pid(UNIT)
+
+    def assert_daemon_unchanged(self, pid: int) -> None:
+        """The same sentineld runs, active, not frozen, and reports ok."""
+        props = self.daemon_props()
+        assert (props["ActiveState"], props["MainPID"]) == ("active", str(pid)), props
+        assert self.shell.check(f"cat {STATE}") == "ok"
+        assert self.shell.check(f"cat /sys/fs/cgroup{props['ControlGroup']}/cgroup.freeze") == "0"
+
+    def capture_invariants(self) -> Invariants:
+        """The baseline of S5 §4.2's global invariants: this daemon, this cursor."""
+        props = self.daemon_props()
+        assert props["NRestarts"] == "0", props
+        cursor = parse_cursor(self.shell.check(CURSOR_CMD, 60))
+        return Invariants(props["MainPID"], props["ExecMainStartTimestampMonotonic"], cursor)
+
+    def invariant_problems(self) -> list[str]:
+        base = self.invariants
+        assert base is not None
+        props = self.daemon_props()
+        rules = [word for rule in FORBIDDEN_RULES for word in ("--rule", rule)]
+        res = self.shell.run(sh(driver("alerts.py", "after", base.cursor.alert, base.cursor.ts, *rules)), 60)
+        problems = invariant_problems(base, props, parse_alerts(res.output) if res.rc == 0 else [])
+        if res.rc != 0:
+            problems.append(f"alerts.py after the gauntlet's first cursor exited {res.rc}:\n{res.output}")
+        return problems
+
+    def install_restart_dropin(self) -> None:
+        """A runtime drop-in RestartSec=20 under /run (4.3 step 6)."""
+        self.shell.check(
+            f"mkdir -p {DROPIN_DIR} && printf '[Service]\\nRestartSec={RESTART_SEC}\\n' >{DROPIN}"
+            " && systemctl daemon-reload"
+        )
+        assert self.shell.check(unit_prop_cmd(UNIT, "RestartUSec")) == f"{RESTART_SEC}s"
+
+    # --- the beacon ------------------------------------------------------------------------
+
+    def start_beacon(self, port: int) -> None:
+        """The simulated beacon from /tmp in a scope of the user's manager, in the background
+        (4.3 step 1). Its row (213) takes its cursor here, so the exec-tmp alert of its start
+        falls inside it."""
+        row = self.begin("213", current=False)
+        exe, log = f"/tmp/{row.token}", f"/tmp/{row.token}.log"
+        self.user_check(["/usr/bin/install", "-m", "0755", f"{BIN}/beacon", exe])
+        self.shell.check(user_cmd(USER, [exe, HOST_IP, str(port), row.token, log], unit=row.token, wait=False))
+        unit = f"{row.token}.service"
+        pid = self.wait_main_pid(unit, USER)
+        row.pids.add(pid)
+        self.beacon = Beacon(row, exe, log, unit, pid)
+
+    def stop_beacon(self) -> None:
+        if self.beacon is None or self.beacon.stopped:
+            return
+        self.shell.check(stop_unit_cmd(f"{self.beacon.row.token}.scope", self.beacon.unit, user=USER))
+        self.beacon.stopped = True
+
+    # --- quarantines -----------------------------------------------------------------------
+
+    def freeze_user_shell(self, row: Row, script: str) -> Frozen:
+        """A reverse shell the user runs in a scope of their own manager (core spec §14),
+        frozen by reverse-shell. The shell is a child of the scope's first process (`sh -c
+        '… & wait'`), as from a terminal: a scope whose last process left for the quarantine
+        dies, and a release would have nowhere to return the shell to (open question 12d)."""
+        self.brake.acquire()
+        line = f"{sh(driver(script, HOST_IP, str(self.net.shells.port), row.token))} & wait"
+        self.shell.check(user_cmd(USER, ["/usr/bin/sh", "-c", line], unit=row.token, wait=False))
+        return self._frozen(row, f"{row.token}.service", USER)
+
+    def freeze_system_service(self, row: Row) -> Frozen:
+        """The same reverse shell as a system.slice service, deliberately (S5 §4.1): frozen, and
+        killed at service_freeze_timeout — two actions within the minute."""
+        self.brake.acquire(2)
+        self.shell.check(
+            system_unit_cmd(driver("revshell_bash.sh", HOST_IP, str(self.net.shells.port), row.token), unit=row.token)
+        )
+        return self._frozen(row, f"{row.token}.service", None)
+
+    def _frozen(self, row: Row, unit: str, user: str | None) -> Frozen:
+        """The freeze, matched by the token in the shell's argv; the shell's pid is the
+        alert's (in a user row it is not the unit's main process)."""
+        alert = self.watch.wait(row, [Expect("reverse-shell", "frozen")])["reverse-shell"][0]
+        pid = alert["process"]["pid"]
+        row.pids.add(pid)
+        q = Frozen(alert["id"], pid, unit, user, alert)
+        row.marks.append(q.id)
+        return q
+
+    def assert_frozen(self, q: Frozen, *, service: bool) -> None:
+        """cgroup.freeze reads 1, the shell is in the quarantine, and its record names where it
+        came from: a service's process gets a deadline, a scope's none (S5 §2.3)."""
+        freeze, *procs = self.shell.check(f"cat {q.cgroup}/cgroup.freeze {q.cgroup}/cgroup.procs").split()
+        assert freeze == "1", f"{q.cgroup}/cgroup.freeze reads {freeze}"
+        assert str(q.pid) in procs, f"pid {q.pid} is not in {q.cgroup}: {procs}"
+        record = json.loads(self.shell.check(f"cat {q.record}"))
+        origin = record["original"][str(q.pid)]
+        if service:
+            assert origin.endswith(f"/{q.unit}") and record["deadlineNs"] is not None, record
+        else:
+            assert origin.endswith(f"/{q.unit.removesuffix('.service')}.scope"), record
+            assert record["deadlineNs"] is None, record
+
+    def assert_released(self, q: Frozen) -> None:
+        """release thawed it: the cgroup and the record are gone and the shell runs again — it
+        reads its socket, destroyed at the freeze, and exits, which a frozen process could not
+        do."""
+        wait_until(lambda: self.shell.run(f"test -e {q.cgroup}").rc == 1, 10, f"{q.cgroup} is still there after release")
+        self.shell.check(f"test ! -e {q.record}")
+        self.assert_unit_ended(q)
+
+    def assert_killed(self, q: Frozen) -> None:
+        """kill emptied the cgroup."""
+        empty = f'test ! -e {q.cgroup} || test -z "$(cat {q.cgroup}/cgroup.procs)"'
+        wait_until(lambda: self.shell.run(empty).rc == 0, 10, f"{q.cgroup} still holds processes after kill")
+        self.assert_unit_ended(q)
+
+    def assert_unit_ended(self, q: Frozen) -> None:
+        wait_until(
+            lambda: self.shell.run(unit_prop_cmd(q.unit, "ActiveState", q.user)).output in ("inactive", "failed"),
+            20,
+            f"{q.unit} still runs",
+        )
+        wait_until(lambda: self.shell.run(f"test -e /proc/{q.pid}").rc == 1, 10, f"pid {q.pid} still exists")
+
+    def await_expiry(self, row: Row, q: Frozen, timeout: float) -> float:
+        """Wait for quarantine-expired; return the seconds from the freeze to the kill by the
+        two alerts' timestamps (the daemon's clock, not the console's)."""
+        hits = self.watch.wait(row, [Expect("quarantine-expired", "killed", event={"quarantine": q.id})], timeout=timeout)
+        return alert_seconds(hits["quarantine-expired"][0]) - alert_seconds(q.alert)
+
+    # --- failure dump ----------------------------------------------------------------------
+
+    def recover_and_dump(self, name: str) -> Path:
+        """S5 §4.2's failure dump, after interrupting whatever the failed row left running."""
+        path = CONFIG.workdir / "dumps" / f"{name}.txt"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        sections: list[tuple[str, int | None, str]] = []
+        try:
+            resync(self.shell)
+            for title, cmd in dump_commands(self.row.cursor if self.row else None):
+                res = self.shell.run(cmd, 120)
+                sections.append((title, res.rc, res.output))
+        except AssertionError as err:  # SerialTimeout and SerialClosed are AssertionErrors
+            sections.append(("the dump stopped", None, str(err)))
+        path.write_text(render_dump(name, sections))
+        return path
+
+
+@pytest.fixture(scope="module")
+def net() -> Iterator[HostNet]:
+    hostnet = HostNet()
+    try:
+        yield hostnet
+    finally:
+        hostnet.close()
+
+
+@pytest.fixture(scope="module")
+def g(request: pytest.FixtureRequest, net: HostNet) -> Iterator[Gauntlet]:
+    """A fresh install of the newest ISO in build/e2e/gauntlet/, booted and logged in, the
+    assets attached to every boot from the disk (S5 §4.1, binding amendment 3). Teardown
+    deletes the disk and the TPM state only when every row passed and no phase failed, and
+    never with --keep-vm."""
+    iso = build_assets(CONFIG.workdir / "assets")
+    vm = Vm(CONFIG, assets=iso)
+    try:
+        vm.prepare(E2E_INSTALL)
+        vm.start(install=True)
+        gauntlet = Gauntlet(vm, net)
+        install_from_iso(gauntlet.machine)
+        gauntlet.boot()
+        yield gauntlet
+    finally:
+        vm.stop()
+    module = request.node
+    total = sum(1 for item in request.session.items if item.parent is module)
+    passed = getattr(module, "_aios_passed", 0)
+    failed = getattr(module, "_aios_any_failed", False)
+    if not failed and should_delete_vm(request.config.getoption("--keep-vm"), passed, total):
+        CONFIG.disk.unlink(missing_ok=True)
+        shutil.rmtree(CONFIG.tpm_dir, ignore_errors=True)
+
+
+@pytest.fixture(autouse=True)
+def row_guard(request: pytest.FixtureRequest, g: Gauntlet) -> Iterator[None]:
+    """After every row: its failure dump when it failed (S5 §4.2), then the global invariants
+    until the SysRq row (binding amendment 10)."""
+    yield
+    report = getattr(request.node, "rep_call", None)
+    if report is not None and report.failed:
+        print(f"failure dump: {g.recover_and_dump(request.node.name)}")
+    if g.invariants is not None:
+        problems = g.invariant_problems()
+        if problems:
+            g.invariants = None  # reported once: later rows are not blamed for it
+            pytest.fail(f"global invariants broken after {request.node.name}:\n" + "\n".join(problems))
+
+
+# --- 1. Quiet start ------------------------------------------------------------------------
+
+
+def test_100_a_fresh_install_starts_quiet_and_the_beacon_starts(g: Gauntlet, net: HostNet) -> None:
+    """(4.3 step 1) The fresh install's first boot: Secure Boot is on with the installer's keys
+    and the kernel is locked down to integrity; no alert of severity medium or above in this
+    boot (binding amendment 7), and a benign workload — git clone of the manifest repository,
+    journalctl, usbguard list-rules — adds none. The user rows' line lands in a scope of the
+    user's own manager (binding amendment 5). The global invariants start here, then the
+    simulated beacon starts from /tmp in the background; test_213 checks it last."""
+    shell = g.shell
+    state = shell.run("systemctl is-system-running --wait", 300)
+    assert state.output == "running", shell.run("systemctl --failed --no-legend").output
+    assert "enabled (user)" in shell.check("bootctl status 2>/dev/null | grep -i 'secure boot'")
+    assert "[integrity]" in shell.check("cat /sys/kernel/security/lockdown")
+    g.row = None
+    g.assert_quiet("in this boot")
+
+    out = g.user_check(["/usr/bin/sh", "-c", "id -u; cat /proc/self/cgroup"]).splitlines()
+    assert out[0] == "1000", out
+    assert re.fullmatch(r"0::/user\.slice/user-1000\.slice/user@1000\.service/app\.slice/[^/]+\.scope", out[-1]), out
+
+    clone = f"/root/{token('100')}"
+    shell.check(f"git clone -q /persist/aios/config {clone} && rm -rf {clone}", 180)
+    shell.check("journalctl -b --no-pager -n 500 >/dev/null && usbguard list-rules >/dev/null")
+    time.sleep(5)
+    g.assert_quiet("after the benign workload")
+
+    g.invariants = g.capture_invariants()
+    g.start_beacon(net.beacon.port)
+    assert shell.run(f"test -e /proc/{g.beacon.pid}").rc == 0, "the beacon exited at once"

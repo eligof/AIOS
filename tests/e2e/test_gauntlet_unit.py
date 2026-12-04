@@ -5,6 +5,7 @@ against fake CLIs, fake systemctl scripts and fake /proc and /sys trees. Part of
 
 from __future__ import annotations
 
+import ast
 import errno
 import hashlib
 import importlib.util
@@ -1410,3 +1411,20 @@ def test_make_e2e_runs_the_base_suite_then_the_gauntlet_and_e2e_gauntlet_only_th
     gauntlet = make_n("e2e-gauntlet")
     assert "-m e2e.vm\n" in gauntlet and "-m e2e.assets --check-tools\n" in gauntlet
     assert "tests/e2e/test_sentinel.py" in gauntlet and "test_e2e.py" not in gauntlet
+
+
+# --- test_sentinel.py --------------------------------------------------------------------
+
+
+def gauntlet_tests() -> list[str]:
+    """The gauntlet's tests in definition order, which is the order pytest runs them."""
+    tree = ast.parse((HERE / "test_sentinel.py").read_text())
+    return [n.name for n in tree.body if isinstance(n, ast.FunctionDef) and n.name.startswith("test_")]
+
+
+def test_the_gauntlet_rows_run_in_numbered_sections() -> None:
+    # test_<section><row>_…: the section is spec 4.3's step (1-7), and rows run in order.
+    numbers = [int(re.match(r"test_(\d{3})_", name).group(1)) for name in gauntlet_tests()]
+
+    assert numbers and numbers == sorted(numbers) and len(set(numbers)) == len(numbers)
+    assert {n // 100 for n in numbers} <= set(range(1, 8))

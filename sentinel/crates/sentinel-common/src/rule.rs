@@ -35,6 +35,10 @@ pub const fn uid_slot(set: u32, i: u32) -> u32 {
 pub const fn mount_key(set: u32, mnt_id: u64) -> u64 {
     ((set as u64) << 32) | (mnt_id & 0xffff_ffff)
 }
+/// `FILESYSTEMS` key of filesystem `fs` in rule-table `set` (S5 §3.1).
+pub const fn fs_key(set: u32, fs: crate::wire::FsId) -> crate::wire::FsKey {
+    crate::wire::FsKey { set, _pad: 0, fs }
+}
 
 /// A compiled kernel rule. `#[repr(C)]` so it sits in a BPF array map unchanged.
 ///
@@ -203,5 +207,24 @@ mod tests {
         assert_ne!(mount_key(1, 77), mount_key(0, 77));
         assert_eq!(mount_key(1, 77) >> 32, 1);
         assert_eq!(mount_key(1, 77) & 0xffff_ffff, 77);
+    }
+
+    #[test]
+    fn a_filesystem_key_names_its_set_and_pads_with_zero() {
+        use crate::wire::{FsId, FsKey, FILE_ID_DEV};
+        let fs = FsId {
+            kind: FILE_ID_DEV,
+            dev: 77,
+            id: 77,
+        };
+        assert_eq!(
+            fs_key(0, fs),
+            FsKey {
+                set: 0,
+                _pad: 0,
+                fs
+            }
+        );
+        assert_ne!(fs_key(1, fs), fs_key(0, fs));
     }
 }

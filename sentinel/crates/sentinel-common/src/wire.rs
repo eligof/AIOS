@@ -277,6 +277,52 @@ impl FileId {
     pub const fn is_set(&self) -> bool {
         self.kind != 0
     }
+
+    /// The filesystem this file is on (S5 §3.1).
+    pub const fn fs(&self) -> FsId {
+        FsId {
+            kind: self.kind,
+            dev: self.dev,
+            id: self.id,
+        }
+    }
+}
+
+/// A filesystem's identity (S5 §3.1): a `FileId` without the inode. On
+/// btrfs the subvolume's anonymous device and its id, elsewhere the
+/// superblock's `s_dev` (twice). Every mount-namespace copy and every bind
+/// mount of a filesystem keep it; a fresh mount of a new one gets another
+/// `dev`. `exe_on` and the lockdown's `/usr` check compare this, never a
+/// mount id. No padding: the kernel hashes it byte for byte.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FsId {
+    pub kind: u32,
+    pub dev: u32,
+    pub id: u64,
+}
+
+impl FsId {
+    /// No filesystem: `kind == 0` never equals a real one.
+    pub const NONE: FsId = FsId {
+        kind: 0,
+        dev: 0,
+        id: 0,
+    };
+
+    pub const fn is_set(&self) -> bool {
+        self.kind != 0
+    }
+}
+
+/// `FILESYSTEMS` key (S5 §3.1): a rule-table set (§1.6) and a filesystem.
+/// `_pad` is always 0, written by both sides: the kernel hashes every byte.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FsKey {
+    pub set: u32,
+    pub _pad: u32,
+    pub fs: FsId,
 }
 
 /// `TRUST` task-storage value bits (S5 §1.1, §1.3): set at exec commit for
@@ -762,12 +808,16 @@ const _: () = {
     assert_copy::<PortRange>();
     assert_copy::<KConfig>();
     assert_copy::<FileId>();
+    assert_copy::<FsId>();
+    assert_copy::<FsKey>();
 
     use core::mem::size_of;
     assert!(size_of::<EventHeader>() == 80);
     assert!(size_of::<RawEvent>() % 8 == 0);
     assert!(size_of::<KConfig>() == 24);
     assert!(size_of::<FileId>() == 24);
+    assert!(size_of::<FsId>() == 16);
+    assert!(size_of::<FsKey>() == 24);
     assert!(core::mem::align_of::<FileId>() == 8);
     let m = size_of::<ExecPayload>();
     assert!(size_of::<NetPayload>() <= m);
@@ -1352,5 +1402,35 @@ mod tests {
             MARK_LOADER,
             "the generation stays out of the mark bits"
         );
+    }
+
+    #[test]
+    fn a_filesystem_is_a_file_id_without_its_inode() {
+        let f = FileId::btrfs(0, 45, 256, 9);
+        assert_eq!(
+            f.fs(),
+            FsId {
+                kind: FILE_ID_BTRFS,
+                dev: 45,
+                id: 256
+            }
+        );
+        // Another file of the same subvolume: the same filesystem.
+        assert_eq!(FileId { ino: 10, ..f }.fs(), f.fs());
+        // The same subvolume id on another btrfs (another anon_dev): another one.
+        assert_ne!(FileId { dev: 46, ..f }.fs(), f.fs());
+        // Another subvolume of the same btrfs is another filesystem too.
+        assert_ne!(FileId { id: 257, ..f }.fs(), f.fs());
+        assert!(!FsId::NONE.is_set());
+        assert!(!FileId::NONE.fs().is_set());
+    }
+
+    #[test]
+    fn the_filesystem_key_is_unpadded() {
+        assert_eq!(size_of::<FsId>(), 16);
+        assert_eq!(size_of::<FsKey>(), 24);
+        assert_eq!(core::mem::offset_of!(FsKey, _pad), 4);
+        assert_eq!(core::mem::offset_of!(FsKey, fs), 8);
+        assert_eq!(core::mem::offset_of!(FsId, id), 8);
     }
 }

@@ -53,6 +53,9 @@ pub struct Daemon {
     pub status: Option<crate::status::Status>,
     /// The last wall clock the hot path saw, for alerts raised off it.
     pub last_wall_ms: u64,
+    /// The run directory: quarantine records (S5 §2.3), the restart
+    /// snapshot (§2.4). `None` in tests that do not need it.
+    pub run: Option<crate::rundir::RunDir>,
 }
 
 /// Parse and validate a rendered `sentinel.toml`; every problem is prefixed so
@@ -177,6 +180,7 @@ impl Daemon {
             generation: String::new(),
             status: None,
             last_wall_ms: 0,
+            run: None,
         }
     }
 
@@ -434,6 +438,11 @@ impl Daemon {
             self.recent.pop_front();
         }
         id
+    }
+
+    /// Use this run directory for records and the snapshot.
+    pub fn set_run_dir(&mut self, run: crate::rundir::RunDir) {
+        self.run = Some(run);
     }
 
     /// An alert that is not a rule hit: a lockdown report, a brake, an

@@ -254,6 +254,21 @@ fn main() -> Result<()> {
         )
     })?;
 
+    // The run directory (S5 §2.3): held open before the kernel side, which
+    // guards it. Made 0755 first -- Dir::open would make it 0750 -- as the
+    // varlink socket in it serves the wheel group.
+    let run_path = std::path::Path::new(sentineld::rundir::SENTINEL_RUN);
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(run_path)
+            .with_context(|| format!("cannot create {}", run_path.display()))?;
+    }
+    let run = sentineld::rundir::RunDir::open(run_path)
+        .with_context(|| format!("cannot open {}", run_path.display()))?;
+
     let lockdown_after_ns = sentinel_rules::validate::parse_duration_ms(&config.lockdown_after)
         .map(|ms| ms * 1_000_000)
         .map_err(|e| anyhow::anyhow!("lockdown_after: {e}"))?;
@@ -262,6 +277,7 @@ fn main() -> Result<()> {
     let guarded = vec![
         cli.alerts.clone(),
         PathBuf::from(sentineld::loader::PIN_ROOT),
+        PathBuf::from(sentineld::rundir::SENTINEL_RUN),
     ];
     let loaders: Vec<PathBuf> = config.bpf_loaders.iter().map(PathBuf::from).collect();
     let mut real = RealKernel::load(
@@ -371,6 +387,7 @@ fn main() -> Result<()> {
     // Name kernel hits by the rules the kernel holds, and where (S5 §1.6).
     daemon.kernel_loaded(rules_at);
     daemon.seed_table();
+    daemon.set_run_dir(run);
     match std::fs::read_to_string(&cli.generation_file)
         .map_err(|e| e.to_string())
         .and_then(|t| sentineld::daemon::parse_generation(&t))

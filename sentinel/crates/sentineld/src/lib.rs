@@ -19,6 +19,7 @@ pub mod plan;
 pub mod proc;
 pub mod report;
 pub mod resolve;
+pub mod rundir;
 pub mod sockdestroy;
 pub mod status;
 pub mod table;

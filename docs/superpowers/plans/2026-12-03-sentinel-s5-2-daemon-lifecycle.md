@@ -1,6 +1,6 @@
 # Sentinel S5 §2 — Daemon Lifecycle Implementation Plan
 
-> **Status (2026-12-03): not started.** Written against `8165a82` (branch `s5/2-daemon-lifecycle`), the tree after §1 (`MAP_NAMES` 25, `LSM_PROGRAMS` 39, `PINNED_LINKS` 47, 42 VM scenarios) and the council re-run of §2. It replaces the pre-§1 draft `build/s5-staging/2026-12-02-sentinel-s5-2-daemon-lifecycle.md`, whose good material (the `service_freeze_timeout` field, the soft-reboot mask, the `Kernel` boot clock and cgroup listing, `LOADER_GEN`, the run-directory records, quarantine adoption, the tighten-only wording, `unclean-restart`) is carried over and re-derived from the current code below.
+> **Status (2026-12-04): complete.** Tasks 1–15 are done; Task 15's installed-system run (Step 3, `make iso` and `make e2e`) is the operator's and stays unticked here. Written against `8165a82` (the tree after §1); the code is at `9a63aea`: `MAP_NAMES` 26, `LSM_PROGRAMS` 39, `PINNED_LINKS` 47, 56 VM scenarios (the 50 below, plus `connect_mapped`, `degraded_start`, `panic_exit`, `sendto_deny`, `snapshot_missing` and `store_reads` from the reviews). Two review rounds, each NEEDS-FIX: the review of Tasks 1–2 (at `cc7472d`), fixed by `e0d9e8c` (a read copies under the daemon lock and reads the store outside it; a panic or a poisoned lock exits 70), `3b11550` (an IPv4-mapped address is judged as the IPv4 host) and `8f3f17c` (a degraded start keeps its pins); the review of Tasks 3–13 (at `320f17d`), fixed after Task 14 by `ad8403e` (F2: a degraded instance restarts onto its live side), `31826a7` (F1: a send that names its destination is judged as a connect) and `9a63aea` (F3, F4: a release moves only what the quarantine holds; the orphan alert says how it ends). Where the text below differs, the code, `sentinel/crates/sentinel-ebpf/README.md` and the spec's §2 *As built* notes and §2.8 are current.
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -163,7 +163,7 @@ Spec 2.5, §1.8 item B. Every hook that can deny decides before it reserves ring
 
 **Risky steps (flag them in the commit if they bite):** the verifier. Each judging hook now carries a 30-slot uid-literal loop, the fact builders and the rule walk on the stack before the reservation, and the connect hook also its 32-CIDR loop. The stack budget is 512 bytes for the whole call chain (the `bpf_loop` callback counts): `Judge` is ≈ 72 bytes, `WalkCtx` ≈ 52, `try_exec`'s `ExecInfo` 84 — Step 6 reads `ExecInfo` into four scalars so its 64-byte name can leave the stack early. If the load fails with `combined stack size … too large`, keep the fact builders `#[inline(always)]` (one frame) and shrink `Judge` to the `uid` and `pid` it needs before the record; if it fails with `BPF program is too large` (1M processed instructions) in `connect`, move `dest_facts`' CIDR loop into a `bpf_loop` callback like `walk_one`. Do **not** reach for a per-CPU scratch map: binding amendment 2.
 
-- [ ] **Step 1: The shared alert counter for VM scenarios**
+- [x] **Step 1: The shared alert counter for VM scenarios**
 
 Append to `sentinel/tests/vm/lib.sh`:
 
@@ -206,7 +206,7 @@ expect_criticals() {
 }
 ```
 
-- [ ] **Step 2: Write the failing scenario**
+- [x] **Step 2: Write the failing scenario**
 
 Create `sentinel/tests/vm/scenarios/ring_full.sh`:
 
@@ -378,12 +378,12 @@ expect_criticals $D/alerts.json "lockdown-gap 1" "unguarded-start 2"
 echo "ring_full: PASS"
 ```
 
-- [ ] **Step 3: Run it to verify it fails**
+- [x] **Step 3: Run it to verify it fails**
 
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest ring_full`
 Expected: FAIL with `ASSERT FAIL: ring full: exec from /dev/shm: ran=N refused=0 other=0` (N > 0): the old exec hook returns `Ok(0)` when `emit::reserve()` fails. The lines before it (`daemon up: …`, `the ring is full: DROPS …`) must print; `the ring never filled` means the pin read failed — fix `drops()` (bpftool's JSON for a legacy per-CPU array is hex byte lists, which it decodes) before touching the kernel side.
 
-- [ ] **Step 4: Facts on the stack**
+- [x] **Step 4: Facts on the stack**
 
 In `sentinel/crates/sentinel-ebpf/src/facts_kern.rs`, replace `fill_header`, `fill_header_for` and `fill_header_with` (from `/// Fill the common header from the current task` through the closing brace of `fill_header_with`) with:
 
@@ -538,7 +538,7 @@ pub fn port_facts(f: &mut Facts, set: u32, port: u16) {
 
 (`Facts`, `uid_literal_bit` and `slot_bit` come from the existing `use sentinel_common::facts::*;`.)
 
-- [ ] **Step 5: The verdict, split from its record**
+- [x] **Step 5: The verdict, split from its record**
 
 In `sentinel/crates/sentinel-ebpf/src/engine.rs`, replace `use sentinel_common::wire::RawEvent;` with `use sentinel_common::wire::{KVerdict, RawEvent, CFG_ENFORCE};`, and replace `apply_verdict` (its doc comment through its closing brace) with:
 
@@ -575,7 +575,7 @@ pub unsafe fn record_verdict(p: *mut RawEvent, v: &Verdict, denied: bool) {
 }
 ```
 
-- [ ] **Step 6: The hooks decide first**
+- [x] **Step 6: The hooks decide first**
 
 In `sentinel/crates/sentinel-ebpf/src/observe.rs`, replace `use sentinel_common::wire::{GuardReason, GM_GUARD};` with `use sentinel_common::wire::{GuardReason, KVerdict, RawEvent, GM_GUARD};`.
 
@@ -897,12 +897,12 @@ In `try_signal`, replace everything from `let mut deny = None;` through the end 
 
 `memfd`, `module_read`/`module_data`, `write_refused`, fork and exit are untouched: they only record (`evaluate_event(p).matched` for the first three), never deny.
 
-- [ ] **Step 7: Build the object**
+- [x] **Step 7: Build the object**
 
 Run: `cd sentinel && cargo build -p sentineld 2>&1 | tail -20`
 Expected: builds with no warning from the eBPF crate. `grep -rn 'apply_verdict\|set_dest_facts\|set_port_facts\|set_uid_literal_facts' crates/sentinel-ebpf/src` prints nothing. The verifier is met only at load time: the next step is the real check.
 
-- [ ] **Step 8: Run the scenario and the suite**
+- [x] **Step 8: Run the scenario and the suite**
 
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest ring_full`
 Expected: PASS. The output includes `ring full: exec from /dev/shm: ran=0 refused=N other=0`, `ring full: connect to 10.0.2.99:9: eperm=N other=0`, `ring full: exec of /usr/bin/true: ran=N refused=0 other=0`, `ring full: connect to 10.0.2.98:9 …: eperm=0 other=N`, the two `lockdown, ring full:` lines, `DROPS a -> b`, `ring drops     N`, `critical alerts: lockdown-gap 1 unguarded-start 2 ` and `ring_full: PASS`. A load failure here (`sentineld: LSM exec (bprm_check_security) did not attach: …` in the daemon's stderr, or `cannot start the kernel side`) is the verifier: see "Risky steps".
@@ -910,7 +910,7 @@ Expected: PASS. The output includes `ring full: exec from /dev/shm: ran=0 refuse
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest all`
 Expected: `43/43 scenarios passed` (`deny`, `exe_on`, `swap_atomic`, `lockdown`, `lockdown_report` unchanged in outcome).
 
-- [ ] **Step 9: Comments and README**
+- [x] **Step 9: Comments and README**
 
 In `sentinel/tests/vm/scenarios/swap_atomic.sh`, replace the comment lines
 
@@ -957,7 +957,7 @@ and append to the `## How it works` list:
 - `lib.sh` also has `critical_counts FILE` (critical alerts per rule, from `sentinel alerts --json` output or a store's `alerts.jsonl`) and `expect_criticals FILE "rule n"...` (exactly those; none when no pair is given). Every scenario that reads alerts asserts its critical alerts with it.
 ```
 
-- [ ] **Step 10: Gates and commit**
+- [x] **Step 10: Gates and commit**
 
 Run the gates (header). Expected: fmt and clippy clean, `cargo test --workspace` PASS, `43/43 scenarios passed`, `make check` PASS.
 
@@ -991,7 +991,7 @@ Spec 2.6, §1.8 item C. Three changes: (1) the heartbeat thread writes `HEARTBEA
 
 **Risky steps:** (a) lock order — every path still takes the daemon before the kernel; the heartbeat takes neither, the upkeep thread only `try_lock`s both. (b) The progress gate turns a drain that is starved of CPU for longer than `lockdown_after` (≥ 2 s) into a lockdown; that is the intended reading of "wedged", and on the 7.3 cachyos-bore kernel the drain wakes every 250 ms at normal priority. (c) The drain returns at once when it has no ring (`let Some(mut ring) = ring else { return }`); its counter would then never move and the gate would let the lockdown arm. `RealKernel` always has a ring after `load` (both paths set `ring: Some(ring)`), so this is a non-case — but do not add a path that takes the ring away. (d) The VM flood half of `flood_heartbeat` may pass on the old code (starvation by an unfair mutex is likely, not certain); the wedge half is the deterministic failing proof, and the unit tests below are the failing tests for the batch bound, the hand-over and the gate.
 
-- [ ] **Step 1: Write the failing unit tests**
+- [x] **Step 1: Write the failing unit tests**
 
 Create `sentinel/crates/sentineld/src/heartbeat.rs` with its tests only:
 
@@ -1196,7 +1196,7 @@ In `sentinel/crates/sentineld/src/loader.rs`, append to the `tests` module:
     }
 ```
 
-- [ ] **Step 2: Write the failing scenario**
+- [x] **Step 2: Write the failing scenario**
 
 Create `sentinel/tests/vm/scenarios/flood_heartbeat.sh`:
 
@@ -1313,7 +1313,7 @@ echo "flood_heartbeat: PASS"
 
 (The wedged daemon is left for VM teardown. The 20 `LoadGeneration`s carry the same rules: no change, so no `config-changed` alert, hence no critical alert at all. The status lines are `lockdown       true|false`, `sentinel/src/main.rs:280`.)
 
-- [ ] **Step 3: Run them to verify they fail**
+- [x] **Step 3: Run them to verify they fail**
 
 Run: `cd sentinel && cargo test -p sentineld`
 Expected: FAIL to compile — ``cannot find type `ProgressGate` ``, ``cannot find struct `Handover` ``, ``cannot find function `take_batch` ``, ``cannot find type `HeartbeatWriter` ``.
@@ -1321,7 +1321,7 @@ Expected: FAIL to compile — ``cannot find type `ProgressGate` ``, ``cannot fin
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest flood_heartbeat` (the harness builds without the test modules, so the failing tests do not stop it: it runs the old daemon)
 Expected: FAIL with `ASSERT FAIL: sentineld never became ready` — the old daemon refuses `--test-wedge-drain-on`. The flood half alone may pass on the old code (see "Risky steps" (d)); the gate's failing proof is the unit test `a_tick_writes_the_clock_only_while_the_drain_moves`, the batch bound's `a_batch_stops_at_256_events` and `a_batch_stops_once_10_ms_have_passed`.
 
-- [ ] **Step 4: The heartbeat module**
+- [x] **Step 4: The heartbeat module**
 
 Replace the first line of `sentinel/crates/sentineld/src/heartbeat.rs` (`//! The heartbeat (S5 §2.6).`) with:
 
@@ -1394,7 +1394,7 @@ pub fn run(beat: &mut dyn Beat, progress: &AtomicU64, stop: &AtomicBool, every: 
 
 Keep the `#[cfg(test)] mod tests` from Step 1 at the end of the file.
 
-- [ ] **Step 5: The hand-over**
+- [x] **Step 5: The hand-over**
 
 Replace the first line of `sentinel/crates/sentineld/src/handover.rs` (`//! Fair hand-over of the daemon's lock (S5 §2.6).`) with:
 
@@ -1447,7 +1447,7 @@ impl Handover {
 
 Keep the tests at the end.
 
-- [ ] **Step 6: The batched drain**
+- [x] **Step 6: The batched drain**
 
 In `sentinel/crates/sentineld/src/lib.rs`, replace `pub fn drain` (its doc comment through its closing brace) with:
 
@@ -1569,7 +1569,7 @@ pub fn drain(
 
 (`drain` has seven parameters: clippy's `too_many_arguments` threshold is "more than 7".)
 
-- [ ] **Step 7: The heartbeat's own handle**
+- [x] **Step 7: The heartbeat's own handle**
 
 In `sentinel/crates/sentineld/src/loader.rs`, add after `impl crate::alert::FileMarker for StoreMarker { … }` (the end of the `StoreMarker` block):
 
@@ -1612,7 +1612,7 @@ and in `impl RealKernel`, after `store_marker`:
     }
 ```
 
-- [ ] **Step 8: Every other locker registers**
+- [x] **Step 8: Every other locker registers**
 
 In `sentinel/crates/sentineld/src/varlink.rs`, add to `pub struct Service` after `pub kernel: …,`:
 
@@ -1655,7 +1655,7 @@ with
 
 In `sentinel/crates/sentineld/src/dns.rs`, add `handover: Arc<crate::handover::Handover>,` to `run`'s parameters after `kernel`, and replace `if let Ok(mut d) = daemon.lock() {` with `if let Ok(mut d) = handover.lock(&daemon) {`.
 
-- [ ] **Step 9: `main`: the handle, the gate, the upkeep thread, the wedge trigger**
+- [x] **Step 9: `main`: the handle, the gate, the upkeep thread, the wedge trigger**
 
 In `sentinel/crates/sentineld/src/main.rs`:
 
@@ -1803,12 +1803,12 @@ In the `tests` module of `main.rs`, append:
     }
 ```
 
-- [ ] **Step 10: Run the unit tests**
+- [x] **Step 10: Run the unit tests**
 
 Run: `cd sentinel && cargo test -p sentineld`
 Expected: PASS, the thirteen new tests included (`heartbeat::tests` 3, `handover::tests` 4, `tests` in `lib.rs` 4, `the_heartbeat_handle_is_a_beat`, `the_wedge_trigger_parses_only_in_debug_builds`).
 
-- [ ] **Step 11: Run the scenario**
+- [x] **Step 11: Run the scenario**
 
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest flood_heartbeat`
 Expected: PASS — `flood: ran=N refused=0 other=0 / eperm=0 other=N; 20 LoadGenerations, the slowest M ms` (M < 1000), `the lockdown never armed under the flood`, `lockdown       false`, `a wedged drain: the heartbeat stopped and the lockdown armed`, `status: lockdown true`, `critical alerts: ` (empty), `flood_heartbeat: PASS`.
@@ -1816,7 +1816,7 @@ Expected: PASS — `flood: ran=N refused=0 other=0 / eperm=0 other=N; 20 LoadGen
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest all`
 Expected: `44/44 scenarios passed`.
 
-- [ ] **Step 12: README, gates and commit**
+- [x] **Step 12: README, gates and commit**
 
 Add to `sentinel/tests/vm/README.md`'s table, after `exe_path`:
 
@@ -1859,7 +1859,7 @@ The VM proof (binding amendment 9): PID 1 is virtme-ng-init, and the debug-only 
 
 **Risky steps:** driving PID 1. A crash of PID 1 panics the VM (only the VM: the host is untouched). Never let the injected `execve` reach an executable file: the scenario only ever passes `$D/noexec`. The injection restores PID 1's registers and text, as `pid1_inject.c` does; the 4 KiB below PID 1's stack pointer that it writes are below the red zone and unused.
 
-- [ ] **Step 1: The probe**
+- [x] **Step 1: The probe**
 
 Create `sentinel/tests/vm/payloads/pid1_call.c`:
 
@@ -2220,7 +2220,7 @@ usage:
 }
 ```
 
-- [ ] **Step 2: Write the failing scenario**
+- [x] **Step 2: Write the failing scenario**
 
 Create `sentinel/tests/vm/scenarios/lockdown_pid1.sh`:
 
@@ -2363,12 +2363,12 @@ expect_criticals $D/alerts/alerts.jsonl "lockdown-gap 1" "unguarded-start 2"
 echo "lockdown_pid1: PASS"
 ```
 
-- [ ] **Step 3: Run it to verify it fails**
+- [x] **Step 3: Run it to verify it fails**
 
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest lockdown_pid1`
 Expected: FAIL with `ASSERT FAIL: PID 1 as systemd-shutdown, lockdown: exec: got 'errno=1', want 'errno=8'`, after the lines `PID 1 runs … from <not overlayfs>`, the four no-lockdown lines, both `lockdown: an exec off /usr is refused` lines and the four refusals of arm 1. A failure earlier at `PID 1, no lockdown: exec` means the probe cannot drive PID 1 (read `call.err`): fix that before touching the kernel side. A failure at the overlayfs check means binding amendment 9 does not hold on this host's virtme-ng: stop and report.
 
-- [ ] **Step 4: The exemption**
+- [x] **Step 4: The exemption**
 
 In `sentinel/crates/sentinel-ebpf/src/observe.rs`, in the exec hook's body replace
 
@@ -2404,7 +2404,7 @@ with
 
 (the bodies of both `if`s are unchanged).
 
-- [ ] **Step 5: Run the scenario and the suite**
+- [x] **Step 5: Run the scenario and the suite**
 
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest lockdown_pid1`
 Expected: PASS, ending `PID 1 as systemd-shutdown, lockdown: exec: errno=8`, `PID 1 as systemd-shutdown, lockdown: connect: errno=101` (or whatever `$OPEN` was), `a process, lockdown: exec: errno=1`, `a process, lockdown: connect: errno=1`, `critical alerts: lockdown-gap 1 unguarded-start 2 `, `lockdown_pid1: PASS`.
@@ -2412,7 +2412,7 @@ Expected: PASS, ending `PID 1 as systemd-shutdown, lockdown: exec: errno=8`, `PI
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest all`
 Expected: `45/45 scenarios passed`.
 
-- [ ] **Step 6: README, gates and commit**
+- [x] **Step 6: README, gates and commit**
 
 Add to `sentinel/tests/vm/README.md`'s table, after `lockdown`:
 
@@ -2451,7 +2451,7 @@ Spec 2.2, first bullet. §1 already blocks SIGTERM in every thread and decides i
 
 **Risky steps:** `_exit` while the drain may be mid-append to the alert store: the store's open truncates a torn tail (`alert.rs`, §1.4), and at this point the next start is the next boot. The `wait pid1` probe holds PID 1 seized from before the daemon starts until it sends the signal: keep it bounded (the scenario's waits are).
 
-- [ ] **Step 1: Write the failing unit tests**
+- [x] **Step 1: Write the failing unit tests**
 
 Create `sentinel/crates/sentineld/src/lifecycle.rs` with its tests only:
 
@@ -2553,7 +2553,7 @@ Append to the `tests` module of `sentinel/crates/sentineld/src/status.rs`:
     }
 ```
 
-- [ ] **Step 2: Write the failing scenario**
+- [x] **Step 2: Write the failing scenario**
 
 Create `sentinel/tests/vm/scenarios/sigterm_final.sh`:
 
@@ -2677,7 +2677,7 @@ expect_criticals $D/alerts/alerts.jsonl "self-guard 1"
 echo "sigterm_final: PASS"
 ```
 
-- [ ] **Step 3: Run them to verify they fail**
+- [x] **Step 3: Run them to verify they fail**
 
 Run: `cd sentinel && cargo test -p sentineld`
 Expected: FAIL to compile — ``cannot find function `on_sigterm` ``, ``cannot find function `write_stopped` ``.
@@ -2685,7 +2685,7 @@ Expected: FAIL to compile — ``cannot find function `on_sigterm` ``, ``cannot f
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest sigterm_final`
 Expected: FAIL with `ASSERT FAIL: state is 'ok', want stopped` — the old handler `exit(0)`s at once (exit status 0 and PID 1's `ret=0` already pass), leaving the state and the frozen quarantine behind.
 
-- [ ] **Step 4: The lifecycle module and `stopped`**
+- [x] **Step 4: The lifecycle module and `stopped`**
 
 Replace the first line of `sentinel/crates/sentineld/src/lifecycle.rs` (`//! The final SIGTERM (S5 §2.2).`) with:
 
@@ -2771,7 +2771,7 @@ pub fn write_stopped(path: &Path) -> std::io::Result<()> {
 }
 ```
 
-- [ ] **Step 5: `main`: the handler acts on it**
+- [x] **Step 5: `main`: the handler acts on it**
 
 In `sentinel/crates/sentineld/src/main.rs`, replace `take_sigterm` (from `fn take_sigterm` through its closing brace) with:
 
@@ -2828,7 +2828,7 @@ with
 
 (`lockdown_report.sh` asserts both log lines; they are unchanged.)
 
-- [ ] **Step 6: Run the tests, the scenario and the suite**
+- [x] **Step 6: Run the tests, the scenario and the suite**
 
 Run: `cd sentinel && cargo test -p sentineld`
 Expected: PASS, the five new tests included.
@@ -2839,7 +2839,7 @@ Expected: PASS — `quarantine <id> is frozen`, `root's SIGTERM: refused and ale
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest all`
 Expected: `46/46 scenarios passed` (`lockdown_report`'s second daemon still logs `SIGTERM from systemd-shutdown; exiting`).
 
-- [ ] **Step 7: README, gates and commit**
+- [x] **Step 7: README, gates and commit**
 
 Add to `sentinel/tests/vm/README.md`'s table, after `signal`:
 
@@ -2875,7 +2875,7 @@ MSG
 
 Spec 2.2, second bullet. A soft reboot keeps the kernel and the pins and starts the next generation's `sentineld` — another executable, which the pins do not trust (§1.1) — while the kernel refuses the old daemon's stop to everyone but `systemd-shutdown`, which a soft reboot never runs. AIOS generations need a full reboot anyway (one UKI each). Masks are a manifest choice (`aios apply` runs `systemctl --root=<candidate> mask -- …`); the validator refuses only the core units there (`aios-manifest/src/validate.rs`), so the default manifest — the one `aios-base` ships and the installer copies — masks it. `default_manifest_is_valid_after_substitution` validates the file as a whole.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Append to `aios-cli/crates/aios-manifest/tests/default_manifest.rs`:
 
@@ -2897,12 +2897,12 @@ fn default_manifest_masks_soft_reboot() {
 }
 ```
 
-- [ ] **Step 2: Run it to verify it fails**
+- [x] **Step 2: Run it to verify it fails**
 
 Run: `cd aios-cli && cargo test -p aios-manifest --all-features --test default_manifest`
 Expected: FAIL — `default_manifest_masks_soft_reboot` panics with `[]`.
 
-- [ ] **Step 3: Mask it**
+- [x] **Step 3: Mask it**
 
 In `manifest/manifest.toml`, replace the line `mask    = []` with:
 
@@ -2914,7 +2914,7 @@ In `manifest/manifest.toml`, replace the line `mask    = []` with:
 mask    = ["systemd-soft-reboot.service"]
 ```
 
-- [ ] **Step 4: Run the tests, the gates and commit**
+- [x] **Step 4: Run the tests, the gates and commit**
 
 Run: `cd aios-cli && cargo test --workspace --all-features`
 Expected: PASS, including `default_manifest_is_valid_after_substitution` and the new test.
@@ -2942,7 +2942,7 @@ MSG
 
 Spec 2.2, third bullet. The only clean exit is the final SIGTERM (Task 4), after which nothing restarts, so a non-zero `HEARTBEAT` at a start that reused the pins means the previous instance of this boot crashed or was killed — also when the restart came back inside `lockdown_after` and `lockdown::report` finds no gap. `report` keeps reporting the gap; `unclean_restart` reports every such start. The existing restart scenarios gain the alert in their critical counts, which is the VM proof (`ring_full` and `lockdown_pid1` fail on the old code at their `expect_criticals` once the new expectations are in).
 
-- [ ] **Step 1: Write the failing tests and expectations**
+- [x] **Step 1: Write the failing tests and expectations**
 
 Append to the `tests` module of `sentinel/crates/sentineld/src/lockdown.rs`:
 
@@ -2994,7 +2994,7 @@ assert_contains /tmp/lk/alerts.json '"rule": "unclean-restart"'
 
 In `sentinel/tests/vm/scenarios/ring_full.sh`, replace `expect_criticals $D/alerts.json "lockdown-gap 1" "unguarded-start 2"` with `expect_criticals $D/alerts.json "lockdown-gap 1" "unclean-restart 1" "unguarded-start 2"`. In `sentinel/tests/vm/scenarios/lockdown_pid1.sh`, replace `expect_criticals $D/alerts/alerts.jsonl "lockdown-gap 1" "unguarded-start 2"` with `expect_criticals $D/alerts/alerts.jsonl "lockdown-gap 1" "unclean-restart 1" "unguarded-start 2"`.
 
-- [ ] **Step 2: Run them to verify they fail**
+- [x] **Step 2: Run them to verify they fail**
 
 Run: `cd sentinel && cargo test -p sentineld`
 Expected: FAIL to compile — ``cannot find function `unclean_restart` ``, ``no method named `raise_unclean_restart` ``.
@@ -3002,7 +3002,7 @@ Expected: FAIL to compile — ``cannot find function `unclean_restart` ``, ``no 
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest lockdown_report`
 Expected: FAIL with `ASSERT FAIL: '"rule": "unclean-restart"' not in /tmp/lk/alerts.json`.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 In `sentinel/crates/sentineld/src/lockdown.rs`, add after `report`:
 
@@ -3064,7 +3064,7 @@ and immediately before `if let Some(g) = gap {` add:
     }
 ```
 
-- [ ] **Step 4: Run the tests and the scenarios**
+- [x] **Step 4: Run the tests and the scenarios**
 
 Run: `cd sentinel && cargo test -p sentineld`
 Expected: PASS, the three new tests included.
@@ -3075,7 +3075,7 @@ Expected: all three PASS; the last two print `critical alerts: lockdown-gap 1 un
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest all`
 Expected: `46/46 scenarios passed` (`restart_trusted` and `guard_bpf_dead` now also store an `unclean-restart`; neither counts it).
 
-- [ ] **Step 5: README, gates and commit**
+- [x] **Step 5: README, gates and commit**
 
 In `sentinel/tests/vm/README.md`, append to the `lockdown_report` row's text ` The restart also stores a critical \`unclean-restart\`.`
 
@@ -3103,7 +3103,7 @@ MSG
 
 Spec 2.3, second bullet: new config `service_freeze_timeout`, default `30s`, range 5 s–10 min, a duration string like `lockdown_after` (`sentinel_rules::validate::parse_duration_ms`). `aios-manifest` gets it through `#[serde(flatten)]` and `aios-render` serialises it from the same type, so neither needs code; their tests prove it. `diff_config` keeps its `Vec<String>` shape until Task 13 and only learns the field here, so a changed timeout is never silently left out of a plan. Every `SentinelConfig { … }` literal in the tree ends in `..Default::default()` (checked at `8165a82`), so the new field breaks none.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 Append to `sentinel/crates/sentinel-rules/tests/config.rs`:
 
@@ -3185,7 +3185,7 @@ fn the_service_freeze_timeout_is_rendered_and_survives_the_round_trip() {
 }
 ```
 
-- [ ] **Step 2: Run them to verify they fail**
+- [x] **Step 2: Run them to verify they fail**
 
 Run: `cd sentinel && cargo test -p sentinel-rules`
 Expected: FAIL to compile — ``no field `service_freeze_timeout` on type `SentinelConfig` ``.
@@ -3193,7 +3193,7 @@ Expected: FAIL to compile — ``no field `service_freeze_timeout` on type `Senti
 Run: `cd aios-cli && cargo test -p aios-manifest -p aios-render --all-features`
 Expected: FAIL — `the_service_freeze_timeout_is_validated` panics at `expect("parses")` (`unknown field`), and the render test fails its first `contains`.
 
-- [ ] **Step 3: Add the field**
+- [x] **Step 3: Add the field**
 
 In `sentinel/crates/sentinel-rules/src/config.rs`, add to `SentinelConfig` after `pub bpf_loaders: Vec<String>,`:
 
@@ -3235,7 +3235,7 @@ In `sentinel/crates/sentinel-rules/src/diff.rs` `diff_config`, after the `bpf_lo
     }
 ```
 
-- [ ] **Step 4: Run the tests, the gates and commit**
+- [x] **Step 4: Run the tests, the gates and commit**
 
 Run: `cd sentinel && cargo test -p sentinel-rules && cd ../aios-cli && cargo test --workspace --all-features`
 Expected: PASS, the five new tests included.
@@ -3262,7 +3262,7 @@ MSG
 
 Spec 2.3. What adoption and deadlines need from the kernel, behind the trait so the daemon logic is host-tested (spec 2.7): `CLOCK_BOOTTIME` for deadlines that keep counting through a suspend, the `q-*` children of the quarantine slice, their pids and their ids (the `QUARANTINE` map key).
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 Append to the `tests` module of `sentinel/crates/sentineld/src/kernel.rs`:
 
@@ -3315,12 +3315,12 @@ Append to the `tests` module of `sentinel/crates/sentineld/src/loader.rs`:
     }
 ```
 
-- [ ] **Step 2: Run them to verify they fail**
+- [x] **Step 2: Run them to verify they fail**
 
 Run: `cd sentinel && cargo test -p sentineld`
 Expected: FAIL to compile — ``no method named `cgroup_children` ``, ``no field `cgroup_pids` ``, ``cannot find function `child_dirs` ``, ``cannot find function `boottime_ns_now` ``.
 
-- [ ] **Step 3: The trait and the fake**
+- [x] **Step 3: The trait and the fake**
 
 In `sentinel/crates/sentineld/src/kernel.rs`, add to `pub trait Kernel`, after `fn wall_ms(&self) -> u64;`:
 
@@ -3384,7 +3384,7 @@ and after `fn cgroup_of`:
     }
 ```
 
-- [ ] **Step 4: The real kernel**
+- [x] **Step 4: The real kernel**
 
 In `sentinel/crates/sentineld/src/loader.rs`, add after `fn monotonic_ns_now()`:
 
@@ -3450,7 +3450,7 @@ and after `fn cgroup_of`:
     }
 ```
 
-- [ ] **Step 5: Run the tests, the gates and commit**
+- [x] **Step 5: Run the tests, the gates and commit**
 
 Run: `cd sentinel && cargo test -p sentineld`
 Expected: PASS, the five new tests included.
@@ -3480,7 +3480,7 @@ Spec 2.3, first bullet. `/run/aios-sentinel` becomes a guarded directory (§1.4:
 
 **Risky step:** guarding `/run/aios-sentinel` also guards what else lives there: the state file (written by the daemon only) and the varlink socket. Connecting to a unix socket opens nothing and writes no file, so neither `file_open` nor the cgroup guard's `inode_permission` check (it only acts on cgroup inodes) refuses a client; `aios-health.sh` only reads `state`. The directory must stay `0755`: `main` creates it before `Dir::open`, which would create it `0750` and cut the `wheel` group off the socket.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 Append to the `tests` module of `sentinel/crates/sentinel-sys/src/dirfd.rs`:
 
@@ -3652,12 +3652,12 @@ mod tests {
 
 and add `pub mod rundir;` to `sentinel/crates/sentineld/src/lib.rs` (after `pub mod resolve;`).
 
-- [ ] **Step 2: Run them to verify they fail**
+- [x] **Step 2: Run them to verify they fail**
 
 Run: `cd sentinel && cargo test -p sentinel-sys -p sentineld`
 Expected: FAIL to compile — ``no method named `write_atomic` ``, ``no method named `subdir` ``, ``cannot find function `origin_is_service` ``, ``no field `frozen_at_ns` ``, ``cannot find type `RunDir` ``.
 
-- [ ] **Step 3: `Dir` gains a held subdirectory, replace, remove, atomic write and read**
+- [x] **Step 3: `Dir` gains a held subdirectory, replace, remove, atomic write and read**
 
 In `sentinel/crates/sentinel-sys/src/dirfd.rs`, add to `impl Dir` after `rename`:
 
@@ -3751,7 +3751,7 @@ In `sentinel/crates/sentinel-sys/src/dirfd.rs`, add to `impl Dir` after `rename`
     }
 ```
 
-- [ ] **Step 4: `Quarantine` is its record**
+- [x] **Step 4: `Quarantine` is its record**
 
 In `sentinel/crates/sentineld/src/action.rs`, replace the `Quarantine` struct (its doc comment through its closing brace) with:
 
@@ -3817,7 +3817,7 @@ In `freeze`, add to the `Ok(()) => Ok(Quarantine { … })` literal, after `kille
             deadline_ns: None,
 ```
 
-- [ ] **Step 5: `RunDir`**
+- [x] **Step 5: `RunDir`**
 
 Replace the first line of `sentinel/crates/sentineld/src/rundir.rs` (`//! The run directory (S5 §2.3, §2.4).`) with:
 
@@ -3923,7 +3923,7 @@ impl RunDir {
 
 Keep the `#[cfg(test)] mod tests` from Step 1 at the end of the file.
 
-- [ ] **Step 6: The daemon holds it; `main` opens and guards it**
+- [x] **Step 6: The daemon holds it; `main` opens and guards it**
 
 In `sentinel/crates/sentineld/src/daemon.rs`, add to `pub struct Daemon` after `pub last_wall_ms: u64,`:
 
@@ -3976,7 +3976,7 @@ with
 
 and after `daemon.seed_table();` add `daemon.set_run_dir(run);`.
 
-- [ ] **Step 7: Run the tests and the suites**
+- [x] **Step 7: Run the tests and the suites**
 
 Run: `cd sentinel && cargo test -p sentinel-sys -p sentineld`
 Expected: PASS, the eight new tests included; `tests/disabled.rs` still passes (it exits before the run directory).
@@ -3984,7 +3984,7 @@ Expected: PASS, the eight new tests included; `tests/disabled.rs` still passes (
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest all`
 Expected: `46/46 scenarios passed`. Every daemon now creates and guards `/run/aios-sentinel` (a fresh tmpfs in each VM); its stderr shows a larger `file guard holds N marked inodes`.
 
-- [ ] **Step 8: Gates and commit**
+- [x] **Step 8: Gates and commit**
 
 Run the gates. Expected: PASS.
 
@@ -4010,7 +4010,7 @@ MSG
 
 Spec 2.3. Every quarantine gets its `CLOCK_BOOTTIME` freeze time and a record; one holding a service's process gets `frozen_at + service_freeze_timeout` as its deadline; Task 2's `upkeep` thread kills it at the deadline with a `quarantine-expired` alert (high; critical when the kill fails). The upkeep takes the daemon lock through `Handover` (a deadline is something that matters, spec 2.6), unlike the status refresh. `Release` drops the record; `Kill` rewrites it with `killed`. Processes from session scopes stay frozen until an operator acts.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 Add to the `tests` module of `sentinel/crates/sentineld/src/daemon.rs` (after `exec_event`):
 
@@ -4117,12 +4117,12 @@ Add to the `tests` module of `sentinel/crates/sentineld/src/daemon.rs` (after `e
     }
 ```
 
-- [ ] **Step 2: Run them to verify they fail**
+- [x] **Step 2: Run them to verify they fail**
 
 Run: `cd sentinel && cargo test -p sentineld`
 Expected: FAIL to compile — ``no method named `expire_quarantines` ``.
 
-- [ ] **Step 3: The daemon**
+- [x] **Step 3: The daemon**
 
 In `sentinel/crates/sentineld/src/daemon.rs`, in `impl Daemon` after `set_run_dir`, add:
 
@@ -4222,7 +4222,7 @@ In `sentinel/crates/sentineld/src/daemon.rs`, in `impl Daemon` after `set_run_di
 
 In `apply` and in `raise_detector`, replace `self.quarantines.insert(q);` (inside `if let Some(q) = quarantine { … }`) with `self.add_quarantine(q, k);`.
 
-- [ ] **Step 4: `Release` and `Kill` keep the records**
+- [x] **Step 4: `Release` and `Kill` keep the records**
 
 In `sentinel/crates/sentineld/src/varlink.rs` `handle`, in the `"Release" | "Kill"` arm, replace the `Ok(()) => { … }` arm of `match r` with:
 
@@ -4244,7 +4244,7 @@ In `sentinel/crates/sentineld/src/varlink.rs` `handle`, in the `"Release" | "Kil
                 }
 ```
 
-- [ ] **Step 5: The upkeep thread ticks the deadlines**
+- [x] **Step 5: The upkeep thread ticks the deadlines**
 
 In `sentinel/crates/sentineld/src/main.rs`, in the `upkeep` thread: add `let handover = handover.clone();` to its clones, and before the status refresh (`if let Ok(mut d) = daemon.try_lock() {`) add:
 
@@ -4260,7 +4260,7 @@ In `sentinel/crates/sentineld/src/main.rs`, in the `upkeep` thread: add `let han
 
 After `daemon.set_run_dir(run);` nothing else changes here (adoption is Task 11).
 
-- [ ] **Step 6: Run the tests, the gates and commit**
+- [x] **Step 6: Run the tests, the gates and commit**
 
 Run: `cd sentinel && cargo test -p sentineld`
 Expected: PASS, the four new tests included.
@@ -4288,7 +4288,7 @@ MSG
 
 Spec 2.3. At start the daemon lists `aios-sentinel.slice/q-*`: a cgroup with a record is adopted as recorded, deadline included; one without a record gets `now + service_freeze_timeout` and a critical `quarantine-orphan` alert; each is frozen and mapped in `QUARANTINE` again (both idempotent) unless it was killed; records whose cgroup is gone are dropped. A record-less quarantine knows no origin cgroups, so `Release` refuses it before changing anything (a thaw would leave its processes running inside the quarantine slice); `Kill` or the deadline ends it. Adoption runs on every start (a first start after the pins were lost finds a fresh, empty `QUARANTINE` map and must re-map).
 
-- [ ] **Step 1: Write the failing scenario**
+- [x] **Step 1: Write the failing scenario**
 
 Create `sentinel/tests/vm/scenarios/quarantine_adopt.sh`:
 
@@ -4409,7 +4409,7 @@ echo "quarantine_adopt: PASS"
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest quarantine_adopt`
 Expected: FAIL with `ASSERT FAIL: 'adopted quarantine <QID>' not in /tmp/qa/err2` (Task 10 records; nothing adopts yet).
 
-- [ ] **Step 2: Write the failing unit tests**
+- [x] **Step 2: Write the failing unit tests**
 
 Add to the `tests` module of `sentinel/crates/sentineld/src/daemon.rs`:
 
@@ -4532,7 +4532,7 @@ Add to the `tests` module of `sentinel/crates/sentineld/src/action.rs`:
 Run: `cd sentinel && cargo test -p sentineld`
 Expected: FAIL to compile — ``no method named `adopt_quarantines` ``; once that exists, `a_quarantine_without_origins_is_not_released` fails (release thaws first).
 
-- [ ] **Step 3: Implement adoption**
+- [x] **Step 3: Implement adoption**
 
 In `sentinel/crates/sentineld/src/daemon.rs`, add after `expire_quarantines`:
 
@@ -4669,7 +4669,7 @@ In `sentinel/crates/sentineld/src/main.rs`, after `daemon.set_run_dir(run);` add
     }
 ```
 
-- [ ] **Step 4: Run the tests, the scenario and the suite**
+- [x] **Step 4: Run the tests, the scenario and the suite**
 
 Run: `cd sentinel && cargo test -p sentineld`
 Expected: PASS, the five new tests included.
@@ -4680,7 +4680,7 @@ Expected: PASS — `adopted quarantine <QID> (1 pid(s), killed in 1x s)` and `ad
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest all`
 Expected: `47/47 scenarios passed`.
 
-- [ ] **Step 5: README, gates and commit**
+- [x] **Step 5: README, gates and commit**
 
 Add to `sentinel/tests/vm/README.md`'s table, after `quarantine`:
 
@@ -4715,7 +4715,7 @@ Spec 2.4, the `bpf_loaders` row: entries removed apply now, and a `LOADER_GEN` c
 
 **Risky steps:** the ordering argument needs the two loads in `marks_for` to stay in program order: x86 (the only target, §1.8) keeps loads in order and the BPF JIT emits them as written; record it in §2.8 next to §1.8's "no store barrier precedes the flip". A loader mark from before the bump that a task carried across `fork` is invalidated with it (the bits ride along in `task_alloc`'s copy).
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 Append to the `tests` module of `sentinel/crates/sentinel-common/src/wire.rs`:
 
@@ -4775,12 +4775,12 @@ In the `tests` module of `sentinel/crates/sentineld/src/loader.rs`, in `the_trus
         assert_eq!(MAP_NAMES.len(), 26);
 ```
 
-- [ ] **Step 2: Run them to verify they fail**
+- [x] **Step 2: Run them to verify they fail**
 
 Run: `cd sentinel && cargo test -p sentinel-common -p sentineld`
 Expected: FAIL to compile — ``cannot find function `loader_mark` ``, ``no method named `revoke_loaders` ``, ``no field `loaders` ``; and `the_trust_maps_and_links_are_pinned` would fail on the count.
 
-- [ ] **Step 3: The shared encoding**
+- [x] **Step 3: The shared encoding**
 
 In `sentinel/crates/sentinel-common/src/wire.rs`, after `pub const MARK_LOADER: u32 = 1 << 1;` add:
 
@@ -4810,7 +4810,7 @@ pub const fn next_loader_gen(gen: u32) -> u32 {
 }
 ```
 
-- [ ] **Step 4: The kernel side**
+- [x] **Step 4: The kernel side**
 
 In `sentinel/crates/sentinel-ebpf/src/maps.rs`, append:
 
@@ -4871,7 +4871,7 @@ fn marks_for(id: &FileId) -> u32 {
 
 Then `grep -n 'MARK_LOADER' crates/sentinel-ebpf/src/*.rs` prints only the two doc-comment mentions in `maps.rs`.
 
-- [ ] **Step 5: The user side**
+- [x] **Step 5: The user side**
 
 In `sentinel/crates/sentineld/src/kernel.rs`, add to `pub trait Kernel`, after `fn cgroup_id`:
 
@@ -4996,7 +4996,7 @@ and to `impl Kernel for RealKernel`, after `fn cgroup_id`:
 
 In `sentinel/crates/ebpf-loadtest/src/main.rs`, `MAP_NAMES` becomes `[&str; 26]` with `"LOADER_GEN",` appended after `"CGROUP_MOVE",`.
 
-- [ ] **Step 6: Run the tests, the suites, and commit**
+- [x] **Step 6: Run the tests, the suites, and commit**
 
 Run: `cd sentinel && cargo test -p sentinel-common -p sentineld`
 Expected: PASS.
@@ -5032,7 +5032,7 @@ Spec 2.4, the table and its wording. `tighten(enforced, new)` is what may apply 
 
 **Risky steps:** the `lockdown_after` write is a read-modify-write of `CONFIG` by the daemon; nothing else writes `CONFIG` while it runs (the single-instance lock, §1.1), so it cannot race. A lowered `lockdown_after` takes effect at the next hook: if the daemon's last beat is already older than the new value (it cannot be: beats are 500 ms apart and the floor is 1 s), the lockdown would arm at once.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 In `sentinel/crates/sentinel-rules/tests/diff.rs`, change the import to `use sentinel_rules::diff::{config_summary, diff_config, diff_rules, Applies};`, and replace `config_change_is_reported` and `a_changed_service_freeze_timeout_is_reported` (Task 7) with:
 
@@ -5491,7 +5491,7 @@ Add to the `tests` module of `sentinel/crates/sentineld/src/daemon.rs`:
     }
 ```
 
-- [ ] **Step 2: A loader that waits, and the failing scenario**
+- [x] **Step 2: A loader that waits, and the failing scenario**
 
 In `sentinel/tests/vm/payloads/bpf_ops.c`, add to the header comment, after the `bpf_ops task …` entry:
 
@@ -5643,7 +5643,7 @@ echo "live_config: PASS"
 
 (`GuardReason::BpfLoad.name()` is `"bpf-load"`, as `guard_bpf_dead.sh` reads it.)
 
-- [ ] **Step 3: Run them to verify they fail**
+- [x] **Step 3: Run them to verify they fail**
 
 Run: `cd sentinel && cargo test -p sentinel-rules -p sentineld`
 Expected: FAIL to compile — ``cannot find function `config_summary` ``, ``cannot find function `tighten` ``, ``no method named `with_never_act_on` ``, ``no field `lockdown_after_ns` on type `Daemon` ``, ``no method named `set_lockdown_after` ``.
@@ -5654,7 +5654,7 @@ Expected: FAIL — `a_tightening_change_is_worded_now_and_a_loosening_one_after_
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest live_config` (the harness builds without the test modules: it runs the old daemon)
 Expected: FAIL with `ASSERT FAIL: '[sentinel] lockdown_after 30s → 10s (now)' not in /tmp/lc/load2`, after `a listed loader: ok`: the old reply says `(after reboot)`.
 
-- [ ] **Step 4: The shared wording and `tighten`**
+- [x] **Step 4: The shared wording and `tighten`**
 
 In `sentinel/crates/sentinel-rules/src/diff.rs`, add `use crate::validate::parse_duration_ms;` to the imports and replace `diff_config` (its doc comment through its closing brace) with:
 
@@ -5819,7 +5819,7 @@ pub fn sentinel_config_summary(old: &SentinelConfig, new: &SentinelConfig) -> Ve
 
 In `sentinel/crates/sentinel/src/main.rs`, replace the `--config` doc lines `/// The rendered sentinel.toml for this generation. Its changes are` / `/// reported and take effect after a reboot into it.` with `/// The rendered sentinel.toml for this generation. A change that only` / `/// tightens takes effect at once, every other after a reboot into it.`
 
-- [ ] **Step 5: The kernel writes**
+- [x] **Step 5: The kernel writes**
 
 In `sentinel/crates/sentineld/src/kernel.rs`, add after `pub const NHOOKS: usize = 8;`:
 
@@ -5882,7 +5882,7 @@ In `sentinel/crates/sentineld/src/loader.rs`, add to `impl Kernel for RealKernel
     }
 ```
 
-- [ ] **Step 6: The daemon applies it**
+- [x] **Step 6: The daemon applies it**
 
 In `sentinel/crates/sentineld/src/engine.rs`, add to `impl Policy` after `new`:
 
@@ -6056,12 +6056,12 @@ with
                     }
 ```
 
-- [ ] **Step 7: Run the unit tests**
+- [x] **Step 7: Run the unit tests**
 
 Run: `cd sentinel && cargo test -p sentinel-rules -p sentineld && cd ../aios-cli && cargo test --workspace --all-features`
 Expected: PASS — the new tests, and the old wording tests unchanged (`storm_brake 5 → 9 (after reboot)`, `enable true → false (after reboot)`; `a_failed_kernel_swap_keeps_the_recorded_state` still fails the load on `swap_rules`, nothing having applied live).
 
-- [ ] **Step 8: Run the scenario and the suite**
+- [x] **Step 8: Run the scenario and the suite**
 
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest live_config`
 Expected: PASS — `a listed loader: ok`, the two `load2` lines, `a loader running when it was removed: errno=1`, `a removed loader, run again: errno=1`, the two `load3` lines, `a loader added back before a reboot: errno=1`, `critical alerts: config-changed 2 self-guard 3 `, `the lockdown armed ~10xxx ms after the crash`, `live_config: PASS`.
@@ -6069,7 +6069,7 @@ Expected: PASS — `a listed loader: ok`, the two `load2` lines, `a loader runni
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest all`
 Expected: `48/48 scenarios passed` (`apply_generation` still prints `[sentinel] storm_brake 5 → 7 (after reboot)`).
 
-- [ ] **Step 9: README, gates and commit**
+- [x] **Step 9: README, gates and commit**
 
 Add to `sentinel/tests/vm/README.md`'s table, after `listen`:
 
@@ -6115,7 +6115,7 @@ Spec 2.4 (A), §1.8 item A. The first start of a boot (no pins) writes a snapsho
 
 **Risky steps:** (a) the start path is rewritten — keep `tests/disabled.rs` green (a first start exits on `enable = false` before `/run` is touched) and keep every first-start error message as it was (`<path>: <error>`, `invalid rules: …`, `rules do not compile: …`). (b) `pins_complete` is read before `RealKernel::load` reads it again: pins that vanish in between turn the restart into a first start with the snapshot's settings (harmless: they are the boot's); pins that appear belong to another instance, which holds the single-instance lock, so this one fails there. (c) Every existing restart scenario is reviewed below; any other that restarts with different flags would now see them ignored.
 
-- [ ] **Step 1: Write the failing unit tests**
+- [x] **Step 1: Write the failing unit tests**
 
 Append to `sentinel/crates/sentinel-rules/tests/load_dir.rs`:
 
@@ -6348,7 +6348,7 @@ Add to the `tests` module of `sentinel/crates/sentineld/src/daemon.rs`:
     }
 ```
 
-- [ ] **Step 2: Write the failing scenarios**
+- [x] **Step 2: Write the failing scenarios**
 
 Create `sentinel/tests/vm/scenarios/restart_snapshot.sh`:
 
@@ -6589,7 +6589,7 @@ crash_and_time_the_lockdown 2
 
 and the expectations line before it, `expect_criticals $D/alerts.json "config-changed 2" "self-guard 3"`, stays (it is read before the restart).
 
-- [ ] **Step 3: Run them to verify they fail**
+- [x] **Step 3: Run them to verify they fail**
 
 Run: `cd sentinel && cargo test -p sentinel-rules -p sentineld`
 Expected: FAIL to compile — ``cannot find function `read_files` ``, ``cannot find type `Snapshot` ``, ``cannot find function `restart_config` ``, ``no method named `raise_restart_ignored` ``.
@@ -6602,7 +6602,7 @@ Expected: FAIL with `ASSERT FAIL: 'restart: running from this boot's snapshot (g
 
 (`pinwatch` passes on the old code — it moves existing coverage; `guard_bpf_dead` is changed in Step 8.)
 
-- [ ] **Step 4: `read_files`**
+- [x] **Step 4: `read_files`**
 
 In `sentinel/crates/sentinel-rules/src/lib.rs`, rename `load_dir` to `read_files` and change its signature line and doc comment to:
 
@@ -6656,7 +6656,7 @@ pub fn load_dir(dir: &Path) -> Result<Vec<Rule>, Vec<RuleError>> {
 
 and change `let mut errors = Vec::new();` at the top of `read_files` to `let mut errors: Vec<RuleError> = Vec::new();` if inference needs it.
 
-- [ ] **Step 5: The snapshot**
+- [x] **Step 5: The snapshot**
 
 In `sentinel/crates/sentineld/src/rundir.rs`:
 
@@ -6912,7 +6912,7 @@ and add to `impl RunDir`, after `records`:
 
 (`self.root` is now read only by `path()`; it stays held: the snapshot's and the records' directories hang on it.)
 
-- [ ] **Step 6: The restart's `CONFIG`, tightened against the pin**
+- [x] **Step 6: The restart's `CONFIG`, tightened against the pin**
 
 In `sentinel/crates/sentineld/src/loader.rs`, add after `restart_needs_self_mark`:
 
@@ -6969,7 +6969,7 @@ and add to `impl RealKernel`, after `heartbeat_writer`:
     }
 ```
 
-- [ ] **Step 7: The daemon keeps the snapshot current**
+- [x] **Step 7: The daemon keeps the snapshot current**
 
 In `sentinel/crates/sentineld/src/daemon.rs`:
 
@@ -7079,7 +7079,7 @@ At the start of `live_config_failed`'s body add `self.save_snapshot(None, None);
     }
 ```
 
-- [ ] **Step 8: `main` runs from the plan**
+- [x] **Step 8: `main` runs from the plan**
 
 In `sentinel/crates/sentineld/src/main.rs`:
 
@@ -7308,7 +7308,7 @@ Then, further down in `main`:
 
 `grep -n 'cli\.\(alerts\|socket\|state\|rules\|home_binds\|no_selfguard\|no_enforce\)' crates/sentineld/src/main.rs` then prints only lines of step 1 (`read_files(&cli.rules)` and the `own` literal).
 
-- [ ] **Step 9: The restart scenarios run one set of paths**
+- [x] **Step 9: The restart scenarios run one set of paths**
 
 In `sentinel/tests/vm/scenarios/lockdown_report.sh`: in `start()`, replace `--socket "/tmp/lk/sock$n" \` with `--socket /tmp/lk/sock \`; replace both `--socket /tmp/lk/sock2` with `--socket /tmp/lk/sock`. (The second daemon's `--shutdown-exe /proc/1/exe` is a debug-only flag outside the snapshot: it still takes effect.)
 
@@ -7358,7 +7358,7 @@ start 2
 
 (The remaining `test -d "/proc/$PID"`, `# D2 stays up; VM teardown reaps it.` and `echo "guard_bpf_dead: PASS"` stay.)
 
-- [ ] **Step 10: Run the tests, the scenarios and the suite**
+- [x] **Step 10: Run the tests, the scenarios and the suite**
 
 Run: `cd sentinel && cargo test --workspace`
 Expected: PASS, the ten new tests included; `tests/disabled.rs` passes (a first start on the host: no pins).
@@ -7369,7 +7369,7 @@ Expected: all PASS. `restart_snapshot` prints `first start: exec from /dev/shm r
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest all`
 Expected: `50/50 scenarios passed` — `lockdown_report`, `restart_trusted` and `guard_bpf_dead` with one socket per boot; `lockdown_pid1`, `ring_full`, `quarantine_adopt` unchanged (their restarts differ from the first start only in debug-only flags).
 
-- [ ] **Step 11: README, gates and commit**
+- [x] **Step 11: README, gates and commit**
 
 In `sentinel/tests/vm/README.md`: in the `guard_bpf_dead` row replace `A trusted restart stores those refusals as critical \`self-guard\` alerts, and with \`--no-selfguard\` its mount watch unmounts a mount over the pin directory and pins every map and link again on a fresh bpffs after the bpffs is unmounted (each a critical \`bpffs-tamper\` alert).` with `A trusted restart stores those refusals as critical \`self-guard\` alerts.`; append to the `live_config` row ` A daemon restarted on the pins keeps both (from the snapshot).`; add after `ptrace`:
 
@@ -7418,7 +7418,7 @@ Shutdown behaviour changed (Tasks 3, 4, 9, 14: the lockdown exemption, the final
 
 **Risky steps:** `make e2e` is the first run of the new code under systemd 262: the unit's `Type=notify` readiness (the start path moved), the guarded `/run/aios-sentinel` next to systemd-created entries, and `systemd-shutdown`'s final SIGTERM. A failure there is a finding for the as-built notes, not something to paper over: fix it in its own commit before this one.
 
-- [ ] **Step 1: The whole suite**
+- [x] **Step 1: The whole suite**
 
 Run:
 
@@ -7430,7 +7430,7 @@ cd .. && make check
 
 Expected: PASS throughout — fmt and clippy clean in both workspaces, every test, the eBPF object build, the static `sentineld` check, shellcheck (the eight new scenarios included), bats, `unit-check`, pytest.
 
-- [ ] **Step 2: Every VM scenario**
+- [x] **Step 2: Every VM scenario**
 
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest all 2>&1 | tail -60`
 Expected: `50/50 scenarios passed` — the 42 after §1 plus `ring_full`, `flood_heartbeat`, `lockdown_pid1`, `sigterm_final`, `quarantine_adopt`, `live_config`, `restart_snapshot`, `pinwatch`. `ls sentinel/tests/vm/scenarios/*.sh | wc -l` prints 50, and `grep -c '^| \`' sentinel/tests/vm/README.md` prints 50.
@@ -7447,7 +7447,7 @@ make e2e
 
 Expected: the ISO builds unprivileged; `make e2e` passes every test of `tests/e2e/test_e2e.py` (install, gen-1 boot with `aios-sentinel` active and state `ok`, the reboots of tests 03, 06, 07 and 08 completing with no stall, the gen-2 apply reporting its Sentinel lines). If a reboot times out, read the serial log the harness keeps for the shutdown: `systemd-shutdown` must send its SIGTERM and the daemon must be gone at once (no `Waiting for process: sentineld`).
 
-- [ ] **Step 4: The kernel ABI notes**
+- [x] **Step 4: The kernel ABI notes**
 
 In `sentinel/crates/sentinel-ebpf/README.md`:
 
@@ -7469,7 +7469,7 @@ In `sentinel/crates/sentinel-ebpf/README.md`:
 - The pinned programs keep every self-guard while no daemon runs; the lockdown is what answers a dead daemon. The final SIGTERM (PID 1 as systemd-shutdown) makes the daemon `cgroup.kill` every quarantine, write `stopped` and `_exit(0)` (S5 §2.2).
 ```
 
-- [ ] **Step 5: The spec**
+- [x] **Step 5: The spec**
 
 In `docs/superpowers/specs/2026-12-02-sentinel-s5-design.md`:
 
@@ -7529,11 +7529,11 @@ Checked against the code at the end of §2.
 - `ListQuarantine` and `sentinel quarantine list` show no deadline.
 ```
 
-- [ ] **Step 6: The plan's status**
+- [x] **Step 6: The plan's status**
 
 In this file, replace the first status line with `> **Status (<date>): complete.** Tasks 1–15 are done. The code is at \`<commit>\`: \`MAP_NAMES\` 26, \`LSM_PROGRAMS\` 39, \`PINNED_LINKS\` 47, 50 VM scenarios. Where the text below differs, the code, \`sentinel/crates/sentinel-ebpf/README.md\` and the spec's §2 *As built* notes and §2.8 are current.` with the real date and commit.
 
-- [ ] **Step 7: Re-run the suite and commit**
+- [x] **Step 7: Re-run the suite and commit**
 
 Run: `make check`
 Expected: PASS (documentation only since Step 1).

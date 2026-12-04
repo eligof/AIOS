@@ -2,17 +2,19 @@
 
 This crate is the eBPF object (Aya, `no_std`, target `bpfel-unknown-none`) plus a C CO-RE shim (`c/core.c`, `c/vmlinux_min.h`, `c/shim_types.h`). `sentineld` embeds the built object and loads, configures, attaches and pins it (`sentinel/crates/sentineld/src/loader.rs`, `RealKernel::load`). `ebpf-loadtest` is the stand-in many VM scenarios load: the same object, a subset of the programs, no pins; the others run `sentineld` itself.
 
-The shared types live in `sentinel-common` (`wire.rs`, `rule.rs`, `facts.rs`, `event.rs`); both sides compile against them, and `wire.rs` asserts at compile time that `EventHeader` is 80 bytes, `KConfig` and `FileId` 24, and `RawEvent` a multiple of 8. The loader lists (`MAP_NAMES`, `LSM_PROGRAMS`, `OTHER_PROGRAMS`, `TRACING_PROGRAMS`, `PINNED_LINKS`) are in `loader.rs`, kept consistent by its unit tests; a start fails if the object lacks a name they hold. Design: S5 spec §1 (`docs/superpowers/specs/2026-12-02-sentinel-s5-design.md`), its known limits in §1.8; core design §8 and §17.7–§17.10.
+The shared types live in `sentinel-common` (`wire.rs`, `rule.rs`, `facts.rs`, `event.rs`); both sides compile against them, and `wire.rs` asserts at compile time that `EventHeader` is 80 bytes, `KConfig` and `FileId` 24, and `RawEvent` a multiple of 8. The loader lists (`MAP_NAMES`, `LSM_PROGRAMS`, `OTHER_PROGRAMS`, `TRACING_PROGRAMS`, `PINNED_LINKS`) are in `loader.rs`, kept consistent by its unit tests; a start fails if the object lacks a name they hold. Design: S5 spec §1 and §2 (`docs/superpowers/specs/2026-12-02-sentinel-s5-design.md`), their known limits in §1.8 and §2.8; core design §8 and §17.7–§17.10.
+
+S5 §2 changed no layout: `EventHeader`, `RawEvent`, `KConfig` and `FileId` keep their sizes. `wire.rs` gained the loader-mark generation (`LOADER_GEN_SHIFT`, `LOADER_GEN_MASK`, `loader_mark`, `loader_mark_counts`, `next_loader_gen`), `vmlinux_min.h` `struct msghdr { msg_name }` for `shim_msg_dest`. What changed is what the hooks decide and record: below, under the header, the payloads, `LOCKDOWN_COUNTS`, `TRUST`, `CONFIG` and the lockdown.
 
 ## Maps
 
-25 maps (`MAP_NAMES`). Every one is pinned at `/sys/fs/bpf/aios-sentinel/maps/<NAME>` and every one is in `GUARDED_BPF`: no process but the daemon gets an fd to one. `bpf` refuses `BPF_MAP_GET_FD_BY_ID` of a guarded id and every `BPF_OBJ_GET` but PID 1's, and `bpf_map` refuses every new fd to a guarded map, PID 1's included.
+26 maps (`MAP_NAMES`). Every one is pinned at `/sys/fs/bpf/aios-sentinel/maps/<NAME>` and every one is in `GUARDED_BPF`: no process but the daemon gets an fd to one. `bpf` refuses `BPF_MAP_GET_FD_BY_ID` of a guarded id and every `BPF_OBJ_GET` but PID 1's, and `bpf_map` refuses every new fd to a guarded map, PID 1's included.
 
 | Name | Type | Key → value | Entries | Written by | Purpose |
 |---|---|---|---|---|---|
 | `EVENTS` | ring buffer | `RawEvent` records | 8 MiB | kernel | the event stream; the daemon's drain thread reads it |
 | `DROPS` | per-CPU array | `u32` → `u64` | 1 | kernel | events lost to a full ring; the daemon raises `sensor-overflow` (high) |
-| `HEARTBEAT` | array | `u32` → `u64` | 1 | daemon | `CLOCK_MONOTONIC` ns of the last beat; 0 = never started |
+| `HEARTBEAT` | array | `u32` → `u64` | 1 | daemon (heartbeat thread, own fd) | `CLOCK_MONOTONIC` ns of the last beat; 0 = never started |
 | `LOCKDOWN_COUNTS` | array | `u32` → `u64` | 8 (`NHOOKS`) | kernel | denials per hook while locked down or quarantined (slots below) |
 | `RULES` | array | `u32` → `KRule` | 128 (`MAX_RULES` × `NSETS`) | daemon | compiled kernel rules; rule `i` of set `s` at `rule_slot(s, i)` |
 | `RULE_COUNT` | array | `u32` → `u32` | 2 | daemon | valid rules per set |
@@ -24,15 +26,16 @@ The shared types live in `sentinel-common` (`wire.rs`, `rule.rs`, `facts.rs`, `e
 | `RCU_BARRIER` | array of maps (BTF) | `u32` → inner map fd | 1 | daemon | the swap's grace-period wait; no program reads it |
 | `RCU_INNER` | array (BTF) | `u32` → `u32` | 1 | daemon | the inner map the wait stores into `RCU_BARRIER[0]` |
 | `QUARANTINE` | hash | cgroup id `u64` → `u8` | 1024 | daemon | cgroups whose `connect`/`sendmsg` are refused |
-| `CONFIG` | array | `u32` → `KConfig` | 1 | daemon, every start | flags, lockdown threshold, ids (below) |
-| `TRUST` | task storage (BTF, `src/storage.rs`) | task → `u32` marks | — | kernel; daemon once | `MARK_DAEMON`, `MARK_LOADER` (below) |
+| `CONFIG` | array | `u32` → `KConfig` | 1 | daemon, every start; `LoadGeneration` | flags, lockdown threshold, ids (below) |
+| `TRUST` | task storage (BTF, `src/storage.rs`) | task → `u32` marks | — | kernel; daemon once | `MARK_DAEMON`, a loader mark with its `LOADER_GEN` (below) |
 | `SENTINEL_EXE` | array | `u32` → `FileId` | 1 | daemon, first start | the executable `exec_commit` trusts |
 | `SHUTDOWN_EXE` | array | `u32` → `FileId` | 1 | daemon, every start | systemd-shutdown: PID 1 running it is exempt where noted |
 | `GUARDED_SYSFILES` | hash | `FileId` → `u32` `SYSFILE_*` | 128 | daemon, every start | PID 1's loader and manager files, `/`, `/etc`, `/run`, `/usr`, the kill switches |
 | `GUARDED_BPF` | hash | `bpf_guard_key(kind, id)` `u64` → `u8` | 256 | daemon | Sentinel's maps, programs, links, the mounts its pins hang on and the own mounts of `/usr`, `/etc`, `/run` |
 | `GUARDED_MNTPTS` | hash | `FileId` → `u8` | 8 | daemon | the inodes those mounts sit on (a peer's copy of one is found by its mountpoint) |
 | `GUARD_IDS` | hash, defined in `c/core.c` | `FileId` → `u32` `GM_*` | 1024 (`MAX_GUARD_IDS`) | daemon | the file guard's and the cgroup guard's marks |
-| `BPF_LOADERS` | hash | `FileId` → `u8` | 16 | daemon, every start | `[sentinel] bpf_loaders` |
+| `BPF_LOADERS` | hash | `FileId` → `u8` | 16 | daemon, every start; `LoadGeneration` removes | `[sentinel] bpf_loaders` |
+| `LOADER_GEN` | array | `u32` → `u32` | 1 | daemon | the generation loader marks are made under; a bump revokes every loader mark already given (S5 §2.4) |
 | `DENY_KFUNCS` | hash | BTF id `u32` → `u8` | 32 | daemon, every start | kfuncs and struct_ops types no program but the daemon's may use; key 0 = resolved |
 | `CGROUP_MOVE` | array | `u32` → `u64` `pid_tgid` | 1 | kernel | the thread whose `cgroup.procs`/`cgroup.threads` write names one of the daemon's tasks |
 
@@ -45,25 +48,26 @@ The shared types live in `sentinel-common` (`wire.rs`, `rule.rs`, `facts.rs`, `e
 - `GUARDED_BPF` key: `bpf_guard_key(kind, id) = kind << 56 | id`. Kinds: `BPF_KIND_MAP` 1, `BPF_KIND_PROG` 2, `BPF_KIND_LINK` 3 (each its own id space), `BPF_KIND_MOUNT` 4 (a mount's never-reused 64-bit unique id).
 - `GUARD_IDS` value: `GM_GUARD` 1 (Sentinel's: no write-open, create, rename, link, truncate, attribute change or unlink at or under it), `GM_ANCESTOR` 2 (a parent of a guarded directory: a mount over it is reported), `GM_CG_SELF` 4 (the daemon's cgroup or its slice, every file in them), `GM_CG_ANCESTOR` 8 (a parent cgroup: its `cgroup.kill`/`cgroup.freeze` refused by name), `GM_CG_CTL` 16 (a guarded `cgroup.kill`/`cgroup.freeze`: refused to PID 1 too, unless it runs systemd-shutdown).
 - `GUARDED_SYSFILES` value: `SYSFILE_KILL_SWITCH` 1, `SYSFILE_ETC` 2, `SYSFILE_LOADER` 4, `SYSFILE_SYSTEMD` 8, `SYSFILE_CONFD` 16, `SYSFILE_RUN` 32, `SYSFILE_KEEP` 64, `SYSFILE_USR` 128, `SYSFILE_ROOT` 256. Names are classed in the kernel (`NAME_LD`, `NAME_SYSCONF`, `NAME_SYSTEMD`, `NAME_NEXTROOT`, `NAME_ROOT`) and judged by `guarded_name(dir_bits, class)`.
-- `LOCKDOWN_COUNTS` slots: 0 `connect` (lockdown, and a quarantined connect), 1 `exec` (lockdown), 2 `sendmsg` (quarantine), 3–6 unused, 7 `probe` (the `probe` tracepoint's heartbeat self-test, `ebpf-loadtest` only). Names: `sentineld/src/lockdown.rs` `HOOK_NAMES`.
+- `TRUST` value: bit 0 `MARK_DAEMON`, bit 1 `MARK_LOADER`, bits 8–31 the `LOADER_GEN` a loader mark was made under (`LOADER_GEN_SHIFT` 8, `LOADER_GEN_MASK` `0x00ff_ffff`; `loader_mark(gen)`, `loader_mark_counts(marks, gen)`; `next_loader_gen` wraps within the 24 bits).
+- `LOCKDOWN_COUNTS` slots: 0 `connect` (lockdown, and a quarantined connect), 1 `exec` (lockdown), 2 `sendmsg` (a quarantined send, and a send refused by the lockdown), 3–6 unused, 7 `probe` (the `probe` tracepoint's heartbeat self-test, `ebpf-loadtest` only). Names: `sentineld/src/lockdown.rs` `HOOK_NAMES`.
 - `DENY_KFUNCS`: the vmlinux BTF ids of `DENY_KFUNC_NAMES` (`bpf_send_signal_task`, `bpf_task_work_schedule_signal`, `bpf_task_work_schedule_resume`, `crash_kexec`, `bpf_binprm_set_interp`, `bpf_binprm_set_interp_arg`, `bpf_binprm_select_interp`, `bpf_binprm_set_flags`) and of `DENY_STRUCT_OPS_NAMES` (`sched_ext_ops`, `sched_ext_ops_cid`), resolved from `/sys/kernel/btf/vmlinux` at every start, plus key `DENY_KFUNCS_RESOLVED` (0, BTF `void`). The list is tied to the kernel version: re-audit it on every kernel bump.
 
 ## Programs
 
-48 programs are loaded by the daemon: 39 LSM, 2 BTF tracepoints, 6 fexit, 1 tracepoint. 47 links are pinned at `/sys/fs/bpf/aios-sentinel/links/<program>` (`PINNED_LINKS`) and held by the daemon for its lifetime; `memfd` attaches through a perf event, which has no `FdLink`, so every start (first or restart) attaches it again. Every link, its program and `memfd`'s program are in `GUARDED_BPF`; `bpf_prog` refuses every new fd to a guarded program. A link fd passes no LSM hook: only `bpf`'s refusals (by id, and `BPF_OBJ_GET` but PID 1's) keep Sentinel's links from other processes. `probe` (tracepoint) is loaded only by `ebpf-loadtest`'s heartbeat self-test.
+48 programs are loaded by the daemon: 39 LSM, 2 BTF tracepoints, 6 fexit, 1 tracepoint. 47 links (fewer for a degraded instance, below) are pinned at `/sys/fs/bpf/aios-sentinel/links/<program>` (`PINNED_LINKS`) and held by the daemon for its lifetime; `memfd` attaches through a perf event, which has no `FdLink`, so every start (first or restart) attaches it again. Every link, its program and `memfd`'s program are in `GUARDED_BPF`; `bpf_prog` refuses every new fd to a guarded program. A link fd passes no LSM hook: only `bpf`'s refusals (by id, and `BPF_OBJ_GET` but PID 1's) keep Sentinel's links from other processes. `probe` (tracepoint) is loaded only by `ebpf-loadtest`'s heartbeat self-test.
 
 ### LSM programs (`LSM_PROGRAMS`, attach order)
 
-`Lsm::load` takes the **kernel hook name**. "ret@N": the chained verdict is `ctx.arg::<i64>(N)` (N = the hook's argument count); a non-zero one is returned as is. `exec_commit` and `task_alloc` attach first (a thread spawned before `task_alloc` attached would carry no mark); `bpf` attaches last, so the loader's own setup calls are not observed. If an LSM program fails to attach the daemon stops there and runs degraded (tracing only, spec §12).
+`Lsm::load` takes the **kernel hook name**. "ret@N": the chained verdict is `ctx.arg::<i64>(N)` (N = the hook's argument count); a non-zero one is returned as is. `exec_commit` and `task_alloc` attach first (a thread spawned before `task_alloc` attached would carry no mark); `bpf` attaches last, so the loader's own setup calls are not observed. If an LSM program fails to load or attach the daemon stops attaching there and runs degraded (spec §12): the LSM programs attached before it keep enforcing, only the links it holds are pinned, and a critical `degraded` alert names the missing and the attached programs. A restart drives such a pin set as it is, degraded too (S5 §2 review).
 
 | # | Program | Hook | ret@ | Does |
 |---|---|---|---|---|
 | 1 | `exec_commit` | `bprm_committed_creds` | void | sets the TRUST marks the new image earns, clears the rest (below) |
 | 2 | `task_alloc` | `task_alloc` | 2 | copies the creator's marks to the new task; -ENOMEM if a marked task's child cannot carry them |
-| 3 | `exec` | `bprm_check_security` | 1 | Exec event; kernel exec rules; lockdown: exec only from `CONFIG.usr_mnt_id` |
-| 4 | `connect` | `socket_connect` | 3 | quarantine; Connect event (not loopback, not `AF_UNIX`); rules; lockdown |
-| 5 | `sendmsg` | `socket_sendmsg` | 3 | quarantine only |
-| 6 | `listen` | `socket_listen` | 2 | Listen event (not loopback); rules |
+| 3 | `exec` | `bprm_check_security` | 1 | lockdown: exec only from `CONFIG.usr_mnt_id` (PID 1 as systemd-shutdown exempt); kernel exec rules; Exec event |
+| 4 | `connect` | `socket_connect` | 3 | quarantine; not loopback, not `AF_UNIX`: lockdown (PID 1 as systemd-shutdown exempt); rules; Connect event |
+| 5 | `sendmsg` | `socket_sendmsg` | 3 | quarantine; a send that names an IPv4 or IPv6 destination is judged as a connect to it (lockdown, connect rules) and recorded as a Connect event when refused or matched; an unreadable destination is refused |
+| 6 | `listen` | `socket_listen` | 2 | not loopback: rules; Listen event |
 | 7 | `open` | `file_open` | 1 | write-opens: daemon's `oom_score_adj`/`oom_adj`/`autogroup`/`timerslack_ns`, kill switches, PID 1's loader files, the file guard, the cgroup guard; device-node Open events and rules |
 | 8 | `ptrace` | `ptrace_access_check` | 2 | attach-mode checks of the daemon or PID 1 refused; read-mode checks pass unreported; Ptrace event; rules |
 | 9 | `module_read` | `kernel_read_file` | 3 | Module event (`READING_MODULE` 2, `READING_MODULE_COMPRESSED` 7) |
@@ -123,8 +127,8 @@ The shared types live in `sentinel-common` (`wire.rs`, `rule.rs`, `facts.rs`, `e
 | 0 | `kind` | `u8` | `EventKind` |
 | 1 | `kverdict` | `u8` | `KVerdict`: None 0, Denied 1, WouldDeny 2 |
 | 2 | `guard` | `u8` | `GuardReason`; 0 = not a self-guard event |
-| 3 | `set` | `u8` | the rule set (0/1) the event was judged by: `fill_header` reads `ACTIVE_SET` once and the facts and the rule walk use this copy |
-| 4 | `matched_rule` | `i32` | position of the matched rule within `set`; -1 none |
+| 3 | `set` | `u8` | the rule set (0/1) the event was judged by: read from `ACTIVE_SET` once (by `judge()` in a hook that decides, by `fill_header` in one that only records), and the facts, the rule walk and the header use this copy |
+| 4 | `matched_rule` | `i32` | position of the matched rule within `set`; -1 none (always for a lockdown or quarantine refusal, decided before the rules) |
 | 8 | `pid` | `u32` | tgid |
 | 12 | `tid` | `u32` | thread id |
 | 16 | `ppid` | `u32` | real parent's tgid |
@@ -133,10 +137,12 @@ The shared types live in `sentinel-common` (`wire.rs`, `rule.rs`, `facts.rs`, `e
 | 28 | `_pad1` | `u32` | 0 |
 | 32 | `cgroup_id` | `u64` | cgroup v2 id |
 | 40 | `ts_ns` | `u64` | `bpf_ktime_get_ns` (`CLOCK_MONOTONIC`) |
-| 48 | `facts` | `[u32; 7]` | fact groups: `G_FLAGS` 0, `G_UID` 1, `G_MOUNT` 2, `G_DEST` 3, `G_PORT` 4, `G_DEVICE` 5, `G_PTRACE` 6 |
+| 48 | `facts` | `[u32; 7]` | fact groups: `G_FLAGS` 0, `G_UID` 1, `G_MOUNT` 2, `G_DEST` 3, `G_PORT` 4, `G_DEVICE` 5, `G_PTRACE` 6; in a judged event the facts that decided, in a lockdown or quarantine refusal the uid facts only |
 | 76 | `_pad2` | `u32` | 0 |
 
 The header describes the current task, except a `guard_sigio` refusal, which describes its target (the daemon): `file_send_sigiotask` may run in interrupt context, where the current task is a bystander.
+
+A hook that decides (S5 §2.5) builds its facts on the stack and decides before it reserves; `fill_header_judged` then reads the task again for the header and writes over it the set and the facts that judged. A task it cannot read loses the record, never the verdict.
 
 `EventKind`: Exec 0, Fork 1, Exit 2, Connect 3, Listen 4, Open 5, WriteRefused 6, Memfd 7, Ptrace 8, Module 9, Bpf 10, Signal 11 (Dns 12 is made in user space; no program emits it).
 
@@ -144,7 +150,7 @@ Payloads by kind:
 
 - Exec → `ExecPayload { exe [256], argv [256], exe_len u16, argv_len u16, mnt_id u32 }`. `exe` is `bprm->filename` as the caller spelled it (the hook runs before the new image is installed, so `/proc/<pid>/exe` is still the caller's); `argv` is not filled (`argv_len` 0), user space reads `/proc/<pid>/cmdline`.
 - Fork, Exit → `ProcPayload { child_pid u32, exit_code i32 }`.
-- Connect, Listen → `NetPayload { family u16 (2/10), proto u16, addr [16], port u16, _pad u16 }`.
+- Connect, Listen → `NetPayload { family u16 (2/10), proto u16, addr [16], port u16, _pad u16 }`. An IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) is reported as IPv4 (family 2, the four bytes in `addr[0..4]`), as the hooks judge it (S5 §2 review). A send `sendmsg` refused or matched a rule on is a Connect event to its destination; a quarantined connect or send is a Connect event with family 0 and a zeroed address.
 - Open, WriteRefused → `OpenPayload { path [256], path_len u16, dev_class u8 (0 none, 1 camera, 2 mic, 3 input, 4 uinput, 5 hidraw), _pad u8, mode u32 }`. A self-guard report that is an Open event has an empty payload.
 - Memfd → `MemfdPayload { name [64], flags u32, _pad u32 }`.
 - Ptrace → `PtracePayload { target_pid, target_uid, mode, _pad }` (`u32` each).
@@ -178,7 +184,7 @@ A self-guard event carries `hdr.guard`; the daemon raises a critical `self-guard
 
 ### What a program load may not do
 
-- `bpf` refuses hostile types to all but the daemon, PID 1 included: kprobe 2, tracepoint 5, perf_event 7, raw_tracepoint 17, raw_tracepoint_writable 24, tracing 26, ext 28, lsm 29. A `MARK_LOADER` task may load 2, 5, 7 and 17 (`loader_prog_type`).
+- `bpf` refuses hostile types to all but the daemon, PID 1 included: kprobe 2, tracepoint 5, perf_event 7, raw_tracepoint 17, raw_tracepoint_writable 24, tracing 26, ext 28, lsm 29. A task whose loader mark counts (`current_is_loader`: `MARK_LOADER` made under the `LOADER_GEN` now in force) may load 2, 5, 7 and 17 (`loader_prog_type`).
 - `guard_prog_load` walks every load but the daemon's, of every type, in the kernel's copy of the instructions (before the verifier rewrites calls), with `bpf_loop` up to 8 Mi instructions; an unreadable instruction or an incomplete walk refuses. Refused: helper calls 36 (`bpf_probe_write_user`), 58 (`bpf_override_return`), 109 (`bpf_send_signal`), 117 (`bpf_send_signal_thread`); a vmlinux kfunc call (`off` 0) in `DENY_KFUNCS`; any kfunc call by a loader loading one of its own types, and by anyone but PID 1 while the set is unresolved; any call with a source the verifier would reject. A struct_ops program for `sched_ext_ops`/`sched_ext_ops_cid` is refused, and every struct_ops program while the set is unresolved. bpf-to-bpf calls pass.
 - `guard_bpf_prog` (after the verifier) refuses a program with `bpf_prog_aux.kprobe_write_ctx` set (a kprobe-type program attached as a uprobe may write pt_regs); where the field is missing or unreadable it refuses a loader's program.
 
@@ -186,13 +192,13 @@ A self-guard event carries `hdr.guard`; the daemon raises a critical `self-guard
 
 | Offset | Field | Type | Meaning |
 |---|---|---|---|
-| 0 | `lockdown_after_ns` | `u64` | heartbeat staleness after which the kernel locks down (`lockdown_after`, 2–30 s, default 5 s) |
+| 0 | `lockdown_after_ns` | `u64` | heartbeat staleness after which the kernel locks down (`lockdown_after`, 2–30 s, default 5 s; `LoadGeneration` may lower it at once, never below 1 s) |
 | 8 | `daemon_tgid` | `u32` | the daemon's tgid, for protection only, never trust: refuses write-opens of its `/proc` knobs and perf events aimed at it, where the task is named by a procfs inode or a perf event rather than a trusted pointer. 0 = unset |
 | 12 | `flags` | `u32` | `CFG_ENFORCE` 1 (kernel deny rules deny; else WouldDeny), `CFG_SELFGUARD` 2 (every self-guard) |
 | 16 | `usr_mnt_id` | `u32` | mount id of `/usr`: the lockdown allows exec only from it |
 | 20 | `mnt_ns_inum` | `u32` | nsfs inode of PID 1's mount namespace (the daemon runs only there): `MS_MOVE`, `pivot_root` and the mount rules judge by it. 0 = unset |
 
-Every start writes `CONFIG` whole. `--no-enforce` and `--no-selfguard` clear the flags and raise a critical `unguarded-start` alert.
+A first start writes `CONFIG` whole. A restart writes it never looser than the pinned one (`restart_config`: a set `CFG_SELFGUARD`/`CFG_ENFORCE` stays set, `lockdown_after_ns` never rises; S5 §2.4). `LoadGeneration` rewrites `lockdown_after_ns` alone, read-modify-write, and only ever lower. `--no-enforce` and `--no-selfguard` clear the flags on a first start; a critical `unguarded-start` alert follows what `CONFIG` holds, not what the start was told.
 
 ## `FileId`
 
@@ -206,9 +212,10 @@ The filesystem identity of an inode, the same through every bind mount, mount na
 
 ## TRUST marks and exec safety
 
-`TRUST` holds `MARK_DAEMON` (1) and `MARK_LOADER` (2) per task. Trust is never a tgid.
+`TRUST` holds `MARK_DAEMON` (1) and `MARK_LOADER` (2) per task; a loader mark also carries, in bits 8–31, the `LOADER_GEN` it was made under. Trust is never a tgid.
 
-- `exec_commit` (`bprm_committed_creds`, after the point of no return) gives the new image `MARK_DAEMON` if its `FileId` is `SENTINEL_EXE`, `MARK_LOADER` if it is in `BPF_LOADERS`, and clears every other mark.
+- `exec_commit` (`bprm_committed_creds`, after the point of no return) gives the new image `MARK_DAEMON` if its `FileId` is `SENTINEL_EXE`, a loader mark if it is in `BPF_LOADERS`, and clears every other mark. A loader mark is `MARK_LOADER` with the `LOADER_GEN` value of the moment in bits 8–31 (`loader_mark`); the loader checks (`bpf_refusal`, `guard_prog_load`, `guard_bpf_prog`) count it only while `LOADER_GEN[0]` still holds that value (`current_is_loader`, S5 §2.4).
+- Revoking a loader (`LoadGeneration`, or a start whose list drops one): the daemon removes it from `BPF_LOADERS`, then bumps `LOADER_GEN`. `exec_commit` reads the generation before the list, so a mark made from a list that still held the removed loader carries the generation the bump invalidates. A bump invalidates every loader mark, those of loaders that stay listed too, until they exec again.
 - No mark for an exec someone else can drive (`shim_exec_untrusted`, fails closed): `bprm->unsafe` has `LSM_UNSAFE_PTRACE` or `LSM_UNSAFE_SHARE`, or the task runs under seccomp (`seccomp.mode != 0`). `sentineld` is linked statically, so no dynamic loader runs code before its own in a marked exec. The unit installs no seccomp filter (a bats test forbids the directives that would).
 - `task_alloc` copies the marks to every new thread and process; they die with the task.
 - The first start marks itself through a pidfd-keyed update while still single-threaded. A restart is marked at exec commit; one that is not is refused, except from overlayfs, where it marks itself (`restart_needs_self_mark`).
@@ -216,7 +223,9 @@ The filesystem identity of an inode, the same through every bind mount, mount na
 
 ## Load sequence (`RealKernel::load`)
 
-Common: refuse unless in the initial pid namespace and PID 1's mount namespace; `FileId` of `/proc/self/exe` and whether it is on overlayfs; `FileId` of systemd-shutdown; build `CONFIG`; create `maps/` and `links/` under the pin root; collect the guarded files (this executable, systemd-shutdown, the ELF interpreter, every file PID 1 maps). A complete pin set (every `MAP_NAMES` and `PINNED_LINKS` pin) means restart; anything else a first start.
+Before it (`main.rs`, S5 §2.3–§2.4): the run directory `/run/aios-sentinel` (`rundir::SENTINEL_RUN`, a constant) is made `0755` and held open, with its `quarantine/` and `live/`; it is guarded with the alert store and the pin root. The start plan (`rundir::plan_start`) picks what this start runs from: a first start from its flags and `/etc`, a restart from the snapshot (below).
+
+Common: refuse unless in the initial pid namespace and PID 1's mount namespace; `FileId` of `/proc/self/exe` and whether it is on overlayfs; `FileId` of systemd-shutdown; build `CONFIG`; create `maps/` and `links/` under the pin root; collect the guarded files (this executable, systemd-shutdown, the ELF interpreter, every file PID 1 maps). Every map and the anchor link `guard_umount` pinned (`pins_reusable`) means a restart, of a whole or a degraded instance; anything else a first start, which replaces a set without the anchor (S5 §2 review).
 
 First start (`first_start`):
 
@@ -225,11 +234,11 @@ First start (`first_start`):
 3. Load the object (`allow_unsupported_maps`); write `SENTINEL_EXE`; mark this process `MARK_DAEMON` through a pidfd.
 4. Write `CONFIG`, `SHUTDOWN_EXE`, `GUARDED_SYSFILES`.
 5. Rule tables: `ACTIVE_SET` is 0 in a fresh object, so they go to set 1, which the flip makes live (the swap below).
-6. `GUARD_IDS`: the alert store and pin directories (`GM_GUARD`, entries two levels down one by one, `GM_ANCESTOR` up to `/`), the guarded files, the daemon's cgroup; an fd held to each marked inode.
+6. `GUARD_IDS`: the alert store, pin and run directories (`GM_GUARD`, entries two levels down one by one, `GM_ANCESTOR` up to `/`), the guarded files, the daemon's cgroup; an fd held to each marked inode.
 7. `BPF_LOADERS`, `DENY_KFUNCS`.
 8. `GUARDED_BPF`: every map, the mounts the pins will hang on and the own mounts of `/usr`, `/etc`, `/run`; `GUARDED_MNTPTS`.
-9. Attach `fork`, `exit`, the six fexit programs, `memfd`, each guarded as it attaches; take `EVENTS` for the drain; then `LSM_PROGRAMS` in order, each link guarded as it attaches.
-10. Pin every map and link; mark the pins; make `GUARDED_BPF` exactly this instance's maps, links, programs and mounts, and log the ids.
+9. Attach `fork`, `exit`, the six fexit programs, `memfd`, each guarded as it attaches; take `EVENTS` for the drain; then `LSM_PROGRAMS` in order, each link guarded as it attaches; one that fails to load or attach ends the attaching (degraded).
+10. Pin every map and every link it holds; mark the pins; make `GUARDED_BPF` exactly this instance's maps, links, programs and mounts, and log the ids.
 
 Restart (`restart`):
 
@@ -237,20 +246,23 @@ Restart (`restart`):
 2. The pinned `SENTINEL_EXE` must be this executable; another binary takes effect after a reboot.
 3. Take the single-instance `flock`.
 4. `TRUST`: marked at exec, or self-marked from overlayfs, or refused.
-5. Load the object onto the pinned maps; reopen the 47 pinned links and hold them.
-6. Write `CONFIG`, `SHUTDOWN_EXE`, `GUARDED_SYSFILES`; swap the rules in; OR this start's marks into `GUARD_IDS` (the cgroup marks are made for this instance's cgroup and taken off any other); `BPF_LOADERS`, `DENY_KFUNCS`; attach `memfd`; make `GUARDED_BPF` this instance's.
+5. Load the object onto the pinned maps; reopen the pinned links and hold them (`split_pinned_links`). A link that is not pinned (a degraded previous instance) makes this one degraded too, with the same `degraded` alert.
+6. Write `CONFIG`, never looser than the pinned one (`restart_config`: `CFG_SELFGUARD`/`CFG_ENFORCE` kept, `lockdown_after_ns` never raised; S5 §2.4), `SHUTDOWN_EXE`, `GUARDED_SYSFILES`; swap the rules in; OR this start's marks into `GUARD_IDS` (the cgroup marks are made for this instance's cgroup and taken off any other); `BPF_LOADERS` (an entry dropped bumps `LOADER_GEN`), `DENY_KFUNCS`; attach `memfd`; make `GUARDED_BPF` this instance's.
 
-Then (`main.rs`): read a stale heartbeat as a lockdown gap (a critical `lockdown-gap` alert with `LOCKDOWN_COUNTS`), before the first beat; start the heartbeat, pin-watch and drain threads. The pin watch wakes on every mount-table change (`POLLPRI` on `/proc/self/mountinfo`) and every 5 s: a mount over the pin directory is unmounted, a lost bpffs is replaced and every pin made again from the held fds, and mounts whose propagation changed (`mount_setattr(2)` has no LSM hook) are guarded as they are now, each a critical `bpffs-tamper` alert.
+Then (`main.rs`), before the first beat: read a stale heartbeat as a lockdown gap (a critical `lockdown-gap` alert with `LOCKDOWN_COUNTS`) and, on reused pins, any non-zero heartbeat as a critical `unclean-restart` (S5 §2.2: the final SIGTERM restarts nothing, so a heartbeat left in the pins is a crash or a kill). Adopt every `aios-sentinel.slice/q-*` quarantine, from its record in the run directory or, with none, as a critical `quarantine-orphan` (S5 §2.3). Start the heartbeat, upkeep, pin-watch, drain and DNS threads. The pin watch wakes on every mount-table change (`POLLPRI` on `/proc/self/mountinfo`) and every 5 s: a mount over the pin directory is unmounted, a lost bpffs is replaced and every map and every link this instance holds pinned again from the held fds (`pins_hold`), and mounts whose propagation changed (`mount_setattr(2)` has no LSM hook) are guarded as they are now, each a critical `bpffs-tamper` alert.
+
+What a start runs from (S5 §2.4 (A)): the first start of a boot from its command line and `/etc`, kept in `/run/aios-sentinel/live/snapshot.json` once its kernel side is up; a restart from that snapshot, whatever it was told (`restart-config-ignored`). `LoadGeneration` keeps the snapshot current. A restart with no usable snapshot runs from its own settings, raises a critical `restart-snapshot-missing` and writes a fresh snapshot; its `CONFIG` write is still never looser than the pin.
 
 ## Heartbeat and lockdown
 
-- The daemon writes `HEARTBEAT[0] = CLOCK_MONOTONIC` ns every 500 ms (the clock `bpf_ktime_get_ns` reads).
-- The kernel is locked down while `HEARTBEAT[0] != 0` and `now - HEARTBEAT[0] > CONFIG.lockdown_after_ns`. Then `exec` refuses every exec not from the `/usr` mount (`LOCKDOWN_COUNTS[1]`) and `connect` every non-loopback, non-`AF_UNIX` connect (`LOCKDOWN_COUNTS[0]`). Both decide after their ring reservation: with the ring full the call is allowed (core §8, carried to S5 §2).
-- The pinned programs keep every self-guard while no daemon runs; the lockdown is what answers a dead daemon.
+- The daemon's heartbeat thread writes `HEARTBEAT[0] = CLOCK_MONOTONIC` ns (the clock `bpf_ktime_get_ns` reads) every 500 ms through its own fd on the map (a dup of this instance's, `RealKernel::heartbeat_writer`), taking no lock, and only while the drain thread made progress since its last tick; its first tick always beats (S5 §2.6). A wedged daemon lets the lockdown arm.
+- The kernel is locked down while `HEARTBEAT[0] != 0` and `now - HEARTBEAT[0] > CONFIG.lockdown_after_ns`. Then `exec` refuses every exec not from the `/usr` mount (`LOCKDOWN_COUNTS[1]`), `connect` every non-loopback, non-`AF_UNIX` connect (`LOCKDOWN_COUNTS[0]`) and `sendmsg` every send that names a non-loopback IPv4 or IPv6 destination (`LOCKDOWN_COUNTS[2]`) — except PID 1 while it runs `SHUTDOWN_EXE` (`guard::pid1_shutting_down`: tgid 1 and PID 1's `mm->exe_file` `FileId`; systemd-shutdown, the exitrd's shutdown exec and the network unmounts, S5 §2.1), evaluated only once the lockdown holds. The exec check needs the exec's mount (`shim::exec_info`): an exec it cannot read is judged by the rules alone. `LoadGeneration` may lower `lockdown_after_ns` at once (never below 1 s), never raise it (S5 §2.4).
+- Every hook that can deny — exec, connect, sendmsg, listen, device open, ptrace, bpf, task_kill — decides before it reserves ring space: the self-guards and the lockdown, then the rules over 28 bytes of facts built on the BPF stack (`facts_kern::judge`: one `ACTIVE_SET` read, the task's uid and tgid; `dest_facts`, `port_facts` and the hook's flag, device and ptrace bits), `engine::evaluate` and `engine::deny_of`, with no per-CPU scratch. The reservation only records (`fill_header_judged`, `engine::record_verdict`): a full ring loses the record (counted in `DROPS`), never the verdict (S5 §2.5). The observe-only programs (memfd, module_read, module_data, write_refused, fork, exit) still reserve first; they never deny.
+- The pinned programs keep every self-guard while no daemon runs; the lockdown is what answers a dead daemon. The final SIGTERM (PID 1 as systemd-shutdown) makes the daemon `cgroup.kill` every quarantine, write `stopped` and `_exit(0)` (S5 §2.2).
 
 ## Rule tables and the swap
 
-`RULES`, `RULE_COUNT`, `MOUNTS`, `CIDRS`, `PORTS` and `UID_LITERALS` hold two sets. A hook reads `ACTIVE_SET` once (`fill_header`) into `hdr.set`; the facts and the `bpf_loop` rule walk read that set only. `LoadGeneration` and every start (`plan::apply_tables`):
+`RULES`, `RULE_COUNT`, `MOUNTS`, `CIDRS`, `PORTS` and `UID_LITERALS` hold two sets. A hook reads `ACTIVE_SET` once (`judge`, or `fill_header` in a hook that only records); the facts, the `bpf_loop` rule walk and `hdr.set` use that set only. `LoadGeneration` and every start (`plan::apply_tables`):
 
 1. Plan the whole set (every check before the first write).
 2. Wait for an RCU grace period: the inactive set was active before the previous flip, and a hook from then may still walk it.
@@ -266,7 +278,9 @@ The wait is an update of `RCU_BARRIER[0]` with `RCU_INNER`'s fd: the kernel retu
 - The rule walk, the instruction scan, the dentry walk to `/usr` and the mount-subtree walk use `bpf_loop`; an inlined matcher over `MAX_RULES` exceeded the verifier's instruction limit.
 - `TaskStorage<T>` (`src/storage.rs`) hand-writes the BTF map layout aya-ebpf 0.3 lacks; `#[btf_map]` places it in `.maps`.
 - `GUARD_IDS`, not inode storage: on 7.3 the verifier treats `file->f_path.dentry` as untrusted, so `bpf_inode_storage_get` cannot be called on the dentries a walk reaches (spike row c); a `FileId` needs only scalar CO-RE reads. The walk covers the target and seven ancestors on its filesystem; a negative dentry's parent is checked.
-- Every guard decides before it reserves a ring slot and refuses even when the report cannot be emitted.
+- Every guard, the lockdown and every rule deny decide before the hook reserves a ring slot, and refuse even when the record cannot be emitted. The facts, the verdict and the lockdown decision live on the BPF stack: the 7.3 cachyos-bore kernel is fully preemptible, and a preempted program would share a per-CPU scratch with the next task on its CPU (S5 §2.5).
+- The stack budget is 512 bytes for a program's whole call chain, a `bpf_loop` callback included. `Judge` holds the set, the uid, the tgid and the facts, not the whole task core (the header reads it again), and `set_uid_facts` ORs into the header in place: before those two, `file_open` failed to load at 528 bytes (`open` → `guard::refuse` → `fill_header`). The verifier's figures (16-byte frames) after S5 §2: `open` 464, `connect` 400, `sendmsg` 400, `listen` 352, `exec` 320, `ptrace` 320, `bpf` 240, `signal` 224.
+- `shim_sockaddr`, `shim_sock_laddr` and `shim_msg_dest` report an IPv4-mapped IPv6 address as IPv4 (`unmap_v4`), so the rules' IPv4 CIDRs, the lockdown and its loopback exemption judge the host it reaches; `is_loopback` also knows `::ffff:127.0.0.0/104`. The daemon compiles a CIDR inside `::ffff:0:0/96` (a prefix of 96 or longer) as the IPv4 CIDR it names (`plan::cidr_entry`).
 - `exe_on` needs an exact mount-point match; longest-prefix would map `/`.
 - `.ko.zst` module loads report `READING_MODULE_COMPRESSED` (7).
 - The `bpf` hook reads `*_GET_FD_BY_ID` ids from offset 0 of the kernel's copy of `bpf_attr`: no user-memory race.

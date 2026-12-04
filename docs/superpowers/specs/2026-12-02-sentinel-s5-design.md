@@ -255,8 +255,12 @@ as binding amendments.
   daemon lowers the pinned protection. Gated on a daemon crash. To do in §2: a restart
   reads the pinned `CONFIG` first and never clears `CFG_SELFGUARD`/`CFG_ENFORCE` nor
   raises `lockdown_after_ns` (lowering needs a reboot), or the flags become debug-only.
+  *Closed by §2.4 (A): a restart runs from the boot's snapshot, whatever it is told, and
+  its `CONFIG` write is tightened against the pin (`loader::restart_config`).*
 - **→ §2** The drain thread takes the daemon's lock per event: an event flood can delay
-  `LoadGeneration` and the heartbeat, which share that lock.
+  `LoadGeneration` and the heartbeat, which share that lock. *Closed by §2.6: the
+  heartbeat writes through its own handle and takes no lock, and the drain hands the lock
+  over between bounded batches.*
 - After a crash no daemon runs for about a second (`RestartSec=1`). The pinned programs
   keep every guard, but an unmount can race `sb_umount`'s mount walk: a bind grafted after
   the walk and before `namespace_lock` goes with the unmount. A test won the race in 12 of
@@ -366,7 +370,9 @@ included), the cgroup writes systemd's realize makes. PID 1's integrity is load-
 - **→ §2** A full ring lets a kernel rule's deny through: every hook that judges kernel
   rules (exec, connect, listen, device opens, ptrace, bpf, task_kill) reserves its slot
   before it decides, and exec's and connect's lockdown decides there too (core §8; an
-  unpaced flood let 5.6 M connects through). The self-guards decide first.
+  unpaced flood let 5.6 M connects through). The self-guards decide first. *Closed by
+  §2.5: every hook that can deny decides before it reserves, and a full ring costs only
+  the record.*
 - A hit judged by a set this instance never loaded (the previous instance's, across a
   restart), or by a generation older than the 256 kept, is named `previous-generation`.
 - `exe_on` mount ids are reusable 32-bit ids resolved at swap time: mounting the path
@@ -417,6 +423,17 @@ signal guard). The exitrd's `/run/initramfs/shutdown` and the NFS/iSCSI unmounts
 `systemd-shutdown` performs therefore work however long ago the daemon stopped, with no
 daemon cooperation and no IPC. PID 1 as the manager gets no exemption.
 
+*As built.* `guard::pid1_shutting_down()` — tgid 1 in the initial pid namespace, running a
+file whose `FileId` (PID 1's `mm->exe_file`) is `SHUTDOWN_EXE` — is evaluated only once
+`lockdown_active()` holds, in the exec and connect checks and in the send check the §2
+review added (§2.5); an exempt PID 1 still goes through the rule walk. The exitrd's
+shutdown is exec'd while PID 1 still runs systemd-shutdown, so that exec is exempt; what
+runs after it is not (§2.8). The VM scenario `lockdown_pid1` names virtme-ng-init as
+systemd-shutdown (`--shutdown-exe /proc/1/exe`: virtme-ng execs it from the root
+filesystem, virtiofs, before it mounts the VM's overlays, so the kernel's and `statx`'s
+identities agree) and drives PID 1's `execve` and `connect` through `ptrace`: PID 1 as the
+manager and another process running that file are refused.
+
 ### 2.2 Shutdown, soft-reboot and unclean restarts
 
 - On SIGTERM from `systemd-shutdown` (the only SIGTERM the kernel lets through) the
@@ -431,6 +448,20 @@ daemon cooperation and no IPC. PID 1 as the manager gets no exemption.
   this boot: critical `unclean-restart` alert, even when it came back within
   `lockdown_after`.
 
+*As built.* The SIGTERM thread of §1 calls `lifecycle::on_sigterm`: PID 1's executable
+(`statx` of `/proc/1/exe`) must be the start's systemd-shutdown, else the signal is logged
+and ignored. It then writes `cgroup.kill` in every `aios-sentinel.slice/q-*` directory it
+finds in cgroupfs — not the registry, and with no lock, so a wedged daemon still clears
+the way — writes `stopped` and calls `_exit(0)`. The mask is the default manifest's
+`[services] mask`, where every unit choice lives; the validator refuses only the core
+units there. `unclean-restart` is raised by every start on reused pins whose `HEARTBEAT`
+is non-zero, read before its own first beat. A start reuses the pins when every map and
+the anchor link (`guard_umount`) are pinned, so a crashed degraded instance — one whose
+start an LSM program refused — restarts onto the live side it left, degraded too; it had
+refused to load a second kernel side on every restart, and the lockdown armed for the rest
+of the boot (§2 review). A pin set without the anchor is no live side, and a first start
+replaces it.
+
 ### 2.3 Quarantines survive restarts; services get a deadline
 
 - Each freeze writes a record `/run/aios-sentinel/quarantine/<alert-id>.json` (origin
@@ -443,6 +474,25 @@ daemon cooperation and no IPC. PID 1 as the manager gets no exemption.
   `service_freeze_timeout` (default `30s`, range 5 s–10 min). On expiry it is killed and
   an alert records it. Processes from session scopes stay frozen until an operator
   releases or kills them.
+
+*As built.* The run directory is a constant, `/run/aios-sentinel` (a flag would let a unit
+drop-in point a restart at a planted one), created `0755` (the varlink socket in it serves
+`wheel`) and opened before the kernel side, which guards it with the alert store and the
+pins; files made in it later are covered by the walk. `quarantine/` and `live/` are made
+`0750`. I/O goes through held fds (`Dir::subdir`; `write_atomic`: `.name.tmp`, `fsync`,
+`renameat` over it). A record is the `Quarantine` itself, as camelCase JSON with
+`frozenAtNs` and `deadlineNs`. A process's origin is a service when the innermost unit on
+its cgroup path is a `.service` (`user@1000.service/app.slice/x.service` is, `…/x.scope`
+and `session-2.scope` are not). Adoption runs on every start, and the cgroup is the truth:
+its id, and its pids from `cgroup.procs`, go into the record written back; a record whose
+cgroup is gone is removed. An orphan raises a critical `quarantine-orphan` and cannot be
+released, since where its processes came from is unknown: `Kill` or the deadline ends it.
+`Release` moves back only the recorded processes the quarantine still holds, read from its
+`cgroup.procs` while it is still frozen (§2 review): a process killed in the freezer
+leaves a pid the kernel may give to an unrelated process, which a release by number would
+have moved into its origin, a cgroup its user may `cgroup.kill`. Deadlines run on the
+`upkeep` thread through the lock hand-over of §2.6; expiry raises `quarantine-expired`
+(high; critical when the kill fails, once).
 
 ### 2.4 Live config only tightens; a restart re-runs from its snapshot
 
@@ -472,6 +522,32 @@ daemon cooperation and no IPC. PID 1 as the manager gets no exemption.
   alert, so `RestartPreventExitStatus` can no longer leave the unit off in lockdown.
   Loosening any of these takes a reboot.
 
+*As built.* `sentinel_rules::config::tighten` and `diff::config_summary` (the "(now)" and
+"(after reboot)" wording) are shared with `aios plan`. The steps that tighten are applied
+in order: a lower `lockdown_after` is a read-modify-write of `CONFIG.lockdown_after_ns`,
+never below a second and never above what the kernel holds (after a lost snapshot it may
+hold less than the config says); `bpf_loaders` removals leave `BPF_LOADERS` and bump
+`LOADER_GEN`; `never_act_on` removals rebuild the policy; a shorter
+`service_freeze_timeout` pulls the deadlines in. A failed step refuses the load with the
+rules untouched (critical `live-config-failed`) and keeps the steps before it, which are
+stricter too. `LOADER_GEN` rides in bits 8–31 of the loader mark; the daemon removes
+entries before it bumps, and `exec_commit` reads the generation before the list; a start
+whose list drops a loader bumps it too. The snapshot (`live/snapshot.json`) holds the
+boot's settings — the flags and paths a release build parses (`--no-selfguard`,
+`--no-enforce`, `--config`, `--rules`, `--alerts`, `--socket`, `--state`, `--home-binds`,
+`--generation-file`), the parsed `sentinel.toml` and the rule files — then the enforced
+and the latest config, the rule files in force and the generation. The debug-only system
+paths and test triggers are not part of it: a release build parses none of them. A first
+start writes it once its kernel side is up; `LoadGeneration` rewrites it.
+`restart-config-ignored` names what a restart was told differently from the boot's
+settings, not from the live-tightened config: after `aios apply` lowers `lockdown_after`,
+`/etc` still holds the booted generation's file, and a restart reading it is not
+tampering. A restart with no usable snapshot (none, unreadable, invalid) runs from its own
+settings, which must then be complete and valid or it exits as a first start would; it
+raises a critical `restart-snapshot-missing` and writes a fresh snapshot. Whatever it runs
+from, a restart's `CONFIG` write keeps a set `CFG_SELFGUARD`/`CFG_ENFORCE` and never
+raises `lockdown_after_ns` (`loader::restart_config`).
+
 ### 2.5 Decide before the ring (B)
 
 Every kernel hook that can deny decides before it reserves ring space: (1) the lockdown
@@ -483,6 +559,31 @@ filled still applies the verdict computed from what was readable. No per-CPU scr
 non-sleepable LSM program can be preempted on a fully preemptible kernel, and another
 task on the same CPU would overwrite it mid-evaluation.
 
+*As built.* `facts_kern::judge()` returns a `Judge { set, uid, pid, known, facts }` on the
+stack, not the whole task core: with the core in it the deepest program, `file_open`, went
+past the 512-byte stack, so the record's header reads the task again
+(`fill_header_judged`) and then writes the set and the facts that judged. The hooks add
+their own facts (`dest_facts`, `port_facts`, the flag, device and ptrace bits), call
+`engine::evaluate`, decide with `engine::deny_of`, and only then reserve;
+`engine::record_verdict` writes the outcome. The lockdown is decided before the rules: its
+refusal is recorded with no rule match and the uid facts only. The observe-only hooks
+(memfd, module, write_refused, fork, exit) still reserve first, and never deny. The §2
+review added a hook that decides: `socket_sendmsg` judges a send that names its
+destination — UDP `sendto`, `sendmsg` and `sendmmsg`, TCP `MSG_FASTOPEN` (which connects
+without `socket_connect`), io_uring's `SENDMSG` and `SEND` — as a connect to it: the
+quarantine, the lockdown (counted in `LOCKDOWN_COUNTS` slot 2), then the connect rules'
+destinations and ports. A refusal or a rule hit is recorded as a Connect event, an
+unreadable destination is refused, a connected socket's send names none and passes, and
+only IPv4 and IPv6 are judged. The same review made an IPv4-mapped IPv6 address the IPv4
+host it reaches: the shims report `::ffff:a.b.c.d` as `AF_INET`, so the IPv4 rules, the
+lockdown and its loopback exemption judge it (a dual-stack socket had passed an IPv4 deny
+rule, and the lockdown had refused `::ffff:127.0.0.1`), and a rule written as
+`::ffff:a.b.c.d/n` (n ≥ 96) is compiled as the IPv4 CIDR it names. Stack after §2 (the
+verifier's 16-byte frames, of 512): open 464, connect 400, sendmsg 400, listen 352, exec
+320, ptrace 320, bpf 240, signal 224. `ring_full` fills the ring with no daemon draining
+it, so it stays full; on the old hooks the same flood ran 888 execs from `/dev/shm` and
+let 602,091 denied connects through.
+
 ### 2.6 A flood delays nothing that matters (C)
 
 - The heartbeat thread owns its own handle to the pinned `HEARTBEAT` map and takes no
@@ -491,6 +592,28 @@ task on the same CPU would overwrite it mid-evaluation.
 - The drain takes the daemon lock once per bounded batch (at most 256 events or 10 ms)
   and hands it over fairly, so `LoadGeneration` and the status refresh (`try_lock`, a
   tick skipped when busy) are never starved.
+
+*As built.* The heartbeat thread holds a dup of the daemon's `HEARTBEAT` fd
+(`RealKernel::heartbeat_writer`); its `ProgressGate` beats on its first tick and then only
+when the drain's counter (bumped per `poll` return and per batch) moved. The drain takes
+both locks per batch (`take_batch`: 256 events, 10 ms) and, between batches, waits for the
+threads registered through `handover::Handover` (varlink, the mount watch, the DNS
+detector, the quarantine deadlines), at most 50 ms. The status refresh moved to an
+`upkeep` thread and takes the lock with `Handover::try_lock`, registered and trying for at
+most 50 ms: a bare `Mutex::try_lock` got the lock 0 times in 200 against a busy drain. A
+tick it still misses is skipped. The review found reads under the lock: `Status`,
+`ListAlerts`, `GetAlert`, `VerifyChain` and `ListQuarantine` read and re-verified the
+alert store holding the daemon lock (1.5–1.8 s for a 64 MiB file, a store an unprivileged
+user can grow), and a few `sentinel status` calls armed the lockdown. A read method now
+holds the lock only to copy what it needs (`Daemon::read_source`): `Status` is served from
+the snapshot the `upkeep` thread keeps and `ListQuarantine` from the registry, neither
+reading the store; the others take a store snapshot (its files open, with their lengths)
+and read and verify it once the lock is released. A thread that panics, or a poisoned
+lock, ends the daemon with exit status 70 before any unwinding (`threads::exit_on_panic`,
+`threads::fatal`), for `Restart=always` to bring it back onto its pins: a dead drain had
+left a lockdown no restart cleared, the process living on in its accept loop. `_exit`, not
+`abort`: the self-guard refuses the daemon's own `SIGABRT`. A debug-only
+`--test-wedge-drain-on` stops the drain for the VM scenario `flood_heartbeat`.
 
 ### 2.7 Tests
 
@@ -507,6 +630,103 @@ task on the same CPU would overwrite it mid-evaluation.
   within its bound).
 - S5b re-checks on the installed system: clean reboot through the exitrd, no stall with a
   frozen service, `systemctl kill -s TERM` refused.
+
+*As built.* Every scenario above, plus `pinwatch` (the mount-watch tail of
+`guard_bpf_dead`, moved out when restarts began to run from the snapshot) and those the
+two §2 reviews added: `connect_mapped`, `sendto_deny`, `degraded_start`,
+`snapshot_missing`, `store_reads` and `panic_exit` — 56 VM scenarios in all, each listed
+in `sentinel/tests/vm/README.md`. Every new one that reads alerts asserts its critical
+alerts rule by rule (`expect_criticals`; `pinwatch` bounds the one count the mount watch
+makes variable).
+`flood_heartbeat`'s flood half passes on the old code too (`LoadGeneration` took 369 ms
+there, 37–52 ms now); its wedge half, with the gate's unit test, is the proof (the
+lockdown arms about 2.2 s after the wedge). The S5b re-checks are §4's.
+
+### 2.8 Known limits and accepted costs
+
+Collected over the §2 tasks and its two reviews, and checked against the code at the end
+of §2 (`9a63aea`); routes closed since are not listed.
+
+**Ring and flood.**
+
+- A full ring loses the records of what the hooks refused: they are counted (`DROPS`, the
+  high `sensor-overflow` alert; `LOCKDOWN_COUNTS`), not named.
+- A program preempted between its reservation and its submit holds a ring slot the
+  consumer cannot pass: the drain keeps polling, and beating, while the records behind it
+  wait and, once the ring is full, are dropped and counted.
+- The observe-only hooks (memfd, module, write_refused, fork, exit) still reserve first
+  and never deny: a `deny` rule `on` `memfd`, `module` or `write_refused` validates and
+  only ever records.
+
+**Heartbeat and drain.**
+
+- Anything that holds the daemon lock for longer than `lockdown_after` stops the drain,
+  and so the heartbeat: the lockdown arms. By design (a daemon that cannot drain is
+  wedged), and it includes a freeze whose `/proc` rescans run long under a fork bomb.
+- The progress gate reads a drain starved of CPU for longer than `lockdown_after` as
+  wedged: the lockdown arms.
+- Every panic ends the daemon (exit 70) and systemd restarts it onto its pins, with an
+  `unclean-restart` (and a `lockdown-gap` past `lockdown_after`): a panic is a restart,
+  not a dead thread. Two such panics are known: `eprintln!` when stderr is gone (`EPIPE`;
+  not reachable unprivileged), and the beacon detector subtracts wall-clock times
+  unchecked (`sentinel-detect`'s `beacon::coefficient_of_variation`), which a clock
+  stepped back makes overflow: a panic in a debug build, a wrong interval in a release
+  one.
+
+**Lockdown and shutdown.**
+
+- The exemption ends when PID 1 stops running systemd-shutdown: the exitrd's
+  `/run/initramfs/shutdown` is exec'd exempt, but neither it nor what it starts is, so
+  during a lockdown its execs off `/usr` and its network are refused. AIOS ships no exitrd
+  today (the installed `mkinitcpio.conf` has no `shutdown` hook); one that needs them must
+  be done within `lockdown_after` of the daemon's last beat, or the exemption must grow.
+- The exec check needs the exec's mount (`shim::exec_info`): an exec whose mount cannot be
+  read skips the lockdown and is judged by the rules alone.
+- Soft reboot is masked, not refused: `systemctl --force soft-reboot` calls the manager
+  directly, and a manifest may drop the mask. PID 1 stays the manager, so the kernel
+  refuses it the old daemon's stop, and the next generation's `sentineld` is refused the
+  pins (§1.1): the old generation's daemon keeps guarding until a full reboot. Not
+  verified (the VM harness has no systemd).
+
+**Quarantines.**
+
+- A service is recognised by its cgroup's name: root can move a process into a cgroup
+  named `*.scope` before its freeze, and the quarantine then has no deadline (a stall, not
+  an escape).
+- An orphan (a `q-*` cgroup with no record) cannot be released: where its processes came
+  from is unknown. It is killed at its deadline, now plus `service_freeze_timeout`, unless
+  an operator kills it first.
+- `ListQuarantine` and `sentinel quarantine list` show no deadline.
+
+**Live config and the restart snapshot.**
+
+- A restart with no usable snapshot runs from its own command line and `/etc`: it can
+  change the rules and add a loader (the guard flags and `lockdown_after` stay as pinned),
+  and with an unusable config or rule set of its own it exits, as a first start would,
+  until the snapshot is back or the boot ends. The snapshot lives in the guarded run
+  directory, so losing it takes a daemon started `--no-selfguard` or a bug; it raises a
+  critical `restart-snapshot-missing`.
+- The debug-only flags (`--shutdown-exe`, `--etc-dir`, `--run-dir`, `--root-dir`,
+  `--test-crash-on`, `--test-wedge-drain-on`, `--test-panic-on`, `--test-skip-attach`) are
+  outside the snapshot; a release build parses none of them.
+- A `LOADER_GEN` bump invalidates every loader mark, also those of loaders that stay
+  listed, until they exec again; its 24 bits wrap after 16 M bumps. Its ordering rests on
+  x86 keeping two loads in order, as §1.8's flip does.
+- `aios plan` words a config change against the booted generation's file, the daemon
+  against the latest loaded one: after an applied generation the next plan and the
+  daemon's reply can differ, each saying what its side does. Neither loosens.
+
+**Network judging.**
+
+- A refused send is recorded as a Connect event: the records do not tell a send from a
+  connect.
+- Only IPv4 and IPv6 sends are judged. Packet sockets (`AF_PACKET`) send unjudged, by the
+  rules and the lockdown alike, and netlink and the other non-IP families are not refused
+  during the lockdown (systemd and `ip` need netlink).
+- Every send that names its destination (every unconnected UDP send) pays the rule walk;
+  only a refused or matched one is recorded.
+- A prefix rule shorter than /96 that covers `::ffff:0:0/96` (`::/0`, say) no longer
+  matches IPv4-mapped addresses, which are IPv4 now: an IPv4 rule covers them.
 
 ## 3. Detection accuracy, build, cleanup (S5a)
 

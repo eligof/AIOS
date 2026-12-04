@@ -4,9 +4,10 @@
 use ipnet::IpNet;
 use sentinel_common::{
     slot_bit, uid_literal_bit, Action, KRule, Mode, D_CAMERA, D_HIDRAW, D_INPUT, D_MIC, D_UINPUT,
-    F_DELETED, F_ENV_LD, F_LISTEN_NON_LOOPBACK, F_MEMFD, F_OUTSIDE_USR, F_STDIO_SOCKET, G_DEST,
-    G_DEVICE, G_FLAGS, G_MOUNT, G_PORT, G_PTRACE, G_UID, MAX_CIDRS, MAX_MOUNTS, MAX_PORT_SETS,
-    MAX_RULES, MAX_UID_LITERALS, NGROUPS, P_ANY, P_NON_DESCENDANT, P_OTHER_UID, U_SYSTEM, U_USER,
+    F_DELETED, F_ENV_LD, F_LISTEN_NON_LOOPBACK, F_MEMFD, F_OUTSIDE_USR, F_STDIO_SOCKET,
+    F_USERNS_FS, G_DEST, G_DEVICE, G_FLAGS, G_MOUNT, G_PORT, G_PTRACE, G_UID, MAX_CIDRS,
+    MAX_MOUNTS, MAX_PORT_SETS, MAX_RULES, MAX_UID_LITERALS, NGROUPS, P_ANY, P_NON_DESCENDANT,
+    P_OTHER_UID, U_SYSTEM, U_USER,
 };
 
 use crate::classify::{classify, Kind};
@@ -183,6 +184,9 @@ fn add_flags(m: &Match, out: &mut [u32; NGROUPS]) {
     }
     if m.exe_outside_usr == Some(true) {
         out[G_FLAGS] |= F_OUTSIDE_USR;
+    }
+    if m.exe_userns_fs == Some(true) {
+        out[G_FLAGS] |= F_USERNS_FS;
     }
     if m.stdio_socket == Some(true) {
         out[G_FLAGS] |= F_STDIO_SOCKET;

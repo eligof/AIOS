@@ -43,6 +43,9 @@ pub struct Match {
     pub exe_memfd: Option<bool>,
     pub exe_deleted: Option<bool>,
     pub exe_outside_usr: Option<bool>,
+    /// The executable is on a filesystem mounted in a user namespace other
+    /// than the initial one (S5 §3.1). `F_USERNS_FS`, set by the kernel.
+    pub exe_userns_fs: Option<bool>,
     pub stdio_socket: Option<bool>,
     pub env_ld: Option<bool>,
     pub exe_on: Option<OneOrMany<String>>,

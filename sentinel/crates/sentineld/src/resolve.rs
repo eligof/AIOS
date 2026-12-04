@@ -242,6 +242,9 @@ impl Resolved {
                 detail["outside_usr"] = facts
                     .has(G_FLAGS, sentinel_common::facts::F_OUTSIDE_USR)
                     .into();
+                detail["userns_fs"] = facts
+                    .has(G_FLAGS, sentinel_common::facts::F_USERNS_FS)
+                    .into();
                 detail["env_ld"] = facts.has(G_FLAGS, F_ENV_LD).into();
                 detail["stdio_socket"] = facts.has(G_FLAGS, F_STDIO_SOCKET).into();
             }

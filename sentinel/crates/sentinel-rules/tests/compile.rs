@@ -150,3 +150,22 @@ fn compile_all_rejects_too_many_cidrs() {
     let errs = compile_all(&rules(&raw)).err().expect("must fail");
     assert!(errs.iter().any(|e| e.message.contains("CIDR")), "{errs:?}");
 }
+
+#[test]
+fn exe_userns_fs_is_a_kernel_fact_of_exec_events() {
+    let rs = rules(
+        "[[rule]]\nid = \"u\"\non = \"exec\"\nseverity = \"low\"\nmatch = { exe_userns_fs = true }\n",
+    );
+    let t = compile_kernel(&rs).unwrap();
+    assert_eq!(t.rules.len(), 1);
+    assert_eq!(t.rules[0].all[G_FLAGS], sentinel_common::F_USERNS_FS);
+    let rs = rules(
+        "[[rule]]\nid = \"u\"\non = \"connect\"\nseverity = \"low\"\nmatch = { exe_userns_fs = true }\n",
+    );
+    let e = sentinel_rules::validate::validate(&rs);
+    assert!(
+        e.iter()
+            .any(|e| e.message.contains("does not apply to on = connect")),
+        "{e:?}"
+    );
+}

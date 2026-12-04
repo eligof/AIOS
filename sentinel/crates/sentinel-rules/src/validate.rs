@@ -173,6 +173,7 @@ pub fn is_empty(m: &Match) -> bool {
         exe_memfd,
         exe_deleted,
         exe_outside_usr,
+        exe_userns_fs,
         stdio_socket,
         env_ld,
         exe_on,
@@ -194,6 +195,7 @@ pub fn is_empty(m: &Match) -> bool {
     exe_memfd.is_none()
         && exe_deleted.is_none()
         && exe_outside_usr.is_none()
+        && exe_userns_fs.is_none()
         && stdio_socket.is_none()
         && env_ld.is_none()
         && exe_on.is_none()
@@ -217,8 +219,8 @@ pub fn is_empty(m: &Match) -> bool {
 fn applies_to(pred: &str) -> Option<&'static [EventKind]> {
     use EventKind::*;
     Some(match pred {
-        "exe_memfd" | "exe_deleted" | "exe_outside_usr" | "stdio_socket" | "env_ld" | "exe_on"
-        | "argv" => &[Exec],
+        "exe_memfd" | "exe_deleted" | "exe_outside_usr" | "exe_userns_fs" | "stdio_socket"
+        | "env_ld" | "exe_on" | "argv" => &[Exec],
         "dest" => &[Connect],
         "port" => &[Connect, Listen],
         "listen_scope" => &[Listen],
@@ -296,6 +298,7 @@ fn validate_match(
     appl!(exe_memfd, "exe_memfd");
     appl!(exe_deleted, "exe_deleted");
     appl!(exe_outside_usr, "exe_outside_usr");
+    appl!(exe_userns_fs, "exe_userns_fs");
     appl!(stdio_socket, "stdio_socket");
     appl!(env_ld, "env_ld");
     appl!(exe_on, "exe_on");

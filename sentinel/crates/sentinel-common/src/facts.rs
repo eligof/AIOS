@@ -23,6 +23,10 @@ pub const F_OUTSIDE_USR: u32 = 1 << 2;
 pub const F_STDIO_SOCKET: u32 = 1 << 3;
 pub const F_ENV_LD: u32 = 1 << 4;
 pub const F_LISTEN_NON_LOOPBACK: u32 = 1 << 5;
+/// The executable's superblock was mounted in a user namespace other than
+/// the initial one (S5 §3.1): a fresh mount inside `unshare -Urm`, rootless
+/// podman, flatpak, bwrap.
+pub const F_USERNS_FS: u32 = 1 << 7;
 
 // UID (G_UID).
 pub const U_USER: u32 = 1 << 0;

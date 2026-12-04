@@ -31,9 +31,16 @@ unsafe fn try_exec(ctx: &LsmContext) -> Result<i32, i32> {
     // S5 §2.5: decide before the ring -- the lockdown, then the rules over
     // facts on the stack. The reservations below only record: a full ring
     // loses the record, never the verdict.
-    let (have, fs, mnt_id, memfd, deleted) = match shim::exec_info(bprm) {
-        Some(i) => (true, i.fs, i.mnt_id, i.is_memfd != 0, i.nlink == 0),
-        None => (false, FsId::NONE, 0, false, false),
+    let (have, fs, mnt_id, memfd, deleted, userns) = match shim::exec_info(bprm) {
+        Some(i) => (
+            true,
+            i.fs,
+            i.mnt_id,
+            i.is_memfd != 0,
+            i.nlink == 0,
+            i.userns != 0,
+        ),
+        None => (false, FsId::NONE, 0, false, false, false),
     };
     // S5 §2.1: PID 1 running systemd-shutdown is exempt -- the exitrd's
     // shutdown must run however long ago the daemon stopped. PID 1 as the
@@ -64,6 +71,10 @@ unsafe fn try_exec(ctx: &LsmContext) -> Result<i32, i32> {
             j.facts.0[G_FLAGS] |= F_MEMFD;
         } else if deleted {
             j.facts.0[G_FLAGS] |= F_DELETED;
+        }
+        // exe_userns_fs: a filesystem mounted in a user namespace (S5 §3.1).
+        if userns {
+            j.facts.0[G_FLAGS] |= F_USERNS_FS;
         }
         // exe_on: (set, filesystem) -> slot bits of the set this event
         // reads. A namespace copy or a bind keeps the filesystem (S5 §3.1).

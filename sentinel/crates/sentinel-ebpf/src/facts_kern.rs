@@ -5,7 +5,7 @@ use crate::maps::{CIDRS, PORTS, UID_LITERALS};
 use sentinel_common::rule::{
     cidr_slot, port_slot, uid_slot, MAX_CIDRS, MAX_PORT_SETS, MAX_UID_LITERALS,
 };
-use sentinel_common::wire::{CidrEntry, EventHeader, RawEvent};
+use sentinel_common::wire::{CidrEntry, EventHeader, RawEvent, FILE_ID_BTRFS};
 
 /// Fill the common header from the current task; returns the task core for reuse.
 pub fn fill_header(ev: *mut RawEvent, kind: u8) -> Option<TaskCore> {
@@ -47,6 +47,95 @@ pub fn exec_file_facts(f: &mut Facts, set: u32, i: &shim::ExecInfo) {
         crate::maps::FILESYSTEMS.get(&sentinel_common::rule::fs_key(set, i.fs))
     } {
         f.0[G_MOUNT] |= *bit;
+    }
+    // Review F1: a btrfs subvolume nested in an exe_on root -- which any
+    // user may create where it may write -- is an identity of its own; the
+    // image is under every subvolume the walk passes.
+    if i.fs.kind == FILE_ID_BTRFS && i.dentry != 0 {
+        f.0[G_MOUNT] |= unsafe { nested_fs_bits(set, i.dentry) };
+    }
+}
+
+/// How many dentries the subvolume walk climbs (review F1). Executables
+/// sit a few dozen directories deep at most; deeper is an attacker's
+/// nesting, and a walk that stops there fails closed.
+const MAX_SUBVOL_WALK: u32 = 1024;
+
+/// The inode of every btrfs subvolume's root directory
+/// (`BTRFS_FIRST_FREE_OBJECTID`).
+const BTRFS_SUBVOL_ROOT_INO: u64 = 256;
+
+/// The subvolume walk's state, in the `bpf_loop` context (review F1).
+#[repr(C)]
+struct SubvolWalk {
+    /// The `struct dentry *` to look at next.
+    d: u64,
+    /// The rule-table set the event reads.
+    set: u32,
+    /// The `exe_on` slots of the subvolumes passed so far.
+    bits: u32,
+    /// 0 walking, 1 at the filesystem's root, 2 unreadable.
+    done: u32,
+    _pad: u32,
+}
+
+/// `bpf_loop` callback: one dentry on the way up. A btrfs subvolume's root
+/// directory (inode 256) hangs off a dentry of the subvolume it is nested
+/// in: that one's `exe_on` slots are the image's too. Every dentry of the
+/// walk is on the image's superblock, where inode 256 is always a
+/// subvolume root.
+unsafe extern "C" fn subvol_walk_one(_i: u64, ctx: *mut core::ffi::c_void) -> i64 {
+    let c = &mut *(ctx as *mut SubvolWalk);
+    let Some((ino, parent)) = shim::dentry_step(c.d as *const core::ffi::c_void) else {
+        c.done = 2;
+        return 1;
+    };
+    if parent.is_null() {
+        c.done = 1;
+        return 1;
+    }
+    if ino == BTRFS_SUBVOL_ROOT_INO {
+        match shim::dentry_file_id(parent) {
+            Some(id) => {
+                if let Some(b) = crate::maps::FILESYSTEMS
+                    .get(&sentinel_common::rule::fs_key(c.set, id.fs()))
+                {
+                    c.bits |= *b;
+                }
+            }
+            None => {
+                c.done = 2;
+                return 1;
+            }
+        }
+    }
+    c.d = parent as u64;
+    0
+}
+
+/// The `exe_on` slots of `set` of every btrfs subvolume the image at
+/// `dentry` is nested in (review F1), walking `d_parent` to the
+/// filesystem's root. A walk that cannot finish -- deeper than
+/// `MAX_SUBVOL_WALK`, or unreadable -- fails closed: every slot, so a deny
+/// on any `exe_on` root holds (and an `except` on one does not spare it).
+unsafe fn nested_fs_bits(set: u32, dentry: u64) -> u32 {
+    let mut c = SubvolWalk {
+        d: dentry,
+        set,
+        bits: 0,
+        done: 0,
+        _pad: 0,
+    };
+    aya_ebpf::helpers::bpf_loop(
+        MAX_SUBVOL_WALK,
+        subvol_walk_one as *mut core::ffi::c_void,
+        &mut c as *mut SubvolWalk as *mut core::ffi::c_void,
+        0,
+    );
+    if c.done == 1 {
+        c.bits
+    } else {
+        u32::MAX
     }
 }
 

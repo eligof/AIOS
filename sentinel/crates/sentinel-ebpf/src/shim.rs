@@ -23,6 +23,9 @@ pub struct ExecInfo {
     /// Its superblock was mounted in a user namespace other than the
     /// initial one (S5 §3.1, `exe_userns_fs`).
     pub userns: i32,
+    /// The image's dentry (`f_path.dentry`): where the subvolume walk starts
+    /// (S5 §3.1, review F1).
+    pub dentry: u64,
 }
 
 #[repr(C)]

@@ -355,6 +355,7 @@ int shim_exec_info(const void *bprm, struct sentinel_exec_info *o)
 		return -1;
 	e |= BPF_CORE_READ_INTO(&o->nlink, f, f_inode, i_nlink);
 	e |= BPF_CORE_READ_INTO(&d, f, f_path.dentry);
+	o->dentry = (unsigned long long)d;
 	e |= BPF_CORE_READ_INTO(&name, d, d_name.name);
 	bpf_core_read_str(n, sizeof(n), name);
 	o->is_memfd = n[0] == 'm' && n[1] == 'e' && n[2] == 'm' && n[3] == 'f' && n[4] == 'd' &&

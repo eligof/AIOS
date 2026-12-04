@@ -20,7 +20,7 @@ pub trait ProcSource: Send {
     fn read(&self, pid: u32) -> Option<Proc>;
     /// Every pid currently alive (the start-up scan).
     fn pids(&self) -> Vec<u32>;
-    /// `LD_PRELOAD` or `LD_LIBRARY_PATH` in the environment (`F_ENV_LD`).
+    /// `LD_PRELOAD` or `LD_AUDIT` naming a library outside `/usr` (`F_ENV_LD`, S5 §3.2).
     fn has_env_ld(&self, pid: u32) -> bool;
     /// fd 0, 1 or 2 is a NETWORK (inet/inet6, TCP or UDP) socket
     /// (`F_STDIO_SOCKET`). AF_UNIX (journald's stream, which systemd hands
@@ -91,13 +91,86 @@ pub fn argv_from_cmdline(raw: &[u8]) -> String {
         .join(" ")
 }
 
-/// `LD_PRELOAD=` or `LD_LIBRARY_PATH=` at the start of a NUL-separated entry.
-pub fn environ_has_ld(raw: &[u8]) -> bool {
-    raw.split(|b| *b == 0)
-        .any(|e| e.starts_with(b"LD_PRELOAD=") || e.starts_with(b"LD_LIBRARY_PATH="))
+/// The libraries an environment asks the dynamic loader to load into the
+/// process (S5 §3.2): every entry of `LD_PRELOAD=` (separated by spaces or
+/// colons) and of `LD_AUDIT=` (colons), in order. The variable is matched
+/// at the start of a NUL-separated entry only.
+pub fn ld_libraries(env: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    for e in env.split(|b| *b == 0) {
+        let (val, seps): (&[u8], &[u8]) = if let Some(v) = e.strip_prefix(b"LD_PRELOAD=") {
+            (v, b" :")
+        } else if let Some(v) = e.strip_prefix(b"LD_AUDIT=") {
+            (v, b":")
+        } else {
+            continue;
+        };
+        out.extend(
+            val.split(|b| seps.contains(b))
+                .filter(|l| !l.is_empty())
+                .map(|l| String::from_utf8_lossy(l).into_owned()),
+        );
+    }
+    out
 }
 
-/// The slice of `raw` to hand to [`environ_has_ld`] for the "first 4 KiB
+/// `LD_LIBRARY_PATH`'s directories, if the environment sets it; an empty
+/// entry is the current directory.
+fn ld_library_path(env: &[u8]) -> Option<Vec<String>> {
+    env.split(|b| *b == 0)
+        .find_map(|e| e.strip_prefix(b"LD_LIBRARY_PATH="))
+        .map(|v| {
+            v.split(|b| *b == b':' || *b == b';')
+                .map(|d| String::from_utf8_lossy(d).into_owned())
+                .collect()
+        })
+}
+
+/// Is `p` an absolute path under `/usr/` once `.` and `..` are resolved
+/// lexically (the generation's read-only `/usr`: nothing can be planted
+/// there)?
+fn under_usr(p: &str) -> bool {
+    if !p.starts_with('/') {
+        return false;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for c in p.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            c => parts.push(c),
+        }
+    }
+    parts.len() >= 2 && parts[0] == "usr"
+}
+
+/// Does an environment make the dynamic loader load a library from outside
+/// `/usr` (S5 §3.2, `env_ld`)? A name with a `/` does unless it is under
+/// `/usr/` (a relative or `$ORIGIN` name does); a bare name is searched
+/// for, so it does when an `LD_LIBRARY_PATH` directory lies outside `/usr`.
+/// `LD_LIBRARY_PATH` alone loads nothing. fakeroot, gamemode and MangoHud
+/// preload from `/usr`: quiet. The input is any NUL-separated environment
+/// block: `/proc/<pid>/environ`'s first 4 KiB today, the exec-commit
+/// record's window once that lands (S5 §3.2).
+pub fn ld_outside_usr(env: &[u8]) -> bool {
+    let libs = ld_libraries(env);
+    if libs.is_empty() {
+        return false;
+    }
+    let search_outside =
+        ld_library_path(env).is_some_and(|dirs| dirs.iter().any(|d| !under_usr(&format!("{d}/x"))));
+    libs.iter().any(|l| {
+        if l.contains('/') {
+            !under_usr(l)
+        } else {
+            search_outside
+        }
+    })
+}
+
+/// The slice of `raw` to hand to [`ld_outside_usr`] for the "first 4 KiB
 /// of environ" scan the spec describes (§4). A raw byte-offset cut at
 /// `window` would slice straight through whichever entry happens to sit
 /// on the boundary, e.g. turning a real `LD_PRELOAD=/tmp/evil.so` into a
@@ -204,7 +277,7 @@ impl ProcSource for RealProc {
         // `environ_window` keeps that bound without chopping an entry
         // that straddles it.
         match Self::read_bytes(pid, "environ") {
-            Some(raw) => environ_has_ld(environ_window(&raw, 4096)),
+            Some(raw) => ld_outside_usr(environ_window(&raw, 4096)),
             None => false,
         }
     }
@@ -331,12 +404,54 @@ mod tests {
     }
 
     #[test]
-    fn env_ld_is_set_by_either_variable() {
-        assert!(environ_has_ld(b"PATH=/usr/bin\0LD_PRELOAD=/tmp/x.so\0"));
-        assert!(environ_has_ld(b"LD_LIBRARY_PATH=/tmp\0"));
-        assert!(!environ_has_ld(b"PATH=/usr/bin\0HOME=/root\0"));
-        // Must match only at the start of a variable, never inside a value.
-        assert!(!environ_has_ld(b"NOTE=see LD_PRELOAD docs\0"));
+    fn a_preload_or_audit_library_outside_usr_is_env_ld() {
+        assert!(ld_outside_usr(b"PATH=/usr/bin\0LD_PRELOAD=/tmp/x.so\0"));
+        assert!(ld_outside_usr(b"LD_AUDIT=/home/u/a.so\0"));
+        assert!(
+            ld_outside_usr(b"LD_PRELOAD=/usr/lib/a.so /tmp/b.so\0"),
+            "the second"
+        );
+        assert!(
+            ld_outside_usr(b"LD_PRELOAD=/usr/lib/a.so:./b.so\0"),
+            "relative"
+        );
+        assert!(ld_outside_usr(b"LD_PRELOAD=$ORIGIN/x.so\0"));
+        assert!(
+            ld_outside_usr(b"LD_PRELOAD=/usr/../tmp/x.so\0"),
+            "resolved lexically"
+        );
+        assert!(
+            ld_outside_usr(b"LD_LIBRARY_PATH=/tmp/l\0LD_PRELOAD=libx.so\0"),
+            "a bare name searched for outside /usr"
+        );
+    }
+
+    #[test]
+    fn what_fakeroot_gamemode_and_mangohud_set_is_quiet() {
+        assert!(!ld_outside_usr(
+            b"LD_LIBRARY_PATH=/usr/lib/libfakeroot:/usr/lib64/libfakeroot\0LD_PRELOAD=libfakeroot.so\0"
+        ));
+        assert!(!ld_outside_usr(b"LD_PRELOAD=libgamemodeauto.so.0\0"));
+        assert!(!ld_outside_usr(
+            b"LD_PRELOAD=/usr/$LIB/mangohud/libMangoHud_shim.so\0"
+        ));
+        assert!(
+            !ld_outside_usr(b"LD_LIBRARY_PATH=/tmp\0"),
+            "a search path alone loads nothing"
+        );
+        assert!(!ld_outside_usr(b"PATH=/usr/bin\0HOME=/root\0"));
+        // The variable name, at the start of an entry, never inside a value.
+        assert!(!ld_outside_usr(b"NOTE=see LD_PRELOAD=/tmp/x docs\0"));
+        assert!(!ld_outside_usr(b"MY_LD_PRELOAD=/tmp/x.so\0"));
+    }
+
+    #[test]
+    fn the_libraries_are_split_as_the_loader_splits_them() {
+        assert_eq!(
+            ld_libraries(b"LD_PRELOAD=a.so b.so:c.so\0LD_AUDIT=d.so:e.so\0X=1\0"),
+            vec!["a.so", "b.so", "c.so", "d.so", "e.so"]
+        );
+        assert!(ld_libraries(b"LD_PRELOAD=\0").is_empty());
     }
 
     #[test]
@@ -388,7 +503,7 @@ mod tests {
         raw.extend_from_slice(b"LD_PRELOAD=/tmp/evil.so"); // starts at 4091
         raw.push(0);
         assert!(
-            environ_has_ld(environ_window(&raw, 4096)),
+            ld_outside_usr(environ_window(&raw, 4096)),
             "an entry starting before the window must be seen in full, even past it"
         );
     }
@@ -405,17 +520,9 @@ mod tests {
         raw.extend_from_slice(b"LD_PRELOAD=/tmp/x.so"); // starts at 4102
         raw.push(0);
         assert!(
-            !environ_has_ld(environ_window(&raw, 4096)),
+            !ld_outside_usr(environ_window(&raw, 4096)),
             "an entry starting at or after the window must not be seen at all"
         );
-    }
-
-    // Pins the prefix-only semantics `env_ld_is_set_by_either_variable`
-    // already covers for "mentioned inside a value", extended to "a
-    // variable name that merely contains LD_PRELOAD as a substring".
-    #[test]
-    fn environ_has_ld_requires_the_variable_name_as_a_prefix() {
-        assert!(!environ_has_ld(b"MY_LD_PRELOAD=x\0"));
     }
 
     // Review finding 2: a hybrid host's legacy v1 cgroup lines
@@ -515,5 +622,38 @@ mod tests {
     fn real_proc_stdio_socket_is_false_for_a_plain_process() {
         // The test harness's own stdio is a pipe or a tty, never an inet socket.
         assert!(!RealProc.has_stdio_socket(std::process::id()));
+    }
+
+    #[test]
+    fn real_proc_env_ld_is_the_narrowed_fact() {
+        // Today's exec event reads /proc/<pid>/environ (S5 §3.2): a preload
+        // outside /usr is env_ld, one under /usr or a search path alone is
+        // not. The loader skips a library it cannot find; sleep runs on.
+        // A cleared environment keeps the variable inside the 4 KiB window.
+        let env_ld = |k: &str, v: &str| {
+            let mut c = std::process::Command::new("/usr/bin/sleep")
+                .arg("5")
+                .env_clear()
+                .env(k, v)
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            // spawn returns once the exec began, before the new image's
+            // environment is in place (the race S5 §3.2's commit event
+            // removes): wait until /proc shows it.
+            for _ in 0..200 {
+                if RealProc::read_bytes(c.id(), "environ").is_some_and(|e| !e.is_empty()) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let got = RealProc.has_env_ld(c.id());
+            let _ = c.kill();
+            let _ = c.wait();
+            got
+        };
+        assert!(env_ld("LD_PRELOAD", "/nonexistent/x.so"));
+        assert!(!env_ld("LD_PRELOAD", "/usr/lib/nonexistent-x.so"));
+        assert!(!env_ld("LD_LIBRARY_PATH", "/tmp"));
     }
 }

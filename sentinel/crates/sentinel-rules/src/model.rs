@@ -47,6 +47,8 @@ pub struct Match {
     /// than the initial one (S5 §3.1). `F_USERNS_FS`, set by the kernel.
     pub exe_userns_fs: Option<bool>,
     pub stdio_socket: Option<bool>,
+    /// The environment makes the loader load a library from outside `/usr`
+    /// (`LD_PRELOAD`, `LD_AUDIT`; S5 §3.2). Read in user space.
     pub env_ld: Option<bool>,
     pub exe_on: Option<OneOrMany<String>>,
     pub uid: Option<OneOrMany<UidItem>>,

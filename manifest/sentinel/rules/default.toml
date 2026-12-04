@@ -45,7 +45,7 @@ except   = { ancestors = ["/usr/bin/sshd"] }
 
 [[rule]]
 id       = "ld-preload"
-desc     = "LD_PRELOAD or LD_LIBRARY_PATH in a new process environment"
+desc     = "LD_PRELOAD or LD_AUDIT loading a library from outside /usr"
 on       = "exec"
 severity = "medium"
 action   = "alert"

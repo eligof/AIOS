@@ -32,6 +32,7 @@ from .assets import compile_helper, helper_names, is_static_elf
 from .hostnet import AcceptCounter, DnsStub, HostNet, nxdomain_reply, parse_question
 from .serial import Result, Serial, SerialTimeout, Shell
 from .test_harness_unit import SENTINEL_LINE, FakeConsole, shell_replies
+from .vm import REPO
 
 HERE = Path(__file__).resolve().parent
 
@@ -1388,3 +1389,24 @@ def test_resync_interrupts_a_hung_command_and_waits_for_a_fresh_result(tmp_path:
     assert SENTINEL_LINE.match(console.lines[-1].lstrip("\x03")).group(2) == "true"
     shell.serial.close()
     console.join()
+
+
+# --- Makefile ----------------------------------------------------------------------------
+
+
+def make_n(target: str) -> str:
+    return subprocess.run(["make", "-n", target], cwd=REPO, capture_output=True, text=True, check=True).stdout
+
+
+def test_make_e2e_runs_the_base_suite_then_the_gauntlet_and_e2e_gauntlet_only_the_gauntlet() -> None:
+    e2e = make_n("e2e")
+    assert (
+        e2e.index("-m e2e.vm")
+        < e2e.index("-m e2e.assets --check-tools")
+        < e2e.index("tests/e2e/test_e2e.py")
+        < e2e.index("tests/e2e/test_sentinel.py")
+    )
+
+    gauntlet = make_n("e2e-gauntlet")
+    assert "-m e2e.vm\n" in gauntlet and "-m e2e.assets --check-tools\n" in gauntlet
+    assert "tests/e2e/test_sentinel.py" in gauntlet and "test_e2e.py" not in gauntlet

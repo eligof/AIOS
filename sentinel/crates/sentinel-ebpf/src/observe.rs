@@ -36,7 +36,14 @@ unsafe fn try_exec(ctx: &LsmContext) -> Result<i32, i32> {
         Some(i) => (true, i.mnt_id, i.is_memfd != 0, i.nlink == 0),
         None => (false, 0, false, false),
     };
-    if have && crate::engine::lockdown_active() && mnt_id != crate::engine::usr_mnt_id() {
+    // S5 §2.1: PID 1 running systemd-shutdown is exempt -- the exitrd's
+    // shutdown must run however long ago the daemon stopped. PID 1 as the
+    // manager is not, nor anything else running that file.
+    if have
+        && crate::engine::lockdown_active()
+        && mnt_id != crate::engine::usr_mnt_id()
+        && !crate::guard::pid1_shutting_down()
+    {
         crate::engine::count_lockdown(1);
         if let Some(mut e) = emit::reserve() {
             let p = e.as_mut_ptr();
@@ -143,8 +150,9 @@ unsafe fn try_connect(ctx: &LsmContext) -> Result<i32, i32> {
         return Ok(0);
     }
     let port = u16::from_be(a.port_be);
-    // S5 §2.5: the lockdown, then the rules, before the ring.
-    if crate::engine::lockdown_active() {
+    // S5 §2.5: the lockdown, then the rules, before the ring. S5 §2.1:
+    // systemd-shutdown's NFS and iSCSI unmounts reach the network.
+    if crate::engine::lockdown_active() && !crate::guard::pid1_shutting_down() {
         crate::engine::count_lockdown(0);
         if let Some(mut e) = emit::reserve() {
             let p = e.as_mut_ptr();

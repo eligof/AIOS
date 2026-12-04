@@ -377,7 +377,8 @@ included), the cgroup writes systemd's realize makes. PID 1's integrity is load-
   restart), or by a generation older than the 256 kept, is named `previous-generation`.
 - `exe_on` mount ids are reusable 32-bit ids resolved at swap time: mounting the path
   anew stops the rule matching until the next swap, and a reused id can match another
-  mount.
+  mount. *Closed by §3.1: `exe_on` matches filesystem identity, re-resolved on every
+  mount-table change.*
 - No store barrier precedes the flip: sound on x86, the only target, not on weakly ordered
   CPUs.
 
@@ -656,7 +657,8 @@ of §2 (`9a63aea`); routes closed since are not listed.
   wait and, once the ring is full, are dropped and counted.
 - The observe-only hooks (memfd, module, write_refused, fork, exit) still reserve first
   and never deny: a `deny` rule `on` `memfd`, `module` or `write_refused` validates and
-  only ever records.
+  only ever records. *Closed by §3.2's compiler check (`validate::deny_problem`): deny
+  rules on these kinds, and on any rule a user-space predicate decides, are refused.*
 
 **Heartbeat and drain.**
 
@@ -671,7 +673,8 @@ of §2 (`9a63aea`); routes closed since are not listed.
   not reachable unprivileged), and the beacon detector subtracts wall-clock times
   unchecked (`sentinel-detect`'s `beacon::coefficient_of_variation`), which a clock
   stepped back makes overflow: a panic in a debug build, a wrong interval in a release
-  one.
+  one. *Both closed by §3.7: `sentineld`'s `eprintln!` drops a failed write, and the
+  beacon detector saturates.*
 
 **Lockdown and shutdown.**
 
@@ -776,6 +779,40 @@ simplified 3.3 is small; it ships last.
   constantly). A fresh mount inside `unshare -Urm` therefore evades `exe_on` — a
   documented limit; the lockdown's allowlist is unaffected.
 
+*As built.* `FsId { kind, dev, id }` (§1's `FileId` without `ino`, 16 bytes) keys
+`FILESYSTEMS` as `FsKey { set, _pad, fs }`; the exec check and the exec-commit record read
+it from `bprm->file` (`shim_exec_info`, which no longer copies the image's name) and share
+the image's facts (`facts_kern::exec_file_facts`). "A mount root" is read as "the root of
+a filesystem identity" (`fileid::fs_root`; plan amendments 3 and 11a): on btrfs a
+subvolume root (inode 256), mounted or nested -- §3.4's `/var/tmp` is nested; elsewhere a
+mount that shows its superblock's root (`STATX_ATTR_MOUNT_ROOT`, and `/` in mountinfo's
+field 4). A bind of a subdirectory is a mount root, not the root of an identity. The
+compiler's plan-time check is lexical (absolute, no empty, `.` or `..` component, no
+trailing `/`), because `aios bootstrap` validates the manifest inside the ISO; the
+daemon's check is the authority. At start, on `LoadGeneration` and on every pin-watch
+wake-up (each mount-table change, and every 5 s; `Daemon::filesystems_changed`) it
+re-resolves every path, swaps the same rules in again when one moved, leaves a failing
+path out of the kernel tables and raises a critical `exe-on-not-root` once per path that
+newly fails -- or a medium `exe-on-root-gone` for a path that was a root and was unmounted
+after the load, since `tmp.mount` stops before the daemon at every shutdown (review F5). A
+path that does not exist matches nothing and is logged.
+
+`exe_on` also follows btrfs subvolume nesting (review F1, `exe_on_subvolume`): any user
+can create a subvolume inside an `exe_on` root, an identity of its own, so the kernel
+walks the image's dentry ancestors (`bpf_loop`, at most 1024) and adds the slots of every
+subvolume the image is nested in; a walk that cannot finish fails closed, with every slot
+set.
+
+The `/usr` check (`loader::usr_check`) compares `fs_root(/usr)` with `statx` of the
+directory holding PID 1's executable (a directory's identity is the kernel's even on
+overlayfs). A PID 1 outside `/usr` -- only the VM's virtme-ng-init -- vouches for nothing,
+and the filesystem check stands; a mismatch, or a `/usr` that is no filesystem root, keeps
+the mount-id check (`KConfig.usr_fs = FsId::NONE`) and raises a critical `usr-identity`.
+`KConfig` grew to 40 bytes (`usr_fs`). Exec events carry `F_OUTSIDE_USR` from the same
+comparison (`engine::on_usr`). `exe_userns_fs` is `F_USERNS_FS`: `s_user_ns->level != 0`.
+A debug-only `--usr-dir` names a btrfs stand-in for the lockdown and module scenarios. A
+namespace copy and a bind keep the identity (`exe_on_namespace`, `lockdown_namespace`).
+
 ### 3.2 One exec event, at commit
 
 - A `sched_process_exec` BTF tracepoint emits the **exec-commit event**, the single
@@ -795,6 +832,33 @@ simplified 3.3 is small; it ships last.
 - The rule compiler rejects `action = "deny"` on rules only user space can evaluate
   (closes the §2.8 item "deny rules on user-space kinds validate but never deny").
 
+*As built.* `process_exec` (BTF tracepoint) writes an `ExecCommit` (4736 bytes) to
+`COMMITS` (4 MiB, about 880 records); a lost commit is counted in `DROPS[1]` and raised as
+a `sensor-overflow` with `"ring": "commits"`. The image's facts are
+`facts_kern::exec_file_facts`, shared with the check, which records only a kernel hit or a
+lockdown refusal. The drain polls both rings and merges them by the kernel's `ts_ns`,
+`EVENTS` winning ties (`sentineld::Heads`; plan amendment 12 overruled "`EVENTS` first in
+every batch"): a new program's own events -- its connect, its open, a guard refusal --
+must come after its commit, or they are judged against the pre-exec image.
+`Daemon::on_commit` updates the table (`Table::on_commit`; fork, exit and commit are
+ordered by the kernel's stamps, review F4) and runs the user exec rules, which run on
+commits only (`RuleSet::decide`). A commit's executable is resolved in the process's
+context, not the daemon's (review F3): `/proc/<pid>/exe` while the process runs that
+image, else the path as spelled unless it names the reader's own files (`/dev/fd`,
+`/proc/self`, `/proc/thread-self`, `/dev/std*`), else the image the table held (what
+`/proc/self/exe` re-runs), each checked against the record's `exe_id` (on overlayfs by
+inode); failing all, the spelling, with `exe_unresolved`.
+
+`env_ld` is `proc::ld_outside_usr` over the window: the libraries of `LD_PRELOAD` and
+`LD_AUDIT`, of which a name with a `/` counts unless it is under `/usr/` once `.` and `..`
+are resolved lexically, and a bare name counts when any `LD_LIBRARY_PATH` directory lies
+outside `/usr`. Every occurrence of each variable counts, a superset of ld.so's last-wins
+(review F2), and `$ORIGIN` is never under `/usr`. `env_truncated` is
+`env_total > env_len`. `stdio_socket` is the kernel's (`stdio_inet`: fds 0-2 that are
+`AF_INET` or `AF_INET6` sockets). The compiler's deny check is `validate::deny_problem`
+(the observe-only kinds `memfd`, `write_refused` and `module`, and any rule a user-space
+predicate decides), shared by `validate`, `compile_all` and `compile_kernel`.
+
 ### 3.3 Refused writes matched by the refusing mount
 
 Home binds are read-only bind mounts. An fexit on `mnt_get_write_access` emits a
@@ -804,6 +868,20 @@ start and on `LoadGeneration`). No per-task scratch, no pairing with `path_opena
 also catches `unlink`, `rename` and `chmod` attempts, which `path_openat` never sees. The
 existing `path_openat` record still carries the path string when there is one.
 
+*As built.* Two fexits, on `mnt_get_write_access` and on `mnt_want_write`
+(`write_refused_mount`, `write_refused_want`; plan amendment 10): `open_last_lookups`,
+`do_unlinkat`, `do_renameat2` and `chmod_common` reach the first through the second inside
+`fs/namespace.c`, where it may be inlined, and an `O_WRONLY` open of an existing file is
+refused once by each. The daemon takes a thread's second record for the same mount root
+within 1 ms as the same refusal: one `persistence-write` per refused write. `HOME_BINDS`
+(64 entries) holds the `FileId` of each `--home-binds` target that is a mount root now
+(`fileid::bind_root`: `statx` with `AT_SYMLINK_NOFOLLOW`, so the bind in place, never what
+a planted symlink names) -- the bind's source, which `vfsmount.mnt_root` names in every
+namespace's copy, so the daemon needs no knowledge of the render's source layout. It is
+refreshed at start, on `LoadGeneration` and on every pin-watch wake-up. `managed_home`
+comes from that record alone (`OpenPayload.mount_root`); the `path_openat` record keeps
+its path for `path` rules and the alert context.
+
 ### 3.4 `/var/tmp` as its own filesystem
 
 `initrd/aios-root.sh` creates `var/tmp` as a nested subvolume of the fresh root
@@ -811,6 +889,14 @@ existing `path_openat` record still carries the path string when there is one.
 backed (no RAM cap for podman/buildah staging) and has its own `(kind, dev, id)`, so
 `exe_on = ["/tmp", "/var/tmp"]` matches, PrivateTmp copies included. No
 `RequiresMountsFor`.
+
+*As built.* `make_var_tmp` in `initrd/aios-root.sh`, right after `@root-live` is
+snapshotted from `@blank`: `rmdir` the empty directory `@blank` gave,
+`btrfs subvolume create`, mode 1777. A directory with content is left alone, and a failed
+create puts the 1777 directory back; either way `/var/tmp` stays on the root subvolume and
+the boot goes on. The next boot's recursive delete of `@root-live` takes the subvolume
+with it. bats cover the three paths; `tests/e2e` test 03 checks inode 256, a device of its
+own and mode 1777 on the installed system.
 
 ### 3.5 Module loads
 
@@ -820,6 +906,15 @@ backed (no RAM cap for podman/buildah staging) and has its own `(kind, dev, id)`
 - New observer on LSM `kernel_module_request` and rule `module-autoload-user` (medium): a
   non-root process caused a module autoload.
 
+*As built.* `ModulePayload.source` (`MODULE_FROM_FILE`, `MODULE_FROM_MEMORY`,
+`MODULE_REQUEST`). `module_outside_usr` is `F_OUTSIDE_USR` on module events, set for every
+memory load and for a file whose filesystem is not `/usr`'s (`engine::on_usr`, so it
+follows the `/usr` check's fallback to the mount id). `module_request` (LSM
+`kernel_module_request`, run in the requester's context) sets `F_MODULE_REQUEST`. Module
+events judge the effective uid (review F6): a setuid-root helper's request, such as
+`fusermount3` asking for `fuse`, is root's; `module-autoload-user` excepts uid 0 by a
+literal-uid `except`. The default pack has 15 rules, 9 kernel and 6 user.
+
 ### 3.6 Reproducible eBPF build
 
 One shared build helper for both crates; aya-build stays. Build paths removed with
@@ -827,11 +922,29 @@ nightly `trim-paths` (eBPF crate) and `-ffile-prefix-map` (C shim); the inner bu
 offline; `PKGBUILD` `prepare()` fetches from `sentinel-ebpf/`. A test asserts the
 embedded object contains no build-host path.
 
+*As built.* The crate `sentinel-ebpf-build` (`build()`, `TOOLCHAIN`) is the one build
+script of `sentineld` and `ebpf-loadtest`: aya-build kept, the pinned nightly, the inner
+build offline (`CARGO_NET_OFFLINE=true`). aya-build's `CARGO_ENCODED_RUSTFLAGS` overrides
+`RUSTFLAGS`, so `--remap-path-prefix` cannot reach the inner build: `sentinel-ebpf`'s
+release profile sets `trim-paths = "all"` instead. `trim-paths` is stable on the pinned
+toolchain (cargo 1.101), so the manifest needs no `cargo-features` line and the plan's
+fallback was not taken. The shim is compiled with `-ffile-prefix-map`.
+`PKGBUILD prepare()` and the Makefile's `build/tools/.sentinel-ebpf-fetch` stamp fetch the
+eBPF crate's dependencies from `sentinel-ebpf/`, where its `.cargo/config.toml` (target,
+build-std) is read. `the_embedded_object_names_no_build_host_path` holds, and the object
+is byte-identical when built from another directory.
+
 ### 3.7 Small items
 
 Review finding F10 (a malformed or oversized reply gets its own warning); remove the dead
 Rust wrapper of `shim_filename`; a VM scenario for the quarantine `socket_sendmsg`
 refusal; `beacon.rs` subtraction saturates; `eprintln!` on a closed stderr cannot panic.
+
+*As built.* `sentinel_client::{MAX_REPLY, BadReply, is_bad_reply}` and `aios-exec`'s
+`Loaded::BadReply` (F10); the Rust `shim::filename` wrapper is gone (the C `shim_filename`
+stays, for `shim_nd_filename`); `beacon.rs` subtracts with `saturating_sub`; `sentineld`
+defines its own `eprintln!`, which drops a failed write; `quarantine_sendmsg` runs
+`ebpf-loadtest quarantine-selftest --probe sendmsg`.
 
 ### 3.8 Order and tests
 
@@ -846,6 +959,127 @@ padded environment reports `env_truncated`; a commit storm drops no kernel recor
 writer exited, unlink/rename), `module_sources` (memory load alerts, `/usr` load
 silent), `module_autoload_user`, plus the 3.7 scenarios. The lockdown and module
 scenarios run on a btrfs loop image so the btrfs identity branch is exercised.
+
+*As built.* The order held, then one review round (NEEDS-FIX: F1-F6), each finding fixed
+in a commit of its own. Every scenario named above exists -- `exe_on_mount_root` also
+covers the re-resolve after a mount-table change and `exe-on-root-gone` -- plus
+`exe_on_subvolume` (F1) and §3.7's `quarantine_sendmsg`: 66 VM scenarios, all passing at
+the end of §3. The lockdown and module scenarios run on a btrfs loop image (`--usr-dir`).
+The PID 1 cross-check has no VM witness (virtme-ng-init runs outside `/usr`): it is
+unit-tested.
+
+### 3.9 Known limits and accepted costs
+
+Collected over the §3 tasks and its review, and checked against the code at the end of §3
+(`6f7363c`); routes closed since are not listed.
+
+**Identity and `exe_on`.**
+
+- A fresh mount made inside `unshare -Urm` (a new `s_dev`) is not followed by `exe_on`: an
+  exec from a tmpfs mounted over `/dev/shm` in a user namespace escapes `exec-shm`.
+  `exe_userns_fs` reports such executables; no default rule uses it, as rootless podman,
+  flatpak and bwrap exec from them all the time.
+- An unprivileged user can also make a fresh mount in the initial user namespace: a FUSE
+  filesystem mounted through the setuid `fusermount3` has a new `s_dev` and an
+  initial-namespace superblock, so it escapes `exe_on` without setting `exe_userns_fs`.
+- The compiler checks an `exe_on` path lexically only; whether it is a filesystem root is
+  the daemon's to say, at start, on `LoadGeneration` and on mount-table changes, so
+  `aios plan` does not show it. s3-v2's "a mount root" is read as "the root of a
+  filesystem identity": nested btrfs subvolumes are accepted, binds of subdirectories
+  refused. A path that does not exist matches nothing, with a log line and no alert, until
+  it does.
+- A rule swap that fails during a re-resolve keeps the old tables and the old view, so the
+  next look raises `exe-on-not-root` again for the same path.
+- The subvolume walk climbs at most 1024 dentries. An executable nested deeper on btrfs,
+  or one whose ancestors cannot be read, takes every `exe_on` slot: every `exe_on` deny
+  refuses it, and an `except` on `exe_on` does not spare it. Every exec from btrfs pays
+  the walk.
+- Every shutdown that unmounts an `exe_on` root before the daemon stops (`/tmp`, for the
+  default pack's `exec-tmp`) raises one medium `exe-on-root-gone`.
+- `/var/tmp` as a subvolume is best effort: when `aios-root.sh` cannot make it, `/var/tmp`
+  is a directory of the root subvolume and `exec-tmp`'s `/var/tmp` raises
+  `exe-on-not-root` at every start.
+
+**Lockdown.**
+
+- When `/usr`'s identity cannot be trusted (`usr-identity`), the lockdown compares mount
+  ids as before §3: a service in a copied mount namespace is refused every exec during a
+  lockdown.
+- The PID 1 cross-check is path-based: PID 1's executable vouches only when its path lies
+  under `/usr` (a mount over `/usr` that would make it lie is refused by §1's mount
+  guard). A PID 1 outside `/usr` vouches for nothing (only in the VM), and the cross-check
+  has no VM witness: it is unit-tested.
+- The generation's `/usr` subvolume is trusted, as before §3, because it is read-only: §3
+  compares its identity, it does not check what is on it.
+- `flood_heartbeat` failed once in a full run of the suite (the lockdown armed at tick 9
+  of 20, with a rebuild running beside it); five isolated runs and two full runs passed.
+
+**Exec commit and environment.**
+
+- `COMMITS` holds about 880 records: an exec storm loses commits (counted; a
+  `sensor-overflow` naming the ring), and the user exec rules do not see those execs;
+  kernel rules and the lockdown still decide every one. With no daemon draining,
+  `exec_commit`'s 5000 chained execs lost 4122 commits.
+- The ring's pages count in the daemon's RSS once touched: `exec_commit` measured a
+  `VmRSS` of 68436 kB after its storm (both rings touched, debug build), above the 64 MiB
+  S5b holds the installed system to.
+- A commit still being written hides the records behind it on `COMMITS`, so newer `EVENTS`
+  records can overtake it: a new program's first events can be judged against its pre-exec
+  image. Closing it needs a per-event exec sequence number (the task's exec count in every
+  record).
+- Exits are remembered (`table::MAX_RECENT_EXITS`, 16384) so that a commit handled after
+  its pid's exit raises its alerts and leaves no entry; a commit lagging more than 16384
+  exits behind would re-insert a dead pid until the pid is reused.
+- A `freeze` or `kill` rule that matches the commit of a program already gone fails with
+  §6's critical "nothing to freeze": unchanged behaviour, now reachable for short-lived
+  programs.
+- The environment window is 4 KiB: a variable after enough padding is not seen
+  (`env_truncated` says so). `env_ld` resolves a bare library name through
+  `LD_LIBRARY_PATH` only (not the binary's `RPATH`/`RUNPATH`); `/etc/ld.so.preload` and
+  executable mappings of files outside `/usr` (`mmap_file`) are not seen. The `/usr` test
+  is lexical: inside a user namespace with a mount namespace of its own,
+  `LD_PRELOAD=/usr/lib/x.so` can name a file the process mounted there.
+- Running the loader directly (`ld-linux-x86-64.so.2 --preload /tmp/x.so prog`, or
+  `ld.so /tmp/x`) escapes both `ld-preload` (no `LD_*` variable) and `exe_on` (the image
+  is ld.so, on `/usr`).
+- A fexecve'd program that has exited, or exec'd again, before the daemon reads its commit
+  keeps `/dev/fd/N`, with `exe_unresolved: true`; a reverse shell stays connected, so it
+  is named.
+- A kernel exec hit's alert (the check record) names the program the exec named in
+  `process.exe`, canonicalised in the daemon: a spelling that names the reader's own files
+  (`/dev/fd/N`, `/proc/self/exe`) can be named after the daemon's file, as review F3 fixed
+  for commits only. It keeps the caller's `process.argv`, and the table keeps the caller's
+  image (a denied exec never runs).
+- Across a restart, kernel refusals the killed daemon's rules judged are named
+  `previous-generation` (critical when denied), not by their rule (§1.8).
+
+**Modules.**
+
+- Module autoloads with an effective uid of 0, and those the kernel makes itself, are not
+  reported (`except` uid 0); a setuid-root helper's request is root's.
+- Rootless podman's autoloads (`veth`, `nft`, `overlay`, `tun`) are requested with a
+  non-root effective uid: each raises `module-autoload-user` until the module is loaded.
+- The module source check follows the `/usr` check: with `usr_fs` unset it compares mount
+  ids, and a module file reached through a namespace copy of `/usr` counts as outside it.
+
+**Refused writes.**
+
+- One thread's two refused writes to the same bind within 1 ms are one
+  `persistence-write`.
+- `HOME_BINDS` holds 64 binds. A bind mounted after the last look is matched from the next
+  pin-watch wake-up, which its own mount-table change causes (the 5 s idle check bounds
+  it).
+- A refused write on a read-only mount that is no home bind is seen only through the
+  `path_openat` record (opens and creates), as before §3.
+
+**Build.**
+
+- `trim-paths` is a release-profile setting (aya-build builds the object in release) and
+  needs cargo 1.101 or later, which the pinned nightly is; a toolchain bump must keep
+  `the_embedded_object_names_no_build_host_path` passing.
+- The inner build is offline: a change to the eBPF crate's dependencies needs `make tools`
+  (the `.sentinel-ebpf-fetch` stamp, keyed on its lock) or `PKGBUILD prepare()` to fetch
+  them first.
 
 ## 4. End-to-end gauntlet (S5b)
 

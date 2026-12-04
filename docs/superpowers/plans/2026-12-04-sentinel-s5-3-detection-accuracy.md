@@ -1,6 +1,8 @@
 # Sentinel S5 §3 — Detection Accuracy, Build, Cleanup Implementation Plan
 
-> **Status (2026-12-04): not started.** Written against `9a63aea` (the tree after §1 and §2: `MAP_NAMES` 26, `LSM_PROGRAMS` 39, `PINNED_LINKS` 47, `OTHER_PROGRAMS` 9, `TRACING_PROGRAMS` 6, `KConfig` 24 bytes, 56 VM scenarios) and the council re-run of §3 (`build/s5-staging/s3-v2.md`, 2026-12-04). It replaces the pre-§1 draft `build/s5-staging/2026-12-02-sentinel-s5-3-detection-accuracy.md`, whose good material is carried over and re-derived from the current code: the exec-commit tracepoint mechanics, `environ_has_ld`, the stdio and mm shims, the module observers and their payloads, the shared build helper with `trim-paths` and `-ffile-prefix-map`, review finding F10, the sendmsg quarantine probe.
+> **Status (2026-12-04): complete.** Tasks 1–19 are done, and the one §3 review round (at `4b907dd`, NEEDS-FIX: F1–F6) is answered, each finding in a commit of its own (`18def37` F2, `d55eeb6` F4, `8c20557` F3, `24e37c3` F1, `568ae0a` F5, `6f7363c` F6). The code is at `6f7363c`: `MAP_NAMES` 28, `LSM_PROGRAMS` 40, `PINNED_LINKS` 51, `OTHER_PROGRAMS` 12, `TRACING_PROGRAMS` 8, `KConfig` 40 bytes, 66 VM scenarios (the 65 planned and F1's `exe_on_subvolume`; 66/66 pass at `6f7363c`). Task 19 Step 3 (`make iso` and `make e2e`, the installed system) is the controller's and is left unticked here. Where the text below differs, the code, `sentinel/crates/sentinel-ebpf/README.md` and the spec's §3 *As built* notes and §3.9 are current.
+
+> Written against `9a63aea` (the tree after §1 and §2: `MAP_NAMES` 26, `LSM_PROGRAMS` 39, `PINNED_LINKS` 47, `OTHER_PROGRAMS` 9, `TRACING_PROGRAMS` 6, `KConfig` 24 bytes, 56 VM scenarios) and the council re-run of §3 (`build/s5-staging/s3-v2.md`, 2026-12-04). It replaces the pre-§1 draft `build/s5-staging/2026-12-02-sentinel-s5-3-detection-accuracy.md`, whose good material is carried over and re-derived from the current code: the exec-commit tracepoint mechanics, `environ_has_ld`, the stdio and mm shims, the module observers and their payloads, the shared build helper with `trim-paths` and `-ffile-prefix-map`, review finding F10, the sendmsg quarantine probe.
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -171,7 +173,7 @@ VM scenario count: 56 → 57 (Task 4) → 58 (5) → 59 (7) → 60 (10) → 61 (
 
 The spec's §3 at `9a63aea` is the pre-council draft (3.1 "argv and environment at exec commit" … 3.6 "Small items"). s3-v2 is binding; it goes in verbatim, so every later task and review cites one text. Task 19 adds the *As built* notes and §3.9.
 
-- [ ] **Step 1: Replace §3**
+- [x] **Step 1: Replace §3**
 
 Run from the repository root:
 
@@ -187,12 +189,12 @@ spec.write_text(text[:a] + new.rstrip("\n") + "\n\n" + text[b:])
 PY
 ```
 
-- [ ] **Step 2: Check the result**
+- [x] **Step 2: Check the result**
 
 Run: `grep -n '^## \|^### 3\.' docs/superpowers/specs/2026-12-02-sentinel-s5-design.md | sed -n '/## 3\./,/## 4\./p'`
 Expected: `## 3. Detection accuracy, build, cleanup (S5a)`, then `### 3.1 Filesystem identity instead of mount ids`, `### 3.2 One exec event, at commit`, `### 3.3 Refused writes matched by the refusing mount`, `### 3.4 \`/var/tmp\` as its own filesystem`, `### 3.5 Module loads`, `### 3.6 Reproducible eBPF build`, `### 3.7 Small items`, `### 3.8 Order and tests`, then `## 4. End-to-end gauntlet (S5b)`. `git diff --stat` shows only the spec.
 
-- [ ] **Step 3: Commit**
+- [x] **Step 3: Commit**
 
 ```bash
 git add docs/superpowers/specs/2026-12-02-sentinel-s5-design.md
@@ -220,7 +222,7 @@ MSG
 
 s3-v2 3.2, last bullet; the §2.8 item "deny rules on module/memfd/write_refused validate but never deny". Today `validate` refuses `deny` on a user-classified rule only, and the compilers check nothing: `on = "memfd"` (a tracepoint), `"write_refused"` (an fexit after the refusal) and `"module"` (observe-only, 3.5) accept `action = "deny"` and never deny. One function, `deny_problem`, answers for both kinds of problem; `validate` and both compilers call it, so a rule list compiled without validation (a caller of `compile_all` alone) cannot carry one either. The message for a user predicate is unchanged (`tests/validate.rs` `deny_on_userspace_rule_names_predicate` keeps passing).
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 Append to `sentinel/crates/sentinel-rules/tests/validate.rs`:
 
@@ -287,7 +289,7 @@ fn the_compilers_refuse_a_deny_no_hook_can_carry_out() {
 Run: `cd sentinel && cargo test -p sentinel-rules`
 Expected: FAIL — `deny_on_an_observed_kind_is_refused` (`memfd: ` with an empty message list) and `the_compilers_refuse_a_deny_no_hook_can_carry_out` (`compile_kernel refuses it`).
 
-- [ ] **Step 2: One answer for "can this deny?"**
+- [x] **Step 2: One answer for "can this deny?"**
 
 In `sentinel/crates/sentinel-rules/src/validate.rs`, add after `parse_mode`:
 
@@ -359,7 +361,7 @@ with
         }
 ```
 
-- [ ] **Step 3: Both compilers ask it**
+- [x] **Step 3: Both compilers ask it**
 
 In `sentinel/crates/sentinel-rules/src/matcher.rs` `compile_all`, add right after `let on = parse_on(&r.on).expect("validated");`, and in `sentinel/crates/sentinel-rules/src/compile.rs` `compile_kernel` as the first statement of the loop body (before `let (kind, _) = classify(…)`, whose `continue` would skip a user-space deny):
 
@@ -375,7 +377,7 @@ In `sentinel/crates/sentinel-rules/src/matcher.rs` `compile_all`, add right afte
         }
 ```
 
-- [ ] **Step 4: Run the tests and the suites**
+- [x] **Step 4: Run the tests and the suites**
 
 Run: `cd sentinel && cargo test -p sentinel-rules`
 Expected: PASS, the existing `deny_on_userspace_rule_names_predicate` and `default_pack_loads_validates_and_compiles` included (the default pack's two denies are on `exec`).
@@ -383,7 +385,7 @@ Expected: PASS, the existing `deny_on_userspace_rule_names_predicate` and `defau
 Run the gates (fmt, clippy, `cargo test --workspace`, `vmtest all` → `56/56 scenarios passed`, `make check`, `cd aios-cli && cargo test --workspace --all-features`).
 Expected: PASS. `aios-manifest`'s `load_rules` compiles with `compile_all`, so `aios plan` now reports the new message for such a rule.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add sentinel/crates/sentinel-rules
@@ -408,7 +410,7 @@ MSG
 
 s3-v2 3.1; binding amendments 2 and 3. Pure additions: nothing uses them until Task 4. `fs_root` is `statx` of the path itself — a directory, the one case where even overlayfs reports the superblock the kernel sees for every file below it.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 Append to the `tests` module of `sentinel/crates/sentinel-common/src/wire.rs`:
 
@@ -500,7 +502,7 @@ Append to the `tests` module of `sentinel/crates/sentinel-sys/src/fileid.rs`:
 Run: `cd sentinel && cargo test -p sentinel-common -p sentinel-sys`
 Expected: FAIL to compile — ``cannot find type `FsId` ``, ``no method named `fs` ``, ``cannot find function `fs_key` ``, ``cannot find function `is_root_of_identity` ``.
 
-- [ ] **Step 2: The types**
+- [x] **Step 2: The types**
 
 In `sentinel/crates/sentinel-common/src/wire.rs`, add inside `impl FileId`, after `is_set`:
 
@@ -569,7 +571,7 @@ pub const fn fs_key(set: u32, fs: crate::wire::FsId) -> crate::wire::FsKey {
 
 In `sentinel/crates/sentinel-common/src/lib.rs`, add `fs_key` to the `pub use rule::{…}` list and `FsId, FsKey` to the `pub use wire::{…}` list.
 
-- [ ] **Step 3: The root of a filesystem identity**
+- [x] **Step 3: The root of a filesystem identity**
 
 In `sentinel/crates/sentinel-sys/src/fileid.rs`, replace `pub use sentinel_common::wire::FileId;` with `pub use sentinel_common::wire::{FileId, FsId};` and add after `of_path`:
 
@@ -680,12 +682,12 @@ pub fn fs_root(path: &Path) -> io::Result<Option<FsId>> {
 
 (If `libc::STATX_MNT_ID` or `libc::STATX_ATTR_MOUNT_ROOT` is missing from libc 0.2.191, define them next to `STATX_MNT_ID_UNIQUE` in `mounts.rs`'s style: `const STATX_MNT_ID: u32 = 0x1000;`, `const STATX_ATTR_MOUNT_ROOT: u64 = 0x2000;` — the UAPI values.)
 
-- [ ] **Step 4: Run the tests and the suite**
+- [x] **Step 4: Run the tests and the suite**
 
 Run: `cd sentinel && cargo test -p sentinel-common -p sentinel-sys`
 Expected: PASS. Then the gates (`vmtest all` → `56/56 scenarios passed`: nothing uses the additions yet).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add sentinel/crates/sentinel-common sentinel/crates/sentinel-sys
@@ -716,7 +718,7 @@ s3-v2 3.1, first bullet; binding amendment 2. `MOUNTS` (keyed by a reusable moun
 
 **Risky steps:** the verifier, and the VM's `/tmp`. `try_exec`'s stack falls (`ExecInfo` 84 → 32 bytes) before the 24-byte `FsKey` is added, so the combined depth stays near 320 of 512. If the object fails to load with `combined stack size … too large` in `exec`, build the key inside an `#[inline(never)]` helper `fn fs_bits(set: u32, fs: &FsId) -> u32` so it lives in its own frame only during the lookup. The existing scenarios `exe_on`, `rule_swap_mounts`, `deny`, `ring_full` and `swap_atomic` match `exe_on = ["/tmp"]` or `["/dev/shm"]` in the VM: both are mounts that show their superblock's root (overlayfs and tmpfs), so they keep matching. If `exe_on` fails with `warning: exe_on path /tmp is not the root of a filesystem`, the VM's `/tmp` is a bind of a host directory: mount a fresh tmpfs at the scenario's own directory and name that instead of `/tmp`, scenario by scenario.
 
-- [ ] **Step 1: Write the failing scenario**
+- [x] **Step 1: Write the failing scenario**
 
 Create `sentinel/tests/vm/scenarios/exe_on_namespace.sh`:
 
@@ -790,7 +792,7 @@ echo "exe_on_namespace: PASS"
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest exe_on_namespace 2>&1 | cat > ../build/s5-3-t4-red.log; grep -E 'ASSERT|PASS|refused' ../build/s5-3-t4-red.log`
 Expected: `exec from /dev/shm: refused`, then `ASSERT FAIL: exec from /dev/shm in a private mount namespace (unshare -m) ran (rc 0)`: the copy's `/dev/shm` mount has a new id.
 
-- [ ] **Step 2: Write the failing unit tests**
+- [x] **Step 2: Write the failing unit tests**
 
 In `sentinel/crates/sentineld/src/plan.rs` `tests`, add after `use sentinel_common::{Action, EventKind, Mode};`:
 
@@ -866,7 +868,7 @@ In `sentinel/crates/sentineld/src/loader.rs` `tests`, in `the_trust_maps_and_lin
 Run: `cd sentinel && cargo test -p sentinel-common -p sentineld`
 Expected: FAIL to compile — ``cannot find type `ExeOn` ``, ``no field `fs` on type `ExecPayload` ``, ``method `fs_ids` is not a member of trait `TableSink` ``.
 
-- [ ] **Step 3: The ABI**
+- [x] **Step 3: The ABI**
 
 In `sentinel/crates/sentinel-common/src/wire.rs`, replace `ExecPayload` with:
 
@@ -890,7 +892,7 @@ and in the compile-time block add `assert!(core::mem::offset_of!(ExecPayload, fs
 
 In `sentinel/crates/sentinel-common/src/rule.rs`, delete `mount_key` (with its doc comment) and, in the tests, the line `assert_eq!(mount_key(0, 77), 77);` and the three lines asserting `mount_key(1, 77)`. In `sentinel/crates/sentinel-common/src/lib.rs`, remove `mount_key` from the `pub use rule::{…}` list.
 
-- [ ] **Step 4: The kernel side**
+- [x] **Step 4: The kernel side**
 
 In `sentinel/crates/sentinel-ebpf/c/vmlinux_min.h`, replace `struct super_block { unsigned int s_dev; unsigned long s_magic; };` with:
 
@@ -1050,7 +1052,7 @@ unsafe fn exec_payload(p: *mut RawEvent, bprm: *const c_void, mnt_id: u32, fs: F
 }
 ```
 
-- [ ] **Step 5: The planner and the sinks**
+- [x] **Step 5: The planner and the sinks**
 
 In `sentinel/crates/sentineld/src/plan.rs`:
 
@@ -1207,7 +1209,7 @@ In `sentinel/crates/sentineld/src/resolve.rs`, after `detail["mnt_id"] = x.mnt_i
 
 and add `fs: sentinel_common::wire::FsId::NONE,` to every `ExecPayload { … }` literal in the tests (`grep -rn 'ExecPayload {' sentinel/crates/sentineld/src` lists four: `engine.rs`, `resolve.rs` twice, `daemon.rs`).
 
-- [ ] **Step 6: `ebpf-loadtest`**
+- [x] **Step 6: `ebpf-loadtest`**
 
 In `sentinel/crates/ebpf-loadtest/src/main.rs`:
 
@@ -1241,19 +1243,19 @@ In `sentinel/crates/ebpf-loadtest/src/main.rs`:
 
 - In `event_json`'s exec branch, replace `format!(",\"mnt_id\":{}", x.mnt_id)` with `format!(",\"mnt_id\":{},\"fs\":\"{}:{}:{}\"", x.mnt_id, x.fs.kind, x.fs.dev, x.fs.id)`.
 
-- [ ] **Step 7: Run the unit tests**
+- [x] **Step 7: Run the unit tests**
 
 Run: `cd sentinel && cargo test --workspace`
 Expected: PASS (the object builds; the loader's tests see `FILESYSTEMS`).
 
-- [ ] **Step 8: Run the scenario and the suite**
+- [x] **Step 8: Run the scenario and the suite**
 
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest exe_on_namespace 2>&1 | cat > ../build/s5-3-t4.log; grep -E 'ASSERT|PASS|refused|allowed|alerts' ../build/s5-3-t4.log`
 Expected: the four `…: refused` lines, `exec of /bin/true in a private mount namespace: allowed`, `deny-shm alerts: 4`, `critical alerts: `, `exe_on_namespace: PASS`.
 
 Run the gates. Expected: `57/57 scenarios passed` (`exe_on`, `rule_swap_mounts`, `deny`, `ring_full`, `swap_atomic` included: `/tmp` and `/dev/shm` resolve to their filesystems).
 
-- [ ] **Step 9: README, gates and commit**
+- [x] **Step 9: README, gates and commit**
 
 In `sentinel/tests/vm/scenarios/rule_swap_mounts.sh`, change the header comment's `the old loader OR-ed the new bits into MOUNTS` to `the old loader OR-ed the new bits into the exe_on table (MOUNTS then, FILESYSTEMS since S5 §3.1)`. In `sentinel/tests/vm/README.md`, change the `rule_swap_mounts` row's `` replaces `MOUNTS` exactly `` to `` replaces `FILESYSTEMS` exactly ``, and add after the `exe_path` row:
 
@@ -1290,7 +1292,7 @@ MSG
 
 s3-v2 3.1, second bullet; binding amendment 3. Task 4's planner already leaves a path that is no filesystem root out of `FILESYSTEMS`, logging one line. Now the daemon says so as a critical `exe-on-not-root`, once per path that newly fails — at start, on `LoadGeneration` (and, from Task 8, on a mount-table change) — naming the rules that use it; the compiler refuses an `exe_on` path that is not absolute and normal. The resolver moves behind the `Kernel` trait (`resolve_exe_on`) so the daemon and its tests ask the same question the planner does.
 
-- [ ] **Step 1: Write the failing scenario**
+- [x] **Step 1: Write the failing scenario**
 
 Create `sentinel/tests/vm/scenarios/exe_on_mount_root.sh`:
 
@@ -1380,7 +1382,7 @@ echo "exe_on_mount_root: PASS"
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest exe_on_mount_root 2>&1 | cat > ../build/s5-3-t5-red.log; grep -E 'ASSERT|PASS|runs|refused' ../build/s5-3-t5-red.log`
 Expected: the three phase-1 lines, then `ASSERT FAIL: the alert does not name the path and its rule` (no `exe-on-not-root` exists yet).
 
-- [ ] **Step 2: Write the failing unit tests**
+- [x] **Step 2: Write the failing unit tests**
 
 Append to `sentinel/crates/sentinel-rules/tests/validate.rs`:
 
@@ -1483,7 +1485,7 @@ match = { exe_on = ["/home/x/dl", "/dev/shm"] }
 Run: `cd sentinel && cargo test -p sentinel-rules -p sentineld`
 Expected: FAIL — `an_exe_on_path_must_be_absolute_and_normal` (`"tmp": ` with no message), and `sentineld` fails to compile (``no field `exe_on` on type `FakeKernel` ``, ``no method named `check_exe_on` ``).
 
-- [ ] **Step 3: The compiler's lexical check**
+- [x] **Step 3: The compiler's lexical check**
 
 In `sentinel/crates/sentinel-rules/src/validate.rs`, add after `parse_port_range`:
 
@@ -1520,7 +1522,7 @@ and in `validate_match`, after `if let Some(v) = &m.exe { check_globs("exe", v, 
     }
 ```
 
-- [ ] **Step 4: The resolver behind the trait**
+- [x] **Step 4: The resolver behind the trait**
 
 In `sentinel/crates/sentineld/src/kernel.rs`, add to `trait Kernel`, after `swap_rules`:
 
@@ -1556,7 +1558,7 @@ In `sentinel/crates/sentineld/src/loader.rs` `impl Kernel for RealKernel`, add:
     }
 ```
 
-- [ ] **Step 5: The daemon reports it**
+- [x] **Step 5: The daemon reports it**
 
 In `sentinel/crates/sentineld/src/daemon.rs`, add to `Daemon` after `snapshot`:
 
@@ -1646,7 +1648,7 @@ In `sentinel/crates/sentineld/src/main.rs`, after `daemon.kernel_loaded(rules_at
     }
 ```
 
-- [ ] **Step 6: Run the tests, the scenario and the suite**
+- [x] **Step 6: Run the tests, the scenario and the suite**
 
 Run: `cd sentinel && cargo test --workspace`
 Expected: PASS.
@@ -1656,7 +1658,7 @@ Expected: `a binary in /tmp/emr/plain: runs`, `a binary elsewhere on /tmp: runs`
 
 Run the gates. Expected: `58/58 scenarios passed`; `aios-cli` passes (the default pack's three `exe_on` paths are normal).
 
-- [ ] **Step 7: README and commit**
+- [x] **Step 7: README and commit**
 
 Add to `sentinel/tests/vm/README.md` after the `exe_on_namespace` row:
 
@@ -1692,7 +1694,7 @@ MSG
 
 s3-v2 3.1, fourth bullet. Filesystem identity closes namespace copies, not a *fresh* mount made inside `unshare -Urm` (a new `s_dev`): `exe_on` does not follow it — a documented limit — and the executable's superblock belongs to a user namespace other than the initial one (`s_user_ns->level != 0`, which Task 4's shim already reads). That becomes the kernel fact `F_USERNS_FS` and the predicate `exe_userns_fs` (exec only). No default rule uses it: rootless podman, flatpak and bwrap exec from such filesystems all the time.
 
-- [ ] **Step 1: Extend the scenario so it fails**
+- [x] **Step 1: Extend the scenario so it fails**
 
 In `sentinel/tests/vm/scenarios/exe_on_namespace.sh`, append to the header comment:
 
@@ -1738,7 +1740,7 @@ echo "userns-exec alerts: $u"
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest exe_on_namespace 2>&1 | cat > ../build/s5-3-t6-red.log; grep -E 'ASSERT|PASS' ../build/s5-3-t6-red.log`
 Expected: `ASSERT FAIL: sentineld never became ready` — the rule file does not load (`unknown field \`exe_userns_fs\``).
 
-- [ ] **Step 2: Write the failing unit tests**
+- [x] **Step 2: Write the failing unit tests**
 
 Append to `sentinel/crates/sentinel-rules/tests/compile.rs`:
 
@@ -1765,7 +1767,7 @@ fn exe_userns_fs_is_a_kernel_fact_of_exec_events() {
 Run: `cd sentinel && cargo test -p sentinel-rules`
 Expected: FAIL to compile — ``cannot find value `F_USERNS_FS` ``.
 
-- [ ] **Step 3: The fact, the predicate, the kernel**
+- [x] **Step 3: The fact, the predicate, the kernel**
 
 In `sentinel/crates/sentinel-common/src/facts.rs`, after `F_LISTEN_NON_LOOPBACK`:
 
@@ -1817,7 +1819,7 @@ In `sentinel/crates/sentineld/src/resolve.rs`, after `detail["outside_usr"] = �
                 detail["userns_fs"] = facts.has(G_FLAGS, sentinel_common::facts::F_USERNS_FS).into();
 ```
 
-- [ ] **Step 4: Run the tests, the scenario and the suite**
+- [x] **Step 4: Run the tests, the scenario and the suite**
 
 Run: `cd sentinel && cargo test --workspace`
 Expected: PASS.
@@ -1827,7 +1829,7 @@ Expected: the Task 4 lines, `exec from a fresh tmpfs at /dev/shm inside unshare 
 
 Run the gates. Expected: `58/58 scenarios passed`.
 
-- [ ] **Step 5: README and commit**
+- [x] **Step 5: README and commit**
 
 In `sentinel/tests/vm/README.md`, append to the `exe_on_namespace` row: `` A fresh tmpfs mounted at `/dev/shm` inside `unshare -Urm` is another filesystem: its binary runs (the documented limit) and raises the `exe_userns_fs` rule once, with `userns_fs` true. ``
 
@@ -1862,7 +1864,7 @@ s3-v2 3.1, third bullet; binding amendment 4. The lockdown's "exec only from `/u
 
 **Risky steps:** `CONFIG` grows: every `KConfig` literal (three in `ebpf-loadtest`, one in `loader.rs`'s test) gains `usr_fs`; a restart of an older build onto these pins is not a case (pins do not outlive a boot, and a new binary means a new boot, §1.1). The scenario runs two lockdowns; in phase B nothing on the VM's real `/usr` may run, so the script uses shell builtins and the stand-in's copies only, and ends each lockdown by removing the pins of its dead `--no-selfguard` daemon, which detaches its programs.
 
-- [ ] **Step 1: Write the failing scenario**
+- [x] **Step 1: Write the failing scenario**
 
 Create `sentinel/tests/vm/scenarios/lockdown_namespace.sh`:
 
@@ -1996,7 +1998,7 @@ echo "lockdown_namespace: PASS"
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest lockdown_namespace 2>&1 | cat > ../build/s5-3-t7-red.log; grep -E 'ASSERT|PASS|phase' ../build/s5-3-t7-red.log`
 Expected: `phase A: the lockdown is armed`, `phase A: /usr/bin/true: allowed`, then `ASSERT FAIL: phase A: /usr/bin/true in a private mount namespace: refused, want allowed` (the copy's `/usr` mount has a new id).
 
-- [ ] **Step 2: Write the failing unit tests**
+- [x] **Step 2: Write the failing unit tests**
 
 In `sentinel/crates/sentinel-common/src/wire.rs` `tests`, in `the_bpf_payload_carries_an_id_and_still_fits` change `assert_eq!(size_of::<KConfig>(), 24);` to `assert_eq!(size_of::<KConfig>(), 40);`, and append:
 
@@ -2122,7 +2124,7 @@ In `sentinel/crates/sentineld/src/daemon.rs` `tests`, add:
 Run: `cd sentinel && cargo test -p sentinel-common -p sentineld`
 Expected: FAIL to compile — ``no field `usr_fs` on type `KConfig` ``, ``cannot find function `usr_check` ``, ``no method named `raise_usr_identity` ``.
 
-- [ ] **Step 3: The ABI and the kernel**
+- [x] **Step 3: The ABI and the kernel**
 
 In `sentinel/crates/sentinel-common/src/wire.rs` `KConfig`, replace the `usr_mnt_id` field's doc comment and add `usr_fs` after `mnt_ns_inum`:
 
@@ -2178,7 +2180,7 @@ and inside `if have {`, after the `userns` lines:
         }
 ```
 
-- [ ] **Step 4: The daemon decides the check**
+- [x] **Step 4: The daemon decides the check**
 
 In `sentinel/crates/sentineld/src/loader.rs`, add after `restart_config`:
 
@@ -2364,7 +2366,7 @@ In `sentinel/crates/sentineld/src/main.rs`:
 - `SystemFiles` gains `usr_dir: PathBuf`; `as_paths` passes `usr_dir: &self.usr_dir`; the debug `system_paths` sets `usr_dir: cli.usr_dir.clone()`, the release one `usr_dir: PathBuf::from(sentineld::loader::USR_DIR)`.
 - After `let decoys = real.decoys.clone();` add `let usr_alert = real.usr_alert.clone();`, and in the block that calls `daemon.raise_unguarded(…)` add `if let Some(why) = &usr_alert { daemon.raise_usr_identity(why, now); }`.
 
-- [ ] **Step 5: `ebpf-loadtest`**
+- [x] **Step 5: `ebpf-loadtest`**
 
 In `sentinel/crates/ebpf-loadtest/src/main.rs`, add `usr_fs: sentinel_common::wire::FsId::NONE,` to the `KConfig` literals of `heartbeat_selftest` and `quarantine_selftest`, and in `load` replace
 
@@ -2387,7 +2389,7 @@ with
 
 and add `usr_fs,` to that `KConfig` literal.
 
-- [ ] **Step 6: Run the tests, the scenario and the suite**
+- [x] **Step 6: Run the tests, the scenario and the suite**
 
 Run: `cd sentinel && cargo test --workspace`
 Expected: PASS.
@@ -2397,7 +2399,7 @@ Expected: every `phase A: …` and `phase B: …` line with its expected outcome
 
 Run the gates. Expected: `59/59 scenarios passed` — `lockdown`, `ring_full`, `lockdown_pid1`, `lockdown_report` and `sendto_deny` now arm the lockdown against the VM's `/usr` by filesystem, with no `usr-identity` (PID 1 is not under `/usr`).
 
-- [ ] **Step 7: README and commit**
+- [x] **Step 7: README and commit**
 
 In `sentinel/tests/vm/README.md`, add after the `lockdown_report` row:
 
@@ -2432,7 +2434,7 @@ MSG
 
 s3-v2 3.1, third bullet: "the daemon re-resolves both when `/proc/self/mountinfo` changes". The pin watch already wakes on every change of the daemon's mount table (`POLLPRI`) and every 5 s; it now calls `Daemon::filesystems_changed`, which re-runs `check_exe_on`, swaps the same rules in again when any path names something else (§1.6's swap: the planner re-resolves), and asks the kernel to re-resolve `/usr` (`Kernel::refresh_usr`: a read-modify-write of `CONFIG`; a newly untrusted `/usr` is a `usr-identity`). A failed swap restores the old view, so the next wake tries again.
 
-- [ ] **Step 1: Extend the scenario so it fails**
+- [x] **Step 1: Extend the scenario so it fails**
 
 In `sentinel/tests/vm/scenarios/exe_on_mount_root.sh`, append to the header comment:
 
@@ -2470,7 +2472,7 @@ and change `expect_criticals $D/alerts.json "exe-on-not-root 1"` to `expect_crit
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest exe_on_mount_root 2>&1 | cat > ../build/s5-3-t8-red.log; grep -E 'ASSERT|PASS' ../build/s5-3-t8-red.log`
 Expected: `ASSERT FAIL: the rule did not follow the new mount within 20 s`.
 
-- [ ] **Step 2: Write the failing unit tests**
+- [x] **Step 2: Write the failing unit tests**
 
 In `sentinel/crates/sentineld/src/daemon.rs` `tests`, add:
 
@@ -2533,7 +2535,7 @@ In `sentinel/crates/sentineld/src/daemon.rs` `tests`, add:
 Run: `cd sentinel && cargo test -p sentineld`
 Expected: FAIL to compile — ``no method named `filesystems_changed` ``, ``no field `usr_alert` on type `FakeKernel` ``.
 
-- [ ] **Step 3: The kernel re-resolves `/usr`**
+- [x] **Step 3: The kernel re-resolves `/usr`**
 
 In `sentinel/crates/sentineld/src/kernel.rs`, add to `trait Kernel`, after `resolve_exe_on`:
 
@@ -2590,7 +2592,7 @@ In `sentinel/crates/sentineld/src/loader.rs` `impl Kernel for RealKernel`, add:
     }
 ```
 
-- [ ] **Step 4: The daemon re-resolves, the pin watch calls it**
+- [x] **Step 4: The daemon re-resolves, the pin watch calls it**
 
 In `sentinel/crates/sentineld/src/daemon.rs`, add after `check_exe_on`:
 
@@ -2646,7 +2648,7 @@ with
         let found = match k.check_pins() {
 ```
 
-- [ ] **Step 5: Run the tests, the scenario and the suite**
+- [x] **Step 5: Run the tests, the scenario and the suite**
 
 Run: `cd sentinel && cargo test --workspace`
 Expected: PASS.
@@ -2656,7 +2658,7 @@ Expected: the Task 5 lines, `a tmpfs mounted on /tmp/emr/plain: its binary is re
 
 Run the gates. Expected: `59/59 scenarios passed` (`pinwatch` and `guard_mountns` see a re-resolve on every wake and no new alert).
 
-- [ ] **Step 6: README and commit**
+- [x] **Step 6: README and commit**
 
 In `sentinel/tests/vm/README.md`, append to the `exe_on_mount_root` row: `` After the start, a tmpfs mounted at `/tmp/emr/plain` makes the rule refuse its binary with no reload (the mount watch re-resolves); unmounted, the binary underneath runs again and a second `exe-on-not-root` is raised (exactly 2). ``
 
@@ -2685,7 +2687,7 @@ MSG
 
 s3-v2 3.4. `initrd/aios-root.sh` makes `var/tmp` a subvolume nested in the fresh `@root-live`: disk backed (no RAM cap for podman/buildah staging, which a 25 % tmpfs broke), an identity of its own `(kind, dev, id)` — so `exe_on = ["/tmp", "/var/tmp"]` matches it, PrivateTmp copies included (a bind of a subdirectory of it has the same identity) — and deleted with `@root-live` at the next boot by the recursive delete the script already does. Best-effort, never fatal: a failure leaves the plain directory `@blank` gave, mode 1777. No unit gains `RequiresMountsFor=`. It is a subvolume root (inode 256), not a mount: Task 3's `fs_root` accepts it.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 In `tests/bats/aios-root.bats` `setup()`, after `mkdir -p "$AIOS_TOP/@blank/etc" "$AIOS_TOP/@blank/usr" "$AIOS_TOP/@blank/persist"`, add (as `installer/lib/skeleton.sh` makes it):
 
@@ -2758,7 +2760,7 @@ In `tests/e2e/test_e2e.py` `test_03_runtime_state_is_ephemeral_and_declared_stat
 Run: `make bats-check`
 Expected: FAIL — `the fresh root gets /var/tmp as a nested subvolume, mode 1777` (`not called: btrfs subvolume create …`) and the fake's own test (`fake btrfs: unsupported: subvolume create …`, status 2).
 
-- [ ] **Step 2: The fake learns `create`**
+- [x] **Step 2: The fake learns `create`**
 
 In `tests/bats/fakes/btrfs`, extend the header comment with `create makes a subvolume where its parent exists, as btrfs-progs does.` and add before the `*)` arm:
 
@@ -2774,7 +2776,7 @@ In `tests/bats/fakes/btrfs`, extend the header comment with `create makes a subv
         ;;
 ```
 
-- [ ] **Step 3: The script**
+- [x] **Step 3: The script**
 
 In `initrd/aios-root.sh`, extend the header's tool list: `# Needs only sh, cat, mkdir, rmdir and chmod (busybox from the base hook), mount and umount, and btrfs.`, and insert before `log "generation $gen ready"`:
 
@@ -2803,14 +2805,14 @@ make_var_tmp
 
 In `initrd/install/aios`, change the comment line `# aios-root.sh relies on the base hook's busybox for sh, cat and mkdir, and on the` to `# aios-root.sh relies on the base hook's busybox for sh, cat, mkdir, rmdir and chmod, and on the`.
 
-- [ ] **Step 4: Run the checks**
+- [x] **Step 4: Run the checks**
 
 Run: `make shell-check bats-check`
 Expected: PASS — shellcheck clean on `initrd/aios-root.sh` (`-s sh`) and the fake, every `aios-root.bats` test.
 
 Run the gates (`vmtest all` → `59/59 scenarios passed`; nothing in the VM changes). `test_03`'s new lines run in Task 19's `make e2e`.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add initrd/aios-root.sh initrd/install/aios tests/bats/aios-root.bats tests/bats/fakes/btrfs tests/e2e/test_e2e.py
@@ -2840,7 +2842,7 @@ MSG
 
 s3-v2 3.5, first bullet; binding amendment 9 (a default-pack change). The module hooks set `F_OUTSIDE_USR` for a load from memory (`kernel_load_data`: `init_module` has no file) and for a file (`kernel_read_file`) not on `/usr`'s filesystem (Task 7's `on_usr`, which falls back to the mount when `/usr` is untrusted); `module_outside_usr` names the fact for `on = "module"` rules and `module-load` uses it. `ModulePayload._pad` becomes `source` (file, memory; Task 11 adds request). Signed modules udev loads from `/usr` at boot raise nothing, on any hardware, with no exception list. The scenario runs on a btrfs stand-in (`--usr-dir`): a module file in the stand-in's subvolume is silent, the same file in another subvolume of the same btrfs is not.
 
-- [ ] **Step 1: Write the payload and the failing scenario**
+- [x] **Step 1: Write the payload and the failing scenario**
 
 Create `sentinel/tests/vm/payloads/init_module_mem.c`:
 
@@ -2959,7 +2961,7 @@ echo "module_sources: PASS"
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest module_sources 2>&1 | cat > ../build/s5-3-t10-red.log; grep -E 'ASSERT|PASS' ../build/s5-3-t10-red.log`
 Expected: `ASSERT FAIL: a /usr module, then a memory load: module-load count 2, want 1` (`module-load` is `any = true`).
 
-- [ ] **Step 2: Write the failing unit tests**
+- [x] **Step 2: Write the failing unit tests**
 
 Append to `sentinel/crates/sentinel-rules/tests/compile.rs`:
 
@@ -3012,7 +3014,7 @@ Append to the `tests` module of `sentinel/crates/sentineld/src/resolve.rs`:
 Run: `cd sentinel && cargo test -p sentinel-rules -p sentineld`
 Expected: FAIL to compile — ``struct `Match` has no field named `module_outside_usr` ``, ``struct `ModulePayload` has no field named `source` ``.
 
-- [ ] **Step 3: The ABI and the predicate**
+- [x] **Step 3: The ABI and the predicate**
 
 In `sentinel/crates/sentinel-common/src/wire.rs` `ModulePayload`, replace `pub _pad: u32,` with:
 
@@ -3051,7 +3053,7 @@ In `sentinel/crates/sentinel-rules/src/compile.rs` `add_flags`:
     }
 ```
 
-- [ ] **Step 4: The kernel sets the fact**
+- [x] **Step 4: The kernel sets the fact**
 
 In `sentinel/crates/sentinel-ebpf/c/core.c`, add after `shim_exec_info`:
 
@@ -3100,7 +3102,7 @@ In `sentinel/crates/sentinel-ebpf/src/observe.rs`, add `MODULE_FROM_FILE, MODULE
     (*p).payload.module.read_id = id;
 ```
 
-- [ ] **Step 5: The rule, the detail, the loadtest line**
+- [x] **Step 5: The rule, the detail, the loadtest line**
 
 In `manifest/sentinel/rules/default.toml`, replace the `module-load` rule with:
 
@@ -3141,7 +3143,7 @@ In `sentinel/crates/ebpf-loadtest/src/main.rs` `event_json`'s Module branch, rep
         )
 ```
 
-- [ ] **Step 6: Run the tests, the scenarios and the suite**
+- [x] **Step 6: Run the tests, the scenarios and the suite**
 
 Run: `cd sentinel && cargo test --workspace`
 Expected: PASS — the default pack still has 14 rules, 8 kernel and 6 user.
@@ -3151,7 +3153,7 @@ Expected: `insmod from the /usr stand-in: no module-load; init_module from memor
 
 Run the gates. Expected: `60/60 scenarios passed`; `cd aios-cli && cargo test --workspace --all-features` PASS (it loads the edited `default.toml` through `sentinel-rules`).
 
-- [ ] **Step 7: README and commit**
+- [x] **Step 7: README and commit**
 
 Add to `sentinel/tests/vm/README.md` after the `module` row:
 
@@ -3192,7 +3194,7 @@ s3-v2 3.5, second bullet; binding amendment 9. `kernel_module_request` runs in t
 
 **Risky step:** the hook. If `kernel_module_request` does not attach, use the `module_request` tracepoint, fired inside `__request_module` in the same context: replace the `#[lsm]` function with `#[btf_tracepoint(function = "module_request")] pub fn module_request(ctx: BtfTracePointContext) -> i32 { unsafe { emit_module_request(ctx.arg(0)) }; 0 }`, attach it in `first_start`'s BTF tracepoint loop as `("module_request", "module_request")`, list it in `OTHER_PROGRAMS` instead of `LSM_PROGRAMS` (it stays in `PINNED_LINKS`), and in `ebpf-loadtest` use `attach_btf_tp`.
 
-- [ ] **Step 1: Write the payload and the failing scenario**
+- [x] **Step 1: Write the payload and the failing scenario**
 
 Create `sentinel/tests/vm/payloads/autoload.c`:
 
@@ -3303,7 +3305,7 @@ Expected: `ASSERT FAIL: an unprivileged autoload raised no module-autoload-user`
 
 (The marker asks for family 43 again: a request the kernel already made in this boot is made again, as `request_module` keeps no negative cache for `net-pf-*`. If the run shows the marker raising nothing on this kernel, use a family not in the first list — 44 — for it.)
 
-- [ ] **Step 2: Write the failing unit tests**
+- [x] **Step 2: Write the failing unit tests**
 
 Append to `sentinel/crates/sentinel-rules/tests/compile.rs`:
 
@@ -3342,7 +3344,7 @@ In `sentinel/crates/sentineld/src/loader.rs` `tests`: in `every_lsm_program_name
 Run: `cd sentinel && cargo test -p sentinel-rules -p sentineld`
 Expected: FAIL to compile — ``cannot find value `F_MODULE_REQUEST` ``, ``unknown field `module_request` ``.
 
-- [ ] **Step 3: The fact and the predicate**
+- [x] **Step 3: The fact and the predicate**
 
 In `sentinel/crates/sentinel-common/src/facts.rs`, after `F_LISTEN_NON_LOOPBACK`:
 
@@ -3367,7 +3369,7 @@ In `sentinel/crates/sentinel-rules/src/validate.rs`: add `module_request,` to `i
     }
 ```
 
-- [ ] **Step 4: The observer**
+- [x] **Step 4: The observer**
 
 In `sentinel/crates/sentinel-ebpf/src/observe.rs`, add `MODULE_REQUEST` to the `sentinel_common::wire` import and `bpf_probe_read_kernel_str_bytes` to the `aya_ebpf::helpers` import, and add after `try_module`:
 
@@ -3411,7 +3413,7 @@ unsafe fn emit_module_request(name: *const u8) {
 }
 ```
 
-- [ ] **Step 5: Attach it, the rule, the detail**
+- [x] **Step 5: Attach it, the rule, the detail**
 
 In `sentinel/crates/sentineld/src/loader.rs`, add `("module_request", "kernel_module_request"),` to `LSM_PROGRAMS` right after `("module_data", "kernel_load_data"),` (`[(&str, &str); 40]`) and `"module_request",` to `PINNED_LINKS` right after `"module_data",` (`[&str; 48]`).
 
@@ -3433,7 +3435,7 @@ except   = { uid = [0] }
 
 In `sentinel/crates/sentineld/src/resolve.rs`, in the `EventKind::Module` arm after the `outside_usr` line: `detail["module_request"] = facts.has(G_FLAGS, sentinel_common::facts::F_MODULE_REQUEST).into();`.
 
-- [ ] **Step 6: Run the tests, the scenarios and the suite**
+- [x] **Step 6: Run the tests, the scenarios and the suite**
 
 Run: `cd sentinel && cargo test --workspace`
 Expected: PASS — the default pack has 15 rules, 9 kernel and 6 user.
@@ -3443,7 +3445,7 @@ Expected: `uid 1000 autoload: module-autoload-user (… alerts, source request, 
 
 Run the gates. Expected: `61/61 scenarios passed`; `aios-cli` PASS.
 
-- [ ] **Step 7: README and commit**
+- [x] **Step 7: README and commit**
 
 Add to `sentinel/tests/vm/README.md` after the `module_sources` row:
 
@@ -3473,7 +3475,7 @@ MSG
 
 s3-v2 3.2, fourth bullet; binding amendments 1 and 9. `env_ld` means: the environment makes the dynamic loader load a library from outside `/usr` — through `LD_PRELOAD` (space- or colon-separated) or `LD_AUDIT` (colon-separated), never `LD_LIBRARY_PATH` alone, which changes where a library is found, not what is loaded. A path counts when, resolved lexically, it is not under `/usr/`; a `$ORIGIN`-relative or relative name counts; a bare name is searched for, so it counts only when an `LD_LIBRARY_PATH` directory lies outside `/usr`. fakeroot (`LD_PRELOAD=libfakeroot.so` with `LD_LIBRARY_PATH=/usr/lib/libfakeroot`), gamemode (`libgamemodeauto.so.0`) and MangoHud (`/usr/$LIB/mangohud/…`) stay quiet. This lands on today's `/proc` read, before Task 14 makes the rule see every short-lived exec.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 In `sentinel/crates/sentineld/src/proc.rs` `tests`, replace `env_ld_is_set_by_either_variable` and `environ_has_ld_requires_the_variable_name_as_a_prefix` (with its comment) with:
 
@@ -3521,7 +3523,7 @@ In `sentinel/crates/sentineld/src/proc.rs` `tests`, replace `env_ld_is_set_by_ei
 Run: `cd sentinel && cargo test -p sentineld proc::`
 Expected: FAIL to compile — ``cannot find function `ld_outside_usr` ``, ``cannot find function `ld_libraries` ``.
 
-- [ ] **Step 2: The narrowing**
+- [x] **Step 2: The narrowing**
 
 In `sentinel/crates/sentineld/src/proc.rs`, replace `environ_has_ld` (with its doc comment) with:
 
@@ -3610,14 +3612,14 @@ In `sentinel/crates/sentinel-rules/src/model.rs`, give `pub env_ld: Option<bool>
 
 In `manifest/sentinel/rules/default.toml`, change `ld-preload`'s `desc` to `desc     = "LD_PRELOAD or LD_AUDIT loading a library from outside /usr"`.
 
-- [ ] **Step 3: Run the tests and the suite**
+- [x] **Step 3: Run the tests and the suite**
 
 Run: `cd sentinel && cargo test --workspace`
 Expected: PASS.
 
 Run the gates. Expected: `61/61 scenarios passed` — `daemon`'s `LD_PRELOAD=/nonexistent.so` is outside `/usr` and still raises `ld-preload`; `aios-cli` PASS.
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add sentinel/crates/sentineld/src/proc.rs sentinel/crates/sentinel-rules/src/model.rs \
@@ -3648,7 +3650,7 @@ s3-v2 3.2, first bullet; binding amendments 5 and 6. A `sched_process_exec` BTF 
 
 **Risky steps:** the verifier, twice. `process_exec` is its own program with its own 512 bytes (the 4736-byte record lives in the ring, not on the stack); `read_user_window` masks the size into `1..=cap` so the verifier can bound it — if the load fails with `R2 min value is negative` or `unbounded memory access`, pass the size through `core::hint::black_box` before the call and re-check the mask. `try_exec` now holds a 40-byte `Option<ExecInfo>` through the walk: about 360 of 512 — if it fails with `combined stack size`, mark `exec_file_facts` `#[inline(never)]`. Ring sizing: 4 MiB is ≈ 880 commits; Task 14's scenario proves an exec storm drops commits, never `EVENTS` records, and prints the daemon's RSS with both rings touched, which Task 19 records.
 
-- [ ] **Step 1: Rewrite `exec.sh` so it fails**
+- [x] **Step 1: Rewrite `exec.sh` so it fails**
 
 Replace `sentinel/tests/vm/scenarios/exec.sh` with:
 
@@ -3692,7 +3694,7 @@ echo "exec: PASS"
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest exec 2>&1 | cat > ../build/s5-3-t13-red.log; grep -E 'ASSERT|PASS' ../build/s5-3-t13-red.log`
 Expected: `ASSERT FAIL: no exec-commit record for /bin/true with its argv` (no kind-13 record exists).
 
-- [ ] **Step 2: Write the failing unit tests**
+- [x] **Step 2: Write the failing unit tests**
 
 Append to the `tests` module of `sentinel/crates/sentinel-common/src/wire.rs`:
 
@@ -3753,7 +3755,7 @@ and in `the_trust_maps_and_links_are_pinned` change `assert_eq!(MAP_NAMES.len(),
 Run: `cd sentinel && cargo test -p sentinel-common -p sentineld`
 Expected: FAIL to compile — ``cannot find type `ExecCommit` ``, ``no variant `ExecCommit` ``.
 
-- [ ] **Step 3: The record and the kind**
+- [x] **Step 3: The record and the kind**
 
 In `sentinel/crates/sentinel-common/src/event.rs`, add after `Dns = 12,`:
 
@@ -3812,7 +3814,7 @@ In `sentinel/crates/sentineld/src/resolve.rs`, add `EventKind::ExecCommit => "ex
             EventKind::ExecCommit => return None,
 ```
 
-- [ ] **Step 4: The C shims**
+- [x] **Step 4: The C shims**
 
 In `sentinel/crates/sentinel-ebpf/c/vmlinux_min.h`, replace `struct mm_struct { struct file *exe_file; };` with:
 
@@ -3934,7 +3936,7 @@ pub unsafe fn stdio_inet(task: *const c_void) -> u32 {
 }
 ```
 
-- [ ] **Step 5: The ring, the header, the shared exec facts**
+- [x] **Step 5: The ring, the header, the shared exec facts**
 
 In `sentinel/crates/sentinel-ebpf/src/maps.rs`:
 
@@ -4160,7 +4162,7 @@ unsafe fn try_process_exec(task: *const c_void, bprm: *const c_void) {
 
 and add `FileId` to the `sentinel_common::wire` import (`Facts` comes with `sentinel_common::facts::*`); remove `use sentinel_common::rule::fs_key;`, which only `exec_file_facts` uses now.
 
-- [ ] **Step 6: Load, attach, pin, and the loader's ring handle**
+- [x] **Step 6: Load, attach, pin, and the loader's ring handle**
 
 In `sentinel/crates/sentineld/src/loader.rs`:
 
@@ -4222,7 +4224,7 @@ In `sentinel/crates/sentineld/src/loader.rs`:
             });
 ```
 
-- [ ] **Step 7: `ebpf-loadtest` prints both rings**
+- [x] **Step 7: `ebpf-loadtest` prints both rings**
 
 In `sentinel/crates/ebpf-loadtest/src/main.rs`:
 
@@ -4317,7 +4319,7 @@ fn commit_json(c: &sentinel_common::wire::ExecCommit) -> String {
         }
 ```
 
-- [ ] **Step 8: Run the tests, the scenario and the suite**
+- [x] **Step 8: Run the tests, the scenario and the suite**
 
 Run: `cd sentinel && cargo test --workspace`
 Expected: PASS (the object builds; `the_exec_commit_event_has_its_own_program_and_ring` passes).
@@ -4327,7 +4329,7 @@ Expected: kind-13 lines with `"exe":"/bin/true"`, `"argv":"/bin/true exec-commit
 
 Run the gates. Expected: `61/61 scenarios passed` (`maps` finds `COMMITS`; `selftest` loads the program).
 
-- [ ] **Step 9: README and commit**
+- [x] **Step 9: README and commit**
 
 In `sentinel/tests/vm/README.md`, replace the `exec` row with:
 
@@ -4365,7 +4367,7 @@ s3-v2 3.2, second and third bullets. The drain takes `COMMITS` too — `EVENTS` 
 
 **Risky steps:** the VM suite. Every scenario with a user exec rule (`exe_path`, `daemon`, `freeze`, `quarantine*`, `sigterm_final`, `restart_snapshot`, `apply_generation`, `live_config`) now depends on the commit path; run `vmtest all` before the commit and read any failure as a commit-path bug, not a test to loosen. The storm half of `exec_commit` fills `COMMITS` on purpose with no daemon running (as `ring_full` fills `EVENTS`) so the drops are certain.
 
-- [ ] **Step 1: Write the payloads and the failing scenarios**
+- [x] **Step 1: Write the payloads and the failing scenarios**
 
 Create `sentinel/tests/vm/payloads/stdio_exec.c`:
 
@@ -4697,7 +4699,7 @@ echo "stdio_socket_kernel: PASS"
 Run: `cd sentinel && for s in exec_commit stdio_socket_kernel; do cargo run -q -p xtask -- vmtest $s 2>&1 | cat > ../build/s5-3-t14-red-$s.log; grep -E 'ASSERT|PASS' ../build/s5-3-t14-red-$s.log; done`
 Expected: `ASSERT FAIL: no commit-marker alert for ecm-argv-1` (the argv the old path reads from `/proc` at drain time is the exited process's fork image's) and `ASSERT FAIL: an exited program with stdio on TCP: got none, want [0, 1, 2]`.
 
-- [ ] **Step 2: Write the failing unit tests**
+- [x] **Step 2: Write the failing unit tests**
 
 In `sentinel/crates/sentineld/src/table.rs` `tests`, replace `exec_replaces_the_image_of_an_existing_pid` with the four tests below, and in `exec_relinks_a_pid_under_its_real_parent` replace `t.on_exec(201, &src);` with `t.on_commit(201, 200, &src, None, "");` (renaming it `a_commit_relinks_a_pid_under_its_real_parent`):
 
@@ -4979,11 +4981,11 @@ In `sentinel/crates/sentineld/src/lib.rs` `tests`, append:
 Run: `cd sentinel && cargo test -p sentineld`
 Expected: FAIL to compile — ``no method named `on_commit` `` (on `Table` and `Daemon`), ``cannot find function `test_commit` ``, ``no function or associated item named `from_commit` ``, ``cannot find type `Record` ``, ``no field `commit_drops_value` ``.
 
-- [ ] **Step 3: The `/proc` reads that raced go**
+- [x] **Step 3: The `/proc` reads that raced go**
 
 In `sentinel/crates/sentineld/src/proc.rs`: delete `environ_window`, `ProcSource::has_env_ld` and `ProcSource::has_stdio_socket` (with their doc comments), `RealProc::has_env_ld`, `RealProc::has_stdio_socket`, `socket_inode`, `inet_inodes`, the `FakeProc` fields `env_ld` and `stdio_socket` with their two methods, and the tests that exercise them: `fake_proc_reports_the_configured_facts`, `environ_window_completes_an_entry_that_straddles_the_boundary`, `environ_window_excludes_an_entry_that_starts_after_the_boundary`, `inet_inodes_reads_the_inode_column_of_tcp_and_tcp6`, `inet_inodes_skips_the_header_and_junk`, `socket_inode_parses_only_socket_targets`, `an_af_unix_stdio_socket_is_not_in_the_inet_tables`, `real_proc_stdio_socket_is_false_for_a_plain_process` (and any constant only they use). Remove `HashSet` from the `use std::collections::{…}` line if nothing else uses it. In `sentinel/crates/sentineld/src/action.rs` `tests`, delete `GrowingProc`'s `has_env_ld` and `has_stdio_socket`.
 
-- [ ] **Step 4: The table learns from commits**
+- [x] **Step 4: The table learns from commits**
 
 In `sentinel/crates/sentineld/src/table.rs`, replace `on_exec` and `set_exe` (with their doc comments) with:
 
@@ -5022,7 +5024,7 @@ In `sentinel/crates/sentineld/src/table.rs`, replace `on_exec` and `set_exe` (wi
     }
 ```
 
-- [ ] **Step 5: Resolve a commit**
+- [x] **Step 5: Resolve a commit**
 
 In `sentinel/crates/sentineld/src/resolve.rs`:
 
@@ -5153,7 +5155,7 @@ pub(crate) fn test_commit(pid: u32, exe: &str, env: &[u8], stdio: bool) -> ExecC
 }
 ```
 
-- [ ] **Step 6: Decide on commits, dispatch records, drain both rings**
+- [x] **Step 6: Decide on commits, dispatch records, drain both rings**
 
 In `sentinel/crates/sentineld/src/engine.rs` `RuleSet::decide`, add at the top of the body:
 
@@ -5352,7 +5354,7 @@ In `sentinel/crates/sentineld/src/main.rs`, after `let ring = real.take_ring();`
             );
 ```
 
-- [ ] **Step 7: The check records only kernel hits**
+- [x] **Step 7: The check records only kernel hits**
 
 In `sentinel/crates/sentinel-ebpf/src/observe.rs` `try_exec`, replace
 
@@ -5382,7 +5384,7 @@ In `sentinel/tests/vm/scenarios/daemon.sh`, replace the comment block above `PRE
 # happens (S5 §3.2): no /proc race. A handful of them, all the same.
 ```
 
-- [ ] **Step 8: Run the tests, the scenarios and the suite**
+- [x] **Step 8: Run the tests, the scenarios and the suite**
 
 Run: `cd sentinel && cargo test --workspace`
 Expected: PASS (`grep -rn 'has_env_ld\|has_stdio_socket\|on_exec\|set_exe' sentinel/crates/sentineld/src` prints nothing).
@@ -5392,7 +5394,7 @@ Expected: `exec_commit: PASS` with `after the storm: 50 deny-shm alerts, COMMITS
 
 Run the gates. Expected: `63/63 scenarios passed`.
 
-- [ ] **Step 9: README and commit**
+- [x] **Step 9: README and commit**
 
 Add to `sentinel/tests/vm/README.md` after the `exec` row:
 
@@ -5435,7 +5437,7 @@ s3-v2 3.6. The two byte-identical `build.rs` files become one call into `sentine
 
 **Risky steps:** `trim-paths` on `nightly-2026-11-03`. If cargo reports `the cargo feature \`trim-paths\` is now stable`, delete the `cargo-features` line and keep the profile key. If the object still names a build-host path after Steps 4–5 (the test of Step 1 says which), aya-build cannot pass remap flags: replace `build()` with the direct build in the fallback at the end of Step 2. If the offline inner build cannot find a crate `-Z build-std` needs, `cargo fetch` from `sentinel-ebpf/` did not bring it: replace that fetch (in `prepare()` and the stamp) with `cargo build --release --target bpfel-unknown-none -Z build-std=core --target-dir <scratch>`, an online build that fills the cache (`prepare()` may use the network).
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 Append to the `tests` module of `sentinel/crates/sentineld/src/loader.rs`:
 
@@ -5498,7 +5500,7 @@ Expected: FAIL — `the eBPF object names the build host's …` (today the objec
 Run: `make bats-check`
 Expected: FAIL — the new `prepare()` test (today's second fetch runs from `sentinel/` with `--manifest-path`).
 
-- [ ] **Step 2: The shared helper**
+- [x] **Step 2: The shared helper**
 
 Create `sentinel/crates/sentinel-ebpf-build/Cargo.toml`:
 
@@ -5636,7 +5638,7 @@ pub fn build() -> anyhow::Result<()> {
 
 In `sentinel/Cargo.toml`, add `"crates/sentinel-ebpf-build",` to `members` (before `"crates/sentineld"`), add `sentinel-ebpf-build = { path = "crates/sentinel-ebpf-build" }` to `[workspace.dependencies]`, and delete `cargo_metadata = "0.18"` (its only users were the two build scripts: `grep -rn cargo_metadata sentinel/crates/*/Cargo.toml sentinel/xtask/Cargo.toml` prints nothing after Step 3).
 
-- [ ] **Step 3: Both crates use it**
+- [x] **Step 3: Both crates use it**
 
 Replace both `sentinel/crates/sentineld/build.rs` and `sentinel/crates/ebpf-loadtest/build.rs` with:
 
@@ -5655,7 +5657,7 @@ sentinel-ebpf-build.workspace = true
 anyhow.workspace = true
 ```
 
-- [ ] **Step 4: `trim-paths` for the eBPF crate**
+- [x] **Step 4: `trim-paths` for the eBPF crate**
 
 In `sentinel/crates/sentinel-ebpf/Cargo.toml`, add as the first lines (before `[package]`):
 
@@ -5675,7 +5677,7 @@ panic = "abort"
 trim-paths = "all"
 ```
 
-- [ ] **Step 5: `-ffile-prefix-map` for the C shim**
+- [x] **Step 5: `-ffile-prefix-map` for the C shim**
 
 In `sentinel/crates/sentinel-ebpf/build.rs`, replace the `let status = Command::new("clang")…status().expect("clang for the C shim");` statement with:
 
@@ -5692,7 +5694,7 @@ In `sentinel/crates/sentinel-ebpf/build.rs`, replace the `let status = Command::
         .expect("clang for the C shim");
 ```
 
-- [ ] **Step 6: The fetch, from `sentinel-ebpf/`**
+- [x] **Step 6: The fetch, from `sentinel-ebpf/`**
 
 In `packaging/aios-sentinel/PKGBUILD`, replace `prepare()` with:
 
@@ -5726,14 +5728,14 @@ build/tools/.sentinel-ebpf-fetch: sentinel/crates/sentinel-ebpf/Cargo.lock build
 
 append `build/tools/.sentinel-ebpf-fetch` to the prerequisites of `tools:`, and give `sentinel-check:` and `sentinel-vmtest:` the prerequisite `build/tools/.sentinel-ebpf-fetch` (their recipes are unchanged).
 
-- [ ] **Step 7: Run the tests and the suite**
+- [x] **Step 7: Run the tests and the suite**
 
 Run: `cd sentinel && cargo test -p sentineld the_embedded_object_names_no_build_host_path`
 Expected: PASS. Then `strings -a $(find target/debug/build -path '*sentineld*' -name sentinel-ebpf -type f | head -1) | grep -c -e "$HOME" -e "$(cd .. && pwd)"` prints `0`.
 
 Run the gates. Expected: `make check` PASS (the new bats test included; `sentinel/Cargo.lock` gained `sentinel-ebpf-build` and lost the workspace's `cargo_metadata 0.18`, while aya-build's own stays); `63/63 scenarios passed` (the object the helper builds loads, `selftest` and `maps` included).
 
-- [ ] **Step 8: Commit**
+- [x] **Step 8: Commit**
 
 ```bash
 git add sentinel/Cargo.toml sentinel/Cargo.lock sentinel/crates/sentinel-ebpf-build \
@@ -5764,7 +5766,7 @@ MSG
 
 s3-v2 3.7, first item. Today a malformed reply to `LoadGeneration` becomes `Loaded::NotRunning` — "sentineld is not reachable …; the new rules take effect at the next boot" — although the daemon is running and answered, and an endless reply grows the client's buffer until the timeout, which reports "did not answer". The client now caps a frame at `MAX_REPLY` (16 MiB, far above any reply the daemon builds; the daemon caps requests at 1 MiB) and types both failures as `BadReply`; `aios apply` reports them as their own warning, also when the new generation turns Sentinel off (a daemon answered, so it is running).
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 Append to the `tests` module of `sentinel/crates/sentinel-client/src/lib.rs`:
 
@@ -5843,7 +5845,7 @@ Append to the `tests` module of `aios-cli/crates/aios-exec/src/apply/sentinel.rs
 Run: `cd sentinel && cargo test -p sentinel-client; cd ../aios-cli && cargo test -p aios-exec --all-features`
 Expected: FAIL to compile — ``cannot find function `is_bad_reply` ``, ``cannot find type `BadReply` ``, ``cannot find value `MAX_REPLY` ``, ``no variant `BadReply` ``.
 
-- [ ] **Step 2: The client**
+- [x] **Step 2: The client**
 
 In `sentinel/crates/sentinel-client/src/lib.rs`, add after `is_timeout`:
 
@@ -5909,7 +5911,7 @@ and replace `read_frame` with:
     }
 ```
 
-- [ ] **Step 3: `aios apply`**
+- [x] **Step 3: `aios apply`**
 
 In `aios-cli/crates/aios-exec/src/apply/sentinel.rs`, add to `Loaded` after `NoAnswer`:
 
@@ -5938,11 +5940,11 @@ and to `load_generation_within`'s `match c.call_raw(…)`, before the `Err(e) if
 
 (`warnings_for` needs no change: only `NotRunning` is silenced when Sentinel is being turned off.)
 
-- [ ] **Step 4: Run the tests and the suite**
+- [x] **Step 4: Run the tests and the suite**
 
 Run the gates. Expected: PASS — both new client tests and both new `aios-exec` tests (`aios-cli` with `--all-features`); `vmtest all` → `63/63 scenarios passed`.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add sentinel/crates/sentinel-client/src/lib.rs aios-cli/crates/aios-exec/src/apply/sentinel.rs
@@ -5967,7 +5969,7 @@ MSG
 
 s3-v2 3.7, the other items. (a) `shim::filename` has no caller; the C `shim_filename` stays, `shim_nd_filename` calls it inside `core.c`. (b) `beacon.rs:122` subtracts consecutive connect times kept in arrival order; the wall clock can step back, and an underflow panics a debug build and wraps a release one into a huge gap. (c) std's `eprintln!` panics when the write fails — `EPIPE` once journald's stream socket is gone — and `threads::exit_on_panic` makes any panic end the daemon: `sentineld` gets an `eprintln!` of its own, defined before its modules so it shadows std's in every one of them, and `main.rs` imports it. (d) The quarantine's `socket_sendmsg` refusal (a UDP `sendto` on an unconnected socket never reaches `socket_connect`) has run in no VM; `ebpf-loadtest quarantine-selftest` learns `--probe sendmsg`. This scenario is coverage, not a fix: it passes on the current code once the probe exists.
 
-- [ ] **Step 1: Write the failing tests and the scenario**
+- [x] **Step 1: Write the failing tests and the scenario**
 
 Append to `sentinel/crates/sentinel-detect/tests/beacon.rs`:
 
@@ -6034,7 +6036,7 @@ Expected: FAIL to compile — ``cannot find macro `eprintln` in the crate root``
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest quarantine_sendmsg 2>&1 | cat > ../build/s5-3-t17-red.log; grep -E 'ASSERT|PASS|unexpected' ../build/s5-3-t17-red.log`
 Expected: `error: unexpected argument '--probe' found`, then `ASSERT FAIL: 'quarantine (sendmsg): child errno 1,' not in /tmp/qs.out`.
 
-- [ ] **Step 2: The fixes**
+- [x] **Step 2: The fixes**
 
 In `sentinel/crates/sentinel-ebpf/src/shim.rs`, delete `fn shim_filename(filename: *const c_void, out: *mut u8, cap: i32) -> i32;` from the `extern` block and `pub unsafe fn filename(…)` with its doc comment (`grep -rn 'shim::filename\|shim_filename' sentinel/crates/sentinel-ebpf/src` prints nothing afterwards; `core.c` keeps the C function).
 
@@ -6058,7 +6060,7 @@ macro_rules! eprintln {
 
 In `sentinel/crates/sentineld/src/main.rs`, add `use sentineld::eprintln;` to the imports.
 
-- [ ] **Step 3: The sendmsg probe**
+- [x] **Step 3: The sendmsg probe**
 
 In `sentinel/crates/ebpf-loadtest/src/main.rs`, replace the `QuarantineSelftest,` variant (and its doc comment) with:
 
@@ -6116,7 +6118,7 @@ and in `quarantine_selftest`: change the signature to `fn quarantine_selftest(pr
 
 replace both `probe_connect()` calls in it with `probe_fn()`, and change `println!("quarantine: child errno {child}, parent errno {parent}");` to `println!("quarantine ({probe}): child errno {child}, parent errno {parent}");`.
 
-- [ ] **Step 4: Run the tests, the scenarios and the suite**
+- [x] **Step 4: Run the tests, the scenarios and the suite**
 
 Run: `cd sentinel && cargo test --workspace`
 Expected: PASS.
@@ -6126,7 +6128,7 @@ Expected: `quarantine (sendmsg): child errno 1, parent errno …` (not 1), `quar
 
 Run the gates. Expected: `64/64 scenarios passed` (if a scenario greps the old `quarantine: child errno` text, it now reads `quarantine (connect): child errno`: update that grep in the same commit).
 
-- [ ] **Step 5: README and commit**
+- [x] **Step 5: README and commit**
 
 Add to `sentinel/tests/vm/README.md` after the `quarantine` row:
 
@@ -6169,7 +6171,7 @@ s3-v2 3.3; binding amendment 7. Home binds are read-only bind mounts. An fexit o
 
 **Risky steps:** the hot path. Both functions run on every write-open of a regular file and every `mnt_want_write` caller; the fexits return at the `-EROFS` test, so the cost is the trampoline. `OpenPayload` grows from 264 to 288 bytes (still below `ExecPayload`, so `RawEvent` stays 616), and every writer of `payload.open` must now set `mount_root` (ring memory is not zeroed): `grep -n 'payload.open' sentinel/crates/sentinel-ebpf/src/*.rs` lists `try_open`, `try_write_refused`, `guard::report` and the new program. This changes how `persistence-write` matches, which `make e2e` tests 05–07 assert (binding amendment 9).
 
-- [ ] **Step 1: Write the failing scenario**
+- [x] **Step 1: Write the failing scenario**
 
 Create `sentinel/tests/vm/scenarios/write_refused_identity.sh`:
 
@@ -6293,7 +6295,7 @@ echo "write_refused_identity: PASS"
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest write_refused_identity 2>&1 | cat > ../build/s5-3-t18-red.log; grep -E 'ASSERT|PASS|refused' ../build/s5-3-t18-red.log`
 Expected: `a write through the bound path: refused, one persistence-write` (the lexical match), then `ASSERT FAIL: a write through a symlink: no persistence-write alert`.
 
-- [ ] **Step 2: Write the failing unit tests**
+- [x] **Step 2: Write the failing unit tests**
 
 Append to the `tests` module of `sentinel/crates/sentinel-common/src/wire.rs`:
 
@@ -6460,7 +6462,7 @@ In `sentinel/crates/sentineld/src/loader.rs` `tests`, in `the_trust_maps_and_lin
 Run: `cd sentinel && cargo test -p sentinel-common -p sentinel-sys -p sentineld`
 Expected: FAIL to compile — ``no field `mount_root` on type `OpenPayload` ``, ``cannot find function `bind_root` ``, ``no method named `set_ids` ``, ``no field `home_binds` on type `FakeKernel` ``.
 
-- [ ] **Step 3: The ABI and `bind_root`**
+- [x] **Step 3: The ABI and `bind_root`**
 
 In `sentinel/crates/sentinel-common/src/wire.rs`, add to `OpenPayload` after `mode`:
 
@@ -6503,7 +6505,7 @@ pub fn bind_root(path: &Path) -> io::Result<Option<FileId>> {
 }
 ```
 
-- [ ] **Step 4: The kernel side**
+- [x] **Step 4: The kernel side**
 
 In `sentinel/crates/sentinel-ebpf/src/maps.rs`, add `MAX_HOME_BINDS` to the `sentinel_common::wire` import and, after `BPF_LOADERS`:
 
@@ -6606,7 +6608,7 @@ unsafe fn try_write_refused_mount(ctx: &FExitContext) -> Result<(), ()> {
 
 In `sentinel/crates/sentinel-ebpf/src/guard.rs` `report`, add `(*p).payload.open.mount_root = sentinel_common::wire::FileId::NONE;` after `(*p).payload.open.path_len = 0;`.
 
-- [ ] **Step 5: Load, attach, pin; the kernel learns the binds**
+- [x] **Step 5: Load, attach, pin; the kernel learns the binds**
 
 In `sentinel/crates/sentineld/src/loader.rs`:
 
@@ -6692,7 +6694,7 @@ and to its `impl`:
 
 In `sentinel/crates/ebpf-loadtest/src/main.rs`: `MAP_NAMES` append `"HOME_BINDS",`; in `event_json`'s `WriteRefused` branch replace `format!(",\"path\":\"{}\"", path)` with `format!(",\"path\":\"{}\",\"mount_root\":{}", path, o.mount_root.is_set())`.
 
-- [ ] **Step 6: The daemon matches by identity**
+- [x] **Step 6: The daemon matches by identity**
 
 In `sentinel/crates/sentineld/src/resolve.rs`:
 
@@ -6868,7 +6870,7 @@ In `sentinel/crates/sentineld/src/main.rs`, change the Task 5 start block to:
     }
 ```
 
-- [ ] **Step 7: Run the tests, the scenarios and the suite**
+- [x] **Step 7: Run the tests, the scenarios and the suite**
 
 Run: `cd sentinel && cargo test --workspace`
 Expected: PASS (`grep -rn 'normalize_path\|binds.contains\|\.cwd(\|cwds' sentinel/crates/sentineld/src` prints nothing).
@@ -6880,7 +6882,7 @@ If a create, an unlink, a rename or a mode change raises no alert, `mnt_want_wri
 
 Run the gates. Expected: `65/65 scenarios passed`.
 
-- [ ] **Step 8: README and commit**
+- [x] **Step 8: README and commit**
 
 Add to `sentinel/tests/vm/README.md` after the `write_refused` row:
 
@@ -6917,7 +6919,7 @@ Detection and the base image changed (Tasks 9–14, 18: `/var/tmp`, the module r
 
 **Risky steps:** `make e2e` is the first run of the commit ring, the identity binds and the nested `/var/tmp` under systemd 262 on btrfs. A `persistence-write` that does not come in test 05 is Task 18's (the daemon's journal says `N of M home binds in place, watched by identity` once the binds are up; none means the targets were no mount roots when it looked); a boot that stops before `generation N ready` is `aios-root.sh`'s (the log says which step). A failure is a finding for the *As built* notes and is fixed in its own commit before this one, never papered over.
 
-- [ ] **Step 1: The whole suite**
+- [x] **Step 1: The whole suite**
 
 Run:
 
@@ -6929,7 +6931,7 @@ cd .. && make check
 
 Expected: PASS throughout — fmt and clippy clean in both workspaces, every test, the eBPF object build (no build-host path), the static `sentineld` check, shellcheck (the nine new scenarios and `aios-root.sh` included), bats, `unit-check`, pytest.
 
-- [ ] **Step 2: Every VM scenario**
+- [x] **Step 2: Every VM scenario**
 
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest all 2>&1 | cat > ../build/s5-3-vmtest-all.log; tail -70 ../build/s5-3-vmtest-all.log`
 Expected: `65/65 scenarios passed` — the 56 after §2 plus `exe_on_namespace`, `exe_on_mount_root`, `lockdown_namespace`, `module_sources`, `module_autoload_user`, `exec_commit`, `stdio_socket_kernel`, `quarantine_sendmsg`, `write_refused_identity`. `ls sentinel/tests/vm/scenarios/*.sh | wc -l` prints 65, and `grep -c '^| \`' sentinel/tests/vm/README.md` prints 65. Note the `sentineld VmRSS after the storm` line `exec_commit` prints (both rings touched) for §3.9.
@@ -6946,7 +6948,7 @@ make e2e
 
 Expected: the ISO builds unprivileged; `make e2e` passes all 9 tests of `tests/e2e/test_e2e.py`, as after §2: test 03 sees `/var/tmp` as inode 256 on its own device, mode 1777, and the runtime file gone after the reboot; test 05's refused `touch` in the autostart bind raises `persistence-write`; the gen-2 apply reports its Sentinel lines; every reboot completes.
 
-- [ ] **Step 4: The kernel ABI notes**
+- [x] **Step 4: The kernel ABI notes**
 
 In `sentinel/crates/sentinel-ebpf/README.md` (find each place by its heading; §2's Task 15 edits the same file):
 
@@ -6985,7 +6987,7 @@ In `sentinel/crates/sentinel-ebpf/README.md` (find each place by its heading; §
 - `## Rule tables and the swap`: `MOUNTS` becomes `FILESYSTEMS` throughout; add after the numbered list: `An \`exe_on\` path resolves to the filesystem identity it is the root of (\`sentinel_sys::fileid::fs_root\`: a btrfs subvolume root, or a mount of a superblock's root); any other path is left out (critical \`exe-on-not-root\`). The pin watch re-resolves on every mount-table change and swaps the same rules in again when a path moved (S5 §3.1).`
 - `## Load sequence`: in the attach list add `process_exec` to the BTF tracepoints and the two write-access fexits to the tracing programs; add `HOME_BINDS` (the binds in place, by identity) to what a start writes.
 
-- [ ] **Step 5: The spec**
+- [x] **Step 5: The spec**
 
 In `docs/superpowers/specs/2026-12-02-sentinel-s5-design.md`:
 
@@ -7052,11 +7054,11 @@ Checked against the code at the end of §3.
 
 (Fill `<N>` from Step 2's line.)
 
-- [ ] **Step 6: The plan's status**
+- [x] **Step 6: The plan's status**
 
 In `docs/superpowers/plans/2026-12-04-sentinel-s5-3-detection-accuracy.md` (this plan), replace the first status line with `> **Status (<date>): complete.** Tasks 1–19 are done. The code is at \`<commit>\`: \`MAP_NAMES\` 28, \`LSM_PROGRAMS\` 40, \`PINNED_LINKS\` 51, \`OTHER_PROGRAMS\` 12, \`TRACING_PROGRAMS\` 8, \`KConfig\` 40 bytes, 65 VM scenarios. Where the text below differs, the code, \`sentinel/crates/sentinel-ebpf/README.md\` and the spec's §3 *As built* notes and §3.9 are current.` with the real date and commit.
 
-- [ ] **Step 7: Re-run the suite and commit**
+- [x] **Step 7: Re-run the suite and commit**
 
 Run: `make check`
 Expected: PASS (documentation only since Step 1).

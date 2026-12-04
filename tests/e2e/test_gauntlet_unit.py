@@ -1439,6 +1439,13 @@ GAUNTLET_ROWS = [
     "test_204_an_exec_from_var_tmp_would_be_denied_and_runs",
     "test_205_an_exec_of_a_deleted_file_is_denied",
     "test_206_reverse_shells_are_frozen_then_released_or_killed",
+    "test_207_ld_preload_and_ld_audit_on_a_short_lived_binary_alert",
+    "test_208_a_root_ptrace_attach_to_an_unrelated_process_alerts",
+    "test_209_the_keyboard_and_uinput_opens_alert",
+    "test_210_a_user_listener_on_all_addresses_alerts",
+    "test_211_a_write_through_a_symlink_into_a_home_bind_alerts",
+    "test_212_high_entropy_lookups_raise_the_dns_tunnel_detector",
+    "test_213_the_simulated_beacon_raises_exec_tmp_and_the_beacon_detector",
 ]
 
 

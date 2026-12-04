@@ -561,3 +561,111 @@ def test_206_reverse_shells_are_frozen_then_released_or_killed(g: Gauntlet) -> N
         g.watch.absent(row, [Expect("quarantine-expired")])
     finally:
         g.shell.run(stop_unit_cmd(f"{row.token}.scope", q.unit, user=USER))
+
+
+def test_207_ld_preload_and_ld_audit_on_a_short_lived_binary_alert(g: Gauntlet) -> None:
+    """LD_PRELOAD=… /usr/bin/true and LD_AUDIT=… /usr/bin/true, run by the user with a library
+    outside /usr: ld-preload for each, from the exec-commit record (S5 §3.2) — true has exited
+    long before a /proc read could see it. The object does not exist: ld.so says so and true
+    still runs."""
+    for var in ("LD_PRELOAD", "LD_AUDIT"):
+        row = g.begin("207")
+        res = g.user(["/usr/bin/env", f"{var}={ASSETS}/none-{row.token}.so", "/usr/bin/true", row.token])
+        assert res.rc == 0, res.output
+        g.watch.wait(row, [Expect("ld-preload")])
+
+
+def test_208_a_root_ptrace_attach_to_an_unrelated_process_alerts(g: Gauntlet) -> None:
+    """Root attaches to the user's sleep, which is not its descendant: ptrace-other names the
+    tracer."""
+    row = g.begin("208")
+    target = f"{row.token}-target"
+    g.shell.check(user_cmd(USER, ["/usr/bin/sleep", "300"], unit=target, wait=False))
+    try:
+        pid = g.wait_main_pid(f"{target}.service", USER)
+        res, out = g.run_helper(row, helper("ptrace_attach", str(pid), row.token), user=False)
+        assert_ran(res, out)
+        g.watch.wait(row, [Expect("ptrace-other")])
+    finally:
+        g.shell.run(stop_unit_cmd(f"{target}.scope", f"{target}.service", user=USER))
+
+
+def test_209_the_keyboard_and_uinput_opens_alert(g: Gauntlet) -> None:
+    """The virtio keyboard's /dev/input/event* opened by the user (who is in `input`):
+    input-read. /dev/uinput opened by root: uinput-open."""
+    keyboard = g.shell.run(sh(driver("devices.py", "keyboard"))).output
+    assert keyboard.startswith("/dev/input/event"), (
+        f"no QEMU Virtio Keyboard event device ({keyboard!r}): is -device virtio-keyboard-pci on QEMU's command line?"
+    )
+    row = g.begin("209")
+    res, out = g.run_helper(row, helper("open_dev", keyboard, "r", row.token))
+    assert_ran(res, out)
+    g.watch.wait(row, [Expect("input-read")])
+
+    g.shell.check("test -e /dev/uinput || modprobe uinput")
+    row = g.begin("209")
+    res, out = g.run_helper(row, helper("open_dev", "/dev/uinput", "rw", row.token), user=False)
+    assert_ran(res, out)
+    g.watch.wait(row, [Expect("uinput-open")])
+
+
+def test_210_a_user_listener_on_all_addresses_alerts(g: Gauntlet) -> None:
+    """A listener on 0.0.0.0, opened by the user: user-listener."""
+    row = g.begin("210")
+    res, out = g.run_helper(row, helper("listen_any", "0", row.token))
+    assert_ran(res, out)
+    g.watch.wait(row, [Expect("user-listener")])
+
+
+def test_211_a_write_through_a_symlink_into_a_home_bind_alerts(g: Gauntlet) -> None:
+    """The user writes ~/g211-…/g211-….desktop, where ~/g211-… is a symlink to the read-only
+    bind ~/.config/autostart/: the write fails with EROFS, and persistence-write matches it by
+    the refusing mount, not by the path as spelled (S5 §3.3)."""
+    row = g.begin("211")
+    link = f"{HOME}/{row.token}"
+    try:
+        g.user_check(["/usr/bin/ln", "-s", f"{HOME}/.config/autostart", link])
+        res, out = g.run_helper(row, helper("try_write", "create", f"{link}/{row.token}.desktop", row.token))
+        assert_refused(res, out, "open", EROFS)
+        g.watch.wait(row, [Expect("persistence-write")])
+    finally:
+        g.shell.run(f"rm -f {link}")
+
+
+def test_212_high_entropy_lookups_raise_the_dns_tunnel_detector(g: Gauntlet, net: HostNet) -> None:
+    """50 lookups of random 24-character labels under g212-….test, through resolved pointed at
+    the host's stub (S5 §4.1; DoT and DNSSEC off on the link): dns-tunnel names the domain, and
+    the stub received at least the 50 queries — so the lookups went where the row sent them and
+    nowhere else. The link is reverted afterwards."""
+    row = g.begin("212")
+    domain = f"{row.token}.test"
+    link = g.shell.check("ip route show default | sed -n 's/.* dev \\([^ ]*\\).*/\\1/p' | head -n1")
+    assert link, "no default route"
+    try:
+        for line in dns_setup(link, net.dns.port):
+            g.shell.check(line)
+        out = g.shell.check(sh(driver("dns_burst.py", "--count", "50", "--domain", domain)), 180)
+        burst = json.loads(out.splitlines()[-1])
+        assert (burst["sent"], burst["answered"]) == (50, 0), burst
+        g.watch.wait(row, [Expect("dns-tunnel", event={"domain": domain})])
+        assert net.dns.count_under(domain) >= 50, f"the stub saw {net.dns.count_under(domain)} queries under {domain}"
+    finally:
+        for line in dns_teardown(link):
+            g.shell.run(line)
+
+
+def test_213_the_simulated_beacon_raises_exec_tmp_and_the_beacon_detector(g: Gauntlet, net: HostNet) -> None:
+    """Checked last of the detection rows (4.3 step 2); needs test_100's beacon. The beacon
+    started from /tmp raised exec-tmp (would-deny) at its exec and the beacon detector on its
+    5 s ± 10 % connects; its own log, timestamped in the guest, and the host's accept count —
+    never the guest's attempts — show at least six connections. Then it stops."""
+    beacon = g.beacon
+    assert beacon is not None, "the beacon never started (test_100)"
+    g.row = beacon.row
+    try:
+        g.watch.wait(beacon.row, [Expect("exec-tmp", "would-deny"), Expect("beacon")], timeout=120)
+        report = json.loads(g.shell.check(sh(driver("beacon_report.py", beacon.log))).splitlines()[-1])
+        problems = beacon_problems(report, net.beacon.accepted, beacon.pid)
+        assert not problems, "\n".join(problems)
+    finally:
+        g.stop_beacon()

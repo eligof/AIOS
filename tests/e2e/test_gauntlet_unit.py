@@ -6,12 +6,14 @@ against fake CLIs, fake systemctl scripts and fake /proc and /sys trees. Part of
 from __future__ import annotations
 
 import errno
+import hashlib
 import importlib.util
 import io
 import json
 import os
 import random
 import re
+import shutil
 import signal
 import socket
 import struct
@@ -24,6 +26,7 @@ from typing import Callable
 
 import pytest
 
+from . import assets
 from . import rows
 from .assets import compile_helper, helper_names, is_static_elf
 from .hostnet import AcceptCounter, DnsStub, HostNet, nxdomain_reply, parse_question
@@ -879,6 +882,55 @@ def test_the_bash_reverse_shell_puts_its_stdio_on_the_socket_and_its_token_in_ar
     finally:
         shells.close()  # EOF on the socket: bash -i exits
         proc.wait(timeout=10)
+
+
+# --- assets.py: the image and the tool check ---------------------------------------------
+
+needs_xorriso = pytest.mark.skipif(shutil.which("xorriso") is None, reason="xorriso is not installed (pacman -S libisoburn)")
+
+
+@needs_xorriso
+def test_the_image_holds_static_helpers_drivers_and_their_sums(tmp_path: Path) -> None:
+    iso = assets.build_assets(tmp_path / "work")
+
+    assert iso == tmp_path / "work" / "assets.iso" and iso.is_file()
+    out = tmp_path / "extracted"
+    subprocess.run(
+        ["xorriso", "-osirrox", "on", "-indev", str(iso), "-extract", "/", str(out)], check=True, capture_output=True
+    )
+    subprocess.run(["chmod", "-R", "u+w", str(out)], check=True)  # Rock Ridge extracts read-only
+    helpers = sorted((out / "bin").iterdir())
+    assert [p.name for p in helpers] == helper_names()
+    assert all(is_static_elf(p) and os.access(p, os.X_OK) for p in helpers)
+    drivers = sorted(p.name for p in assets.DRIVERS_DIR.iterdir() if p.is_file() and p.suffix in (".py", ".sh"))
+    assert sorted(p.name for p in (out / "drivers").iterdir()) == drivers
+    subprocess.run(["sha256sum", "--quiet", "-c", "SHA256SUMS"], cwd=out, check=True)
+    assert "  bin/beacon\n" in (out / "SHA256SUMS").read_text()
+
+
+def test_sha256sums_lists_every_file_relative_and_sorted(tmp_path: Path) -> None:
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "b").write_bytes(b"x")
+    (tmp_path / "a").write_bytes(b"")
+
+    assert assets.sha256sums(tmp_path).splitlines() == [
+        f"{hashlib.sha256(b'').hexdigest()}  a",
+        f"{hashlib.sha256(b'x').hexdigest()}  bin/b",
+    ]
+
+
+def test_the_tool_check_names_what_the_host_lacks(tmp_path: Path) -> None:
+    assert assets.static_link_works("cc")
+    assert assets.tool_problems(which=lambda tool: None) == [
+        "xorriso is not installed (pacman -S libisoburn)",
+        "cc is not installed (pacman -S gcc)",
+    ]
+    broken = tmp_path / "cc"
+    broken.write_text("#!/bin/sh\nexit 1\n")
+    broken.chmod(0o755)
+    assert assets.tool_problems(which=lambda tool: f"/usr/bin/{tool}", cc=str(broken)) == [
+        f"{broken} cannot link a static binary: glibc's libc.a is missing"
+    ]
 
 
 # --- rows.py -----------------------------------------------------------------------------

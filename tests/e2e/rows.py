@@ -6,12 +6,14 @@ the budget, SysRq, shutdown and beacon arithmetic, and the failure dump."""
 
 from __future__ import annotations
 
+import datetime as dt
+import json
 import re
 import secrets
 import shlex
 import time
-from dataclasses import dataclass
-from typing import Callable, Sequence
+from dataclasses import dataclass, field
+from typing import Callable, Iterable, Sequence
 
 from .serial import Result
 
@@ -203,3 +205,217 @@ def dns_setup(link: str, port: int) -> list[str]:
 def dns_teardown(link: str) -> list[str]:
     """The link back to its defaults."""
     return [f"resolvectl revert {shlex.quote(link)}", "resolvectl flush-caches"]
+
+
+@dataclass(frozen=True)
+class Cursor:
+    """Where a row starts (S5 §4.2): the newest alert's hash and timestamp, and the journal's
+    last entry (for the failure dump)."""
+
+    alert: str
+    ts: str
+    journal: str
+
+
+# The alerts' cursor, then the journal's last entry with its cursor line.
+CURSOR_CMD = f"{shlex.join(driver('alerts.py', 'cursor'))}; journalctl -n1 -o cat --show-cursor --no-pager"
+
+
+def parse_cursor(output: str) -> Cursor:
+    alert = ts = journal = ""
+    for line in output.splitlines():
+        line = line.strip()
+        if not alert and line.startswith("{"):
+            head = json.loads(line)
+            alert, ts = head["hash"], head["ts"]
+        elif line.startswith("-- cursor: "):
+            journal = line.removeprefix("-- cursor: ")
+    if not alert:
+        raise AssertionError(f"no alert cursor in:\n{output}")
+    return Cursor(alert, ts, journal)
+
+
+def parse_alerts(output: str) -> list[dict]:
+    """The alerts drivers/alerts.py printed, one JSON object per line."""
+    return [json.loads(line) for line in (raw.strip() for raw in output.splitlines()) if line.startswith("{")]
+
+
+def alert_seconds(alert: dict) -> float:
+    """An alert's ts ("2026-12-04T12:00:01.500Z", UTC) in seconds since the epoch: the
+    daemon's clock, for intervals the console's latency must not blur."""
+    return dt.datetime.fromisoformat(alert["ts"].replace("Z", "+00:00")).timestamp()
+
+
+def summarize(alerts: Iterable[dict]) -> str:
+    lines = []
+    for a in alerts:
+        process = a.get("process") or {}
+        event = json.dumps(a.get("event") or {}, sort_keys=True)
+        lines.append(
+            f"  {a.get('rule')} {a.get('outcome')} pid={process.get('pid')} "
+            f"argv={process.get('argv', '')!r} event={event[:240]} message={a.get('message', '')[:160]!r}"
+        )
+    return "\n".join(lines) or "  (none)"
+
+
+@dataclass
+class Row:
+    """One gauntlet row: its token and cursor, the pids it announced, other strings that name
+    it in an alert (a quarantine id), and every alert it expects so far."""
+
+    name: str
+    token: str
+    cursor: Cursor
+    pids: set[int] = field(default_factory=set)
+    marks: list[str] = field(default_factory=list)
+    expected: list[Expect] = field(default_factory=list)
+
+    def carries(self, alert: dict) -> bool:
+        """Whether the alert is this row's: its process is one of the row's pids, or its
+        process (argv, unit), event or message names the token or a mark (S5 §4.2)."""
+        process = alert.get("process") or {}
+        if process.get("pid") in self.pids:
+            return True
+        text = json.dumps([process, alert.get("event"), alert.get("message", "")])
+        return any(t in text for t in (self.token, *self.marks))
+
+
+@dataclass(frozen=True)
+class Expect:
+    """One alert a row expects: its rule id, and its outcome and event fields where given. The
+    key is the row's pid or token (Row.carries), never the rule id alone (S5 §4.2) — except
+    where `where` replaces it for an alert that carries neither (a lockdown gap's length, PID
+    1 as the sender of systemctl kill's signal)."""
+
+    rule: str
+    outcome: str | None = None
+    event: dict = field(default_factory=dict)
+    where: Callable[[dict], bool] | None = None
+
+    def matches(self, alert: dict, row: Row) -> bool:
+        if alert.get("rule") != self.rule:
+            return False
+        if self.outcome is not None and alert.get("outcome") != self.outcome:
+            return False
+        event = alert.get("event") or {}
+        if any(event.get(k) != v for k, v in self.event.items()):
+            return False
+        return self.where(alert) if self.where is not None else row.carries(alert)
+
+
+def missing(alerts: Sequence[dict], row: Row, expects: Sequence[Expect]) -> list[Expect]:
+    return [e for e in expects if not any(e.matches(a, row) for a in alerts)]
+
+
+def found(alerts: Sequence[dict], row: Row, expect: Expect) -> list[dict]:
+    return [a for a in alerts if expect.matches(a, row)]
+
+
+def unexpected(alerts: Sequence[dict], row: Row, expects: Sequence[Expect]) -> list[dict]:
+    """The alerts that carry the row but match none of its expectations (the settle check)."""
+    return [a for a in alerts if row.carries(a) and not any(e.matches(a, row) for e in expects)]
+
+
+class AlertWatch:
+    """S5 §4.2's assertion loop over fetch(cursor) -> the alerts after it."""
+
+    def __init__(
+        self,
+        fetch: Callable[[Cursor], list[dict]],
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+        interval: float = 1.0,
+    ):
+        self.fetch, self.clock, self.sleep, self.interval = fetch, clock, sleep, interval
+
+    def wait(self, row: Row, expects: Sequence[Expect], timeout: float = 30.0, settle: float = 3.0) -> dict[str, list[dict]]:
+        """Poll until every expected alert is in, wait `settle`, read again, and fail if any
+        alert the row did not expect carried it. Returns the matching alerts by rule."""
+        row.expected.extend(expects)
+        deadline = self.clock() + timeout
+        while True:
+            alerts = self.fetch(row.cursor)
+            lacking = missing(alerts, row, expects)
+            if not lacking:
+                break
+            if self.clock() >= deadline:
+                raise AssertionError(
+                    f"{row.name}: no {', '.join(e.rule for e in lacking)} carrying {row.token} "
+                    f"(pids {sorted(row.pids)}) within {timeout:.0f}s; alerts since the cursor:\n"
+                    f"{summarize(alerts)}"
+                )
+            self.sleep(self.interval)
+        self.sleep(settle)
+        alerts = self.fetch(row.cursor)
+        extra = unexpected(alerts, row, row.expected)
+        if extra:
+            raise AssertionError(f"{row.name}: other alerts carried the row:\n{summarize(extra)}")
+        return {e.rule: found(alerts, row, e) for e in expects}
+
+    def absent(self, row: Row, expects: Sequence[Expect] = (), settle: float = 3.0) -> list[dict]:
+        """After `settle`: none of `expects` was raised, and nothing the row did not expect
+        carried it."""
+        self.sleep(settle)
+        alerts = self.fetch(row.cursor)
+        hits = [a for a in alerts if any(e.matches(a, row) for e in expects)]
+        if hits:
+            raise AssertionError(f"{row.name}: alerts that must not be:\n{summarize(hits)}")
+        extra = unexpected(alerts, row, row.expected)
+        if extra:
+            raise AssertionError(f"{row.name}: other alerts carried the row:\n{summarize(extra)}")
+        return alerts
+
+
+@dataclass(frozen=True)
+class Frozen:
+    """A quarantine a row caused (core spec §6): its id is the freezing alert's id."""
+
+    id: str
+    pid: int
+    unit: str
+    user: str | None
+    alert: dict
+
+    @property
+    def cgroup(self) -> str:
+        return f"{QUARANTINE_SLICE}/q-{self.id}"
+
+    @property
+    def record(self) -> str:
+        return f"{RUN_QUARANTINE}/{self.id}.json"
+
+
+# S5 §4.2's global invariants, checked after every row until the SysRq row.
+INVARIANT_PROPS = ("NRestarts", "MainPID", "ExecMainStartTimestampMonotonic", "ActiveState")
+FORBIDDEN_RULES = ("unclean-restart", "sensor-overflow", "lockdown-gap")
+
+
+@dataclass(frozen=True)
+class Invariants:
+    """The daemon the gauntlet started with, and the cursor of that moment."""
+
+    main_pid: str
+    start: str
+    cursor: Cursor
+
+
+def invariant_problems(base: Invariants, props: dict[str, str], alerts: Sequence[dict]) -> list[str]:
+    """What breaks S5 §4.2's global invariants: a restart, another daemon, a unit not active,
+    or an unclean-restart, sensor-overflow or lockdown-gap alert since the gauntlet started."""
+    problems = []
+    if props.get("NRestarts") != "0":
+        problems.append(f"NRestarts={props.get('NRestarts')}, want 0")
+    if props.get("MainPID") != base.main_pid:
+        problems.append(f"MainPID {base.main_pid} → {props.get('MainPID')}: the daemon was replaced")
+    if props.get("ExecMainStartTimestampMonotonic") != base.start:
+        problems.append(
+            f"ExecMainStartTimestampMonotonic {base.start} → {props.get('ExecMainStartTimestampMonotonic')}: "
+            "the daemon was started again"
+        )
+    if props.get("ActiveState") != "active":
+        problems.append(f"ActiveState={props.get('ActiveState')}, want active")
+    bad = [a for a in alerts if a.get("rule") in FORBIDDEN_RULES]
+    if bad:
+        problems.append(f"alerts since the gauntlet started:\n{summarize(bad)}")
+    return problems

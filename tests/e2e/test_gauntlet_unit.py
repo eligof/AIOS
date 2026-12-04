@@ -542,3 +542,185 @@ def test_the_dns_row_points_resolved_at_the_stub_and_back() -> None:
     assert "resolvectl domain enp0s2 '~.'" in lines
     assert "resolvectl dnsovertls enp0s2 no" in lines and "resolvectl dnssec enp0s2 no" in lines
     assert rows.dns_teardown("enp0s2") == ["resolvectl revert enp0s2", "resolvectl flush-caches"]
+
+
+def an_alert(
+    rule: str, outcome: str = "alerted", pid: int | None = None, argv: str = "", event: dict | None = None,
+    message: str = "", ts: str = "2026-12-04T12:00:00.000Z", id_: str = "A", unit: str = "",
+) -> dict:
+    alert = {"id": id_, "ts": ts, "rule": rule, "severity": "high", "outcome": outcome,
+             "event": event or {}, "message": message, "hash": "h"}
+    if pid is not None:
+        alert["process"] = {"pid": pid, "exe": "/x", "argv": argv, "uid": 1000, "unit": unit}
+    return alert
+
+
+def a_row(pids: set[int] | None = None) -> rows.Row:
+    return rows.Row("203", "g203-ab", rows.Cursor("h0", "2026-12-04T12:00:00.000Z", "s=1"), set(pids or ()))
+
+
+class FakeStore:
+    """alerts.py after <cursor>, growing on a schedule of (fake time, alert)."""
+
+    def __init__(self, clock: FakeClock, schedule: list[tuple[float, dict]]):
+        self.clock, self.schedule = clock, schedule
+        self.cursors: list[rows.Cursor] = []
+
+    def fetch(self, cursor: rows.Cursor) -> list[dict]:
+        self.cursors.append(cursor)
+        return [alert for t, alert in self.schedule if t <= self.clock.t]
+
+
+def test_the_cursor_holds_the_alert_hash_its_time_and_the_journal_cursor() -> None:
+    out = '{"hash": "abc", "ts": "2026-12-04T12:00:00.000Z"}\nsentineld: last line\n-- cursor: s=12;i=34\n'
+
+    assert rows.parse_cursor(out) == rows.Cursor("abc", "2026-12-04T12:00:00.000Z", "s=12;i=34")
+    assert rows.CURSOR_CMD == (
+        "/usr/bin/python3 -I /run/gauntlet/drivers/alerts.py cursor; "
+        "journalctl -n1 -o cat --show-cursor --no-pager"
+    )
+    with pytest.raises(AssertionError, match="no alert cursor"):
+        rows.parse_cursor("-- cursor: s=1\n")
+
+
+def test_alerts_are_read_one_per_line_with_their_time() -> None:
+    a, b = rows.parse_alerts(
+        '{"rule": "a", "ts": "2026-12-04T12:00:01.500Z"}\nnoise\n{"rule": "b", "ts": "2026-12-04T12:00:00.000Z"}\n'
+    )
+
+    assert rows.alert_seconds(a) - rows.alert_seconds(b) == 1.5
+    assert "exec-tmp would-deny pid=42" in rows.summarize([an_alert("exec-tmp", "would-deny", pid=42)])
+    assert rows.summarize([]) == "  (none)"
+
+
+def test_a_row_is_carried_by_its_pid_its_token_or_its_marks() -> None:
+    row = a_row({42})
+
+    assert row.carries(an_alert("exec-tmp", pid=42))
+    assert row.carries(an_alert("exec-tmp", pid=7, argv="/tmp/x g203-ab"))
+    assert row.carries(an_alert("reverse-shell", pid=7, unit="g203-ab.scope"))
+    assert row.carries(an_alert("config-changed", event={"commit": "g203-ab"}))
+    assert not row.carries(an_alert("exec-tmp", pid=7, argv="/tmp/y"))
+    row.marks.append("01JQ")
+    assert row.carries(an_alert("quarantine-expired", event={"quarantine": "01JQ"}))
+
+
+def test_an_expectation_needs_rule_outcome_event_and_the_rows_key() -> None:
+    row = a_row({42})
+    expect = rows.Expect("self-guard", "denied", event={"guard": "bpf-fd"})
+
+    assert expect.matches(an_alert("self-guard", "denied", pid=42, event={"guard": "bpf-fd"}), row)
+    assert not expect.matches(an_alert("self-guard", "denied", pid=42, event={"guard": "file"}), row)
+    assert not expect.matches(an_alert("self-guard", "alerted", pid=42, event={"guard": "bpf-fd"}), row)
+    # Never by rule id alone: another process's refusal is not this row's.
+    assert not expect.matches(an_alert("self-guard", "denied", pid=9, event={"guard": "bpf-fd"}), row)
+    pid1 = rows.Expect("self-guard", "denied", event={"guard": "signal"}, where=lambda a: a["process"]["pid"] == 1)
+    assert pid1.matches(an_alert("self-guard", "denied", pid=1, event={"guard": "signal"}), row)
+    assert not pid1.matches(an_alert("self-guard", "denied", pid=42, event={"guard": "signal"}), row)
+
+
+def test_unexpected_alerts_carry_the_row_but_match_no_expectation() -> None:
+    row = a_row({42})
+    alerts = [
+        an_alert("exec-tmp", "would-deny", pid=42),
+        an_alert("exec-deleted", "denied", pid=42),
+        an_alert("module-load", pid=9),
+    ]
+    expects = [rows.Expect("exec-tmp", "would-deny")]
+
+    assert rows.missing(alerts, row, expects) == []
+    assert [a["rule"] for a in rows.found(alerts, row, expects[0])] == ["exec-tmp"]
+    assert [a["rule"] for a in rows.unexpected(alerts, row, expects)] == ["exec-deleted"]
+    assert rows.missing(alerts, row, [rows.Expect("exec-tmp", "denied")]) == [rows.Expect("exec-tmp", "denied")]
+
+
+def test_the_watch_polls_until_the_alert_then_settles() -> None:
+    clock = FakeClock()
+    row = a_row({42})
+    store = FakeStore(clock, [(2.5, an_alert("exec-tmp", "would-deny", pid=42))])
+    watch = rows.AlertWatch(store.fetch, clock=clock.now, sleep=clock.sleep)
+
+    hits = watch.wait(row, [rows.Expect("exec-tmp", "would-deny")], timeout=10, settle=3)
+
+    assert [a["rule"] for a in hits["exec-tmp"]] == ["exec-tmp"]
+    assert clock.t == 6.0  # polls a second apart until 3 s, then the settle
+    assert row.expected == [rows.Expect("exec-tmp", "would-deny")]
+    assert set(store.cursors) == {row.cursor}
+
+
+def test_the_watch_times_out_with_what_it_saw() -> None:
+    clock = FakeClock()
+    store = FakeStore(clock, [(0, an_alert("module-load", pid=9))])
+    watch = rows.AlertWatch(store.fetch, clock=clock.now, sleep=clock.sleep)
+
+    with pytest.raises(AssertionError, match=r"no exec-tmp carrying g203-ab .* within 5s(.|\n)*module-load"):
+        watch.wait(a_row({42}), [rows.Expect("exec-tmp")], timeout=5)
+
+
+def test_the_settle_check_fails_on_another_alert_carrying_the_row() -> None:
+    clock = FakeClock()
+    store = FakeStore(clock, [
+        (0, an_alert("exec-tmp", "would-deny", pid=42)),
+        (1.5, an_alert("exec-deleted", "denied", pid=42)),
+    ])
+    watch = rows.AlertWatch(store.fetch, clock=clock.now, sleep=clock.sleep)
+
+    with pytest.raises(AssertionError, match="other alerts carried the row(.|\n)*exec-deleted"):
+        watch.wait(a_row({42}), [rows.Expect("exec-tmp", "would-deny")], settle=3)
+
+
+def test_a_later_step_of_a_row_does_not_flag_its_earlier_alerts() -> None:
+    clock = FakeClock()
+    row = a_row({42})
+    row.marks.append("Q1")
+    store = FakeStore(clock, [
+        (0, an_alert("reverse-shell", "frozen", pid=42)),
+        (10, an_alert("quarantine-expired", "killed", event={"quarantine": "Q1"})),
+    ])
+    watch = rows.AlertWatch(store.fetch, clock=clock.now, sleep=clock.sleep)
+
+    watch.wait(row, [rows.Expect("reverse-shell", "frozen")])
+    # The freeze alert carries the row too; the second step's settle check must not flag it.
+    watch.wait(row, [rows.Expect("quarantine-expired", "killed", event={"quarantine": "Q1"})], timeout=20)
+    assert clock.t == 13.0
+
+
+def test_absent_fails_on_a_forbidden_alert_and_on_an_unexpected_one() -> None:
+    clock = FakeClock()
+    row = a_row({42})
+
+    forbidden = rows.AlertWatch(
+        FakeStore(clock, [(0, an_alert("self-guard", pid=1, event={"guard": "signal"}))]).fetch,
+        clock=clock.now, sleep=clock.sleep,
+    )
+    with pytest.raises(AssertionError, match="must not be"):
+        forbidden.absent(row, [rows.Expect("self-guard", where=lambda a: a["process"]["pid"] == 1)])
+    carried = rows.AlertWatch(FakeStore(clock, [(0, an_alert("module-load", pid=42))]).fetch, clock=clock.now, sleep=clock.sleep)
+    with pytest.raises(AssertionError, match="other alerts carried the row"):
+        carried.absent(row)
+    assert rows.AlertWatch(FakeStore(clock, []).fetch, clock=clock.now, sleep=clock.sleep).absent(row) == []
+
+
+def test_a_quarantine_names_its_cgroup_and_record() -> None:
+    q = rows.Frozen("01JX", 42, "g206-ab.service", "tester", {})
+
+    assert q.cgroup == "/sys/fs/cgroup/aios-sentinel.slice/q-01JX"
+    assert q.record == "/run/aios-sentinel/quarantine/01JX.json"
+
+
+def test_the_invariants_name_every_breach() -> None:
+    base = rows.Invariants("812", "4123456", rows.Cursor("h", "2026-12-04T12:00:00.000Z", "s=1"))
+    good = {"NRestarts": "0", "MainPID": "812", "ExecMainStartTimestampMonotonic": "4123456", "ActiveState": "active"}
+
+    assert rows.INVARIANT_PROPS == ("NRestarts", "MainPID", "ExecMainStartTimestampMonotonic", "ActiveState")
+    assert rows.invariant_problems(base, good, []) == []
+    bad = {"NRestarts": "1", "MainPID": "990", "ExecMainStartTimestampMonotonic": "9", "ActiveState": "activating"}
+    problems = rows.invariant_problems(base, bad, [an_alert("unclean-restart"), an_alert("exec-tmp")])
+    assert problems[:4] == [
+        "NRestarts=1, want 0",
+        "MainPID 812 → 990: the daemon was replaced",
+        "ExecMainStartTimestampMonotonic 4123456 → 9: the daemon was started again",
+        "ActiveState=activating, want active",
+    ]
+    assert problems[4].startswith("alerts since the gauntlet started:") and "unclean-restart" in problems[4]
+    assert "exec-tmp" not in problems[4]

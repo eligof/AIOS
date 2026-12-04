@@ -570,7 +570,7 @@ Recorded at the end of S5 (spec `2026-12-02-sentinel-s5-design.md`; plans
   match filesystems, exec rules run on one exec-commit record, refused writes match the
   refusing mount, `/var/tmp` is a subvolume of its own, and `/usr` module loads are silent
   (S5 §3).
-- The gauntlet on the installed system found three bugs the VM suite could not, fixed in
+- The gauntlet on the installed system found five bugs the VM suite could not, fixed in
   S5 §4 (S5 §4.5): the cgroup guard refused `systemd-executor`'s attach to the unit's
   cgroup, so systemd could not restart a dead daemon and a crash held the lockdown until a
   reboot (the attach is now let through from a direct child of PID 1 running
@@ -578,7 +578,11 @@ Recorded at the end of S5 (spec `2026-12-02-sentinel-s5-design.md`; plans
   `mnt_get_write_access`, so a read of a home bind, which asks for atime write access, raises
   nothing; a refused BPF
   load that can only be a feature probe is the low `bpf-probe-refused`, not a critical
-  `self-guard`.
+  `self-guard`; the unit's `LogsDirectory=` gave it `Requires=` on the mount of `/var/log`,
+  so every shutdown stopped it and the guard refused the manager's signals (the daemon makes
+  its log directory now, and the unit requires no other unit); and systemd-shutdown's
+  private remount of every mount raised a critical `bpffs-tamper` (the pin watch raises
+  nothing while PID 1 runs systemd-shutdown).
 - §13's RSS budget is the daemon's own memory, `RssAnon + RssShmem`, at most 64 MiB;
   `VmRSS`, whose `RssFile` holds the `EVENTS` and `COMMITS` ring mappings, is reported, not
   limited. The CPU budget is unchanged.

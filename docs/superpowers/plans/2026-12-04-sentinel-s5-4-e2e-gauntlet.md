@@ -50,6 +50,8 @@ git switch s5/3-detection-accuracy && git switch -c s5/4-e2e-gauntlet
 
 14. **Controller decision after gauntlet run 1 (2026-12-04): the RSS budget is the daemon's own memory.** Core spec §13's 64 MiB applies to `RssAnon + RssShmem`. `VmRSS`, whose `RssFile` holds the `EVENTS` and `COMMITS` ring mappings, is reported in the budget row's message and in `budget.json`, not limited (`rows.own_rss_kib`, `rows.budget_summary`). Run 1 measured `VmRSS` 71.6 MiB: 41.6 MiB anon, 30.0 MiB file, 0 shmem. This refines 11's and 13(e)'s whole-`VmRSS` reading; spec §4.3 item 5 says the same.
 
+15. **Gauntlet run 2 (2026-12-04) and its fixes.** Row 700 first ran on the installed system in run 2 and found three things, fixed on this branch as Task 26 Step 4 says (each with a test first): the harness's shutdown probe held its tty across the serial getty's hangup (`c00c386`); the unit's `LogsDirectory=` gave it `Requires=var-log.mount`, so every shutdown stopped it (P4, `126bd35`: the unit drops it, the alert store makes its directory 0700, bats pins no stop-pulling directive); systemd-shutdown's private remount raised `bpffs-tamper` (P5, `7fe0bb9`). Step 2's counts are now `make e2e-unit` 134 passed, `sentinel-pkgbuild.bats` 17 tests and `vmtest all` 67/67 (run 1's fix added `guard_cgroup_restart`). Spec §4.5 records the run.
+
 **Gates (every task, before its commit):**
 
 ```bash
@@ -6910,12 +6912,12 @@ MSG
 
 The gauntlet runs only on an installed ISO: build it from this branch, run both suites, rerun the gauntlet alone, then record what the run showed — s4-v2 4.4: "§14's table: the simulated beacon replaces the Sliver row and its `make tools` fetch; `man` leaves the benign workload; the virtio keyboard and QMP become explicit; the new rows are added. §17 gets the S5 amendments."
 
-- [ ] **Step 1: The spec's §4 is s4-v2**
+- [x] **Step 1: The spec's §4 is s4-v2**
 
 Run: `grep -n '^### 4\.' docs/superpowers/specs/2026-12-02-sentinel-s5-design.md`
 Expected: `### 4.0 Fix first: the slice refuses a manual stop`, `### 4.1 Harness`, `### 4.2 Assertions`, `### 4.3 Order`, `### 4.4 Spec updates` (binding amendment 2). If the pre-council §4 is still there, replace it first: from `## 4. End-to-end gauntlet (S5b)` to the end of the file with `build/s5-staging/s4-v2.md`, in its own commit `docs(sentinel): S5 §4 as revised by the council re-run of 2026-12-04`.
 
-- [ ] **Step 2: The whole check and the VM scenarios**
+- [x] **Step 2: The whole check and the VM scenarios**
 
 Run: `make check`
 Expected: PASS — fmt, clippy and tests for both Rust workspaces, the eBPF build, shellcheck (the three driver scripts included), bats (`sentinel-pkgbuild.bats` 15 tests), unit-check, and `make e2e-unit` (`133 passed`; one skip without xorriso).
@@ -6923,19 +6925,19 @@ Expected: PASS — fmt, clippy and tests for both Rust workspaces, the eBPF buil
 Run: `cd sentinel && cargo run -q -p xtask -- vmtest all 2>&1 | cat > ../build/s5-4-vmtest.log; tail -3 ../build/s5-4-vmtest.log; cd ..`
 Expected: `66/66 scenarios passed` (this plan changes nothing under `sentinel/`; the gate proves the tree the ISO is built from).
 
-- [ ] **Step 3: Build the ISO from this branch**
+- [x] **Step 3: Build the ISO from this branch**
 
 Run: `PATH="$PWD/build/hosttools/bin:$PWD/build/hosttools/root/usr/bin:$PATH" make iso SUDO=`
 Expected: mkarchiso finishes, and `ls -t out/aios-*.iso | head -n1` names an ISO built now (unprivileged build, archiso ≥ 89 from `build/hosttools`).
 
-- [ ] **Step 4: Both suites**
+- [x] **Step 4: Both suites**
 
 Run: `make e2e 2>&1 | tee build/e2e-run.log | tail -n 60`
 Expected: the base suite `9 passed`, then the gauntlet `24 passed`; `build/e2e/gauntlet/budget.json` exists; the gauntlet's disk (`build/e2e/gauntlet/disk.qcow2`) was deleted after the pass. A `serial-attempt<N>.log` in either workdir means an install started over on a network step: say so in the PR.
 
 If a row fails: read `build/e2e/gauntlet/dumps/<test>.txt` and `build/e2e/gauntlet/serial.log`, and use superpowers:systematic-debugging before changing anything. A harness defect (a wrong expectation, a quoting slip, a timing bound) is fixed in `tests/e2e/` with a unit test in `test_gauntlet_unit.py` that shows it first. A Sentinel defect a row found is fixed on this branch with a test at the lowest layer that shows it (a `cargo test`, or a VM scenario in `sentinel/tests/vm/` run with `cd sentinel && cargo run -q -p xtask -- vmtest <name>`), in its own commit, before the row is rerun; rebuild the ISO after a change to anything it installs. The budget row's failure (binding amendment 11) and a design question a row raises go to the controller instead.
 
-- [ ] **Step 5: The gauntlet alone**
+- [x] **Step 5: The gauntlet alone**
 
 Run: `make e2e-gauntlet 2>&1 | tail -n 40`
 Expected: `24 passed` on a fresh install.
@@ -7115,7 +7117,7 @@ and `rm build/s5-4-section14.md build/s5-4-section17.md`.
 Run: `grep -n 'Sliver' docs/superpowers/specs/2026-11-12-sentinel-core-design.md`
 Expected: only lines outside §14 (the §1/§2 goals text) and the new "replaces the Sliver implant" sentences; no `make tools` fetch line.
 
-- [ ] **Step 8: Check and commit**
+- [x] **Step 8: Check and commit**
 
 Run: `make check`
 Expected: PASS (documentation only).

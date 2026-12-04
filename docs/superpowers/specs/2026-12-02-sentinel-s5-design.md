@@ -1277,10 +1277,19 @@ system, which the VM suite could not see, and what their fixes leave open.
   (harness, fixed); row 500 measured `VmRSS` over 64 MiB, which led to amendment 14. Idle
   budget: CPU 0.08 % of one core over 60 s; `VmRSS` 71.6 MiB, of it 41.6 MiB anonymous,
   30.0 MiB file (the ring mappings), no shmem.
-- **Run 2** (final, on the fixes): <!-- gauntlet run 2: TO FILL -->
+- **Run 2** (`126bd35`, 2026-12-04): on the run-1 fixes, the Base ISO suite 9 of 9 and the
+  gauntlet 23 of 24, twice: row 700 first lost its probe's line (the harness held the tty,
+  below), then the shutdown raised P4 and P5. On their fixes, `make e2e`: the Base ISO
+  suite 9 of 9, the gauntlet 24 of 24; then `make e2e-gauntlet` alone, on a fresh install,
+  24 of 24. Idle budget (`make e2e`): CPU 0.06 % of one core over 60 s; own memory
+  (`RssAnon + RssShmem`) 46.2 MiB; `VmRSS` 76.3 MiB, of it 30.0 MiB file (the ring
+  mappings), no shmem (the gauntlet alone: 0.07 %, 45.9 MiB, 75.9 MiB). Each gauntlet
+  install started over once or twice at step 1, whose network check ran before QEMU's user
+  network answered (`serial-attempt<N>.log`); step 1 changes nothing on the disk.
 
 *Found by the gauntlet, and fixed.* The VM suite runs the daemon with no systemd, no login
-and no user manager; these three needed the installed system.
+and no user manager; these five needed the installed system (P1–P3 in run 1, P4–P5 in
+run 2).
 
 - **P1, critical: systemd could not restart a dead daemon** (`fbe7e44`). systemd 262 spawns
   `systemd-executor` into the unit's cgroup (PID 1's `CLONE_INTO_CGROUP`, exempt), and the
@@ -1307,6 +1316,27 @@ and no user manager; these three needed the installed system.
   instructions of a kprobe, tracepoint or perf_event program can only be a feature probe
   (it can neither observe nor blind) and raises the low `bpf-probe-refused`. VM scenario
   `guard_bpf_calls`.
+- **P4: every shutdown stopped the daemon's unit** (`126bd35`). `LogsDirectory=aios/sentinel`
+  gives a unit `Requires=` and `After=` on the mounts its path needs (systemd.exec's implicit
+  dependencies, whatever `DefaultDependencies=` says), here `var-log.mount`. The shutdown
+  stops that mount and `Requires=` carries the stop to `aios-sentinel.service`: the manager
+  walked its stop states — SIGTERM, SIGKILL, SIGTERM, SIGKILL — each refused by §1's guard
+  as a critical `self-guard` alert, at every reboot, and the unit counted as stopped while
+  the daemon ran on (§2.2's "the manager never stops sentineld" did not hold). The unit sets
+  no `LogsDirectory=` now; the alert store makes `/var/log/aios/sentinel` itself, mode 0700;
+  bats pins that the unit sets no directive that requires another unit or makes one stop it
+  (`Requires`, `BindsTo`, `PartOf`, `RequiresMountsFor`, the `*Directory=` settings, …).
+- **P5: systemd-shutdown's first act raised `bpffs-tamper`** (`7fe0bb9`). Before its SIGTERM
+  broadcast, systemd-shutdown makes every mount private (`mount(NULL, "/", NULL,
+  MS_REC|MS_PRIVATE)`, since systemd 253). The guard lets PID 1 as systemd-shutdown change
+  propagation, but the daemon still runs then, and its pin watch saw the peer groups of the
+  mounts its pins hang on drop to 0: a critical alert at every reboot. While PID 1 runs the
+  recorded systemd-shutdown, the watch re-guards the mounts as they are and raises nothing
+  (`Daemon::on_pin_watch`, a unit test).
+- **Harness: the reboot row's probe held its tty** (`c00c386`). `serial-getty@ttyS0` stops
+  during the shutdown and its `TTYVHangup=yes` hangs the tty up; the probe's fd, opened at
+  arming, then wrote `EIO` and its line was lost. It opens the tty only to write, as the
+  SysRq probe does.
 
 *Known limits and accepted costs.*
 

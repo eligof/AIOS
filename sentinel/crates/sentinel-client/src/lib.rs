@@ -48,6 +48,40 @@ pub fn is_timeout(e: &anyhow::Error) -> bool {
     })
 }
 
+/// The largest reply frame the client reads (S5 §3.7, review finding F10).
+/// A reply that grows past it without its NUL is an error of its own, not a
+/// wait until the timeout. The daemon caps requests at 1 MiB; no reply it
+/// builds comes near this.
+pub const MAX_REPLY: usize = 16 << 20;
+
+/// A reply that arrived but cannot be used (review finding F10): the daemon
+/// is there and answered, so this is neither "not running" nor "no answer".
+#[derive(Debug)]
+pub enum BadReply {
+    /// No NUL within the limit, in bytes.
+    TooLarge(usize),
+    /// The frame is not JSON.
+    Malformed(String),
+}
+
+impl std::fmt::Display for BadReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BadReply::TooLarge(limit) => {
+                write!(f, "the reply grew past {limit} bytes without ending")
+            }
+            BadReply::Malformed(e) => write!(f, "the reply is not valid JSON: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for BadReply {}
+
+/// Is `e` a reply that arrived but cannot be used?
+pub fn is_bad_reply(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<BadReply>().is_some()
+}
+
 /// The rule files directly in `dir` (not recursive), name -> contents: the `files` parameter
 /// of `LoadGeneration`. The same predicate `load_dir` applies
 /// ([`sentinel_rules::is_rule_file_name`]).
@@ -130,10 +164,17 @@ impl Client {
 
     fn read_frame(&mut self) -> Result<Value> {
         let mut buf = [0u8; 8192];
+        // Bytes already searched for the NUL: each read is searched once.
+        let mut scanned = 0;
         loop {
-            if let Some(i) = self.pending.iter().position(|b| *b == 0) {
-                let frame: Vec<u8> = self.pending.drain(..=i).collect();
-                return Ok(serde_json::from_slice(&frame[..frame.len() - 1])?);
+            if let Some(i) = self.pending[scanned..].iter().position(|b| *b == 0) {
+                let frame: Vec<u8> = self.pending.drain(..=scanned + i).collect();
+                return serde_json::from_slice(&frame[..frame.len() - 1])
+                    .map_err(|e| anyhow::Error::new(BadReply::Malformed(e.to_string())));
+            }
+            scanned = self.pending.len();
+            if scanned > MAX_REPLY {
+                return Err(anyhow::Error::new(BadReply::TooLarge(MAX_REPLY)));
             }
             let n = self.sock.read(&mut buf)?;
             if n == 0 {
@@ -269,5 +310,41 @@ mod tests {
         })
         .unwrap();
         assert_eq!(seen, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn a_malformed_reply_is_a_bad_reply() {
+        let d = tempfile::tempdir().unwrap();
+        let path = serve(d.path(), vec!["{not json"]);
+        let mut c = Client::connect(&path).unwrap();
+        let e = c.call_raw("Status", serde_json::json!({})).unwrap_err();
+        assert!(is_bad_reply(&e), "{e}");
+        assert!(!is_timeout(&e));
+    }
+
+    #[test]
+    fn an_endless_reply_is_a_bad_reply_not_a_hang() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("s.sock");
+        let l = UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut b = [0u8; 4096];
+            let _ = s.read(&mut b);
+            let chunk = vec![b'x'; 1 << 20];
+            for _ in 0..=(MAX_REPLY >> 20) {
+                if s.write_all(&chunk).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut c = Client::connect(&path.to_string_lossy()).unwrap();
+        c.set_timeout(Some(std::time::Duration::from_secs(20)))
+            .unwrap();
+        let e = c.call_raw("Status", serde_json::json!({})).unwrap_err();
+        assert!(
+            matches!(e.downcast_ref::<BadReply>(), Some(BadReply::TooLarge(_))),
+            "{e}"
+        );
     }
 }

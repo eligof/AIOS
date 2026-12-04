@@ -607,7 +607,8 @@ impl Daemon {
                     continue;
                 }
             };
-            let pids = k.cgroup_procs(&cgroup).unwrap_or_default();
+            let procs = k.cgroup_procs(&cgroup).ok();
+            let pids = procs.clone().unwrap_or_default();
             let (mut q, orphan) = match records.remove(id) {
                 Some(q) => (q, false),
                 None => (
@@ -629,6 +630,11 @@ impl Daemon {
             // has a new id.
             q.cgroup = cgroup;
             q.cgroup_id = cgroup_id;
+            // And so are its processes: a recorded one killed in the freezer
+            // is gone, and its pid may be another process's now (F3).
+            if let Some(p) = procs {
+                q.pids = p;
+            }
             if !q.killed {
                 if let Err(e) = k.cgroup_freeze(&q.cgroup, true) {
                     eprintln!("sentineld: adopting quarantine {id}: {e}");
@@ -650,8 +656,9 @@ impl Daemon {
                 let mut a = self.blank_alert("quarantine-orphan", "critical", "frozen");
                 a.ts = Self::format_ts(k.wall_ms());
                 a.message = format!(
-                    "quarantine cgroup {} had no record: adopted, and killed in {} unless \
-                     released",
+                    "quarantine cgroup {} had no record: adopted; it cannot be released (where \
+                     its processes came from is unknown) and is killed at its deadline, in {}, \
+                     unless an operator kills it first",
                     q.cgroup, self.config.service_freeze_timeout
                 );
                 a.event = serde_json::json!({
@@ -1440,10 +1447,12 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
         let tmp2 = tempfile::tempdir().unwrap();
         let (mut d2, _unused) = daemon(tmp2.path());
         with_run(&mut d2, tmp.path());
+        k.cgroup_pids.insert(q.cgroup.clone(), q.pids.clone());
         k.calls.clear();
         k.advance_ms(3_000);
         assert_eq!(d2.adopt_quarantines(k.as_mut()), 1);
         let got = d2.quarantines.get(&q.alert_id).expect("adopted");
+        assert_eq!(got.pids, q.pids);
         assert_eq!(
             got.deadline_ns, q.deadline_ns,
             "the deadline is kept, not restarted"
@@ -1464,6 +1473,32 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
             .alerts
             .iter()
             .any(|a| a.rule == "quarantine-orphan"));
+    }
+
+    #[test]
+    fn adoption_takes_a_records_pids_from_the_cgroup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d1, mut k) = daemon(tmp.path());
+        with_run(&mut d1, tmp.path());
+        k.pid_cgroups.insert(200, SERVICE.to_string());
+        d1.on_event(&exec_event(200), k.as_mut());
+        let q = d1.quarantines.list()[0].clone();
+        assert!(q.pids.contains(&200));
+        drop(d1);
+        // 200 was killed in the freezer while no daemon ran.
+        k.cgroup_pids.insert(q.cgroup.clone(), Vec::new());
+        let tmp2 = tempfile::tempdir().unwrap();
+        let (mut d2, _unused) = daemon(tmp2.path());
+        with_run(&mut d2, tmp.path());
+        assert_eq!(d2.adopt_quarantines(k.as_mut()), 1);
+        let got = d2.quarantines.get(&q.alert_id).expect("adopted").clone();
+        assert!(got.pids.is_empty(), "{:?}", got.pids);
+        assert_eq!(got.original, q.original, "where they came from is kept");
+        assert_eq!(
+            d2.run.as_ref().unwrap().records().0[&q.alert_id],
+            got,
+            "and the record says so"
+        );
     }
 
     #[test]
@@ -1490,6 +1525,15 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
             .find(|a| a.rule == "quarantine-orphan")
             .expect("an orphan is news");
         assert_eq!(a.severity, "critical");
+        assert!(
+            a.message.ends_with(
+                "it cannot be released (where its processes came from is unknown) and is \
+                 killed at its deadline, in 30s, unless an operator kills it first"
+            ),
+            "{}",
+            a.message
+        );
+        assert!(!a.message.contains("unless released"), "{}", a.message);
         assert_eq!(
             d.run.as_ref().unwrap().records().0["ORPHAN"],
             q,

@@ -238,11 +238,17 @@ pub fn release(k: &mut dyn Kernel, q: &Quarantine) -> Result<(), KernelError> {
             q.alert_id
         )));
     }
+    // Only the recorded processes the quarantine still holds, read while it
+    // is frozen and before anything changes (S5 §2 review, F3): a process
+    // killed in the freezer leaves a pid the kernel may give to an unrelated
+    // process, and moving that by number would put it into the recorded
+    // origin -- a user-delegated cgroup, whose user may cgroup.kill it.
+    let held = k.cgroup_procs(&q.cgroup)?;
     k.quarantine_remove(q.cgroup_id)?;
     k.cgroup_freeze(&q.cgroup, false)?;
-    for pid in &q.pids {
+    for pid in q.pids.iter().filter(|p| held.contains(p)) {
         if let Some(from) = q.original.get(pid) {
-            // A process that exited while frozen cannot be moved; that is not
+            // A process that exits before it is moved cannot be; that is not
             // a failure of the release.
             let _ = k.cgroup_attach(from, *pid);
         }
@@ -476,6 +482,7 @@ mod tests {
     fn release_unfreezes_restores_cgroups_and_clears_the_map() {
         let (t, mut k, src) = setup();
         let q = freeze(&mut k, &t, &src, "A4", 200, false).unwrap();
+        k.cgroup_pids.insert(q.cgroup.clone(), q.pids.clone());
         k.calls.clear();
         release(&mut k, &q).expect("release succeeds");
         assert!(!k.frozen.contains(&q.cgroup));
@@ -487,6 +494,31 @@ mod tests {
             k.calls
         );
         assert!(k.calls.contains(&format!("cgroup_remove {}", q.cgroup)));
+    }
+
+    #[test]
+    fn release_moves_only_the_recorded_processes_the_quarantine_still_holds() {
+        let (t, mut k, src) = setup();
+        let q = freeze(&mut k, &t, &src, "A5", 200, false).unwrap();
+        assert_eq!(q.pids, vec![200, 201]);
+        // 200's owner killed it in the freezer; its pid may now name an
+        // unrelated process anywhere. The quarantine holds 201 only.
+        k.cgroup_pids.insert(q.cgroup.clone(), vec![201]);
+        k.calls.clear();
+        release(&mut k, &q).expect("release succeeds");
+        assert!(
+            k.calls
+                .contains(&"cgroup_attach /user.slice/session-2.scope 201".to_string()),
+            "{:?}",
+            k.calls
+        );
+        assert!(
+            !k.calls
+                .iter()
+                .any(|c| c.starts_with("cgroup_attach") && c.ends_with(" 200")),
+            "a pid the quarantine no longer holds is not moved: {:?}",
+            k.calls
+        );
     }
 
     #[test]

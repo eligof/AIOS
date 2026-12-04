@@ -5,9 +5,13 @@ against fake CLIs, fake systemctl scripts and fake /proc and /sys trees. Part of
 
 from __future__ import annotations
 
+import importlib.util
 import json
+import os
 import socket
 import struct
+import subprocess
+import sys
 import textwrap
 import time
 from pathlib import Path
@@ -241,3 +245,167 @@ def test_host_net_opens_every_listener_and_closes_them_all() -> None:
     for port in ports:
         with pytest.raises(ConnectionRefusedError):
             socket.create_connection(("127.0.0.1", port), timeout=5)
+
+
+# --- the guest drivers (gauntlet/drivers) ------------------------------------------------
+
+DRIVERS = HERE / "gauntlet" / "drivers"
+
+
+def run_driver(name: str, *args: str, env: dict[str, str] | None = None, timeout: float = 60) -> subprocess.CompletedProcess[str]:
+    """A driver as the guest runs it: python3 -I <driver> ARGS."""
+    return subprocess.run(
+        [sys.executable, "-I", str(DRIVERS / name), *args], capture_output=True, text=True, timeout=timeout, env=env
+    )
+
+
+def load_driver(name: str):
+    """A driver as a module, for its functions."""
+    spec = importlib.util.spec_from_file_location(f"gauntlet_driver_{name.removesuffix('.py')}", DRIVERS / name)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# `sentinel alerts --json [--since TS] [--limit N]` as the daemon answers it: the store in
+# order, ts >= since, the newest N; every call logged.
+FAKE_SENTINEL = """
+import json, os, sys
+args = sys.argv[1:]
+if os.environ.get("FAKE_SENTINEL_DOWN"):
+    print("Error: cannot connect to /run/aios-sentinel/varlink: No such file or directory", file=sys.stderr)
+    sys.exit(1)
+assert args[:2] == ["alerts", "--json"], args
+with open(os.environ["FAKE_SENTINEL_LOG"], "a") as f:
+    f.write(" ".join(args) + "\\n")
+alerts = json.load(open(os.environ["FAKE_SENTINEL_ALERTS"]))
+opts = dict(zip(args[2::2], args[3::2]))
+if "--since" in opts:
+    alerts = [a for a in alerts if a["ts"] >= opts["--since"]]
+if "--limit" in opts:
+    alerts = alerts[-int(opts["--limit"]):]
+print(json.dumps(alerts, indent=2))
+"""
+
+
+def stored(i: int, ts: str, rule: str, severity: str = "medium", **extra: object) -> dict:
+    """An alert as `sentinel alerts --json` prints it, context and all."""
+    return {
+        "id": f"A{i}", "ts": ts, "rule": rule, "severity": severity, "action": "alert", "mode": "enforce",
+        "outcome": "alerted", "event": {"on": "exec"}, "context": [{"pad": "x" * 200}],
+        "ancestors": [{"pid": 1, "exe": "/usr/lib/systemd/systemd", "uid": 0}],
+        "prev_hash": f"h{i - 1}", "hash": f"h{i}", **extra,
+    }
+
+
+@pytest.fixture
+def cli(tmp_path: Path) -> Callable[[list[dict]], tuple[list[str], dict[str, str], Path]]:
+    """A fake sentinel serving `alerts`: returns the driver's --cli args, its env, its call log."""
+
+    def serve(alerts: list[dict]) -> tuple[list[str], dict[str, str], Path]:
+        exe = tmp_path / "sentinel"
+        exe.write_text(f"#!{sys.executable}\n{FAKE_SENTINEL}")
+        exe.chmod(0o755)
+        (tmp_path / "alerts.json").write_text(json.dumps(alerts))
+        log = tmp_path / "calls.log"
+        env = {**os.environ, "FAKE_SENTINEL_ALERTS": str(tmp_path / "alerts.json"), "FAKE_SENTINEL_LOG": str(log)}
+        return ["--cli", str(exe)], env, log
+
+    return serve
+
+
+def lines(proc: subprocess.CompletedProcess[str]) -> list[dict]:
+    return [json.loads(line) for line in proc.stdout.splitlines()]
+
+
+def test_the_cursor_is_the_newest_alerts_hash_and_time(cli) -> None:
+    args, env, log = cli([stored(1, "2026-12-04T12:00:00.000Z", "a"), stored(2, "2026-12-04T12:00:01.000Z", "b")])
+
+    proc = run_driver("alerts.py", *args, "cursor", env=env)
+
+    assert (proc.returncode, json.loads(proc.stdout)) == (0, {"hash": "h2", "ts": "2026-12-04T12:00:01.000Z"})
+    assert log.read_text() == "alerts --json --limit 1\n"
+    args, env, _ = cli([])
+    assert json.loads(run_driver("alerts.py", *args, "cursor", env=env).stdout) == {
+        "hash": "0" * 64, "ts": "1970-01-01T00:00:00.000Z"
+    }
+
+
+def test_after_asks_from_a_minute_before_and_prints_what_follows_compactly(cli) -> None:
+    args, env, log = cli([
+        stored(1, "2026-12-04T11:59:00.000Z", "module-load"),
+        stored(2, "2026-12-04T12:00:00.000Z", "camera-open", "low"),
+        # Raised after A2 but stamped a little earlier: a --since of A2's ts would miss it.
+        stored(3, "2026-12-04T11:59:59.900Z", "exec-tmp", process={"pid": 42, "exe": "/tmp/x", "argv": "/tmp/x g203-ab", "uid": 1000}),
+        stored(4, "2026-12-04T12:00:02.000Z", "exec-shm", "high"),
+    ])
+
+    proc = run_driver("alerts.py", *args, "after", "h2", "2026-12-04T12:00:00.000Z", env=env)
+
+    alerts = lines(proc)
+    assert [a["id"] for a in alerts] == ["A3", "A4"]
+    assert all({"context", "ancestors", "prev_hash"}.isdisjoint(a) for a in alerts)
+    assert alerts[0]["process"]["argv"] == "/tmp/x g203-ab" and alerts[0]["hash"] == "h3"
+    assert log.read_text() == "alerts --json --since 2026-12-04T11:59:00.000Z\n"
+    filtered = run_driver("alerts.py", *args, "after", "h2", "2026-12-04T12:00:00.000Z", "--rule", "exec-shm", env=env)
+    assert [a["id"] for a in lines(filtered)] == ["A4"]
+    everything = run_driver("alerts.py", *args, "after", "0" * 64, "1970-01-01T00:00:00.000Z", env=env)
+    assert len(lines(everything)) == 4
+
+
+def test_a_cursor_not_among_the_alerts_exits_3(cli) -> None:
+    args, env, _ = cli([stored(1, "2026-12-04T12:00:00.000Z", "a")])
+
+    proc = run_driver("alerts.py", *args, "after", "nope", "2026-12-04T12:00:00.000Z", env=env)
+
+    assert proc.returncode == 3 and json.loads(proc.stdout)["error"] == "cursor not among the alerts"
+
+
+def test_since_boot_keeps_this_boots_alerts_at_or_above_a_severity(cli, tmp_path: Path) -> None:
+    stat = tmp_path / "stat"
+    stat.write_text("cpu  1 2 3\nbtime 1796385600\nprocesses 9\n")  # 2026-12-04T12:00:00Z
+    args, env, log = cli([
+        stored(1, "2026-12-04T11:58:00.000Z", "module-load"),  # the boot before
+        stored(2, "2026-12-04T12:00:05.000Z", "exe-on-root-gone", "low"),
+        stored(3, "2026-12-04T12:00:06.000Z", "input-read", "high"),
+    ])
+
+    medium = run_driver("alerts.py", *args, "--stat", str(stat), "since-boot", "--min", "medium", env=env)
+    every = run_driver("alerts.py", *args, "--stat", str(stat), "since-boot", env=env)
+
+    assert [a["id"] for a in lines(medium)] == ["A3"]
+    assert [a["id"] for a in lines(every)] == ["A2", "A3"]
+    assert log.read_text().splitlines()[0] == "alerts --json --since 2026-12-04T12:00:00.000Z"
+
+
+def test_window_keeps_the_alerts_between_two_times(cli, tmp_path: Path) -> None:
+    stat = tmp_path / "stat"
+    stat.write_text("btime 1796385600\n")
+    args, env, _ = cli([
+        stored(1, "2026-12-04T11:50:00.000Z", "exec-tmp"),  # before the reboot was asked for
+        stored(2, "2026-12-04T11:55:00.000Z", "exe-on-root-gone", "low"),  # the shutdown
+        stored(3, "2026-12-04T11:55:01.000Z", "module-load"),  # the shutdown
+        stored(4, "2026-12-04T12:00:09.000Z", "module-load"),  # the next boot
+    ])
+
+    proc = run_driver(
+        "alerts.py", *args, "--stat", str(stat), "window", "2026-12-04T11:54:00.000Z", "boot", "--min", "medium", env=env
+    )
+
+    assert [a["id"] for a in lines(proc)] == ["A3"]
+
+
+def test_an_unreachable_daemon_fails_the_driver_with_its_message(cli) -> None:
+    args, env, _ = cli([])
+
+    proc = run_driver("alerts.py", *args, "cursor", env={**env, "FAKE_SENTINEL_DOWN": "1"})
+
+    assert proc.returncode != 0 and "cannot connect" in proc.stderr
+
+
+def test_the_drivers_times_are_the_daemons_format() -> None:
+    alerts = load_driver("alerts.py")
+
+    assert alerts.iso(1796385601.5) == "2026-12-04T12:00:01.500Z"
+    assert alerts.minus("2026-12-04T12:00:00.000Z", 60) == "2026-12-04T11:59:00.000Z"
+    assert alerts.minus("1970-01-01T00:00:00.000Z", 60) == "1970-01-01T00:00:00.000Z"

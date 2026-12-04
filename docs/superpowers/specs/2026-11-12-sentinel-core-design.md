@@ -301,7 +301,7 @@ Rule validation errors fail the plan like any manifest error. The diff prints a 
 - `packaging/aios-sentinel/PKGBUILD` builds the workspace (`cargo xtask build --release`) and installs `/usr/bin/sentineld`, `/usr/bin/sentinel` and `/usr/lib/systemd/system/aios-sentinel.service`. Added to the Makefile `PACKAGES` and to the AIOS core package set; the unit joins the services AIOS always enables.
 - Build host needs: the nightly toolchain pinned by `sentinel/rust-toolchain.toml` (with `rust-src`) and `bpf-linker` at a pinned version. `make tools` installs both without root (`rustup toolchain install`, `cargo install --locked`).
 - `aios-sentinel.service`: `Type=notify` (ready once programs are attached and the first heartbeat is written), `DefaultDependencies=no`, `After=local-fs.target`, `Before=sysinit.target network-pre.target`, `Wants=network-pre.target`, `RefuseManualStop=yes`, `Restart=always`, `RestartSec=1`, `OOMScoreAdjust=-1000`, `WantedBy=sysinit.target`. Starting before the network and before any login means a home-directory autostart is watched from its first instruction.
-- `/var/log/aios/sentinel/` is created by the unit (`LogsDirectory=aios/sentinel`, mode 0700).
+- `/var/log/aios/sentinel/` is created by `sentineld` (mode 0700). The unit sets no `LogsDirectory=`: that adds `Requires=` on the mount of `/var/log`, whose stop at every shutdown reached the unit (S5 §4.5).
 
 ### 11.5 Health check
 

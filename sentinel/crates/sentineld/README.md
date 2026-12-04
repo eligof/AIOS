@@ -21,8 +21,9 @@ manifest; this is the interface it should package against.
 first heartbeat is written), `DefaultDependencies=no`, `After=local-fs.target`,
 `Before=sysinit.target network-pre.target`, `Wants=network-pre.target`,
 `RefuseManualStop=yes`, `Restart=always`, `RestartSec=1`,
-`OOMScoreAdjust=-1000`, `WantedBy=sysinit.target`, `LogsDirectory=aios/sentinel`
-(mode 0700).
+`OOMScoreAdjust=-1000`, `WantedBy=sysinit.target`. No `LogsDirectory=`: it adds
+`Requires=` on the mount of `/var/log`, whose stop at shutdown would reach the
+unit; the daemon makes `/var/log/aios/sentinel` itself (mode 0700).
 
 The unit must also ensure bpffs is mounted on `/sys/fs/bpf` before the daemon
 starts. Without it the daemon exits, because there is nowhere to pin; the error

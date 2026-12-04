@@ -26,6 +26,17 @@ NAMESPACE_KEYS+='|ReadWritePaths|ReadOnlyPaths|InaccessiblePaths|ExecPaths|NoExe
 NAMESPACE_KEYS+='|TemporaryFileSystem|BindPaths|BindReadOnlyPaths|RootDirectory|RootImage'
 NAMESPACE_KEYS+='|RootEphemeral|MountImages|ExtensionImages|ExtensionDirectories'
 
+# The unit directives that give the service a requirement on another unit, or
+# make one stop it (man 5 systemd.unit; systemd.exec's implicit dependencies:
+# WorkingDirectory= and the *Directory= settings add Requires= on the mounts
+# their paths need). A stop of that unit reaches the service's: the shutdown
+# stops var-log.mount, LogsDirectory= had given the unit Requires= on it, and
+# the manager's signals to the daemon were refused at every reboot (S5 §4,
+# gauntlet run 2). RootDirectory=/RootImage= are in NAMESPACE_KEYS.
+STOP_KEYS='Requires|Requisite|BindsTo|PartOf|Conflicts|StopPropagatedFrom|RequiresMountsFor'
+STOP_KEYS+='|WorkingDirectory|RuntimeDirectory|StateDirectory|CacheDirectory|LogsDirectory'
+STOP_KEYS+='|ConfigurationDirectory'
+
 setup() {
     ROOT=$(readlink -f "$BATS_TEST_DIRNAME/../..")
     PKGBUILD=$ROOT/packaging/aios-sentinel/PKGBUILD
@@ -54,6 +65,11 @@ seccomp_lines() {
 # namespace_lines UNIT: the same for NAMESPACE_KEYS.
 namespace_lines() {
     grep -En "^[[:space:]]*($NAMESPACE_KEYS)[[:space:]]*=" "$1"
+}
+
+# stop_lines UNIT: the same for STOP_KEYS.
+stop_lines() {
+    grep -En "^[[:space:]]*($STOP_KEYS)[[:space:]]*=" "$1"
 }
 
 @test "build() links statically, for an explicit target" {
@@ -111,6 +127,22 @@ namespace_lines() {
     run namespace_lines "$BATS_TEST_TMPDIR/unit"
     [ "$status" -eq 0 ]
     [[ "$output" == *"PrivateTmp = yes"* ]]
+}
+
+@test "aios-sentinel.service takes no stop from another unit's" {
+    run stop_lines "$UNIT"
+    [ "$status" -eq 1 ] || { echo "status $status: $output"; return 1; }
+}
+
+@test "the stop check finds a directive, not a comment that names one" {
+    cp "$UNIT" "$BATS_TEST_TMPDIR/unit"
+    printf '# LogsDirectory=aios/sentinel\n' >>"$BATS_TEST_TMPDIR/unit"
+    run stop_lines "$BATS_TEST_TMPDIR/unit"
+    [ "$status" -eq 1 ]
+    printf '[Service]\n  StateDirectory = aios\n' >>"$BATS_TEST_TMPDIR/unit"
+    run stop_lines "$BATS_TEST_TMPDIR/unit"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"StateDirectory = aios"* ]]
 }
 
 @test "aios-sentinel.service runs in its own slice, is not isolated away and gives up a stop quickly" {

@@ -850,7 +850,7 @@ def refuse(g: Gauntlet, row: Row, case: Refusal, values: dict[str, str]) -> None
     else:
         res, out = g.run_helper(row, argv, user=False)
         assert_refused(res, out, case.step)
-    g.watch.wait(row, [Expect("self-guard", "denied", event={"guard": case.guard}), *case.also])
+    g.watch.wait(row, [Expect(case.rule, "denied", event={"guard": case.guard}), *case.also])
 
 
 def test_400_every_tamper_path_is_refused_and_the_daemon_untouched(g: Gauntlet) -> None:
@@ -858,7 +858,9 @@ def test_400_every_tamper_path_is_refused_and_the_daemon_untouched(g: Gauntlet) 
     self-guard with its critical alert, keyed by the actor's pid (PID 1 for systemctl kill), or
     by systemd before anything reaches the daemon (systemctl stop of the unit and, since S5
     §4.0, of aios_sentinel.slice: no signal, no alert) — and after each the same daemon runs,
-    active, unfrozen, ok. Every case runs; the failures are reported together."""
+    active, unfrozen, ok. libbpf's two-instruction kprobe feature probe is refused too, with
+    the low bpf-probe-refused (S5 §4 gauntlet, P3). Every case runs; the failures are reported
+    together."""
     pid = g.daemon_pid()
     cgroup = f"/sys/fs/cgroup{g.shell.check(unit_prop_cmd(UNIT, 'ControlGroup'))}"
     assert cgroup.endswith(f"/{SLICE}/{UNIT}"), cgroup

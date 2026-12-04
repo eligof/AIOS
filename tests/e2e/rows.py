@@ -620,9 +620,10 @@ class Refusal:
       command  a stock command under as_pid.sh: it fails, `output` in what it printed
       manager  systemctl kill: PID 1 sends the signal, so the alert's process is PID 1
       systemd  refused by systemd before anything reaches the daemon: no alert
-    `guard` is the critical self-guard alert's event.guard (None: systemd refuses first);
-    `also` the alerts the case raises besides it, keyed by the row the same way (a root ptrace
-    of anything matches the ptrace-other rule too)."""
+    `rule` is the refusal's alert: the critical self-guard, or the low bpf-probe-refused for
+    libbpf's two-instruction feature probe (S5 §4 gauntlet, P3); `guard` its event.guard (None:
+    systemd refuses first); `also` the alerts the case raises besides it, keyed by the row the
+    same way (a root ptrace of anything matches the ptrace-other rule too)."""
 
     name: str
     kind: str
@@ -633,6 +634,7 @@ class Refusal:
     setup: str = ""
     cleanup: str = ""
     also: tuple[Expect, ...] = ()
+    rule: str = "self-guard"
 
 
 def _write(target: str) -> tuple[str, ...]:
@@ -662,7 +664,12 @@ REFUSALS: tuple[Refusal, ...] = (
             also=(Expect("ptrace-other", "alerted"),)),
     Refusal("a BPF fd by id", "maps", (f"{BIN}/bpf_tamper", "map-ids", "{token}"), "bpf-fd"),
     Refusal("BPF_OBJ_GET of a pin", "helper", (f"{BIN}/bpf_tamper", "obj-get", "{pin}", "{token}"), "bpf-fd", "obj-get"),
+    # Three instructions: the shape of a program, the critical bpf-load (S5 §4 gauntlet, P3).
     Refusal("a kprobe load", "helper", (f"{BIN}/bpf_tamper", "prog-kprobe", "{token}"), "bpf-load", "prog-load"),
+    # libbpf's two-instruction feature probe, as systemd --user makes at every login: still
+    # refused, with the low bpf-probe-refused.
+    Refusal("a kprobe feature probe", "helper", (f"{BIN}/bpf_tamper", "prog-probe", "{token}"), "bpf-probe", "prog-load",
+            rule="bpf-probe-refused"),
     Refusal("bpffs unmount", "command", ("umount", "/sys/fs/bpf"), "umount"),
     Refusal("a write to the alert log", "helper", _write("{store}"), "file", "open"),
     Refusal("a hardlink to the alert log", "command", ("ln", "{store}", "{link}"), "file", output="not permitted",

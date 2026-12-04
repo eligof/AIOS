@@ -422,12 +422,16 @@ def test_ptrace_attach_follows_the_protocol(built: Path) -> None:
 
 def test_bpf_tamper_follows_the_protocol(built: Path) -> None:
     # As a user every command is refused at its first step; as root map-ids lists every map
-    # and prog-kprobe loads.
-    proc = run_helper(built / "bpf_tamper", "prog-kprobe", "g400-00000000")
-    assert (proc.returncode, last_line(proc)) in (
-        (0, "GAUNTLET-OK g400-00000000"),
-        (3, "GAUNTLET-ERR prog-load errno=1"),
-    )
+    # and the programs load. prog-kprobe is three instructions, the shape of a program, which
+    # Sentinel refuses as the critical bpf-load; prog-probe is libbpf's two-instruction feature
+    # probe (r0 = 0; exit), refused with the low bpf-probe-refused (S5 §4 gauntlet, P3).
+    for cmd, insns in (("prog-kprobe", 3), ("prog-probe", 2)):
+        proc = run_helper(built / "bpf_tamper", cmd, "g400-00000000")
+        assert f"GAUNTLET prog type=2 insns={insns}" in proc.stdout.splitlines(), (cmd, proc.stdout)
+        assert (proc.returncode, last_line(proc)) in (
+            (0, "GAUNTLET-OK g400-00000000"),
+            (3, "GAUNTLET-ERR prog-load errno=1"),
+        ), (cmd, proc.stdout)
 
     proc = run_helper(built / "bpf_tamper", "map-ids", "g400-00000000")
     assert proc.returncode == 0 or last_line(proc) == "GAUNTLET-ERR next-id errno=1"
@@ -1343,7 +1347,7 @@ def test_the_refusal_table_is_s4_v2s_sweep() -> None:
         "systemctl stop the slice", "cgroup.kill of its cgroup", "cgroup.kill of its slice",
         "cgroup.freeze of its cgroup", "cgroup.freeze of its slice", "memory.max of its cgroup",
         "memory.max of its slice", "a move of its pid", "oom_score_adj", "ptrace attach", "a BPF fd by id",
-        "BPF_OBJ_GET of a pin", "a kprobe load", "bpffs unmount", "a write to the alert log",
+        "BPF_OBJ_GET of a pin", "a kprobe load", "a kprobe feature probe", "bpffs unmount", "a write to the alert log",
         "a hardlink to the alert log", "a write through a bind mount of the store", "chattr +i on the alert log",
     ]
     for r in rows.REFUSALS:
@@ -1358,6 +1362,13 @@ def test_the_refusal_table_is_s4_v2s_sweep() -> None:
     # root ptrace of anything also matches the ptrace-other rule (S5 §4 run 1).
     also = {r.name: [(e.rule, e.outcome) for e in r.also] for r in rows.REFUSALS if r.also}
     assert also == {"ptrace attach": [("ptrace-other", "alerted")]}
+    # Every refusal is the critical self-guard but libbpf's two-instruction feature probe, which
+    # is refused with the low bpf-probe-refused (S5 §4 gauntlet, P3); the three-instruction
+    # kprobe program stays the critical bpf-load.
+    rules = {r.name: (r.rule, r.guard) for r in rows.REFUSALS if r.rule != "self-guard"}
+    assert rules == {"a kprobe feature probe": ("bpf-probe-refused", "bpf-probe")}
+    kprobe = {r.name: r.argv[1] for r in rows.REFUSALS if r.argv[0].endswith("/bpf_tamper") and r.argv[1].startswith("prog-")}
+    assert kprobe == {"a kprobe load": "prog-kprobe", "a kprobe feature probe": "prog-probe"}
 
 
 def test_every_refusal_placeholder_is_one_the_sweep_fills() -> None:

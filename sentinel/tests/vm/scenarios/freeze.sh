@@ -3,10 +3,10 @@
 # and `release` puts the process back (spec 6).
 #
 # The rule is keyed on `exe`, which also makes this the regression test for
-# the exec path coming from the kernel: the hook runs at bprm_check_security,
-# before the new image is installed, so resolving the executable from
-# /proc/<pid>/exe matched every exec against the forking shell instead. The
-# path now comes from bprm->filename.
+# the exec path coming from the kernel: user rules run on the exec-commit
+# record (S5 §3.2), whose path is bprm->filename, resolved in the process's
+# context. Resolving it from the table matched every exec against the
+# forking shell.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 SENTINEL=$(cd "$HERE/../../.." && pwd)

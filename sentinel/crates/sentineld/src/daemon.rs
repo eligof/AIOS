@@ -956,7 +956,7 @@ impl Daemon {
     /// `check_exe_on`, at a load or after a mount-table change (review F5):
     /// a path that was a filesystem root at the last look and is none after
     /// a mount change was unmounted -- `tmp.mount` stops before the daemon
-    /// at every shutdown -- which is a medium `exe-on-root-gone`; a path
+    /// at every shutdown -- which is a low `exe-on-root-gone`; a path
     /// that is no root at a load, or never was one, is the critical
     /// `exe-on-not-root`. Either way its rules match nothing there.
     fn look_at_exe_on(&mut self, k: &dyn Kernel, look: ExeOnLook) -> bool {
@@ -1049,12 +1049,13 @@ impl Daemon {
         self.raise(a);
     }
 
-    /// The medium `exe-on-root-gone` (review F5): a path that was a
-    /// filesystem root is none after a mount-table change. Its rules match
-    /// nothing there -- never the filesystem it now sits on -- until it is
-    /// a root again.
+    /// The low `exe-on-root-gone` (review F5): a path that was a filesystem
+    /// root is none after a mount-table change. Its rules match nothing
+    /// there -- never the filesystem it now sits on -- until it is a root
+    /// again. Low, not medium: every clean shutdown unmounts `/tmp` before
+    /// the daemon stops, and an alert on every reboot is fatigue.
     pub fn raise_exe_on_root_gone(&mut self, path: &str, rules: &[String], now_ms: u64) {
-        let mut a = self.blank_alert("exe-on-root-gone", "medium", "alerted");
+        let mut a = self.blank_alert("exe-on-root-gone", "low", "alerted");
         a.ts = Self::format_ts(now_ms);
         a.message = format!(
             "exe_on path {path} is no longer the root of a filesystem (it was unmounted, or its \
@@ -3499,7 +3500,7 @@ match = { managed_home = true }
     }
 
     #[test]
-    fn a_root_unmounted_after_the_load_is_a_medium_alert_not_a_critical_one() {
+    fn a_root_unmounted_after_the_load_is_a_low_alert_not_a_critical_one() {
         // Review F5: tmp.mount stops before the daemon at every shutdown.
         let tmp = tempfile::tempdir().unwrap();
         let (mut d, mut k) = dl_daemon(tmp.path());
@@ -3517,13 +3518,13 @@ match = { managed_home = true }
         );
         let gone = count_rule(&d, "exe-on-root-gone");
         assert_eq!(gone.len(), 1);
-        assert_eq!(gone[0].severity, "medium");
+        assert_eq!(gone[0].severity, "low");
         assert_eq!(gone[0].event["exe_on"], "/dev/shm");
         assert_eq!(gone[0].event["rules"], serde_json::json!(["dl"]));
         assert!(gone[0]
             .message
             .contains("no longer the root of a filesystem"));
-        // Mounted again, and unmounted again: medium again, never critical.
+        // Mounted again, and unmounted again: low again, never critical.
         k.exe_on.insert("/dev/shm".to_string(), shm(10));
         d.filesystems_changed(k.as_mut());
         k.exe_on

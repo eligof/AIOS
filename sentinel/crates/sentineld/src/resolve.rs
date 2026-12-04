@@ -6,7 +6,9 @@ use sentinel_common::event::EventKind;
 use sentinel_common::facts::{
     Facts, F_DELETED, F_ENV_LD, F_MEMFD, F_OUTSIDE_USR, F_STDIO_SOCKET, F_USERNS_FS, G_FLAGS,
 };
-use sentinel_common::wire::{EventHeader, ExecCommit, FileId, KVerdict, RawEvent, ENV_WINDOW};
+use sentinel_common::wire::{
+    EventHeader, ExecCommit, ExecPayload, FileId, KVerdict, RawEvent, ENV_WINDOW,
+};
 use sentinel_rules::matcher::ResolvedEvent;
 
 use crate::proc::{argv_from_cmdline, ProcSource};
@@ -182,6 +184,77 @@ fn reader_relative(p: &str) -> bool {
         || matches!(p.as_str(), "/dev/stdin" | "/dev/stdout" | "/dev/stderr")
 }
 
+/// What a spelling that names the reader's own files means in the process
+/// `pid` (thread `tid`): `/dev/fd/N` and `/dev/std*` are its fds,
+/// `/proc/self/...` its `/proc/<pid>/...`, `/proc/thread-self/...` its
+/// thread's.
+fn in_process(p: &str, pid: u32, tid: u32) -> Option<String> {
+    let p = lexical(p);
+    for (dir, own) in [
+        ("/dev/fd", format!("/proc/{pid}/fd")),
+        ("/proc/self", format!("/proc/{pid}")),
+        ("/proc/thread-self", format!("/proc/{pid}/task/{tid}")),
+    ] {
+        if p == dir {
+            return Some(own);
+        }
+        if let Some(rest) = p.strip_prefix(&format!("{dir}/")) {
+            return Some(format!("{own}/{rest}"));
+        }
+    }
+    let fd = match p.as_str() {
+        "/dev/stdin" => 0,
+        "/dev/stdout" => 1,
+        "/dev/stderr" => 2,
+        _ => return None,
+    };
+    Some(format!("/proc/{pid}/fd/{fd}"))
+}
+
+/// The executable a check record (a kernel hit) names, and whether it is
+/// resolved -- the file the exec named -- or only the kernel's spelling;
+/// `None` for a relative spelling, which the table answers (S5 §3.2). As
+/// for a commit (review F3), a spelling that names the reader's own files
+/// is never followed here: it is read through the process's own `/proc`
+/// entries -- its fd, while still open -- and `/proc/<pid>/exe` vouches once
+/// the exec has run: never for a denied exec, unless it re-ran the caller's
+/// own image (`/proc/self/exe`). Every candidate is checked against the
+/// record's filesystem, the only identity it carries.
+pub fn check_exe(x: &ExecPayload, h: &EventHeader, src: &dyn ProcSource) -> Option<(String, bool)> {
+    let raw = field_str(&x.exe, x.exe_len as usize);
+    if !raw.starts_with('/') {
+        return None;
+    }
+    let f = Facts(h.facts);
+    if f.has(G_FLAGS, F_MEMFD) || f.has(G_FLAGS, F_DELETED) {
+        return Some((raw, true));
+    }
+    let on_fs = |p: &str| !x.fs.is_set() || src.is_on(p, &x.fs);
+    if !reader_relative(&raw) {
+        return Some(match src.canonical_path(&raw) {
+            Some(p) if on_fs(&p) => (p, true),
+            _ => (raw, false),
+        });
+    }
+    if let Some(p) = in_process(&raw, h.pid, h.tid).and_then(|own| src.canonical_path(&own)) {
+        if on_fs(&p) {
+            return Some((p, true));
+        }
+    }
+    let self_exe = matches!(
+        lexical(&raw).as_str(),
+        "/proc/self/exe" | "/proc/thread-self/exe"
+    );
+    if h.kverdict != KVerdict::Denied as u8 || self_exe {
+        if let Some(p) = src.exe_link(h.pid) {
+            if on_fs(&format!("/proc/{}/exe", h.pid)) {
+                return Some((p, true));
+            }
+        }
+    }
+    Some((raw, false))
+}
+
 /// The executable a commit names, as exec rules match it, and whether it is
 /// resolved -- the file the exec ran -- or only the kernel's spelling
 /// (review F3: `execveat(AT_EMPTY_PATH)` arrives as `/dev/fd/N`, and
@@ -308,19 +381,18 @@ impl Resolved {
                 // `bprm->filename` is also the spelling the caller used:
                 // `/bin/sh` (a symlink to usr/bin, then to bash on Arch) or
                 // `/usr/bin/../bin/bash` would sail past an `exe` glob for
-                // `/usr/bin/bash`. So an absolute path is canonicalised. A
-                // memfd or deleted image has no path worth resolving
-                // (`/proc/self/fd/N` would be read against the daemon), and
-                // an unresolvable one keeps the raw string.
-                let from_kernel = field_str(&x.exe, x.exe_len as usize);
-                if from_kernel.starts_with('/') {
-                    let no_path = facts.has(G_FLAGS, F_MEMFD) || facts.has(G_FLAGS, F_DELETED);
-                    exe = if no_path {
-                        from_kernel
-                    } else {
-                        src.canonical_path(&from_kernel).unwrap_or(from_kernel)
-                    };
-                }
+                // `/usr/bin/bash`. So an absolute path is resolved -- in the
+                // process's context, never the daemon's (`check_exe`); a
+                // memfd or deleted image has no path worth resolving, and
+                // what cannot be resolved keeps the raw string, marked.
+                let unresolved = match check_exe(&x, h, src) {
+                    Some((p, resolved)) => {
+                        exe = p;
+                        !resolved
+                    }
+                    None => true,
+                };
+                detail["exe_unresolved"] = unresolved.into();
                 detail["mnt_id"] = x.mnt_id.into();
                 detail["fs"] = format!("{}:{}:{}", x.fs.kind, x.fs.dev, x.fs.id).into();
                 detail["memfd"] = facts.has(G_FLAGS, sentinel_common::facts::F_MEMFD).into();
@@ -1147,5 +1219,88 @@ mod tests {
         let r = Resolved::from_commit(&c, &t, &src);
         assert_eq!(r.exe, "/usr/bin/bash");
         assert_eq!(r.detail["exe_unresolved"], false);
+    }
+
+    /// A check record of pid 200 (thread 201) spelling `path`, on `fs`.
+    fn check(path: &[u8], fs: sentinel_common::wire::FsId, v: KVerdict) -> RawEvent {
+        let mut h = hdr(EventKind::Exec, 200);
+        h.tid = 201;
+        h.matched_rule = 0;
+        h.kverdict = v as u8;
+        let mut payload = exec_payload_with_path(path);
+        payload.exec.fs = fs; // a write to a union field is safe
+        RawEvent { hdr: h, payload }
+    }
+
+    // The final §3 cleanup: review F3 for the check record. Followed in the
+    // daemon, /dev/fd/7 is the daemon's own fd 7.
+    #[test]
+    fn a_kernel_hit_spelled_by_fd_is_read_through_the_processs_own_fd() {
+        let (t, mut src) = fixture();
+        let shm = FileId::dev(0, 26, 9);
+        src.canonical
+            .insert("/dev/fd/7".to_string(), "/run/aios-sentinel".to_string());
+        src.canonical
+            .insert("/proc/200/fd/7".to_string(), "/dev/shm/x".to_string());
+        src.files.insert("/dev/shm/x".to_string(), shm);
+        let ev = check(b"/dev/fd/7", shm.fs(), KVerdict::Denied);
+        let r = Resolved::from_raw(&ev, &t, &src, &HomeBinds::default()).unwrap();
+        assert_eq!(r.exe, "/dev/shm/x");
+        assert_eq!(r.detail["exe_unresolved"], false);
+    }
+
+    #[test]
+    fn a_denied_exec_is_never_named_after_the_callers_image() {
+        let (t, mut src) = fixture();
+        let shm = FileId::dev(0, 26, 9);
+        // The fd is closed by now; the caller runs on, on the same fs.
+        src.canonical
+            .insert("/dev/fd/7".to_string(), "/run/aios-sentinel".to_string());
+        src.exes.insert(200, "/dev/shm/caller".to_string());
+        src.files
+            .insert("/proc/200/exe".to_string(), FileId::dev(0, 26, 10));
+        let ev = check(b"/dev/fd/7", shm.fs(), KVerdict::Denied);
+        let r = Resolved::from_raw(&ev, &t, &src, &HomeBinds::default()).unwrap();
+        assert_eq!(r.exe, "/dev/fd/7", "kept as spelled");
+        assert_eq!(r.detail["exe_unresolved"], true);
+        // An alert-only hit has run by now: /proc/200/exe is its image.
+        let ev = check(b"/dev/fd/7", shm.fs(), KVerdict::None);
+        let r = Resolved::from_raw(&ev, &t, &src, &HomeBinds::default()).unwrap();
+        assert_eq!(r.exe, "/dev/shm/caller");
+        assert_eq!(r.detail["exe_unresolved"], false);
+    }
+
+    #[test]
+    fn a_denied_exec_of_proc_self_exe_is_the_callers_own_image() {
+        let (t, mut src) = fixture();
+        let bash = FileId::dev(0, 30, 42);
+        src.canonical.insert(
+            "/proc/self/exe".to_string(),
+            "/usr/lib/aios/sentineld".to_string(),
+        );
+        src.canonical
+            .insert("/proc/200/exe".to_string(), "/usr/bin/bash".to_string());
+        src.files.insert("/usr/bin/bash".to_string(), bash);
+        let ev = check(b"/proc/self/exe", bash.fs(), KVerdict::Denied);
+        let r = Resolved::from_raw(&ev, &t, &src, &HomeBinds::default()).unwrap();
+        assert_eq!(r.exe, "/usr/bin/bash");
+        assert_eq!(r.detail["exe_unresolved"], false);
+    }
+
+    #[test]
+    fn a_kernel_hit_followed_off_its_filesystem_keeps_its_spelling() {
+        let (t, mut src) = fixture();
+        // /tmp/l -> /proc/self/exe: followed here, the daemon's binary, on
+        // another filesystem than the exec's.
+        src.canonical
+            .insert("/tmp/l".to_string(), "/usr/lib/aios/sentineld".to_string());
+        src.files.insert(
+            "/usr/lib/aios/sentineld".to_string(),
+            FileId::dev(0, 40, 99),
+        );
+        let ev = check(b"/tmp/l", FileId::dev(0, 51, 1).fs(), KVerdict::Denied);
+        let r = Resolved::from_raw(&ev, &t, &src, &HomeBinds::default()).unwrap();
+        assert_eq!(r.exe, "/tmp/l");
+        assert_eq!(r.detail["exe_unresolved"], true);
     }
 }

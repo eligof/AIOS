@@ -700,7 +700,7 @@ unsafe fn try_module(ctx: &LsmContext, has_file: bool) -> Result<i32, i32> {
 /// request caused it, so the event's uid is the requester's. Observe only.
 #[lsm(hook = "kernel_module_request")]
 pub fn module_request(ctx: LsmContext) -> i32 {
-    let ret: i64 = unsafe { ctx.arg(1) };
+    let ret: i64 = ctx.arg(1);
     if ret != 0 {
         return ret as c_int;
     }

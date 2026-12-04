@@ -793,7 +793,7 @@ daemon's check is the authority. At start, on `LoadGeneration` and on every pin-
 wake-up (each mount-table change, and every 5 s; `Daemon::filesystems_changed`) it
 re-resolves every path, swaps the same rules in again when one moved, leaves a failing
 path out of the kernel tables and raises a critical `exe-on-not-root` once per path that
-newly fails -- or a medium `exe-on-root-gone` for a path that was a root and was unmounted
+newly fails -- or a low `exe-on-root-gone` for a path that was a root and was unmounted
 after the load, since `tmp.mount` stops before the daemon at every shutdown (review F5). A
 path that does not exist matches nothing and is logged.
 
@@ -847,7 +847,11 @@ context, not the daemon's (review F3): `/proc/<pid>/exe` while the process runs 
 image, else the path as spelled unless it names the reader's own files (`/dev/fd`,
 `/proc/self`, `/proc/thread-self`, `/dev/std*`), else the image the table held (what
 `/proc/self/exe` re-runs), each checked against the record's `exe_id` (on overlayfs by
-inode); failing all, the spelling, with `exe_unresolved`.
+inode); failing all, the spelling, with `exe_unresolved`. A check record (a kernel hit) is
+resolved the same way (`resolve::check_exe`): such a spelling is read through the
+process's own `/proc` entries (its fd, while still open), `/proc/<pid>/exe` vouches once
+the exec has run (never for a denied one, unless it re-ran the caller's own image), and
+each candidate is checked against the record's filesystem, the only identity it carries.
 
 `env_ld` is `proc::ld_outside_usr` over the window: the libraries of `LD_PRELOAD` and
 `LD_AUDIT`, of which a name with a `/` counts unless it is under `/usr/` once `.` and `..`
@@ -995,7 +999,9 @@ Collected over the §3 tasks and its review, and checked against the code at the
   refuses it, and an `except` on `exe_on` does not spare it. Every exec from btrfs pays
   the walk.
 - Every shutdown that unmounts an `exe_on` root before the daemon stops (`/tmp`, for the
-  default pack's `exec-tmp`) raises one medium `exe-on-root-gone`.
+  default pack's `exec-tmp`) raises one low `exe-on-root-gone` (low, not medium: one per
+  reboot is noise, not news). The path stays critical at load, and when it never was a
+  root; its match is never widened.
 - `/var/tmp` as a subvolume is best effort: when `aios-root.sh` cannot make it, `/var/tmp`
   is a directory of the root subvolume and `exec-tmp`'s `/var/tmp` raises
   `exe-on-not-root` at every start.
@@ -1046,10 +1052,10 @@ Collected over the §3 tasks and its review, and checked against the code at the
   keeps `/dev/fd/N`, with `exe_unresolved: true`; a reverse shell stays connected, so it
   is named.
 - A kernel exec hit's alert (the check record) names the program the exec named in
-  `process.exe`, canonicalised in the daemon: a spelling that names the reader's own files
-  (`/dev/fd/N`, `/proc/self/exe`) can be named after the daemon's file, as review F3 fixed
-  for commits only. It keeps the caller's `process.argv`, and the table keeps the caller's
-  image (a denied exec never runs).
+  `process.exe`; it keeps the caller's `process.argv`, and the table keeps the caller's
+  image (a denied exec never runs). A denied fexecve whose process has exited, or closed
+  the fd, by the time the daemon reads the record keeps `/dev/fd/N`, with
+  `exe_unresolved: true`.
 - Across a restart, kernel refusals the killed daemon's rules judged are named
   `previous-generation` (critical when denied), not by their rule (§1.8).
 

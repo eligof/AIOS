@@ -4,8 +4,9 @@
 # provides) raises module-autoload-user, named after the requester; the same
 # requests from root raise nothing, and neither do those of a setuid-root
 # helper a user runs (fusermount3's shape: real uid 1000, effective uid 0 --
-# the request runs with root's privileges; review F6). The old code had no
-# observer, and then keyed on the real uid.
+# the request runs with root's privileges; review F6). The kernel rule keys
+# on the effective uid. The old code had no observer, and then keyed on the
+# real uid.
 # Family 4 (net-pf-4) is the marker: no module provides it and it is not
 # built in, so every socket(4, ...) requests it again. (net-pf-43 is smc's:
 # the first request loads it, and the family then needs no module.) Alerts
@@ -63,7 +64,7 @@ python3 - $D/a.json <<'PY' || { echo "ASSERT FAIL: the alert does not name the r
 import json, sys
 hits = [a for a in json.load(open(sys.argv[1])) if a["rule"] == "module-autoload-user"]
 # Every hit is a request (the kernel's except = { uid = [0] } judged the
-# requester's real uid). The process uid is the daemon's table's, read at
+# requester's effective uid). The process uid is the daemon's table's, read at
 # exec, so a requester gone by then may lack it: some hit shows 1000. A
 # family's module may ask for more (CAN's can-proto-N): some are net-pf-*.
 requests = all(a["event"].get("source") == "request" for a in hits)

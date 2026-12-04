@@ -1,5 +1,10 @@
 #![no_std]
 #![no_main]
+// bpf-linker first tries rustc's own LLVM through the toolchain's
+// `libLLVM-*.so`, which rustup ships as a linker script, and says so on
+// stderr before it falls back to its own: a message on every build, never
+// a fault. Linker errors still fail the build.
+#![allow(linker_messages)]
 
 use aya_ebpf::{macros::tracepoint, programs::TracePointContext};
 

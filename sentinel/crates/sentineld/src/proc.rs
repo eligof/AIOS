@@ -38,6 +38,12 @@ pub trait ProcSource: Send {
     fn is_file(&self, _path: &str, _id: &sentinel_common::wire::FileId) -> bool {
         false
     }
+    /// Whether `path`, followed here, is on the filesystem `fs` -- on
+    /// overlayfs any file of one, as `statx` reports another device there.
+    /// For a check record, which carries the image's filesystem only.
+    fn is_on(&self, _path: &str, _fs: &sentinel_common::wire::FsId) -> bool {
+        false
+    }
 }
 
 /// The cgroup v2 (unified-hierarchy) line out of the full contents of
@@ -155,8 +161,7 @@ fn under_usr(p: &str) -> bool {
 /// `/usr`.
 /// `LD_LIBRARY_PATH` alone loads nothing. fakeroot, gamemode and MangoHud
 /// preload from `/usr`: quiet. The input is any NUL-separated environment
-/// block: `/proc/<pid>/environ`'s first 4 KiB today, the exec-commit
-/// record's window once that lands (S5 §3.2).
+/// block: the exec-commit record's 4 KiB window (S5 §3.2).
 pub fn ld_outside_usr(env: &[u8]) -> bool {
     let libs = ld_libraries(env);
     if libs.is_empty() {
@@ -273,6 +278,18 @@ impl ProcSource for RealProc {
             Err(_) => false,
         }
     }
+
+    fn is_on(&self, path: &str, fs: &sentinel_common::wire::FsId) -> bool {
+        let p = std::path::Path::new(path);
+        match sentinel_sys::fileid::of_path(p) {
+            Ok(f) if f.fs() == *fs => true,
+            Ok(_) => {
+                fs.kind == sentinel_common::wire::FILE_ID_DEV
+                    && sentinel_sys::fileid::on_overlayfs(p).unwrap_or(false)
+            }
+            Err(_) => false,
+        }
+    }
 }
 
 /// A `ProcSource` built from literals, for tests.
@@ -310,6 +327,9 @@ impl ProcSource for FakeProc {
     }
     fn is_file(&self, path: &str, id: &sentinel_common::wire::FileId) -> bool {
         self.files.get(path) == Some(id)
+    }
+    fn is_on(&self, path: &str, fs: &sentinel_common::wire::FsId) -> bool {
+        self.files.get(path).map(|f| f.fs()) == Some(*fs)
     }
 }
 

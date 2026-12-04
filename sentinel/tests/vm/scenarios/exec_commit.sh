@@ -4,9 +4,9 @@
 # window clamped to its end; user exec rules run on it.
 #   1. A /usr/bin/true that has exited before the daemon reads its record is
 #      named with its argv (the old code read /proc at drain time).
-#   2. LD_PRELOAD and LD_AUDIT, each in a two-entry environment (env -i: the
-#      Critic's short environment), raise ld-preload; a library under /usr,
-#      and LD_LIBRARY_PATH alone, do not (S5 §3.2's narrowing).
+#   2. LD_PRELOAD and LD_AUDIT, each the only entry of its environment
+#      (env -i: the Critic's short environment), raise ld-preload; a library
+#      under /usr, and LD_LIBRARY_PATH alone, do not (S5 §3.2's narrowing).
 #   3. An environment padded past the window reports env_truncated and hides
 #      what follows the padding (the documented limit).
 #   4. Review F3: a commit's executable is resolved in the process's
@@ -14,7 +14,9 @@
 #      /dev/fd/N) with stdio on TCP is /usr/bin/bash while it runs, and
 #      matches a reverse-shell-shaped rule; an exec of /proc/self/exe names
 #      the binary it re-runs. (Followed in the daemon, they named its own
-#      fd and its own binary.)
+#      fd and its own binary.) A kernel hit is resolved the same way: a
+#      denied fexecve from /dev/shm is named /dev/shm/... or, the process
+#      gone, kept as /dev/fd/N and marked -- never the daemon's fd N.
 #   5. A storm of commits with no daemon running fills COMMITS: the commits
 #      are dropped and counted, and every kernel-rule refusal made meanwhile
 #      is still on EVENTS for the restarted daemon.
@@ -78,6 +80,7 @@ CC=$(command -v cc || command -v clang)
 # exec_chain 1 under another name: it execs /proc/self/exe once.
 cp $D/exec_chain $D/ecm-self
 cp /bin/true /dev/shm/ecm-t
+cp /bin/true /dev/shm/ecm-fd
 
 start() {
     ./target/debug/sentineld --no-selfguard --config $D/sentinel.toml --rules $D/rules \
@@ -160,6 +163,22 @@ expect '"/usr/bin/bash"' "a fexecve'd bash with stdio on TCP" "$(proc_exe ecm-re
 expect false "its exe_unresolved" "$(event ecm-revshell ecm-fexec exe_unresolved)"
 expect '"/tmp/ecm/ecm-self"' "an exec of /proc/self/exe" "$(proc_exe ecm-self 'exec_chain 0')"
 wait "$FEXEC" || true
+# The kernel hit (deny-shm) of a fexecve from /dev/shm.
+if $D/stdio_exec unix -f /dev/shm/ecm-fd 2>/dev/null; then
+    echo "ASSERT FAIL: a fexecve from /dev/shm ran"; exit 1
+fi
+/usr/bin/true ecm-fd-done
+settle ecm-fd-done
+python3 - $D/a.json <<'PY' || { echo "ASSERT FAIL: the denied fexecve's alert"; cat $D/a.json; exit 1; }
+import json, sys
+hits = [a for a in json.load(open(sys.argv[1])) if a["rule"] == "deny-shm"]
+a = hits[-1]
+exe, unresolved = (a.get("process") or {}).get("exe"), a["event"].get("exe_unresolved")
+print("denied fexecve from /dev/shm: process.exe %s, exe_unresolved %s" % (exe, unresolved))
+ok = (exe == "/dev/shm/ecm-fd" and unresolved is False) or \
+     (exe.startswith("/dev/fd/") and unresolved is True)
+sys.exit(0 if a["outcome"] == "denied" and ok else 1)
+PY
 
 # 5. The storm, with no daemon: 5000 chained execs fill COMMITS; 50
 #    refused execs from /dev/shm in the meantime put 50 records on EVENTS.

@@ -81,7 +81,10 @@ pub fn argv_from_cmdline(raw: &[u8]) -> String {
 /// The libraries an environment asks the dynamic loader to load into the
 /// process (S5 §3.2): every entry of `LD_PRELOAD=` (separated by spaces or
 /// colons) and of `LD_AUDIT=` (colons), in order. The variable is matched
-/// at the start of a NUL-separated entry only.
+/// at the start of a NUL-separated entry only. Every occurrence of a
+/// variable counts (review F2): ld.so takes the last `LD_PRELOAD` and every
+/// `LD_AUDIT`, so reading them all never misses what it loads, and a
+/// duplicate is suspicious in itself.
 pub fn ld_libraries(env: &[u8]) -> Vec<String> {
     let mut out = Vec::new();
     for e in env.split(|b| *b == 0) {
@@ -101,23 +104,24 @@ pub fn ld_libraries(env: &[u8]) -> Vec<String> {
     out
 }
 
-/// `LD_LIBRARY_PATH`'s directories, if the environment sets it; an empty
+/// The directories of every `LD_LIBRARY_PATH` in the environment, in order
+/// (review F2: ld.so searches the last one, the first was read); an empty
 /// entry is the current directory.
-fn ld_library_path(env: &[u8]) -> Option<Vec<String>> {
+pub fn ld_search_dirs(env: &[u8]) -> Vec<String> {
     env.split(|b| *b == 0)
-        .find_map(|e| e.strip_prefix(b"LD_LIBRARY_PATH="))
-        .map(|v| {
-            v.split(|b| *b == b':' || *b == b';')
-                .map(|d| String::from_utf8_lossy(d).into_owned())
-                .collect()
-        })
+        .filter_map(|e| e.strip_prefix(b"LD_LIBRARY_PATH="))
+        .flat_map(|v| v.split(|b| *b == b':' || *b == b';'))
+        .map(|d| String::from_utf8_lossy(d).into_owned())
+        .collect()
 }
 
 /// Is `p` an absolute path under `/usr/` once `.` and `..` are resolved
 /// lexically (the generation's read-only `/usr`: nothing can be planted
-/// there)?
+/// there)? `$ORIGIN` never is: it expands to the program's directory, any
+/// number of components (`/` included), so a `..` after it cannot be
+/// counted. `$LIB` and `$PLATFORM` are one component each.
 fn under_usr(p: &str) -> bool {
-    if !p.starts_with('/') {
+    if !p.starts_with('/') || p.contains("$ORIGIN") || p.contains("${ORIGIN}") {
         return false;
     }
     let mut parts: Vec<&str> = Vec::new();
@@ -136,7 +140,8 @@ fn under_usr(p: &str) -> bool {
 /// Does an environment make the dynamic loader load a library from outside
 /// `/usr` (S5 §3.2, `env_ld`)? A name with a `/` does unless it is under
 /// `/usr/` (a relative or `$ORIGIN` name does); a bare name is searched
-/// for, so it does when an `LD_LIBRARY_PATH` directory lies outside `/usr`.
+/// for, so it does when a directory of any `LD_LIBRARY_PATH` lies outside
+/// `/usr`.
 /// `LD_LIBRARY_PATH` alone loads nothing. fakeroot, gamemode and MangoHud
 /// preload from `/usr`: quiet. The input is any NUL-separated environment
 /// block: `/proc/<pid>/environ`'s first 4 KiB today, the exec-commit
@@ -146,8 +151,9 @@ pub fn ld_outside_usr(env: &[u8]) -> bool {
     if libs.is_empty() {
         return false;
     }
-    let search_outside =
-        ld_library_path(env).is_some_and(|dirs| dirs.iter().any(|d| !under_usr(&format!("{d}/x"))));
+    let search_outside = ld_search_dirs(env)
+        .iter()
+        .any(|d| !under_usr(&format!("{d}/x")));
     libs.iter().any(|l| {
         if l.contains('/') {
             !under_usr(l)
@@ -345,6 +351,90 @@ mod tests {
             vec!["a.so", "b.so", "c.so", "d.so", "e.so"]
         );
         assert!(ld_libraries(b"LD_PRELOAD=\0").is_empty());
+    }
+
+    // Review F2: ld.so takes the LAST LD_LIBRARY_PATH and LD_PRELOAD (and
+    // every LD_AUDIT); the first was read. Every occurrence counts now.
+    #[test]
+    fn a_duplicate_search_path_counts_whichever_comes_last() {
+        assert!(
+            ld_outside_usr(
+                b"LD_LIBRARY_PATH=/usr/lib\0LD_LIBRARY_PATH=/run/s3p/lib\0LD_PRELOAD=libs3probe.so\0"
+            ),
+            "the review's repro: ld.so searches the last one"
+        );
+        assert!(
+            ld_outside_usr(
+                b"LD_LIBRARY_PATH=/run/s3p/lib\0LD_LIBRARY_PATH=/usr/lib\0LD_PRELOAD=libs3probe.so\0"
+            ),
+            "the other order: a duplicate counts whichever way round"
+        );
+        assert!(!ld_outside_usr(
+            b"LD_LIBRARY_PATH=/usr/lib\0LD_LIBRARY_PATH=/usr/lib64\0LD_PRELOAD=libx.so\0"
+        ));
+        assert_eq!(
+            ld_search_dirs(b"LD_LIBRARY_PATH=/a:/b\0X=1\0LD_LIBRARY_PATH=/c;/d\0"),
+            vec!["/a", "/b", "/c", "/d"]
+        );
+        assert!(ld_search_dirs(b"PATH=/usr/bin\0").is_empty());
+    }
+
+    #[test]
+    fn a_duplicate_preload_or_audit_counts_every_occurrence() {
+        for env in [
+            &b"LD_PRELOAD=/usr/lib/a.so\0LD_PRELOAD=/tmp/b.so\0"[..],
+            b"LD_PRELOAD=/tmp/b.so\0LD_PRELOAD=/usr/lib/a.so\0",
+            b"LD_AUDIT=/usr/lib/a.so\0LD_AUDIT=/tmp/b.so\0",
+            b"LD_AUDIT=/tmp/b.so\0LD_AUDIT=/usr/lib/a.so\0",
+        ] {
+            assert!(ld_outside_usr(env), "{}", String::from_utf8_lossy(env));
+        }
+        assert!(!ld_outside_usr(
+            b"LD_PRELOAD=/usr/lib/a.so\0LD_PRELOAD=/usr/lib/b.so\0"
+        ));
+    }
+
+    #[test]
+    fn dots_are_resolved_before_a_path_is_judged() {
+        for (env, outside) in [
+            (&b"LD_PRELOAD=/usr/../tmp/x.so\0"[..], true),
+            (b"LD_PRELOAD=/usr/lib/../../tmp/x.so\0", true),
+            (b"LD_PRELOAD=/usr/lib/../../usr/lib/x.so\0", false),
+            (b"LD_PRELOAD=//usr/./lib//x.so\0", false),
+            (b"LD_PRELOAD=/../usr/lib/x.so\0", false),
+            (b"LD_PRELOAD=/usr\0", true),
+            (
+                b"LD_LIBRARY_PATH=/usr/lib/../../tmp\0LD_PRELOAD=libx.so\0",
+                true,
+            ),
+            (
+                b"LD_LIBRARY_PATH=/usr/lib/./x/..\0LD_PRELOAD=libx.so\0",
+                false,
+            ),
+        ] {
+            assert_eq!(
+                ld_outside_usr(env),
+                outside,
+                "{}",
+                String::from_utf8_lossy(env)
+            );
+        }
+    }
+
+    #[test]
+    fn an_origin_token_is_never_under_usr() {
+        // $ORIGIN expands to the program's directory -- any number of
+        // components, "/" included -- so `..` after it cannot be counted.
+        for env in [
+            &b"LD_PRELOAD=/usr/lib/$ORIGIN/../../tmp/x.so\0"[..],
+            b"LD_PRELOAD=/usr/lib/${ORIGIN}/x.so\0",
+            b"LD_LIBRARY_PATH=/usr/$ORIGIN\0LD_PRELOAD=libx.so\0",
+        ] {
+            assert!(ld_outside_usr(env), "{}", String::from_utf8_lossy(env));
+        }
+        // $LIB and $PLATFORM are one component each: MangoHud stays quiet.
+        assert!(!ld_outside_usr(b"LD_PRELOAD=/usr/${LIB}/mangohud/x.so\0"));
+        assert!(!ld_outside_usr(b"LD_PRELOAD=/usr/lib/$PLATFORM/x.so\0"));
     }
 
     #[test]

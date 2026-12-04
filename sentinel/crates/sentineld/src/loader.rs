@@ -4,23 +4,23 @@
 use std::path::{Path, PathBuf};
 
 use crate::kernel::{ActiveSet, Kernel, KernelError, NHOOKS};
-use crate::plan::{apply_tables, TableSink};
-use sentinel_common::rule::{cidr_slot, mount_key, port_slot, rule_slot, uid_slot, KRule};
-use sentinel_common::wire::{CidrEntry, PortRange};
+use crate::plan::{apply_tables, ExeOn, TableSink};
+use sentinel_common::rule::{cidr_slot, fs_key, port_slot, rule_slot, uid_slot, KRule};
+use sentinel_common::wire::{CidrEntry, FsId, PortRange};
 use sentinel_sys::marks::FileIdKey;
 
 /// Where programs, links and maps are pinned (spec §8.1).
 pub const PIN_ROOT: &str = "/sys/fs/bpf/aios-sentinel";
 
 /// Every map the daemon binds, from the S2 ABI and S5 §1.
-pub const MAP_NAMES: [&str; 26] = [
+pub const MAP_NAMES: [&str; 28] = [
     "EVENTS",
     "DROPS",
     "HEARTBEAT",
     "LOCKDOWN_COUNTS",
     "RULES",
     "RULE_COUNT",
-    "MOUNTS",
+    "FILESYSTEMS",
     "CIDRS",
     "PORTS",
     "UID_LITERALS",
@@ -40,6 +40,8 @@ pub const MAP_NAMES: [&str; 26] = [
     "RCU_INNER",
     "CGROUP_MOVE",
     "LOADER_GEN",
+    "HOME_BINDS",
+    "COMMITS",
 ];
 
 /// LSM programs as `(program name, kernel hook name)`. `Lsm::load` takes the
@@ -49,7 +51,7 @@ pub const MAP_NAMES: [&str; 26] = [
 /// its own setup `bpf()` calls; the BPF-object and bpffs guards come just
 /// before it (S5 §1.2), and the check of what a `bpf_loaders` executable
 /// loads (S5 §1.3).
-pub const LSM_PROGRAMS: [(&str, &str); 39] = [
+pub const LSM_PROGRAMS: [(&str, &str); 40] = [
     ("exec_commit", "bprm_committed_creds"),
     ("task_alloc", "task_alloc"),
     ("exec", "bprm_check_security"),
@@ -60,6 +62,7 @@ pub const LSM_PROGRAMS: [(&str, &str); 39] = [
     ("ptrace", "ptrace_access_check"),
     ("module_read", "kernel_read_file"),
     ("module_data", "kernel_load_data"),
+    ("module_request", "kernel_module_request"),
     ("signal", "task_kill"),
     ("guard_sigio", "file_send_sigiotask"),
     ("guard_rlimit", "task_setrlimit"),
@@ -91,9 +94,9 @@ pub const LSM_PROGRAMS: [(&str, &str); 39] = [
     ("bpf", "bpf"),
 ];
 
-/// The non-LSM programs: two BTF tracepoints, the fentry/fexit programs of
+/// The non-LSM programs: three BTF tracepoints, the fentry/fexit programs of
 /// `TRACING_PROGRAMS`, one tracepoint.
-pub const OTHER_PROGRAMS: [&str; 9] = [
+pub const OTHER_PROGRAMS: [&str; 12] = [
     "fork",
     "exit",
     "write_refused",
@@ -103,6 +106,9 @@ pub const OTHER_PROGRAMS: [&str; 9] = [
     "cgroup_move_v1_procs",
     "cgroup_move_v1_tasks",
     "memfd",
+    "write_refused_mount",
+    "write_refused_want",
+    "process_exec",
 ];
 
 /// The fentry/fexit programs as `(program name, kernel function, fexit?)`.
@@ -110,13 +116,18 @@ pub const OTHER_PROGRAMS: [&str; 9] = [
 /// `cgroup.threads` moves, for `guard_cgroup_move` to refuse a move of the
 /// daemon; the four on the write ops themselves end the move -- on 7.3
 /// `cgroup_procs_write_finish` is inlined into cgroup2's (S5 §1.5).
-pub const TRACING_PROGRAMS: [(&str, &str, bool); 6] = [
+pub const TRACING_PROGRAMS: [(&str, &str, bool); 8] = [
     ("write_refused", "path_openat", true),
     ("cgroup_move_start", "cgroup_procs_write_start", true),
     ("cgroup_move_procs", "cgroup_procs_write", true),
     ("cgroup_move_threads", "cgroup_threads_write", true),
     ("cgroup_move_v1_procs", "cgroup1_procs_write", true),
     ("cgroup_move_v1_tasks", "cgroup1_tasks_write", true),
+    // S5 §3.3: a refused write by the refusing mount's identity, from both
+    // write-access checks (binding amendment 10: mnt_want_write may inline
+    // mnt_get_write_access); the daemon merges a refusal both report.
+    ("write_refused_mount", "mnt_get_write_access", true),
+    ("write_refused_want", "mnt_want_write", true),
 ];
 
 /// The programs whose links can be pinned, and so survive a restart.
@@ -125,7 +136,7 @@ pub const TRACING_PROGRAMS: [(&str, &str, bool); 6] = [
 /// gives no `FdLink` for a `TracePointLink`, so there is nothing to pin. A
 /// restart that reuses the pins therefore re-attaches that one program —
 /// cheap, and the alternative is losing memfd events after every restart.
-pub const PINNED_LINKS: [&str; 47] = [
+pub const PINNED_LINKS: [&str; 51] = [
     "exec_commit",
     "task_alloc",
     "exec",
@@ -136,6 +147,7 @@ pub const PINNED_LINKS: [&str; 47] = [
     "ptrace",
     "module_read",
     "module_data",
+    "module_request",
     "signal",
     "guard_sigio",
     "guard_rlimit",
@@ -167,7 +179,10 @@ pub const PINNED_LINKS: [&str; 47] = [
     "bpf",
     "fork",
     "exit",
+    "process_exec",
     "write_refused",
+    "write_refused_mount",
+    "write_refused_want",
     "cgroup_move_start",
     "cgroup_move_procs",
     "cgroup_move_threads",
@@ -354,6 +369,13 @@ struct PodFileId(sentinel_common::wire::FileId);
 // SAFETY: FileId is repr(C), Copy, with an explicit pad that is always 0.
 unsafe impl aya::Pod for PodFileId {}
 
+/// A `FILESYSTEMS` key (S5 §3.1).
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub struct PodFsKey(pub sentinel_common::wire::FsKey);
+// SAFETY: FsKey is repr(C), Copy, with an explicit pad that is always 0.
+unsafe impl aya::Pod for PodFsKey {}
+
 /// Mark this process as the daemon in `TRUST`, through a pidfd-keyed update
 /// (S5 §1.1). Only the main thread is marked, so this runs while it is the
 /// only thread; every thread spawned later inherits the mark at `task_alloc`.
@@ -411,6 +433,104 @@ pub fn restart_config(
     }
 }
 
+/// What the lockdown's `/usr` check compares (S5 §3.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsrCheck {
+    /// `/usr`'s filesystem, or `FsId::NONE` to keep the mount-id check.
+    pub fs: FsId,
+    /// The mount `/usr` is reached through.
+    pub mnt_id: u32,
+    /// Why `/usr`'s filesystem is not trusted: a critical `usr-identity`.
+    pub alert: Option<String>,
+    /// A line for the log when there was nothing to cross-check.
+    pub note: Option<String>,
+}
+
+/// Decide the `/usr` check (S5 §3.1) from what was read: `usr` is
+/// `fs_root` of `usr_dir`, `init` the path of PID 1's executable and
+/// `init_dir` the identity of the directory holding it. `/usr`'s filesystem
+/// is trusted when it is a filesystem root and PID 1's executable, under
+/// it, is on it; a PID 1 outside it vouches for nothing (the VM's
+/// virtme-ng-init). Anything else keeps the mount-id check, with the reason.
+pub fn usr_check(
+    usr_dir: &Path,
+    usr: Result<Option<FsId>, String>,
+    init: Option<&Path>,
+    init_dir: Result<FsId, String>,
+    mnt_id: u32,
+) -> UsrCheck {
+    let keep = |why: String| UsrCheck {
+        fs: FsId::NONE,
+        mnt_id,
+        alert: Some(why),
+        note: None,
+    };
+    let fs = match usr {
+        Ok(Some(fs)) => fs,
+        Ok(None) => {
+            return keep(format!(
+                "{} is not the root of a filesystem",
+                usr_dir.display()
+            ))
+        }
+        Err(e) => return keep(format!("cannot identify {}: {e}", usr_dir.display())),
+    };
+    let Some(init) = init else {
+        return keep("PID 1's executable cannot be read".to_string());
+    };
+    if !init.starts_with(usr_dir) {
+        return UsrCheck {
+            fs,
+            mnt_id,
+            alert: None,
+            note: Some(format!(
+                "PID 1 runs {}, outside {}: nothing to cross-check /usr's filesystem with",
+                init.display(),
+                usr_dir.display()
+            )),
+        };
+    }
+    match init_dir {
+        Ok(d) if d == fs => UsrCheck {
+            fs,
+            mnt_id,
+            alert: None,
+            note: None,
+        },
+        Ok(d) => keep(format!(
+            "{} is filesystem {}:{}:{}, but PID 1's {} is on {}:{}:{}",
+            usr_dir.display(),
+            fs.kind,
+            fs.dev,
+            fs.id,
+            init.display(),
+            d.kind,
+            d.dev,
+            d.id
+        )),
+        Err(e) => keep(format!(
+            "cannot identify the directory of PID 1's {}: {e}",
+            init.display()
+        )),
+    }
+}
+
+/// `usr_check` from the system: `fs_root` of `usr_dir`, and the identity
+/// of the directory holding PID 1's executable -- a directory, whose
+/// `statx` identity is the kernel's even on overlayfs (§1 spike row f).
+pub fn read_usr_check(usr_dir: &Path) -> Result<UsrCheck, KernelError> {
+    let mnt_id = usr_mnt_id(usr_dir)?;
+    let usr = sentinel_sys::fileid::fs_root(usr_dir).map_err(|e| e.to_string());
+    let init = std::fs::read_link("/proc/1/exe").ok();
+    let init_dir = match init.as_deref().and_then(Path::parent) {
+        Some(d) => sentinel_sys::fileid::of_path(d)
+            .map(|id| id.fs())
+            .map_err(|e| e.to_string()),
+        None => Err("it has no directory".to_string()),
+    };
+    Ok(usr_check(usr_dir, usr, init.as_deref(), init_dir, mnt_id))
+}
+
 /// The start-up warning for an executable on overlayfs (S5 §1 spike row f).
 pub fn trust_warning(on_overlayfs: bool) -> Option<String> {
     on_overlayfs.then(|| {
@@ -456,6 +576,8 @@ pub struct RealKernel {
     pub attached: Vec<String>,
     /// Taken out of `bpf` so the drain thread can own it.
     pub ring: Option<aya::maps::RingBuf<aya::maps::MapData>>,
+    /// The exec-commit ring (S5 §3.2), until the drain takes it.
+    pub commits_ring: Option<aya::maps::RingBuf<aya::maps::MapData>>,
     /// True when this instance re-used a previous instance's pins and so did
     /// not attach anything itself (spec §8.1: a restart leaves no gap). Its
     /// object is loaded onto the pinned maps (S5 §1.2), so `bpf` holds the
@@ -473,6 +595,13 @@ pub struct RealKernel {
     /// The `FileId` of systemd-shutdown, when it was found: PID 1 running it
     /// may signal the daemon (S5 §1.2).
     pub shutdown_exe: Option<sentinel_common::wire::FileId>,
+    /// Why `/usr`'s filesystem is not trusted at this start (S5 §3.1), for
+    /// a critical `usr-identity`.
+    pub usr_alert: Option<String>,
+    /// The `/usr` directory and the check `CONFIG` holds, for the
+    /// re-resolve on a mount-table change (S5 §3.1).
+    usr_dir: PathBuf,
+    usr: UsrCheck,
     /// The single-instance lock on the pin directory, held for the
     /// daemon's lifetime (taken again when the pins move to a new bpffs).
     _instance_lock: std::os::fd::OwnedFd,
@@ -483,6 +612,8 @@ pub struct RealKernel {
     /// A second handle on EVENTS, whose first the drain thread owns: what a
     /// re-pin pins.
     events: aya::maps::MapData,
+    /// The same for COMMITS (S5 §3.2).
+    commits: aya::maps::MapData,
     /// An fd per inode the file guard marks (S5 §1.4): a `FileId` names the
     /// inode only while it lives, and these keep every marked one alive.
     held: sentinel_sys::marks::HeldMarks,
@@ -535,6 +666,15 @@ impl RealKernel {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return ke(format!("cannot identify {}: {e}", shutdown_exe.display())),
         };
+        // S5 §3.1: the lockdown compares /usr's filesystem, cross-checked
+        // with PID 1's executable; failing that, its mount, as before.
+        let usr = read_usr_check(system.usr_dir)?;
+        if let Some(n) = &usr.note {
+            eprintln!("sentineld: {n}");
+        }
+        if let Some(a) = &usr.alert {
+            eprintln!("sentineld: /usr: {a}; the lockdown keeps the mount-id check");
+        }
         let cfg = sentinel_common::wire::KConfig {
             lockdown_after_ns,
             daemon_tgid: std::process::id(),
@@ -547,8 +687,9 @@ impl RealKernel {
             } else {
                 0
             }),
-            usr_mnt_id: usr_mnt_id()?,
+            usr_mnt_id: usr.mnt_id,
             mnt_ns_inum,
+            usr_fs: usr.fs,
         };
 
         for sub in ["maps", "links"] {
@@ -580,6 +721,8 @@ impl RealKernel {
         let data = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/sentinel-ebpf"));
         let start = Start {
             cfg,
+            usr,
+            usr_dir: system.usr_dir.to_path_buf(),
             shutdown: shutdown.unwrap_or(sentinel_common::wire::FileId::NONE),
             sysfiles: guarded_sysfiles(root_dir, etc_dir, run_dir)?,
             system_dirs: vec![
@@ -689,12 +832,14 @@ impl RealKernel {
             Mode::Degraded
         };
         let attached = links.iter().map(|(n, _)| (*n).to_string()).collect();
-        let (ring, events) = take_events(&mut bpf)?;
+        let (ring, events) = take_ring_map(&mut bpf, "EVENTS")?;
+        let (commits_ring, commits) = take_ring_map(&mut bpf, "COMMITS")?;
         let mut k = RealKernel {
             bpf,
             mode,
             attached,
             ring: Some(ring),
+            commits_ring: Some(commits_ring),
             reused_pins: true,
             // Set by the swap below, before anything reads it.
             rules_at: ActiveSet {
@@ -702,11 +847,15 @@ impl RealKernel {
                 since_ns: 0,
             },
             shutdown_exe: st.shutdown.is_set().then_some(st.shutdown),
+            usr_alert: st.usr.alert.clone(),
+            usr_dir: st.usr_dir.clone(),
+            usr: st.usr.clone(),
             trust_warning: trust_warning(st.on_overlayfs),
             decoys: sides.decoys,
             _instance_lock: lock,
             links,
             events,
+            commits,
             held: sentinel_sys::marks::HeldMarks::default(),
             system_dirs: st.system_dirs.clone(),
             mounts: Vec::new(),
@@ -826,6 +975,7 @@ impl RealKernel {
         for (name, tp) in [
             ("fork", "sched_process_fork"),
             ("exit", "sched_process_exit"),
+            ("process_exec", "sched_process_exec"),
         ] {
             let prog: &mut BtfTracePoint =
                 match bpf.program_mut(name).and_then(|p| p.try_into().ok()) {
@@ -875,7 +1025,8 @@ impl RealKernel {
 
         // The ring is taken before the bpf self-guard attaches, exactly as the
         // reference loader does.
-        let (ring, events) = take_events(&mut bpf)?;
+        let (ring, events) = take_ring_map(&mut bpf, "EVENTS")?;
+        let (commits_ring, commits) = take_ring_map(&mut bpf, "COMMITS")?;
 
         let mut mode = Mode::Full;
         for (name, hook) in LSM_PROGRAMS {
@@ -919,14 +1070,19 @@ impl RealKernel {
             mode,
             attached,
             ring: Some(ring),
+            commits_ring: Some(commits_ring),
             reused_pins: false,
             rules_at,
             shutdown_exe: st.shutdown.is_set().then_some(st.shutdown),
+            usr_alert: st.usr.alert.clone(),
+            usr_dir: st.usr_dir.clone(),
+            usr: st.usr.clone(),
             trust_warning: trust_warning(st.on_overlayfs),
             decoys: sides.decoys,
             _instance_lock: lock,
             links,
             events,
+            commits,
             held,
             system_dirs: st.system_dirs.clone(),
             mounts,
@@ -1019,15 +1175,36 @@ impl RealKernel {
         self.ring.take()
     }
 
+    /// The exec-commit ring, for the drain (S5 §3.2).
+    pub fn take_commits(&mut self) -> Option<aya::maps::RingBuf<aya::maps::MapData>> {
+        self.commits_ring.take()
+    }
+
+    /// The records a full ring lost, summed over the CPUs: slot 0 `EVENTS`,
+    /// slot 1 `COMMITS` (S5 §3.2).
+    fn drop_count(&self, slot: u32) -> Result<u64, KernelError> {
+        let m = self
+            .bpf
+            .map("DROPS")
+            .ok_or_else(|| KernelError("DROPS missing".to_string()))?;
+        let a = aya::maps::PerCpuArray::<_, u64>::try_from(m)
+            .map_err(|e| KernelError(format!("DROPS: {e}")))?;
+        let per_cpu = a
+            .get(&slot, 0)
+            .map_err(|e| KernelError(format!("DROPS: {e}")))?;
+        Ok(per_cpu.iter().sum())
+    }
+
     /// Pin every map and link under `PIN_ROOT`; an existing pin is left in
     /// place.
     fn pin_all(&self) -> Result<(), KernelError> {
         pin_maps(&self.bpf)?;
-        let events = map_pin_path("EVENTS");
-        if !events.exists() {
-            self.events
-                .pin(&events)
-                .map_err(|e| KernelError(format!("cannot pin map EVENTS: {}", chain(&e))))?;
+        for (name, data) in [("EVENTS", &self.events), ("COMMITS", &self.commits)] {
+            let path = map_pin_path(name);
+            if !path.exists() {
+                data.pin(&path)
+                    .map_err(|e| KernelError(format!("cannot pin map {name}: {}", chain(&e))))?;
+            }
         }
         for (name, link) in &self.links {
             let path = link_pin_path(name);
@@ -1056,13 +1233,17 @@ impl RealKernel {
     fn guard_own_objects(&mut self) -> Result<(), KernelError> {
         let mut maps = Vec::with_capacity(MAP_NAMES.len());
         for name in MAP_NAMES {
-            maps.push(if name == "EVENTS" {
-                self.events
+            let held = match name {
+                "EVENTS" => Some(&self.events),
+                "COMMITS" => Some(&self.commits),
+                _ => None,
+            };
+            maps.push(match held {
+                Some(d) => d
                     .info()
-                    .map_err(|e| KernelError(format!("map EVENTS: {}", chain(&e))))?
-                    .id()
-            } else {
-                map_id(&self.bpf, name)?
+                    .map_err(|e| KernelError(format!("map {name}: {}", chain(&e))))?
+                    .id(),
+                None => map_id(&self.bpf, name)?,
             });
         }
         let (mut progs, mut links) = (Vec::new(), Vec::new());
@@ -1349,6 +1530,10 @@ pub struct SystemPaths<'a> {
     pub run_dir: &'a Path,
     /// The directory of `lib64`, `lib`, `bin`, `sbin`, `usr`, `etc`, `run`.
     pub root_dir: &'a Path,
+    /// The directory whose filesystem is `/usr`'s generation subvolume for
+    /// the lockdown and the module source check (S5 §3.1, §3.5). `/usr`,
+    /// except for a debug build's `--usr-dir`.
+    pub usr_dir: &'a Path,
     /// Debug builds only (`--test-skip-attach`): this LSM program is not
     /// attached, as if the kernel had refused it -- a degraded start for the
     /// VM scenarios. A release build always passes `None`.
@@ -1358,6 +1543,9 @@ pub struct SystemPaths<'a> {
 /// What both start paths need.
 struct Start<'a> {
     cfg: sentinel_common::wire::KConfig,
+    /// The `/usr` check `cfg` holds (S5 §3.1), and the directory it read.
+    usr: UsrCheck,
+    usr_dir: PathBuf,
     shutdown: sentinel_common::wire::FileId,
     sysfiles: Vec<(sentinel_common::wire::FileId, u32)>,
     exe: sentinel_common::wire::FileId,
@@ -1415,27 +1603,29 @@ fn clear_pins(root: &Path) -> Result<(), KernelError> {
     Ok(())
 }
 
-/// The ring for the drain thread, and a second handle on EVENTS to pin.
-fn take_events(
+/// The ring map `name` for the drain thread, and a second handle on it to
+/// pin and guard (`EVENTS`; `COMMITS`, S5 §3.2).
+fn take_ring_map(
     bpf: &mut aya::Ebpf,
+    name: &str,
 ) -> Result<(aya::maps::RingBuf<aya::maps::MapData>, aya::maps::MapData), KernelError> {
     use std::os::fd::AsFd;
     let map = bpf
-        .take_map("EVENTS")
-        .ok_or_else(|| KernelError("EVENTS missing".to_string()))?;
+        .take_map(name)
+        .ok_or_else(|| KernelError(format!("{name} missing")))?;
     let dup = match &map {
         aya::maps::Map::RingBuf(d) => d
             .fd()
             .as_fd()
             .try_clone_to_owned()
-            .map_err(|e| KernelError(format!("EVENTS: {e}")))?,
-        _ => return ke("EVENTS is not a ring buffer"),
+            .map_err(|e| KernelError(format!("{name}: {e}")))?,
+        _ => return ke(format!("{name} is not a ring buffer")),
     };
-    let events = aya::maps::MapData::from_fd(dup)
-        .map_err(|e| KernelError(format!("EVENTS: {}", chain(&e))))?;
+    let handle = aya::maps::MapData::from_fd(dup)
+        .map_err(|e| KernelError(format!("{name}: {}", chain(&e))))?;
     let ring =
-        aya::maps::RingBuf::try_from(map).map_err(|e| KernelError(format!("EVENTS: {e}")))?;
-    Ok((ring, events))
+        aya::maps::RingBuf::try_from(map).map_err(|e| KernelError(format!("{name}: {e}")))?;
+    Ok((ring, handle))
 }
 
 /// The kernel id of the map `name` of the loaded object.
@@ -2364,12 +2554,14 @@ fn settle_kernel_sides(pinned: Option<Pinned>) -> Result<Sides, KernelError> {
     }
 }
 
-/// mnt_id of the mount holding `/usr/bin` (longest matching mount point).
-/// Copied from the reference loader; lockdown allows exec only from here.
-fn usr_mnt_id() -> Result<u32, KernelError> {
+/// mnt_id of the mount holding `<usr_dir>/bin` (longest matching mount
+/// point): the lockdown's check when `/usr`'s filesystem is not trusted.
+fn usr_mnt_id(usr_dir: &Path) -> Result<u32, KernelError> {
     let info = std::fs::read_to_string("/proc/self/mountinfo")
         .map_err(|e| KernelError(format!("mountinfo: {e}")))?;
-    let target = "/usr/bin";
+    let target = usr_dir.join("bin");
+    let target = target.to_string_lossy();
+    let target: &str = &target;
     let mut best: Option<(usize, u32)> = None;
     for line in info.lines() {
         let f: Vec<&str> = line.split_whitespace().collect();
@@ -2387,7 +2579,7 @@ fn usr_mnt_id() -> Result<u32, KernelError> {
         }
     }
     best.map(|(_, id)| id)
-        .ok_or_else(|| KernelError("no mount found for /usr".to_string()))
+        .ok_or_else(|| KernelError(format!("no mount found for {}", usr_dir.display())))
 }
 
 /// The swap's map writes against the loaded object -- on a restart, the
@@ -2419,28 +2611,28 @@ impl TableSink for BpfSink<'_> {
     fn set_rule(&mut self, set: u32, i: u32, r: &KRule) -> Result<(), KernelError> {
         set_array(self.0, "RULES", rule_slot(set, i), PodRule(*r))
     }
-    fn mount_ids(&mut self, set: u32) -> Result<Vec<u64>, KernelError> {
+    fn fs_ids(&mut self, set: u32) -> Result<Vec<FsId>, KernelError> {
         // Every key is read, or none is used: a stale one left behind would
         // keep its slot bits in the new set.
-        let keys = hash_map::<u64, u32>(self.0, "MOUNTS")?
+        let keys = hash_map::<PodFsKey, u32>(self.0, "FILESYSTEMS")?
             .keys()
-            .collect::<Result<Vec<u64>, _>>()
-            .map_err(|e| KernelError(format!("MOUNTS: {}", chain(&e))))?;
+            .collect::<Result<Vec<PodFsKey>, _>>()
+            .map_err(|e| KernelError(format!("FILESYSTEMS: {}", chain(&e))))?;
         Ok(keys
             .into_iter()
-            .filter(|k| k >> 32 == u64::from(set))
-            .map(|k| k & 0xffff_ffff)
+            .filter(|k| k.0.set == set)
+            .map(|k| k.0.fs)
             .collect())
     }
-    fn mount_set(&mut self, set: u32, id: u64, bits: u32) -> Result<(), KernelError> {
-        let mut m = hash_map::<u64, u32>(self.0, "MOUNTS")?;
-        m.insert(&mount_key(set, id), &bits, 0)
-            .map_err(|e| map_err("MOUNTS", mount_key(set, id), e))
+    fn fs_set(&mut self, set: u32, fs: FsId, bits: u32) -> Result<(), KernelError> {
+        let mut m = hash_map::<PodFsKey, u32>(self.0, "FILESYSTEMS")?;
+        m.insert(&PodFsKey(fs_key(set, fs)), &bits, 0)
+            .map_err(|e| map_err("FILESYSTEMS", format!("{set}/{fs:?}"), e))
     }
-    fn mount_del(&mut self, set: u32, id: u64) -> Result<(), KernelError> {
-        let mut m = hash_map::<u64, u32>(self.0, "MOUNTS")?;
-        m.remove(&mount_key(set, id))
-            .map_err(|e| map_err("MOUNTS", mount_key(set, id), e))
+    fn fs_del(&mut self, set: u32, fs: FsId) -> Result<(), KernelError> {
+        let mut m = hash_map::<PodFsKey, u32>(self.0, "FILESYSTEMS")?;
+        m.remove(&PodFsKey(fs_key(set, fs)))
+            .map_err(|e| map_err("FILESYSTEMS", format!("{set}/{fs:?}"), e))
     }
     fn set_cidr(&mut self, set: u32, i: u32, e: &CidrEntry) -> Result<(), KernelError> {
         set_array(self.0, "CIDRS", cidr_slot(set, i), PodCidr(*e))
@@ -2472,44 +2664,108 @@ fn rcu_barrier(bpf: &aya::Ebpf) -> Result<(), KernelError> {
         .map_err(|e| KernelError(format!("RCU_BARRIER: {e}")))
 }
 
-/// `mount_id_for`, warning about an `exe_on` path that is not a mount point.
-fn resolve_mount(path: &str) -> Option<u64> {
-    let id = mount_id_for(path);
-    if id.is_none() {
-        eprintln!("sentineld: exe_on path {path} is not a mount point; rules on it cannot match");
+/// What an `exe_on` path names now (S5 §3.1): the root of a filesystem
+/// identity, a directory inside one, or nothing.
+pub fn resolve_exe_on_path(path: &str) -> ExeOn {
+    match sentinel_sys::fileid::fs_root(Path::new(path)) {
+        Ok(Some(fs)) => ExeOn::Fs(fs),
+        Ok(None) => ExeOn::NotRoot,
+        Err(_) => ExeOn::Missing,
     }
-    id
+}
+
+/// `resolve_exe_on_path`, saying so when a path matches nothing.
+fn resolve_exe_on_logged(path: &str) -> ExeOn {
+    let r = resolve_exe_on_path(path);
+    match r {
+        ExeOn::Fs(_) => {}
+        ExeOn::NotRoot => eprintln!(
+            "sentineld: exe_on path {path} is not the root of a filesystem; rules on it match nothing"
+        ),
+        ExeOn::Missing => eprintln!(
+            "sentineld: exe_on path {path} does not exist; rules on it match nothing until it does"
+        ),
+    }
+    r
 }
 
 fn write_tables(
     bpf: &mut aya::Ebpf,
     t: &sentinel_rules::compile::Tables,
 ) -> Result<ActiveSet, KernelError> {
-    apply_tables(&mut BpfSink(bpf), t, resolve_mount)
-}
-
-/// mnt_id of the mount whose mount point is exactly `path` (`exe_on` needs an
-/// exact match; longest-prefix would map everything to `/`, §17.7).
-fn mount_id_for(path: &str) -> Option<u64> {
-    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
-    let canon = canon.to_string_lossy().into_owned();
-    let info = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
-    let mut found = None;
-    for line in info.lines() {
-        let f: Vec<&str> = line.split(' ').collect();
-        if f.len() < 5 {
-            continue;
-        }
-        if f[4].replace("\\040", " ") == canon {
-            found = f[0].parse::<u64>().ok();
-        }
-    }
-    found
+    apply_tables(&mut BpfSink(bpf), t, resolve_exe_on_logged)
 }
 
 impl Kernel for RealKernel {
     fn monotonic_ns(&self) -> u64 {
         crate::heartbeat::monotonic_ns()
+    }
+
+    fn resolve_exe_on(&self, path: &str) -> ExeOn {
+        resolve_exe_on_path(path)
+    }
+
+    fn refresh_usr(&mut self) -> Result<Option<String>, KernelError> {
+        let now = read_usr_check(&self.usr_dir)?;
+        if (now.fs, now.mnt_id) == (self.usr.fs, self.usr.mnt_id) {
+            return Ok(None);
+        }
+        // A read-modify-write, as set_lockdown_after's: nothing else writes
+        // CONFIG while this instance holds the single-instance lock.
+        let mut a = array::<PodConfig>(&mut self.bpf, "CONFIG")?;
+        let mut cfg = a
+            .get(&0, 0)
+            .map_err(|e| KernelError(format!("CONFIG: {e}")))?;
+        cfg.0.usr_fs = now.fs;
+        cfg.0.usr_mnt_id = now.mnt_id;
+        a.set(0, &cfg, 0)
+            .map_err(|e| KernelError(format!("CONFIG: {e}")))?;
+        eprintln!(
+            "sentineld: /usr re-resolved: filesystem {}:{}:{}, mount {}",
+            now.fs.kind, now.fs.dev, now.fs.id, now.mnt_id
+        );
+        let newly = now.alert.clone().filter(|_| self.usr.alert.is_none());
+        self.usr = now;
+        Ok(newly)
+    }
+
+    fn refresh_home_binds(
+        &mut self,
+        targets: &[String],
+    ) -> Result<Vec<(String, sentinel_common::wire::FileId)>, KernelError> {
+        use sentinel_common::wire::MAX_HOME_BINDS;
+        let mut found = Vec::new();
+        for t in targets {
+            match sentinel_sys::fileid::bind_root(Path::new(t)) {
+                Ok(Some(id)) => found.push((t.clone(), id)),
+                Ok(None) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => eprintln!("sentineld: home bind {t}: {e}"),
+            }
+        }
+        if found.len() > MAX_HOME_BINDS {
+            eprintln!(
+                "sentineld: {} home binds in place; the first {MAX_HOME_BINDS} are watched by identity",
+                found.len()
+            );
+            found.truncate(MAX_HOME_BINDS);
+        }
+        // As the BPF_LOADERS reseed: insert, then clear what is gone.
+        let mut m = hash_map::<PodFileId, u8>(&mut self.bpf, "HOME_BINDS")?;
+        for (_, id) in &found {
+            m.insert(&PodFileId(*id), &1u8, 0)
+                .map_err(|e| map_err("HOME_BINDS", show_file_id(id), chain(&e)))?;
+        }
+        let stale: Vec<PodFileId> = m
+            .keys()
+            .filter_map(Result::ok)
+            .filter(|k| !found.iter().any(|(_, id)| *id == k.0))
+            .collect();
+        for k in stale {
+            m.remove(&k)
+                .map_err(|e| KernelError(format!("HOME_BINDS: clear: {}", chain(&e))))?;
+        }
+        Ok(found)
     }
 
     fn wall_ms(&self) -> u64 {
@@ -2539,16 +2795,11 @@ impl Kernel for RealKernel {
     }
 
     fn drops(&self) -> Result<u64, KernelError> {
-        let m = self
-            .bpf
-            .map("DROPS")
-            .ok_or_else(|| KernelError("DROPS missing".to_string()))?;
-        let a = aya::maps::PerCpuArray::<_, u64>::try_from(m)
-            .map_err(|e| KernelError(format!("DROPS: {e}")))?;
-        let per_cpu = a
-            .get(&0, 0)
-            .map_err(|e| KernelError(format!("DROPS: {e}")))?;
-        Ok(per_cpu.iter().sum())
+        self.drop_count(0)
+    }
+
+    fn commit_drops(&self) -> Result<u64, KernelError> {
+        self.drop_count(1)
     }
 
     fn lockdown_counts(&self) -> Result<[u64; NHOOKS], KernelError> {
@@ -2882,7 +3133,8 @@ mod tests {
         assert_eq!(by_prog["guard_sigio"], "file_send_sigiotask");
         assert_eq!(by_prog["guard_rlimit"], "task_setrlimit");
         assert_eq!(by_prog["guard_pivotroot"], "sb_pivotroot");
-        assert_eq!(LSM_PROGRAMS.len(), 39);
+        assert_eq!(by_prog["module_request"], "kernel_module_request");
+        assert_eq!(LSM_PROGRAMS.len(), 40);
         assert_eq!(by_prog["guard_perf"], "perf_event_alloc");
     }
 
@@ -2902,10 +3154,25 @@ mod tests {
         assert!(PINNED_LINKS.contains(&"guard_sigio"));
         assert!(PINNED_LINKS.contains(&"guard_rlimit"));
         assert!(MAP_NAMES.contains(&"LOADER_GEN"));
-        assert_eq!(MAP_NAMES.len(), 26);
+        assert_eq!(MAP_NAMES.len(), 28);
+        assert!(MAP_NAMES.contains(&"FILESYSTEMS"));
+        assert!(!MAP_NAMES.contains(&"MOUNTS"));
         assert!(MAP_NAMES.contains(&"ACTIVE_SET"));
         assert!(PINNED_LINKS.contains(&"guard_pivotroot"));
-        assert_eq!(PINNED_LINKS.len(), 47);
+        assert_eq!(PINNED_LINKS.len(), 51);
+    }
+
+    #[test]
+    fn a_refused_write_is_reported_from_both_write_access_checks() {
+        assert!(TRACING_PROGRAMS.contains(&("write_refused_mount", "mnt_get_write_access", true)));
+        assert!(TRACING_PROGRAMS.contains(&("write_refused_want", "mnt_want_write", true)));
+        for p in ["write_refused_mount", "write_refused_want"] {
+            assert!(
+                OTHER_PROGRAMS.contains(&p) && PINNED_LINKS.contains(&p),
+                "{p}"
+            );
+        }
+        assert!(MAP_NAMES.contains(&"HOME_BINDS"));
     }
 
     #[test]
@@ -3421,6 +3688,7 @@ mod tests {
             flags,
             usr_mnt_id: 3,
             mnt_ns_inum: 4,
+            usr_fs: sentinel_common::wire::FsId::NONE,
         };
         let pinned = cfg(CFG_ENFORCE | CFG_SELFGUARD, 5_000_000_000);
         let wanted = KConfig {
@@ -3441,5 +3709,138 @@ mod tests {
             restart_config(&never_written, &wanted).lockdown_after_ns,
             30_000_000_000
         );
+    }
+
+    fn usr_fs(dev: u32, id: u64) -> FsId {
+        FsId {
+            kind: sentinel_common::wire::FILE_ID_BTRFS,
+            dev,
+            id,
+        }
+    }
+
+    #[test]
+    fn usr_is_trusted_when_pid_1s_directory_is_on_it() {
+        let usr = usr_fs(45, 256);
+        let c = usr_check(
+            Path::new("/usr"),
+            Ok(Some(usr)),
+            Some(Path::new("/usr/lib/systemd/systemd")),
+            Ok(usr),
+            7,
+        );
+        assert_eq!(
+            c,
+            UsrCheck {
+                fs: usr,
+                mnt_id: 7,
+                alert: None,
+                note: None
+            }
+        );
+    }
+
+    #[test]
+    fn a_mismatch_keeps_the_mount_id_check_and_says_why() {
+        let c = usr_check(
+            Path::new("/usr"),
+            Ok(Some(usr_fs(45, 256))),
+            Some(Path::new("/usr/lib/systemd/systemd")),
+            Ok(usr_fs(46, 256)),
+            7,
+        );
+        assert_eq!((c.fs, c.mnt_id), (FsId::NONE, 7));
+        assert!(c.alert.as_deref().unwrap().contains("PID 1's"), "{c:?}");
+    }
+
+    #[test]
+    fn a_usr_that_is_no_filesystem_root_keeps_the_mount_id_check() {
+        let c = usr_check(
+            Path::new("/usr"),
+            Ok(None),
+            Some(Path::new("/usr/lib/systemd/systemd")),
+            Ok(usr_fs(45, 256)),
+            7,
+        );
+        assert_eq!(c.fs, FsId::NONE);
+        assert!(c.alert.unwrap().contains("not the root of a filesystem"));
+        let c = usr_check(
+            Path::new("/usr"),
+            Err("EIO".into()),
+            None,
+            Err("x".into()),
+            7,
+        );
+        assert_eq!(c.fs, FsId::NONE);
+        assert!(c.alert.unwrap().contains("EIO"));
+    }
+
+    #[test]
+    fn a_pid_1_outside_usr_vouches_for_nothing() {
+        // The VM: PID 1 is virtme-ng-init, from the root filesystem.
+        let usr = usr_fs(45, 256);
+        let c = usr_check(
+            Path::new("/usr"),
+            Ok(Some(usr)),
+            Some(Path::new("/home/u/.local/bin/virtme-ng-init")),
+            Ok(usr_fs(30, 5)),
+            7,
+        );
+        assert_eq!((c.fs, c.alert), (usr, None));
+        assert!(c.note.unwrap().contains("nothing to cross-check"));
+        // A sibling path is no child: /usrx is not under /usr.
+        let c = usr_check(
+            Path::new("/usr"),
+            Ok(Some(usr)),
+            Some(Path::new("/usrx/init")),
+            Ok(usr_fs(30, 5)),
+            7,
+        );
+        assert!(c.note.is_some());
+    }
+
+    /// S5 §3.6: the object the daemon embeds names no path of the machine
+    /// that built it -- not the repository, the build user's home, nor
+    /// cargo's or rustup's directories -- so two builds of one commit differ
+    /// in nothing a build host put there.
+    #[test]
+    fn the_embedded_object_names_no_build_host_path() {
+        let obj: &[u8] = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/sentinel-ebpf"));
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../..")
+            .canonicalize()
+            .unwrap();
+        let mut needles = vec![
+            repo.to_string_lossy().into_owned(),
+            env!("OUT_DIR").to_string(),
+        ];
+        needles.extend(
+            [
+                option_env!("HOME"),
+                option_env!("CARGO_HOME"),
+                option_env!("RUSTUP_HOME"),
+            ]
+            .into_iter()
+            .flatten()
+            .map(str::to_string),
+        );
+        // Too short a needle ("/root") would match unrelated bytes.
+        for n in needles.iter().filter(|n| n.len() >= 6) {
+            assert!(
+                !obj.windows(n.len()).any(|w| w == n.as_bytes()),
+                "the eBPF object names the build host's {n}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_exec_commit_event_has_its_own_program_and_ring() {
+        assert!(OTHER_PROGRAMS.contains(&"process_exec"));
+        assert!(PINNED_LINKS.contains(&"process_exec"));
+        assert!(MAP_NAMES.contains(&"COMMITS"));
+        // Not §1's trust-mark program, which keeps its hook.
+        assert!(LSM_PROGRAMS
+            .iter()
+            .any(|(p, h)| *p == "exec_commit" && *h == "bprm_committed_creds"));
     }
 }

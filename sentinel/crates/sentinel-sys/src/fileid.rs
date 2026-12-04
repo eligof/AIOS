@@ -7,7 +7,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-pub use sentinel_common::wire::FileId;
+pub use sentinel_common::wire::{FileId, FsId};
 
 const _: () = {
     assert!(sentinel_common::wire::STATX_INO == libc::STATX_INO);
@@ -104,6 +104,130 @@ pub fn on_overlayfs(path: &Path) -> io::Result<bool> {
 /// the running executable.
 pub fn of_path(path: &Path) -> io::Result<FileId> {
     of_fd(open_path(path)?.as_fd())
+}
+
+/// The inode of every btrfs subvolume's root directory
+/// (`BTRFS_FIRST_FREE_OBJECTID`).
+pub const BTRFS_SUBVOL_ROOT_INO: u64 = 256;
+
+/// A `/proc/self/mountinfo` field with its octal escapes undone (`\040`
+/// space, `\011` tab, `\012` newline, `\134` backslash).
+fn unescape_mountinfo(field: &str) -> String {
+    let mut out = String::with_capacity(field.len());
+    let mut rest = field;
+    while let Some(i) = rest.find('\\') {
+        out.push_str(&rest[..i]);
+        match rest
+            .get(i + 1..i + 4)
+            .and_then(|c| u8::from_str_radix(c, 8).ok())
+        {
+            Some(b) => {
+                out.push(b as char);
+                rest = &rest[i + 4..];
+            }
+            None => {
+                out.push('\\');
+                rest = &rest[i + 1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The root of its filesystem a mount shows: field 4 of its line in
+/// `mountinfo` (the text of `/proc/self/mountinfo`), by the mount id field
+/// 1 lists (what `statx`'s `STATX_MNT_ID` reports). `None` when no line has
+/// that id.
+pub fn mountinfo_root(mountinfo: &str, mount_id: u64) -> Option<String> {
+    mountinfo.lines().find_map(|l| {
+        let mut f = l.split(' ');
+        let id: u64 = f.next()?.parse().ok()?;
+        if id != mount_id {
+            return None;
+        }
+        f.nth(2).map(unescape_mountinfo)
+    })
+}
+
+/// Is a directory the root of its filesystem identity (S5 §3.1)? On btrfs:
+/// a subvolume root (inode 256), mounted or nested — a nested subvolume has
+/// an identity of its own. Elsewhere: the root of a mount
+/// (`STATX_ATTR_MOUNT_ROOT`) that shows its superblock's root (`/`). A bind
+/// of a subdirectory is a mount root of a part of a filesystem: an `exe_on`
+/// naming it would cover the whole filesystem, so it is not one.
+pub fn is_root_of_identity(
+    fs_magic: u64,
+    stx_ino: u64,
+    mount_root_attr: bool,
+    mount_shows: Option<&str>,
+) -> bool {
+    if fs_magic == sentinel_common::wire::BTRFS_SUPER_MAGIC {
+        return stx_ino == BTRFS_SUBVOL_ROOT_INO;
+    }
+    mount_root_attr && mount_shows == Some("/")
+}
+
+/// The filesystem identity `path` (followed) is the root of (S5 §3.1):
+/// `Ok(Some(fs))` when it is one, `Ok(None)` when it is a directory inside
+/// a filesystem or a bind of one, `Err` when it cannot be read. What the
+/// kernel computes for every file below it, overlayfs included: `statx` of
+/// a directory reports the overlay superblock's device (§1 spike row f).
+pub fn fs_root(path: &Path) -> io::Result<Option<FsId>> {
+    let fd = open_path(path)?;
+    let magic = fs_magic(fd.as_fd())?;
+    let sx = statx_at(
+        fd.as_raw_fd(),
+        c"",
+        libc::AT_EMPTY_PATH,
+        libc::STATX_INO | libc::STATX_SUBVOL | libc::STATX_MNT_ID,
+    )?;
+    let id = FileId::from_statx(
+        magic,
+        sx.stx_mask,
+        sx.stx_subvol,
+        sx.stx_dev_major,
+        sx.stx_dev_minor,
+        sx.stx_ino,
+    )
+    .ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("{}: statx reported no inode or subvolume", path.display()),
+        )
+    })?;
+    let attr = libc::STATX_ATTR_MOUNT_ROOT as u64;
+    let is_mount_root = sx.stx_attributes_mask & attr != 0 && sx.stx_attributes & attr != 0;
+    let shows = if magic == sentinel_common::wire::BTRFS_SUPER_MAGIC || !is_mount_root {
+        None
+    } else {
+        mountinfo_root(
+            &std::fs::read_to_string("/proc/self/mountinfo")?,
+            sx.stx_mnt_id,
+        )
+    };
+    Ok(is_root_of_identity(magic, sx.stx_ino, is_mount_root, shows.as_deref()).then(|| id.fs()))
+}
+
+/// The `FileId` a home-bind target has while its bind is in place (S5
+/// §3.3): `path` itself, not followed, must be the root of a mount -- then
+/// its identity is the bind's source, which the kernel reads from the
+/// refusing mount's root in every namespace's copy. `Ok(None)` when it is
+/// no mount root: not mounted (yet), or a planted symlink.
+pub fn bind_root(path: &Path) -> io::Result<Option<FileId>> {
+    let c = cpath(path)?;
+    let sx = statx_at(
+        libc::AT_FDCWD,
+        &c,
+        libc::AT_SYMLINK_NOFOLLOW,
+        libc::STATX_INO,
+    )?;
+    let attr = libc::STATX_ATTR_MOUNT_ROOT as u64;
+    if sx.stx_attributes_mask & attr == 0 || sx.stx_attributes & attr == 0 {
+        return Ok(None);
+    }
+    // A mount root is never a symlink: following it opens the same inode.
+    of_path(path).map(Some)
 }
 
 #[cfg(test)]
@@ -205,5 +329,54 @@ mod tests {
     #[test]
     fn a_missing_path_is_an_error() {
         assert!(of_path(Path::new("/nonexistent/sentinel-fileid")).is_err());
+    }
+
+    #[test]
+    fn a_subvolume_root_and_a_mount_of_a_superblock_root_are_roots() {
+        let btrfs = sentinel_common::wire::BTRFS_SUPER_MAGIC;
+        let tmpfs = 0x0102_1994;
+        assert!(is_root_of_identity(
+            btrfs,
+            BTRFS_SUBVOL_ROOT_INO,
+            false,
+            None
+        ));
+        assert!(!is_root_of_identity(btrfs, 257, true, Some("/")));
+        assert!(is_root_of_identity(tmpfs, 1, true, Some("/")));
+        // A bind of a subdirectory is a mount root of part of a filesystem.
+        assert!(!is_root_of_identity(tmpfs, 2, true, Some("/dl")));
+        // A directory inside one is no mount root at all.
+        assert!(!is_root_of_identity(tmpfs, 2, false, None));
+    }
+
+    #[test]
+    fn the_root_a_mount_shows_is_read_from_mountinfo_unescaped() {
+        let info = "22 1 0:21 / /proc rw,nosuid - proc proc rw\n\
+                    40 22 0:40 /my\\040dir /mnt/x rw - tmpfs tmpfs rw\n";
+        assert_eq!(mountinfo_root(info, 22).as_deref(), Some("/"));
+        assert_eq!(mountinfo_root(info, 40).as_deref(), Some("/my dir"));
+        assert_eq!(mountinfo_root(info, 41), None);
+    }
+
+    #[test]
+    fn proc_is_the_root_of_its_filesystem_and_a_directory_in_tmp_is_not() {
+        let fs = fs_root(Path::new("/proc"))
+            .unwrap()
+            .expect("/proc is a mount of procfs's root");
+        assert_eq!(fs, of_path(Path::new("/proc")).unwrap().fs());
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(fs_root(d.path()).unwrap(), None);
+        assert!(fs_root(Path::new("/nonexistent/sentinel-exe-on")).is_err());
+    }
+
+    #[test]
+    fn a_bind_root_is_a_mount_root_and_never_a_symlink_to_one() {
+        assert!(bind_root(Path::new("/proc")).unwrap().is_some());
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(bind_root(d.path()).unwrap(), None);
+        let l = d.path().join("l");
+        std::os::unix::fs::symlink("/proc", &l).unwrap();
+        assert_eq!(bind_root(&l).unwrap(), None, "a planted symlink is no bind");
+        assert!(bind_root(&d.path().join("missing")).is_err());
     }
 }

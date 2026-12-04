@@ -49,7 +49,7 @@ cp /bin/true /dev/shm/t
 bpffs() { awk '$5 == "/sys/fs/bpf"' /proc/self/mountinfo | wc -l; }
 fds() { find /proc/"$DAEMON"/fd -mindepth 1 | wc -l; }
 
-# `open` is the 7th of the 39 LSM programs: exec and connect come before it.
+# `open` is the 7th of the 40 LSM programs: exec and connect come before it.
 ./target/debug/sentineld --no-selfguard --test-skip-attach open \
     --config $D/sentinel.toml --rules $D/rules --alerts $D/alerts \
     --socket $D/sock --state $D/state >$D/out 2>$D/err &

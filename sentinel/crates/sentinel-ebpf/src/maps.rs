@@ -8,29 +8,39 @@ use sentinel_common::rule::{
     KRule, MAX_CIDRS, MAX_MOUNTS, MAX_PORT_SETS, MAX_RULES, MAX_UID_LITERALS, NSETS,
 };
 use sentinel_common::wire::{
-    CidrEntry, FileId, KConfig, PortRange, MAX_BPF_LOADERS, MAX_DENY_KFUNCS,
-    MAX_GUARDED_BPF, MAX_GUARDED_SYSFILES,
+    CidrEntry, FileId, FsKey, KConfig, PortRange, MAX_BPF_LOADERS, MAX_DENY_KFUNCS,
+    MAX_GUARDED_BPF, MAX_GUARDED_SYSFILES, MAX_HOME_BINDS,
 };
 
 pub const RING_BYTES: u32 = 8 * 1024 * 1024;
+/// The exec-commit ring's size (S5 §3.2): ≈ 880 records of 4736 bytes.
+pub const COMMIT_RING_BYTES: u32 = 4 * 1024 * 1024;
 pub const NHOOKS: u32 = 8;
 
 #[map]
 pub static EVENTS: RingBuf = RingBuf::with_byte_size(RING_BYTES, 0);
+/// The exec-commit events (S5 §3.2), on a ring of their own: an exec storm
+/// fills this one, never EVENTS, whose kernel-rule and guard records stay.
 #[map]
-pub static DROPS: PerCpuArray<u64> = PerCpuArray::with_max_entries(1, 0);
+pub static COMMITS: RingBuf = RingBuf::with_byte_size(COMMIT_RING_BYTES, 0);
+/// Records lost to a full ring: slot 0 `EVENTS`, slot 1 `COMMITS` (S5 §3.2).
+#[map]
+pub static DROPS: PerCpuArray<u64> = PerCpuArray::with_max_entries(2, 0);
 #[map]
 pub static HEARTBEAT: Array<u64> = Array::with_max_entries(1, 0);
 #[map]
 pub static LOCKDOWN_COUNTS: Array<u64> = Array::with_max_entries(NHOOKS, 0);
 // The rule tables, two sets of each (S5 §1.6): set `s`'s entries sit at
-// `rule_slot(s, i)` and the like, its `MOUNTS` keys are `mount_key(s, id)`.
+// `rule_slot(s, i)` and the like, its `FILESYSTEMS` keys `fs_key(s, fs)`.
 #[map]
 pub static RULES: Array<KRule> = Array::with_max_entries((MAX_RULES * NSETS) as u32, 0);
 #[map]
 pub static RULE_COUNT: Array<u32> = Array::with_max_entries(NSETS as u32, 0);
+/// `exe_on` slot bits by filesystem, per set (S5 §3.1): the identity a
+/// mount-namespace copy or a bind mount keeps.
 #[map]
-pub static MOUNTS: HashMap<u64, u32> = HashMap::with_max_entries((MAX_MOUNTS * NSETS) as u32, 0);
+pub static FILESYSTEMS: HashMap<FsKey, u32> =
+    HashMap::with_max_entries((MAX_MOUNTS * NSETS) as u32, 0);
 #[map]
 pub static CIDRS: Array<CidrEntry> = Array::with_max_entries((MAX_CIDRS * NSETS) as u32, 0);
 #[map]
@@ -95,6 +105,11 @@ pub static GUARDED_MNTPTS: HashMap<FileId, u8> = HashMap::with_max_entries(8, 0)
 /// matching image `MARK_LOADER`.
 #[map]
 pub static BPF_LOADERS: HashMap<FileId, u8> = HashMap::with_max_entries(MAX_BPF_LOADERS as u32, 0);
+/// The home binds in place, by the `FileId` of each bind's root -- its
+/// source (S5 §3.3): a write the mount refuses is reported as
+/// `write_refused` whatever path, symlink or namespace led there.
+#[map]
+pub static HOME_BINDS: HashMap<FileId, u8> = HashMap::with_max_entries(MAX_HOME_BINDS as u32, 0);
 /// vmlinux BTF ids of the kfuncs no program but the daemon's may call
 /// (`DENY_KFUNC_NAMES`, plan amendment 15), resolved by the daemon at
 /// start; `DENY_KFUNCS_RESOLVED` says it did. Until then every kfunc call

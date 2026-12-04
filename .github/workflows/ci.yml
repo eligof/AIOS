@@ -33,8 +33,9 @@ jobs:
           rustc --version && cargo --version
 
       # The eBPF object is built on the project's pinned nightly (see
-      # sentinel/rust-toolchain.toml and ebpf-loadtest/build.rs, which passes this
-      # exact channel to aya-build's `rustup run`). rust-src backs `-Z build-std=core`
+      # sentinel/rust-toolchain.toml and crates/sentinel-ebpf-build, which passes this
+      # exact channel to aya-build's `rustup run`; `make tools` fetches the eBPF crate's
+      # crates for that offline inner build). rust-src backs `-Z build-std=core`
       # for the bpfel-unknown-none target. Install it explicitly rather than leaning on
       # rust-toolchain.toml auto-install, which does not fire for aya-build's sub-cargo.
       - name: Install pinned nightly for the eBPF build

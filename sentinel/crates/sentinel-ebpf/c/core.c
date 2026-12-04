@@ -24,27 +24,6 @@ static __always_inline int mount_id_of(const struct vfsmount *vfsmnt, unsigned i
     return e;
 }
 
-/* bprm->file: nlink (deleted), dentry name (memfd:), f_path.mnt mount id */
-int shim_exec_info(const void *bprm, struct sentinel_exec_info *o) {
-    const struct linux_binprm *b = bprm;
-    const struct file *f = 0;
-    const struct dentry *d = 0;
-    const struct vfsmount *mnt = 0;
-    const unsigned char *name = 0;
-    int e = 0;
-    e |= BPF_CORE_READ_INTO(&f, b, file);
-    if (!f) return -1;
-    e |= BPF_CORE_READ_INTO(&o->nlink, f, f_inode, i_nlink);
-    e |= BPF_CORE_READ_INTO(&d, f, f_path.dentry);
-    e |= BPF_CORE_READ_INTO(&name, d, d_name.name);
-    o->name_len = bpf_core_read_str(o->name, sizeof(o->name), name);
-    e |= BPF_CORE_READ_INTO(&mnt, f, f_path.mnt);
-    o->mnt_id = 0;
-    if (mnt) e |= mount_id_of(mnt, &o->mnt_id);
-    o->is_memfd = (o->name[0]=='m'&&o->name[1]=='e'&&o->name[2]=='m'&&o->name[3]=='f'&&o->name[4]=='d'&&o->name[5]==':');
-    return e;
-}
-
 /* bprm->filename: the path execve was given, as a string.
  *
  * The exec hook runs before the new image is installed, so /proc/<pid>/exe
@@ -330,6 +309,68 @@ static __always_inline int file_id_of(const struct inode *inode, struct sentinel
 		o->kind = SENTINEL_FILE_ID_DEV;
 	}
 	return e;
+}
+
+/* The filesystem a struct file* is on (S5 §3.1), the id of the mount it was
+ * reached through, and whether its superblock was mounted in a user
+ * namespace other than the initial one (s_user_ns->level != 0). */
+static __always_inline int file_fs_of(const struct file *f, struct sentinel_fs_id *fs,
+				      unsigned int *mnt_id, int *userns)
+{
+	const struct inode *inode = 0;
+	const struct vfsmount *mnt = 0;
+	const struct user_namespace *ns = 0;
+	struct sentinel_file_id id;
+	int level = 0, e = 0;
+
+	if (BPF_CORE_READ_INTO(&inode, f, f_inode) || !inode)
+		return -1;
+	if (file_id_of(inode, &id))
+		return -1;
+	fs->kind = id.kind;
+	fs->dev = id.dev;
+	fs->id = id.id;
+	*mnt_id = 0;
+	if (!BPF_CORE_READ_INTO(&mnt, f, f_path.mnt) && mnt)
+		e |= mount_id_of(mnt, mnt_id);
+	*userns = 0;
+	if (!BPF_CORE_READ_INTO(&ns, inode, i_sb, s_user_ns) && ns &&
+	    !BPF_CORE_READ_INTO(&level, ns, level))
+		*userns = level != 0;
+	return e;
+}
+
+/* bprm->file: its filesystem and mount (above), nlink (deleted) and
+ * whether its name is memfd:'s. Only the name's first six bytes are read. */
+int shim_exec_info(const void *bprm, struct sentinel_exec_info *o)
+{
+	const struct linux_binprm *b = bprm;
+	const struct file *f = 0;
+	const struct dentry *d = 0;
+	const unsigned char *name = 0;
+	unsigned char n[8] = {};
+	int e = 0;
+
+	if (BPF_CORE_READ_INTO(&f, b, file) || !f)
+		return -1;
+	e |= BPF_CORE_READ_INTO(&o->nlink, f, f_inode, i_nlink);
+	e |= BPF_CORE_READ_INTO(&d, f, f_path.dentry);
+	o->dentry = (unsigned long long)d;
+	e |= BPF_CORE_READ_INTO(&name, d, d_name.name);
+	bpf_core_read_str(n, sizeof(n), name);
+	o->is_memfd = n[0] == 'm' && n[1] == 'e' && n[2] == 'm' && n[3] == 'f' && n[4] == 'd' &&
+		      n[5] == ':';
+	e |= file_fs_of(f, &o->fs, &o->mnt_id, &o->userns);
+	return e;
+}
+
+/* The filesystem and mount of a struct file* (S5 §3.5: where a module file
+ * lives). */
+int shim_file_fs(const void *file, struct sentinel_fs_id *fs, unsigned int *mnt_id)
+{
+	int userns = 0;
+
+	return file_fs_of(file, fs, mnt_id, &userns);
 }
 
 /* ---- the file guard (S5 §1.4) ---- */
@@ -900,5 +941,82 @@ int shim_mount_group(const void *vfsmnt, unsigned int *group)
 	if (BPF_CORE_READ_INTO(&g, real_mount_of(vfsmnt), mnt_group_id))
 		return -1;
 	*group = (unsigned int)g;
+	return 0;
+}
+
+/* ---- refused writes (S5 §3.3) ---- */
+
+/* The FileId of the root of the mount behind a struct vfsmount*: for a bind
+ * mount, the inode of its source -- the same in every namespace's copy. */
+int shim_mount_root_id(const void *vfsmnt, struct sentinel_file_id *o)
+{
+	const struct vfsmount *m = vfsmnt;
+	const struct dentry *d = 0;
+	const struct inode *inode = 0;
+
+	if (BPF_CORE_READ_INTO(&d, m, mnt_root) || !d)
+		return -1;
+	if (BPF_CORE_READ_INTO(&inode, d, d_inode) || !inode)
+		return -1;
+	return file_id_of(inode, o);
+}
+
+/* ---- the exec-commit event (S5 §3.2) ---- */
+
+/* The argument and environment block bounds of a task's mm. At
+ * sched_process_exec create_elf_tables has just set them for the new image. */
+int shim_exec_mm(const void *task, struct sentinel_exec_mm *o)
+{
+	const struct task_struct *t = task;
+	const struct mm_struct *mm = 0;
+	int e = 0;
+
+	if (BPF_CORE_READ_INTO(&mm, t, mm) || !mm)
+		return -1;
+	e |= BPF_CORE_READ_INTO(&o->arg_start, mm, arg_start);
+	e |= BPF_CORE_READ_INTO(&o->arg_end, mm, arg_end);
+	e |= BPF_CORE_READ_INTO(&o->env_start, mm, env_start);
+	e |= BPF_CORE_READ_INTO(&o->env_end, mm, env_end);
+	return e;
+}
+
+/* Bit i of *mask: fd i (0..2) of `task` is an AF_INET or AF_INET6 socket. A
+ * socket file has S_IFSOCK in its inode mode and its struct socket in
+ * private_data. AF_UNIX (journald's stream), netlink and the rest are not. */
+int shim_stdio_inet(const void *task, unsigned int *mask)
+{
+	const struct task_struct *t = task;
+	const struct files_struct *files = 0;
+	const struct fdtable *fdt = 0;
+	struct file **fd = 0;
+	unsigned int max = 0;
+
+	*mask = 0;
+	if (BPF_CORE_READ_INTO(&files, t, files) || !files)
+		return -1;
+	if (BPF_CORE_READ_INTO(&fdt, files, fdt) || !fdt)
+		return -1;
+	if (BPF_CORE_READ_INTO(&max, fdt, max_fds) || BPF_CORE_READ_INTO(&fd, fdt, fd) || !fd)
+		return -1;
+	for (int i = 0; i < 3; i++) {
+		const struct file *f = 0;
+		const struct socket *so = 0;
+		unsigned short mode = 0, fam = 0;
+
+		if ((unsigned int)i >= max)
+			break;
+		if (bpf_probe_read_kernel(&f, sizeof(f), &fd[i]) || !f)
+			continue;
+		if (BPF_CORE_READ_INTO(&mode, f, f_inode, i_mode))
+			continue;
+		if ((mode & SENTINEL_S_IFMT) != SENTINEL_S_IFSOCK)
+			continue;
+		if (BPF_CORE_READ_INTO(&so, f, private_data) || !so)
+			continue;
+		if (BPF_CORE_READ_INTO(&fam, so, sk, __sk_common.skc_family))
+			continue;
+		if (fam == 2 || fam == 10)
+			*mask |= 1u << i;
+	}
 	return 0;
 }

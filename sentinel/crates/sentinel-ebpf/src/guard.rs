@@ -315,6 +315,7 @@ pub unsafe fn report(reason: GuardReason, refused: bool) {
     (*p).payload.open._pad = 0;
     (*p).payload.open.mode = 0;
     (*p).payload.open.path_len = 0;
+    (*p).payload.open.mount_root = sentinel_common::wire::FileId::NONE;
     if refused {
         mark_refused(p, reason);
     } else {

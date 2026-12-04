@@ -1,7 +1,6 @@
 //! The daemon state and the hot path: one raw event in, alerts and actions out.
 
 use sentinel_common::event::{Action, EventKind};
-use sentinel_common::facts::{F_DELETED, F_MEMFD, G_FLAGS};
 use sentinel_common::wire::{GuardReason, KVerdict, RawEvent};
 use sentinel_rules::config::SentinelConfig;
 
@@ -16,6 +15,15 @@ use crate::proc::ProcSource;
 use crate::report::Sink;
 use crate::resolve::{HomeBinds, Resolved};
 use crate::table::Table;
+
+/// When the daemon looks at what its `exe_on` paths name (review F5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExeOnLook {
+    /// At the start or a `LoadGeneration`: the rules are new.
+    Load,
+    /// After a change of the mount table: the rules are not.
+    MountChange,
+}
 
 /// Everything the daemon owns. The threads share one `Mutex<Daemon>`.
 pub struct Daemon {
@@ -43,6 +51,8 @@ pub struct Daemon {
     pub detectors: Detectors,
     /// The last `DROPS` value seen, so only an increase alerts (spec §4).
     last_drops: u64,
+    /// The last COMMITS drop count seen (S5 §3.2).
+    last_commit_drops: u64,
     /// Alerts kept in memory for `WatchAlerts` subscribers (Task 17).
     pub recent: std::collections::VecDeque<Alert>,
     /// Set when the store is failing, for `Status` (spec §12).
@@ -62,6 +72,11 @@ pub struct Daemon {
     /// The restart snapshot (S5 §2.4 (A)), kept current by every
     /// `LoadGeneration`. `None` in tests that do not need it.
     pub snapshot: Option<crate::rundir::Snapshot>,
+    /// What each `exe_on` path of `rules` named at the last look (S5 §3.1).
+    pub exe_on: std::collections::BTreeMap<String, crate::plan::ExeOn>,
+    /// The last refused write by mount identity per thread (S5 §3.3), to
+    /// merge one refusal the two write-access fexits both report.
+    refusals: std::collections::HashMap<(u32, sentinel_common::wire::FileId), u64>,
 }
 
 /// Parse and validate a rendered `sentinel.toml`; every problem is prefixed so
@@ -184,6 +199,7 @@ impl Daemon {
             brake,
             detectors,
             last_drops: 0,
+            last_commit_drops: 0,
             recent: std::collections::VecDeque::new(),
             store_failing: None,
             generation: String::new(),
@@ -192,6 +208,8 @@ impl Daemon {
             run: None,
             lockdown_after_ns,
             snapshot: None,
+            exe_on: std::collections::BTreeMap::new(),
+            refusals: std::collections::HashMap::new(),
         }
     }
 
@@ -314,6 +332,12 @@ impl Daemon {
         };
         self.kernel_rules.loaded(at, &next);
         self.rules = next;
+        // S5 §3.1: what the new rules' exe_on paths name, said once; S5
+        // §3.3: the binds in place.
+        if let Ok(mut k) = kernel.lock() {
+            self.check_exe_on(k.as_ref());
+            self.refresh_binds(k.as_mut());
+        }
         if let Some(new) = new_config {
             self.config_latest = new;
         }
@@ -423,6 +447,20 @@ impl Daemon {
             rem % 60,
             millis
         )
+    }
+
+    /// The process an alert names. An exec's check record (S5 §3.2) judges
+    /// an exec that may never run -- a denied one does not -- so the table
+    /// keeps the caller's image, and the alert names the program the exec
+    /// named, from the kernel's path.
+    fn process_ref(&self, r: &Resolved) -> Option<ProcRef> {
+        let mut p = self.proc_ref(r.pid);
+        if r.kind == EventKind::Exec && !r.commit && !r.exe.is_empty() {
+            if let Some(p) = p.as_mut() {
+                p.exe = r.exe.clone();
+            }
+        }
+        p
     }
 
     /// The process reference an alert carries. Reads tombstones too: an alert
@@ -905,6 +943,141 @@ impl Daemon {
         self.raise(a);
     }
 
+    /// Look at what every `exe_on` path of the loaded rules names now (S5
+    /// §3.1). A path that newly names no filesystem root is a critical
+    /// `exe-on-not-root`: the planner leaves it out of the kernel tables,
+    /// so its rules cannot widen to the filesystem it sits on. True when
+    /// anything differs from the last look (a mount-table change swaps the
+    /// rules in again then).
+    pub fn check_exe_on(&mut self, k: &dyn Kernel) -> bool {
+        self.look_at_exe_on(k, ExeOnLook::Load)
+    }
+
+    /// `check_exe_on`, at a load or after a mount-table change (review F5):
+    /// a path that was a filesystem root at the last look and is none after
+    /// a mount change was unmounted -- `tmp.mount` stops before the daemon
+    /// at every shutdown -- which is a low `exe-on-root-gone`; a path
+    /// that is no root at a load, or never was one, is the critical
+    /// `exe-on-not-root`. Either way its rules match nothing there.
+    fn look_at_exe_on(&mut self, k: &dyn Kernel, look: ExeOnLook) -> bool {
+        use crate::plan::ExeOn;
+        let now: std::collections::BTreeMap<String, ExeOn> = self
+            .rules
+            .tables
+            .mounts
+            .iter()
+            .map(|p| (p.clone(), k.resolve_exe_on(p)))
+            .collect();
+        let fresh: Vec<(String, bool, Vec<String>)> = now
+            .iter()
+            .filter(|(p, r)| **r == ExeOn::NotRoot && self.exe_on.get(*p) != Some(&ExeOn::NotRoot))
+            .map(|(p, _)| {
+                let was_root = matches!(self.exe_on.get(p), Some(ExeOn::Fs(_)));
+                (p.clone(), was_root, self.rules_naming(p))
+            })
+            .collect();
+        let now_ms = k.wall_ms();
+        for (path, was_root, rules) in fresh {
+            if was_root && look == ExeOnLook::MountChange {
+                self.raise_exe_on_root_gone(&path, &rules, now_ms);
+            } else {
+                self.raise_exe_on_not_root(&path, &rules, now_ms);
+            }
+        }
+        let changed = now != self.exe_on;
+        self.exe_on = now;
+        changed
+    }
+
+    /// The mount table changed (S5 §3.1): re-resolve every `exe_on` path and
+    /// swap the same rules in again when one names something else -- the
+    /// planner re-resolves on the swap -- and re-check `/usr`. A failed
+    /// swap keeps the old tables and the old view, so the next change tries
+    /// again. Called by the pin watch, which wakes on every change of the
+    /// daemon's mount table and every 5 s.
+    pub fn filesystems_changed(&mut self, k: &mut dyn Kernel) {
+        let before = self.exe_on.clone();
+        if self.look_at_exe_on(&*k, ExeOnLook::MountChange) {
+            match k.swap_rules(&self.rules.tables) {
+                Ok(at) => {
+                    self.kernel_rules.loaded(at, &self.rules);
+                    eprintln!("sentineld: exe_on re-resolved after a mount change");
+                }
+                Err(e) => {
+                    self.exe_on = before;
+                    eprintln!("sentineld: exe_on re-resolve failed, the old tables stay: {e}");
+                }
+            }
+        }
+        match k.refresh_usr() {
+            Ok(Some(why)) => {
+                let now = k.wall_ms();
+                self.raise_usr_identity(&why, now);
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("sentineld: /usr re-resolve failed: {e}"),
+        }
+        // S5 §3.3: a home bind mounted, unmounted or replaced since.
+        self.refresh_binds(k);
+    }
+
+    /// The ids of the loaded rules whose `match` or `except` names `path`
+    /// in `exe_on`.
+    fn rules_naming(&self, path: &str) -> Vec<String> {
+        let names = |v: &Option<sentinel_rules::model::OneOrMany<String>>| {
+            v.as_ref()
+                .is_some_and(|v| v.to_vec().iter().any(|x| x == path))
+        };
+        self.rules
+            .rules
+            .iter()
+            .filter(|r| names(&r.match_.exe_on) || names(&r.except.exe_on))
+            .map(|r| r.id.clone())
+            .collect()
+    }
+
+    /// The critical `exe-on-not-root` (S5 §3.1).
+    pub fn raise_exe_on_not_root(&mut self, path: &str, rules: &[String], now_ms: u64) {
+        let mut a = self.blank_alert("exe-on-not-root", "critical", "alerted");
+        a.ts = Self::format_ts(now_ms);
+        a.message = format!(
+            "exe_on path {path} is not the root of a filesystem (a mount of one, or a btrfs \
+             subvolume): its rules would cover the whole filesystem it is on, so they are left \
+             out of the kernel tables"
+        );
+        a.event = serde_json::json!({ "on": "rules", "exe_on": path, "rules": rules });
+        self.raise(a);
+    }
+
+    /// The low `exe-on-root-gone` (review F5): a path that was a filesystem
+    /// root is none after a mount-table change. Its rules match nothing
+    /// there -- never the filesystem it now sits on -- until it is a root
+    /// again. Low, not medium: every clean shutdown unmounts `/tmp` before
+    /// the daemon stops, and an alert on every reboot is fatigue.
+    pub fn raise_exe_on_root_gone(&mut self, path: &str, rules: &[String], now_ms: u64) {
+        let mut a = self.blank_alert("exe-on-root-gone", "low", "alerted");
+        a.ts = Self::format_ts(now_ms);
+        a.message = format!(
+            "exe_on path {path} is no longer the root of a filesystem (it was unmounted, or its \
+             subvolume removed): its rules match nothing there until it is one again"
+        );
+        a.event = serde_json::json!({ "on": "mount", "exe_on": path, "rules": rules });
+        self.raise(a);
+    }
+
+    /// The critical `usr-identity` (S5 §3.1): the lockdown keeps comparing
+    /// mount ids, which a namespace copy renews.
+    pub fn raise_usr_identity(&mut self, why: &str, now_ms: u64) {
+        let mut a = self.blank_alert("usr-identity", "critical", "alerted");
+        a.ts = Self::format_ts(now_ms);
+        a.message = format!(
+            "the lockdown cannot trust /usr's filesystem identity ({why}); it allows exec only \
+             from /usr's mount, as before S5 §3"
+        );
+        a.event = serde_json::json!({ "on": "start", "why": why });
+        self.raise(a);
+    }
+
     /// `GUARDED_BPF`-shaped maps that hold objects but that no Sentinel
     /// program uses were seen at start (S5 §1.2): a decoy that would have
     /// blocked a start had the daemon trusted a name. Medium: it blocked
@@ -928,19 +1101,75 @@ impl Daemon {
         self.raise(a);
     }
 
-    /// Report an increase in the kernel's dropped-event counter (spec §4, §12).
+    /// Report an increase in a ring's dropped-record counter (spec §4, §12;
+    /// S5 §3.2: `COMMITS` has its own).
     pub fn check_drops(&mut self, k: &mut dyn Kernel) {
-        let Ok(now) = k.drops() else { return };
-        if now <= self.last_drops {
+        if let Ok(now) = k.drops() {
+            if now > self.last_drops {
+                let lost = now - self.last_drops;
+                self.last_drops = now;
+                self.raise_overflow("events", "events", lost, now, k.wall_ms());
+            }
+        }
+        if let Ok(now) = k.commit_drops() {
+            if now > self.last_commit_drops {
+                let lost = now - self.last_commit_drops;
+                self.last_commit_drops = now;
+                self.raise_overflow("commits", "exec-commit records", lost, now, k.wall_ms());
+            }
+        }
+    }
+
+    fn raise_overflow(&mut self, ring: &str, what: &str, lost: u64, total: u64, now_ms: u64) {
+        let mut a = self.blank_alert("sensor-overflow", "high", "alerted");
+        a.ts = Self::format_ts(now_ms);
+        a.message = format!("{lost} {what} dropped by a full ring buffer");
+        a.event = serde_json::json!({
+            "on": "sensor",
+            "ring": ring,
+            "dropped": lost,
+            "total": total,
+        });
+        self.raise(a);
+    }
+
+    /// Whether thread `tid`'s refusal on the mount whose root is `root`, at
+    /// `ts_ns`, repeats one reported less than 1 ms before (S5 §3.3).
+    fn repeated_refusal(
+        &mut self,
+        tid: u32,
+        root: sentinel_common::wire::FileId,
+        ts_ns: u64,
+    ) -> bool {
+        const SAME_REFUSAL_NS: u64 = 1_000_000;
+        if self.refusals.len() > 256 {
+            self.refusals
+                .retain(|_, t| ts_ns.saturating_sub(*t) < SAME_REFUSAL_NS);
+        }
+        let prev = self.refusals.insert((tid, root), ts_ns);
+        prev.is_some_and(|t| ts_ns.saturating_sub(t) < SAME_REFUSAL_NS)
+    }
+
+    /// Which home binds are in place, by identity (S5 §3.3): at start, on
+    /// `LoadGeneration` and on every mount-table change.
+    pub fn refresh_binds(&mut self, k: &mut dyn Kernel) {
+        let targets = self.binds.targets();
+        if targets.is_empty() {
             return;
         }
-        let lost = now - self.last_drops;
-        self.last_drops = now;
-        let mut a = self.blank_alert("sensor-overflow", "high", "alerted");
-        a.ts = Self::format_ts(k.wall_ms());
-        a.message = format!("{lost} events dropped by a full ring buffer");
-        a.event = serde_json::json!({"on": "sensor", "dropped": lost, "total": now});
-        self.raise(a);
+        match k.refresh_home_binds(&targets) {
+            Ok(found) => {
+                if found.len() != self.binds.in_place() {
+                    eprintln!(
+                        "sentineld: {} of {} home binds in place, watched by identity",
+                        found.len(),
+                        targets.len()
+                    );
+                }
+                self.binds.set_ids(found);
+            }
+            Err(e) => eprintln!("sentineld: home binds: {e}"),
+        }
     }
 
     fn action_name(a: Action) -> &'static str {
@@ -991,7 +1220,7 @@ impl Daemon {
             .to_string(),
             outcome: outcome.as_str().to_string(),
             message: String::new(),
-            process: self.proc_ref(r.pid),
+            process: self.process_ref(r),
             ancestors: self.ancestor_refs(r),
             event: r.detail.clone(),
             context: self.table.context_for(r.pid, now_ms),
@@ -1011,17 +1240,22 @@ impl Daemon {
         let Some(kind) = EventKind::from_u8(ev.hdr.kind) else {
             return;
         };
-        match kind {
-            EventKind::Exec => {
-                let src = &*self.procs;
-                self.table.on_exec(ev.hdr.pid, src);
+        // S5 §3.3: one refused write can be refused twice on its way -- an
+        // open's lookup (mnt_want_write), then its file (do_dentry_open) --
+        // and both fexits report it: a thread's second record for the same
+        // mount within 1 ms is the same refusal.
+        if kind == EventKind::WriteRefused {
+            // SAFETY: the kernel wrote the open variant for this kind.
+            let root = unsafe { ev.payload.open }.mount_root;
+            if root.is_set() && self.repeated_refusal(ev.hdr.tid, root, ev.hdr.ts_ns) {
+                return;
             }
-            EventKind::Fork => {
-                // SAFETY: the kernel wrote the proc_ variant for a fork.
-                let p = unsafe { ev.payload.proc_ };
-                self.table.on_fork(ev.hdr.pid, p.child_pid);
-            }
-            _ => {}
+        }
+        // An exec changes the table at its commit (S5 §3.2), never here.
+        if kind == EventKind::Fork {
+            // SAFETY: the kernel wrote the proc_ variant for a fork.
+            let p = unsafe { ev.payload.proc_ };
+            self.table.on_fork_at(ev.hdr.pid, p.child_pid, ev.hdr.ts_ns);
         }
 
         // 2. Resolve.
@@ -1031,19 +1265,6 @@ impl Daemon {
         }) else {
             return;
         };
-
-        // The table's entry for an exec'ing pid was read from /proc, which at
-        // bprm_check_security can still be the caller's image (the alert's
-        // `process` and every later event come from that entry). Name the
-        // program that was executed, unless it is a memfd or deleted image,
-        // whose kernel string is no path.
-        if r.kind == EventKind::Exec
-            && !r.facts.has(G_FLAGS, F_MEMFD)
-            && !r.facts.has(G_FLAGS, F_DELETED)
-            && r.exe.starts_with('/')
-        {
-            self.table.set_exe(r.pid, &r.exe);
-        }
 
         // 3. Context ring.
         self.table.record_context(r.pid, r.detail.clone(), now_ms);
@@ -1081,7 +1302,51 @@ impl Daemon {
 
         // 6. An exit is processed last, so the alert above still saw the pid.
         if kind == EventKind::Exit {
-            self.table.on_exit(ev.hdr.pid);
+            self.table.on_exit_at(ev.hdr.pid, ev.hdr.ts_ns);
+        }
+    }
+
+    /// An exec that happened (S5 §3.2): the table learns the image and argv
+    /// from the record, and the user exec rules run on it -- once per exec,
+    /// for a program that has exited by now too. No kernel decision: the
+    /// check record carries those. A commit handled after its pid's exit
+    /// (`table::MAX_RECENT_EXITS`) raises its alerts and leaves no entry.
+    pub fn on_commit(&mut self, c: &sentinel_common::wire::ExecCommit, k: &mut dyn Kernel) {
+        let now_ms = k.wall_ms();
+        self.last_wall_ms = now_ms;
+        // The executable is resolved against what the table holds for the
+        // pid before this exec (`/proc/self/exe` re-runs it).
+        let (exe, resolved, exited) = {
+            let src = &*self.procs;
+            let prev = self.table.get_any(c.hdr.pid).map(|p| p.exe.clone());
+            let (exe, resolved) = crate::resolve::commit_exe(c, src, prev.as_deref());
+            let argv = crate::resolve::commit_argv(c);
+            let exited = self.table.on_commit(
+                c.hdr.pid,
+                c.hdr.ppid,
+                src,
+                (!exe.is_empty()).then_some(exe.as_str()),
+                &argv,
+                c.hdr.ts_ns,
+            );
+            (exe, resolved, exited)
+        };
+        let r = Resolved::from_commit_with(c, &exe, resolved, &self.table);
+        self.table.record_context(r.pid, r.detail.clone(), now_ms);
+        let decisions = self.rules.decide(&r, &self.policy, now_ms);
+        for d in decisions {
+            self.apply(&r, d, now_ms, k);
+        }
+        if exited {
+            self.table.retire(r.pid);
+        }
+    }
+
+    /// One ring record, by the ring it came from.
+    pub fn on_record(&mut self, r: &crate::Record, k: &mut dyn Kernel) {
+        match r {
+            crate::Record::Event(ev) => self.on_event(ev, k),
+            crate::Record::Commit(c) => self.on_commit(c, k),
         }
     }
 
@@ -1271,11 +1536,8 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
         let mut src = FakeProc::default();
         src.add(p(1, 0, "/usr/lib/systemd/systemd"));
         src.add(p(200, 1, "/usr/bin/bash"));
-        src.env_ld.insert(200);
-        src.stdio_socket.insert(200);
         // 201 is the child some tests fork from 200. It has no /proc entry of
         // its own on purpose, so the table keeps the image it inherited.
-        src.stdio_socket.insert(201);
 
         let mut k = FakeKernel::default();
         for pid in [1u32, 200, 201] {
@@ -1313,9 +1575,17 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
                     exe_len: 0,
                     argv_len: 0,
                     mnt_id: 0,
+                    fs: sentinel_common::wire::FsId::NONE,
                 },
             },
         }
+    }
+
+    /// pid's exec commit: bash with LD_PRELOAD from /tmp in its environment
+    /// and stdio on a TCP socket, which the two-rule pack turns into
+    /// ld-preload and reverse-shell.
+    fn commit_event(pid: u32) -> sentinel_common::wire::ExecCommit {
+        crate::resolve::test_commit(pid, "/usr/bin/bash", b"LD_PRELOAD=/tmp/x.so\0", true)
     }
 
     fn with_run(d: &mut Daemon, dir: &std::path::Path) {
@@ -1331,7 +1601,7 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
         with_run(&mut d, tmp.path());
         k.pid_cgroups.insert(200, SERVICE.to_string());
         k.advance_ms(1_000);
-        d.on_event(&exec_event(200), k.as_mut());
+        d.on_commit(&commit_event(200), k.as_mut());
         let q = d.quarantines.list()[0].clone();
         assert_eq!(q.frozen_at_ns, 1_000_000_000);
         assert_eq!(
@@ -1349,7 +1619,7 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
         let tmp = tempfile::tempdir().unwrap();
         let (mut d, mut k) = daemon(tmp.path());
         with_run(&mut d, tmp.path());
-        d.on_event(&exec_event(200), k.as_mut());
+        d.on_commit(&commit_event(200), k.as_mut());
         let q = d.quarantines.list()[0].clone();
         assert_eq!(q.deadline_ns, None, "session-2.scope is not a service");
         assert!(d
@@ -1367,7 +1637,7 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
         let (mut d, mut k) = daemon(tmp.path());
         with_run(&mut d, tmp.path());
         k.pid_cgroups.insert(200, SERVICE.to_string());
-        d.on_event(&exec_event(200), k.as_mut());
+        d.on_commit(&commit_event(200), k.as_mut());
         let id = d.quarantines.list()[0].alert_id.clone();
         let cgroup = d.quarantines.list()[0].cgroup.clone();
 
@@ -1413,7 +1683,7 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
         let tmp = tempfile::tempdir().unwrap();
         let (mut d, mut k) = daemon(tmp.path());
         k.pid_cgroups.insert(200, SERVICE.to_string());
-        d.on_event(&exec_event(200), k.as_mut());
+        d.on_commit(&commit_event(200), k.as_mut());
         let id = d.quarantines.list()[0].alert_id.clone();
         k.fail_all_prefixed = Some("cgroup_kill".to_string());
         k.advance_ms(30_000);
@@ -1439,7 +1709,7 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
         let (mut d1, mut k) = daemon(tmp.path());
         with_run(&mut d1, tmp.path());
         k.pid_cgroups.insert(200, SERVICE.to_string());
-        d1.on_event(&exec_event(200), k.as_mut());
+        d1.on_commit(&commit_event(200), k.as_mut());
         let q = d1.quarantines.list()[0].clone();
         drop(d1);
 
@@ -1481,7 +1751,7 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
         let (mut d1, mut k) = daemon(tmp.path());
         with_run(&mut d1, tmp.path());
         k.pid_cgroups.insert(200, SERVICE.to_string());
-        d1.on_event(&exec_event(200), k.as_mut());
+        d1.on_commit(&commit_event(200), k.as_mut());
         let q = d1.quarantines.list()[0].clone();
         assert!(q.pids.contains(&200));
         drop(d1);
@@ -1547,7 +1817,7 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
         let (mut d, mut k) = daemon(tmp.path());
         with_run(&mut d, tmp.path());
         k.pid_cgroups.insert(200, SERVICE.to_string());
-        d.on_event(&exec_event(200), k.as_mut());
+        d.on_commit(&commit_event(200), k.as_mut());
         let q = d.quarantines.list()[0].clone();
         k.cgroup_remove(&q.cgroup).unwrap();
         let tmp2 = tempfile::tempdir().unwrap();
@@ -1563,7 +1833,7 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
         let (mut d, mut k) = daemon(tmp.path());
         with_run(&mut d, tmp.path());
         k.pid_cgroups.insert(200, SERVICE.to_string());
-        d.on_event(&exec_event(200), k.as_mut());
+        d.on_commit(&commit_event(200), k.as_mut());
         k.advance_ms(30_000);
         d.expire_quarantines(k.as_mut());
         let q = d.quarantines.list()[0].clone();
@@ -1760,7 +2030,7 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
         let (mut d, mut k) = daemon(tmp.path());
         with_run(&mut d, tmp.path());
         k.pid_cgroups.insert(200, SERVICE.to_string());
-        d.on_event(&exec_event(200), k.as_mut());
+        d.on_commit(&commit_event(200), k.as_mut());
         let id = d.quarantines.list()[0].alert_id.clone();
         assert_eq!(
             d.quarantines.get(&id).unwrap().deadline_ns,
@@ -1999,7 +2269,7 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
     fn an_event_without_a_guard_reason_raises_no_self_guard_alert() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut d, mut k) = daemon(tmp.path());
-        d.on_event(&exec_event(200), k.as_mut());
+        d.on_commit(&commit_event(200), k.as_mut());
         assert!(!d.read_view().alerts.iter().any(|a| a.rule == "self-guard"));
     }
 
@@ -2115,17 +2385,11 @@ match = { env_ld = true }
     }
 
     #[test]
-    fn an_exec_alert_names_the_program_not_the_callers_image() {
+    fn a_commit_alert_names_the_program_not_the_callers_image() {
         let tmp = tempfile::tempdir().unwrap();
-        let (mut d, mut k) = daemon(tmp.path());
-        let mut ev = exec_event(200); // the table still holds bash for pid 200
-        let path = b"/tmp/marker";
-        // SAFETY: exec_event built the exec variant.
-        unsafe {
-            ev.payload.exec.exe[..path.len()].copy_from_slice(path);
-            ev.payload.exec.exe_len = path.len() as u16;
-        }
-        d.on_event(&ev, k.as_mut());
+        let (mut d, mut k) = daemon(tmp.path()); // the table holds bash for pid 200
+        let c = crate::resolve::test_commit(200, "/tmp/marker", b"LD_PRELOAD=/tmp/x.so\0", false);
+        d.on_commit(&c, k.as_mut());
         let alerts = d.read_view().alerts;
         let a = alerts.iter().find(|a| a.rule == "ld-preload").unwrap();
         assert_eq!(a.process.as_ref().unwrap().exe, "/tmp/marker");
@@ -2561,7 +2825,7 @@ match = { dest = ["10.0.2.99/32"], port = [9] }
     fn an_alert_rule_stores_and_emits_one_alert() {
         let dir = tempfile::tempdir().unwrap();
         let (mut d, mut k) = daemon(dir.path());
-        d.on_event(&exec_event(200), k.as_mut());
+        d.on_commit(&commit_event(200), k.as_mut());
 
         let stored = d.store.read_all().unwrap();
         let ld = stored
@@ -2583,7 +2847,7 @@ match = { dest = ["10.0.2.99/32"], port = [9] }
     fn a_stored_alert_mirrors_the_chain_it_was_sealed_onto() {
         let dir = tempfile::tempdir().unwrap();
         let (mut d, mut k) = daemon(dir.path());
-        d.on_event(&exec_event(200), k.as_mut());
+        d.on_commit(&commit_event(200), k.as_mut());
         let stored = d.store.read_all().unwrap();
         assert!(!stored.is_empty());
         for (i, a) in stored.iter().enumerate() {
@@ -2601,7 +2865,7 @@ match = { dest = ["10.0.2.99/32"], port = [9] }
     fn a_freeze_rule_actually_freezes_and_records_the_quarantine() {
         let dir = tempfile::tempdir().unwrap();
         let (mut d, mut k) = daemon(dir.path());
-        d.on_event(&exec_event(200), k.as_mut());
+        d.on_commit(&commit_event(200), k.as_mut());
 
         let frozen = d
             .store
@@ -2628,7 +2892,7 @@ match = { dest = ["10.0.2.99/32"], port = [9] }
         // The cgroup name carries a generated id, so fail by prefix.
         k.fail_all_prefixed = Some("cgroup_freeze".to_string());
 
-        d.on_event(&exec_event(200), k.as_mut());
+        d.on_commit(&commit_event(200), k.as_mut());
 
         let stored = d.store.read_all().unwrap();
         let failed = stored
@@ -2652,8 +2916,8 @@ match = { dest = ["10.0.2.99/32"], port = [9] }
         let (mut d, mut k) = daemon(dir.path());
         d.brake = crate::engine::StormBrake::new(1);
 
-        d.on_event(&exec_event(200), k.as_mut());
-        d.on_event(&exec_event(200), k.as_mut());
+        d.on_commit(&commit_event(200), k.as_mut());
+        d.on_commit(&commit_event(200), k.as_mut());
 
         let outcomes: Vec<String> = d
             .store
@@ -2703,9 +2967,9 @@ match = { dest = ["10.0.2.99/32"], port = [9] }
         // tombstone. Its alert must still name what that parent was.
         d.table.on_fork(200, 201);
         d.table.on_exit(200);
-        let mut ev = exec_event(201);
-        ev.hdr.ppid = 200;
-        d.on_event(&ev, k.as_mut());
+        let mut c = commit_event(201);
+        c.hdr.ppid = 200;
+        d.on_commit(&c, k.as_mut());
         let a = d
             .store
             .read_all()
@@ -2883,5 +3147,406 @@ match = { dest = ["10.0.2.99/32"], port = [9] }
                 "{method} read the store"
             );
         }
+    }
+
+    const DL_PACK: &str = r#"
+[[rule]]
+id = "dl"
+on = "exec"
+severity = "high"
+action = "deny"
+match = { exe_on = ["/home/x/dl", "/dev/shm"] }
+"#;
+
+    fn dl_daemon(dir: &std::path::Path) -> (Daemon, Box<FakeKernel>) {
+        let (mut d, mut k) = daemon(dir);
+        let rules =
+            sentinel_rules::load_files(&[("dl.toml".to_string(), DL_PACK.to_string())].into())
+                .unwrap();
+        d.rules = crate::engine::RuleSet::compile(rules).unwrap();
+        k.exe_on
+            .insert("/home/x/dl".to_string(), crate::plan::ExeOn::NotRoot);
+        k.exe_on.insert(
+            "/dev/shm".to_string(),
+            crate::plan::ExeOn::Fs(sentinel_common::wire::FsId {
+                kind: sentinel_common::wire::FILE_ID_DEV,
+                dev: 10,
+                id: 10,
+            }),
+        );
+        (d, k)
+    }
+
+    #[test]
+    fn an_exe_on_path_that_is_no_filesystem_root_is_one_critical_alert() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, k) = dl_daemon(tmp.path());
+        assert!(
+            d.check_exe_on(k.as_ref()),
+            "the first look changes everything"
+        );
+        assert!(
+            !d.check_exe_on(k.as_ref()),
+            "the same answer again changes nothing"
+        );
+        let hits: Vec<_> = d
+            .store
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.rule == "exe-on-not-root")
+            .collect();
+        assert_eq!(hits.len(), 1, "reported once");
+        assert_eq!(hits[0].severity, "critical");
+        assert_eq!(hits[0].event["exe_on"], "/home/x/dl");
+        assert_eq!(hits[0].event["rules"], serde_json::json!(["dl"]));
+        assert!(hits[0].message.contains("not the root of a filesystem"));
+    }
+
+    #[test]
+    fn a_path_that_becomes_a_root_and_stops_being_one_is_reported_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = dl_daemon(tmp.path());
+        d.check_exe_on(k.as_ref());
+        k.exe_on.insert(
+            "/home/x/dl".to_string(),
+            crate::plan::ExeOn::Fs(sentinel_common::wire::FsId {
+                kind: sentinel_common::wire::FILE_ID_DEV,
+                dev: 11,
+                id: 11,
+            }),
+        );
+        assert!(d.check_exe_on(k.as_ref()));
+        k.exe_on
+            .insert("/home/x/dl".to_string(), crate::plan::ExeOn::NotRoot);
+        assert!(d.check_exe_on(k.as_ref()));
+        let n = d
+            .store
+            .read_all()
+            .unwrap()
+            .iter()
+            .filter(|a| a.rule == "exe-on-not-root")
+            .count();
+        assert_eq!(n, 2);
+    }
+
+    #[test]
+    fn an_untrusted_usr_is_a_critical_alert() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        d.raise_usr_identity("/usr is not the root of a filesystem", 1);
+        let a = d
+            .store
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.rule == "usr-identity")
+            .unwrap();
+        assert_eq!(a.severity, "critical");
+        assert!(a.message.contains("allows exec only from /usr's mount"));
+        assert_eq!(a.event["why"], "/usr is not the root of a filesystem");
+    }
+
+    #[test]
+    fn a_mount_change_that_moves_an_exe_on_path_swaps_the_rules_in_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = dl_daemon(tmp.path());
+        d.check_exe_on(k.as_ref()); // the start's look
+        let swaps = k.rule_swaps;
+        d.filesystems_changed(k.as_mut());
+        assert_eq!(k.rule_swaps, swaps, "nothing moved: no swap");
+        k.exe_on.insert(
+            "/home/x/dl".to_string(),
+            crate::plan::ExeOn::Fs(sentinel_common::wire::FsId {
+                kind: sentinel_common::wire::FILE_ID_DEV,
+                dev: 12,
+                id: 12,
+            }),
+        );
+        d.filesystems_changed(k.as_mut());
+        assert_eq!(k.rule_swaps, swaps + 1, "the planner re-resolves on a swap");
+    }
+
+    #[test]
+    fn a_failed_re_resolve_is_tried_again_at_the_next_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = dl_daemon(tmp.path());
+        d.check_exe_on(k.as_ref());
+        k.exe_on
+            .insert("/dev/shm".to_string(), crate::plan::ExeOn::Missing);
+        k.fail_all_prefixed = Some("swap_rules".to_string());
+        d.filesystems_changed(k.as_mut());
+        k.fail_all_prefixed = None;
+        let swaps = k.rule_swaps;
+        d.filesystems_changed(k.as_mut());
+        assert_eq!(k.rule_swaps, swaps + 1);
+    }
+
+    #[test]
+    fn a_usr_identity_lost_on_a_mount_change_is_a_critical_alert() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = dl_daemon(tmp.path());
+        k.usr_alert = Some("/usr is not the root of a filesystem".to_string());
+        d.filesystems_changed(k.as_mut());
+        d.filesystems_changed(k.as_mut());
+        let n = d
+            .store
+            .read_all()
+            .unwrap()
+            .iter()
+            .filter(|a| a.rule == "usr-identity")
+            .count();
+        assert_eq!(n, 1, "said once, when it changed");
+    }
+
+    const PW_PACK: &str = r#"
+[[rule]]
+id = "persistence-write"
+on = "write_refused"
+severity = "medium"
+action = "alert"
+match = { managed_home = true }
+"#;
+
+    fn refused(tid: u32, root: sentinel_common::wire::FileId, ts_ns: u64) -> RawEvent {
+        let mut ev = exec_event(200);
+        ev.hdr.kind = EventKind::WriteRefused as u8;
+        ev.hdr.tid = tid;
+        ev.hdr.ts_ns = ts_ns;
+        // SAFETY: plain data; the open variant is written whole here.
+        unsafe {
+            ev.payload.open = std::mem::zeroed();
+            ev.payload.open.mount_root = root;
+        }
+        ev
+    }
+
+    #[test]
+    fn one_refusal_reported_twice_within_a_millisecond_is_one_alert() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        let rules =
+            sentinel_rules::load_files(&[("pw.toml".to_string(), PW_PACK.to_string())].into())
+                .unwrap();
+        d.rules = crate::engine::RuleSet::compile(rules).unwrap();
+        let id = sentinel_common::wire::FileId::dev(0, 40, 7);
+        d.binds = crate::resolve::HomeBinds::parse("/home/u/.bashrc\n");
+        k.home_binds.insert("/home/u/.bashrc".to_string(), id);
+        d.refresh_binds(k.as_mut());
+        d.on_event(&refused(200, id, 1_000_000), k.as_mut());
+        d.on_event(&refused(200, id, 1_400_000), k.as_mut()); // the same refusal
+        d.on_event(&refused(201, id, 1_500_000), k.as_mut()); // another thread
+        d.on_event(&refused(200, id, 9_000_000), k.as_mut()); // a later write
+        let n = d
+            .store
+            .read_all()
+            .unwrap()
+            .iter()
+            .filter(|a| a.rule == "persistence-write")
+            .count();
+        assert_eq!(n, 3);
+    }
+
+    #[test]
+    fn a_short_lived_exec_is_recorded_from_its_commit() {
+        // 300 is gone from /proc when the daemon reads its record: its image
+        // and argv come from the record, its parent from the fork.
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        d.table.on_fork(200, 300);
+        let mut c = crate::resolve::test_commit(300, "/usr/bin/true", b"PATH=/usr/bin\0", false);
+        c.hdr.ppid = 200;
+        let argv = b"/usr/bin/true\0marker\0";
+        c.argv[..argv.len()].copy_from_slice(argv);
+        c.argv_len = argv.len() as u16;
+        d.on_commit(&c, k.as_mut());
+        let p = d.table.get(300).expect("recorded");
+        assert_eq!(p.exe, "/usr/bin/true");
+        assert_eq!(p.argv, "/usr/bin/true marker");
+        assert_eq!(p.ppid, 200);
+    }
+
+    #[test]
+    fn a_commit_handled_after_its_exit_alerts_and_leaves_no_entry() {
+        // A commit can surface after its pid's exit (table::MAX_RECENT_EXITS).
+        // It still alerts, with the chain its fork gave it, and does not
+        // leave the pid in the table.
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        d.table.on_fork(200, 300);
+        d.table.on_exit(300);
+        let mut c = commit_event(300);
+        c.hdr.ppid = 200;
+        d.on_commit(&c, k.as_mut());
+        let a = d
+            .store
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.rule == "ld-preload")
+            .expect("the commit alerts");
+        assert_eq!(a.process.as_ref().unwrap().pid, 300);
+        assert!(d.table.get_any(300).is_none(), "the exited pid is gone");
+    }
+
+    #[test]
+    fn a_kernel_hit_alert_names_the_program_the_exec_named() {
+        // The table keeps the caller's image (the exec may never run); the
+        // alert of the check record names what was executed.
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        let mut ev = exec_event(200);
+        ev.hdr.matched_rule = 0;
+        ev.hdr.kverdict = KVerdict::Denied as u8;
+        let path = b"/dev/shm/x";
+        // SAFETY: exec_event built the exec variant.
+        unsafe {
+            ev.payload.exec.exe[..path.len()].copy_from_slice(path);
+            ev.payload.exec.exe_len = path.len() as u16;
+        }
+        d.on_event(&ev, k.as_mut());
+        let a = d
+            .store
+            .read_all()
+            .unwrap()
+            .pop()
+            .expect("the kernel hit alerts");
+        assert_eq!(a.outcome, "denied");
+        assert_eq!(a.process.as_ref().unwrap().exe, "/dev/shm/x");
+        assert_eq!(d.table.get(200).unwrap().exe, "/usr/bin/bash");
+    }
+
+    #[test]
+    fn a_check_record_changes_no_process_image() {
+        // An exec that fails after the check never commits (S5 §3.2).
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        let mut ev = exec_event(200);
+        let path = b"/tmp/never-ran";
+        // SAFETY: exec_event built the exec variant.
+        unsafe {
+            ev.payload.exec.exe[..path.len()].copy_from_slice(path);
+            ev.payload.exec.exe_len = path.len() as u16;
+        }
+        d.on_event(&ev, k.as_mut());
+        assert_eq!(d.table.get(200).unwrap().exe, "/usr/bin/bash");
+    }
+
+    #[test]
+    fn a_ring_record_is_dispatched_by_its_kind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        d.on_record(&crate::Record::Commit(commit_event(200)), k.as_mut());
+        assert!(d
+            .store
+            .read_all()
+            .unwrap()
+            .iter()
+            .any(|a| a.rule == "ld-preload"));
+    }
+
+    #[test]
+    fn a_truncated_environment_is_recorded_in_the_alert() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        let mut c = commit_event(200);
+        c.env_total = 9000; // more than the window held
+        d.on_commit(&c, k.as_mut());
+        let a = d
+            .store
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.rule == "ld-preload")
+            .unwrap();
+        assert_eq!(a.event["env_truncated"], true);
+        assert_eq!(a.event["env_bytes"], 9000);
+    }
+
+    #[test]
+    fn commits_lost_to_a_full_ring_are_a_sensor_overflow_naming_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        k.commit_drops_value = 12;
+        d.check_drops(k.as_mut());
+        d.check_drops(k.as_mut());
+        let hits: Vec<_> = d
+            .store
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.rule == "sensor-overflow")
+            .collect();
+        assert_eq!(hits.len(), 1, "only an increase alerts");
+        assert_eq!(hits[0].event["ring"], "commits");
+        assert_eq!(hits[0].event["dropped"], 12);
+    }
+
+    fn shm(dev: u32) -> crate::plan::ExeOn {
+        crate::plan::ExeOn::Fs(sentinel_common::wire::FsId {
+            kind: sentinel_common::wire::FILE_ID_DEV,
+            dev,
+            id: dev as u64,
+        })
+    }
+
+    fn count_rule(d: &Daemon, rule: &str) -> Vec<crate::alert::Alert> {
+        d.store
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.rule == rule)
+            .collect()
+    }
+
+    #[test]
+    fn a_root_unmounted_after_the_load_is_a_low_alert_not_a_critical_one() {
+        // Review F5: tmp.mount stops before the daemon at every shutdown.
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = dl_daemon(tmp.path());
+        d.check_exe_on(k.as_ref()); // the start: /home/x/dl is no root
+        assert_eq!(count_rule(&d, "exe-on-not-root").len(), 1);
+        k.exe_on
+            .insert("/dev/shm".to_string(), crate::plan::ExeOn::NotRoot);
+        let swaps = k.rule_swaps;
+        d.filesystems_changed(k.as_mut());
+        assert_eq!(k.rule_swaps, swaps + 1, "the rules are swapped in again");
+        assert_eq!(
+            count_rule(&d, "exe-on-not-root").len(),
+            1,
+            "no second critical"
+        );
+        let gone = count_rule(&d, "exe-on-root-gone");
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].severity, "low");
+        assert_eq!(gone[0].event["exe_on"], "/dev/shm");
+        assert_eq!(gone[0].event["rules"], serde_json::json!(["dl"]));
+        assert!(gone[0]
+            .message
+            .contains("no longer the root of a filesystem"));
+        // Mounted again, and unmounted again: low again, never critical.
+        k.exe_on.insert("/dev/shm".to_string(), shm(10));
+        d.filesystems_changed(k.as_mut());
+        k.exe_on
+            .insert("/dev/shm".to_string(), crate::plan::ExeOn::NotRoot);
+        d.filesystems_changed(k.as_mut());
+        assert_eq!(count_rule(&d, "exe-on-root-gone").len(), 2);
+        assert_eq!(count_rule(&d, "exe-on-not-root").len(), 1);
+    }
+
+    #[test]
+    fn a_path_that_never_was_a_root_is_critical_on_a_mount_change_too() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = dl_daemon(tmp.path());
+        k.exe_on
+            .insert("/dev/shm".to_string(), crate::plan::ExeOn::Missing);
+        d.check_exe_on(k.as_ref());
+        k.exe_on
+            .insert("/dev/shm".to_string(), crate::plan::ExeOn::NotRoot);
+        d.filesystems_changed(k.as_mut());
+        let crit = count_rule(&d, "exe-on-not-root");
+        assert_eq!(crit.len(), 2, "/home/x/dl at the start, /dev/shm now");
+        assert_eq!(crit[1].event["exe_on"], "/dev/shm");
+        assert!(count_rule(&d, "exe-on-root-gone").is_empty());
     }
 }

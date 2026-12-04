@@ -54,6 +54,42 @@ pub fn parse_mode(s: &str) -> Option<sentinel_common::Mode> {
     })
 }
 
+/// Why a rule `on` this kind can never deny (S5 §3.2): its kernel hook only
+/// observes. `None` for the kinds whose hook decides (exec, connect, listen,
+/// open, ptrace).
+pub fn observe_only(on: EventKind) -> Option<&'static str> {
+    match on {
+        EventKind::Memfd => Some("is seen at a tracepoint, which cannot refuse"),
+        EventKind::WriteRefused => Some("is seen after the kernel refused the write"),
+        EventKind::Module => Some("is observed, never refused (S5 §3.5)"),
+        _ => None,
+    }
+}
+
+/// The problem with a rule's `action = "deny"`, if it has one (S5 §3.2):
+/// its kind is only observed, or a predicate needs user space, which judges
+/// after the kernel let the event through. Shared by `validate` and both
+/// compilers.
+pub fn deny_problem(r: &Rule) -> Option<String> {
+    if r.action.as_deref().and_then(parse_action) != Some(sentinel_common::Action::Deny) {
+        return None;
+    }
+    let on = parse_on(&r.on)?;
+    if let Some(why) = observe_only(on) {
+        return Some(format!(
+            "action \"deny\" needs a hook that can refuse, but on = {:?} {why}",
+            r.on
+        ));
+    }
+    let (kind, offending) = classify(&r.match_, &r.except, r.window.is_some());
+    (kind == Kind::User).then(|| {
+        format!(
+            "action \"deny\" must be decided in the kernel, but predicate {:?} needs user space",
+            offending.unwrap_or("window")
+        )
+    })
+}
+
 /// Parse a duration like `"60s"`, `"5s"`, `"2m"` into milliseconds.
 pub fn parse_duration_ms(s: &str) -> Result<u64, String> {
     let s = s.trim();
@@ -116,16 +152,11 @@ pub fn validate(rules: &[Rule]) -> Vec<RuleError> {
         if parse_severity(&r.severity).is_none() {
             errors.push(err(format!("unknown severity {:?}", r.severity)));
         }
-        let action = match &r.action {
-            Some(a) => match parse_action(a) {
-                Some(x) => x,
-                None => {
-                    errors.push(err(format!("unknown action {:?}", a)));
-                    sentinel_common::Action::Alert
-                }
-            },
-            None => sentinel_common::Action::Alert,
-        };
+        if let Some(a) = &r.action {
+            if parse_action(a).is_none() {
+                errors.push(err(format!("unknown action {:?}", a)));
+            }
+        }
         if let Some(m) = &r.mode {
             if parse_mode(m).is_none() {
                 errors.push(err(format!("unknown mode {:?}", m)));
@@ -141,12 +172,8 @@ pub fn validate(rules: &[Rule]) -> Vec<RuleError> {
             ));
         }
 
-        let (kind, offending) = classify(&r.match_, &r.except, r.window.is_some());
-        if action == sentinel_common::Action::Deny && kind == Kind::User {
-            errors.push(err(format!(
-                "action \"deny\" must be decided in the kernel, but predicate {:?} needs user space",
-                offending.unwrap_or("window")
-            )));
+        if let Some(m) = deny_problem(r) {
+            errors.push(err(m));
         }
 
         if let Some(w) = &r.window {
@@ -173,6 +200,7 @@ pub fn is_empty(m: &Match) -> bool {
         exe_memfd,
         exe_deleted,
         exe_outside_usr,
+        exe_userns_fs,
         stdio_socket,
         env_ld,
         exe_on,
@@ -183,6 +211,8 @@ pub fn is_empty(m: &Match) -> bool {
         device,
         ptrace_target,
         any,
+        module_outside_usr,
+        module_request,
         managed_home,
         exe,
         argv,
@@ -194,6 +224,7 @@ pub fn is_empty(m: &Match) -> bool {
     exe_memfd.is_none()
         && exe_deleted.is_none()
         && exe_outside_usr.is_none()
+        && exe_userns_fs.is_none()
         && stdio_socket.is_none()
         && env_ld.is_none()
         && exe_on.is_none()
@@ -204,6 +235,8 @@ pub fn is_empty(m: &Match) -> bool {
         && device.is_none()
         && ptrace_target.is_none()
         && any.is_none()
+        && module_outside_usr.is_none()
+        && module_request.is_none()
         && managed_home.is_none()
         && exe.is_none()
         && argv.is_none()
@@ -217,8 +250,8 @@ pub fn is_empty(m: &Match) -> bool {
 fn applies_to(pred: &str) -> Option<&'static [EventKind]> {
     use EventKind::*;
     Some(match pred {
-        "exe_memfd" | "exe_deleted" | "exe_outside_usr" | "stdio_socket" | "env_ld" | "exe_on"
-        | "argv" => &[Exec],
+        "exe_memfd" | "exe_deleted" | "exe_outside_usr" | "exe_userns_fs" | "stdio_socket"
+        | "env_ld" | "exe_on" | "argv" => &[Exec],
         "dest" => &[Connect],
         "port" => &[Connect, Listen],
         "listen_scope" => &[Listen],
@@ -226,6 +259,7 @@ fn applies_to(pred: &str) -> Option<&'static [EventKind]> {
         "ptrace_target" => &[Ptrace],
         "path" => &[Open, WriteRefused],
         "managed_home" => &[WriteRefused],
+        "module_outside_usr" | "module_request" => &[Module],
         // uid, exe, parent, ancestors, unit, any apply to all
         _ => return None,
     })
@@ -296,6 +330,9 @@ fn validate_match(
     appl!(exe_memfd, "exe_memfd");
     appl!(exe_deleted, "exe_deleted");
     appl!(exe_outside_usr, "exe_outside_usr");
+    appl!(exe_userns_fs, "exe_userns_fs");
+    appl!(module_outside_usr, "module_outside_usr");
+    appl!(module_request, "module_request");
     appl!(stdio_socket, "stdio_socket");
     appl!(env_ld, "env_ld");
     appl!(exe_on, "exe_on");
@@ -311,6 +348,13 @@ fn validate_match(
     // value checks
     if let Some(v) = &m.exe {
         check_globs("exe", v, err, out);
+    }
+    if let Some(v) = &m.exe_on {
+        for p in v.to_vec() {
+            if let Some(problem) = exe_on_path_problem(&p) {
+                out.push(err(problem));
+            }
+        }
     }
     for (name, opt) in [
         ("argv", &m.argv),
@@ -404,4 +448,23 @@ pub fn parse_port_range(s: &str) -> Option<(u16, u16)> {
     } else {
         None
     }
+}
+
+/// The problem with an `exe_on` path the compiler can see without the
+/// machine it will run on (S5 §3.1): it must be absolute, with no empty,
+/// `.` or `..` component and no trailing `/`. Whether it is the root of a
+/// filesystem is the daemon's to check, at every load: `aios bootstrap`
+/// validates inside the ISO, which is not the target.
+pub fn exe_on_path_problem(p: &str) -> Option<String> {
+    let normal = p == "/"
+        || (p.starts_with('/')
+            && p[1..]
+                .split('/')
+                .all(|c| !c.is_empty() && c != "." && c != ".."));
+    (!normal).then(|| {
+        format!(
+            "exe_on: {p:?} must be an absolute path with no empty, \".\" or \"..\" component \
+             and no trailing \"/\""
+        )
+    })
 }

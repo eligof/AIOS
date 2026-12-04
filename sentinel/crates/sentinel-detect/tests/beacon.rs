@@ -64,3 +64,12 @@ fn a_key_does_not_refire_within_the_hour() {
     // another periodic connect shortly after: no second alert
     assert!(b.observe("/tmp/x", "203.0.113.5", 443, 600_000).is_none());
 }
+
+#[test]
+fn a_wall_clock_that_steps_back_does_not_panic() {
+    // The times are kept in arrival order; the last one is earlier.
+    let mut b = Beacon::new(cfg());
+    for t in [100_000u64, 200_000, 300_000, 400_000, 500_000, 450_000] {
+        let _ = b.observe("/tmp/implant", "203.0.113.5", 443, t);
+    }
+}

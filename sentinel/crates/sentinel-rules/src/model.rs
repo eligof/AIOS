@@ -43,7 +43,12 @@ pub struct Match {
     pub exe_memfd: Option<bool>,
     pub exe_deleted: Option<bool>,
     pub exe_outside_usr: Option<bool>,
+    /// The executable is on a filesystem mounted in a user namespace other
+    /// than the initial one (S5 §3.1). `F_USERNS_FS`, set by the kernel.
+    pub exe_userns_fs: Option<bool>,
     pub stdio_socket: Option<bool>,
+    /// The environment makes the loader load a library from outside `/usr`
+    /// (`LD_PRELOAD`, `LD_AUDIT`; S5 §3.2). Read in user space.
     pub env_ld: Option<bool>,
     pub exe_on: Option<OneOrMany<String>>,
     pub uid: Option<OneOrMany<UidItem>>,
@@ -53,6 +58,12 @@ pub struct Match {
     pub device: Option<OneOrMany<String>>,
     pub ptrace_target: Option<String>,
     pub any: Option<bool>,
+    /// `on = "module"`: loaded from memory, or from a file outside `/usr`'s
+    /// filesystem (S5 §3.5). `F_OUTSIDE_USR`, set by the kernel.
+    pub module_outside_usr: Option<bool>,
+    /// `on = "module"`: the kernel was asked to autoload a module (S5 §3.5).
+    /// `F_MODULE_REQUEST`, set by the kernel.
+    pub module_request: Option<bool>,
     // user-space only (§5.2) and the managed-home amendment (Task 14)
     pub managed_home: Option<bool>,
     pub exe: Option<OneOrMany<String>>,

@@ -2,9 +2,16 @@ use std::{env, path::PathBuf, process::Command};
 fn main() {
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     let bc = out.join("core.bc");
+    let here = env::var("CARGO_MANIFEST_DIR").unwrap();
     let status = Command::new("clang")
-        .args(["-target","bpfel","-O2","-g","-emit-llvm","-Wno-unknown-attributes","-c","c/core.c","-o"])
-        .arg(&bc).status().expect("clang for the C shim");
+        .args(["-target", "bpfel", "-O2", "-g", "-emit-llvm", "-Wno-unknown-attributes"])
+        // S5 §3.6: the debug info (and the BTF made from it) names the shim
+        // by its place in the crate, not on the build host.
+        .arg(format!("-ffile-prefix-map={here}=sentinel-ebpf"))
+        .args(["-c", "c/core.c", "-o"])
+        .arg(&bc)
+        .status()
+        .expect("clang for the C shim");
     assert!(status.success(), "C shim failed to compile");
     // aya-build already passes `-Clink-arg=--btf`; bpf-linker rejects it twice.
     let flags = env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();

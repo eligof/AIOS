@@ -115,11 +115,16 @@ impl Beacon {
 
 /// Coefficient of variation (stddev / mean) of the gaps between sorted times.
 /// Fewer than two times, or a zero mean, counts as perfectly periodic (0.0).
+/// A time earlier than the one before it (the wall clock stepped back) counts
+/// as a zero gap.
 fn coefficient_of_variation(times: &[u64]) -> f64 {
     if times.len() < 2 {
         return 0.0;
     }
-    let intervals: Vec<f64> = times.windows(2).map(|w| (w[1] - w[0]) as f64).collect();
+    let intervals: Vec<f64> = times
+        .windows(2)
+        .map(|w| w[1].saturating_sub(w[0]) as f64)
+        .collect();
     let n = intervals.len() as f64;
     let mean = intervals.iter().sum::<f64>() / n;
     if mean == 0.0 {

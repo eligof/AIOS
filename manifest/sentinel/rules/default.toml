@@ -45,7 +45,7 @@ except   = { ancestors = ["/usr/bin/sshd"] }
 
 [[rule]]
 id       = "ld-preload"
-desc     = "LD_PRELOAD or LD_LIBRARY_PATH in a new process environment"
+desc     = "LD_PRELOAD or LD_AUDIT loading a library from outside /usr"
 on       = "exec"
 severity = "medium"
 action   = "alert"
@@ -96,11 +96,20 @@ match    = { device = "uinput" }
 
 [[rule]]
 id       = "module-load"
-desc     = "A kernel module was loaded"
+desc     = "A kernel module was loaded from memory or from outside /usr"
 on       = "module"
 severity = "medium"
 action   = "alert"
-match    = { any = true }
+match    = { module_outside_usr = true }
+
+[[rule]]
+id       = "module-autoload-user"
+desc     = "A process without root's effective uid caused a kernel module autoload"
+on       = "module"
+severity = "medium"
+action   = "alert"
+match    = { module_request = true }
+except   = { uid = [0] }
 
 [[rule]]
 id       = "user-listener"

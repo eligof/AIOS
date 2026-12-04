@@ -36,8 +36,8 @@ wait_ready /tmp/ep/err
 grep -qF "sentineld: ready" /tmp/ep/err || { echo "ASSERT FAIL: not ready"; cat /tmp/ep/err; exit 1; }
 
 # Three spellings of the same program, one at a time: each must add an
-# ep-bash alert. (Counting is deliberate: argv is read from /proc while the
-# exec is still in flight, so it is not a reliable marker.)
+# ep-bash alert. (Counting is deliberate: each spelling must match on its
+# own. argv comes from the exec-commit record, read in the kernel.)
 count() {
     ./target/debug/sentinel --socket /tmp/ep/sock alerts --json >/tmp/ep/alerts.json 2>&1 || {
         echo "ASSERT FAIL: alerts failed"; cat /tmp/ep/alerts.json; exit 1; }

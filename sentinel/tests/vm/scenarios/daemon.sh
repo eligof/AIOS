@@ -43,15 +43,9 @@ assert_contains /tmp/sd/status "health         ok"
 # The booted generation is reported before any LoadGeneration.
 assert_contains /tmp/sd/status "generation     gen-0007"
 
-# An exec that trips a rule must show up as an alert. The process has to
-# outlive the daemon's resolution of its exec event: env_ld is a user-space
-# predicate read from /proc/<pid>/environ, so a process that has already
-# exited carries no environment to read. `/bin/true` is gone too soon.
-#
-# The daemon reads /proc/<pid>/environ when it handles the exec event, which
-# can land before, inside or after the exec's mm swap (empty read inside it).
-# `env` execs sleep from an image whose environment already holds LD_PRELOAD,
-# and a handful of them make a miss on all of them negligible.
+# An exec that trips a rule must show up as an alert. env_ld is read from
+# the exec-commit record's environment window, in the kernel, as the exec
+# happens (S5 §3.2): no /proc race. A handful of them, all the same.
 PRELOADED=""
 for _ in 1 2 3 4 5 6 7 8; do
     LD_PRELOAD=/nonexistent.so env sleep 5 2>/dev/null &

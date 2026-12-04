@@ -35,9 +35,14 @@ prepare() {
   # Fetch crates now so build() can run offline (--frozen).
   cd "$_root/sentinel"
   cargo fetch --locked
-  # sentinel-ebpf is outside the workspace with a lock of its own; sentineld's build script
-  # builds it with a plain `cargo build` that --frozen above does not reach.
-  cargo fetch --locked --manifest-path crates/sentinel-ebpf/Cargo.toml
+  # sentinel-ebpf is outside the workspace, with a lock and a .cargo/config.toml
+  # of its own (target bpfel-unknown-none, build-std = ["core"]). cargo reads
+  # that config from the directory it runs in, not from --manifest-path, so the
+  # fetch runs there: that is what brings in core's own dependencies for
+  # -Z build-std. The inner build sentineld's build script runs is offline
+  # (CARGO_NET_OFFLINE=true, S5 §3.6).
+  cd "$_root/sentinel/crates/sentinel-ebpf"
+  cargo fetch --locked
 }
 
 build() {

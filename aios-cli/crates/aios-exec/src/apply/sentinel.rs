@@ -21,6 +21,10 @@ pub enum Loaded {
     /// The daemon accepted the call and then did not answer in time. It may still apply the
     /// rules later, so this is not "not running": the text is the timeout, not a cause.
     NoAnswer(String),
+    /// The daemon answered with a reply that cannot be read (malformed, or
+    /// past the client's size limit; review finding F10). It is running, and
+    /// may or may not have loaded the rules.
+    BadReply(String),
 }
 
 impl Loaded {
@@ -39,6 +43,11 @@ impl Loaded {
             Loaded::NoAnswer(after) => vec![format!(
                 "sentineld did not answer within {after}; it may still load the new rules, \
                  otherwise they take effect at the next boot"
+            )],
+            Loaded::BadReply(why) => vec![format!(
+                "sentineld answered with a reply aios cannot read ({why}); it may or may not \
+                 have loaded the new rules: check `sentinel status`, otherwise they take effect \
+                 at the next boot"
             )],
         }
     }
@@ -115,6 +124,7 @@ fn load_generation_within(
             }
             None => Loaded::Swapped(strings(&v, "changes")),
         },
+        Err(e) if sentinel_client::is_bad_reply(&e) => Loaded::BadReply(e.to_string()),
         Err(e) if sentinel_client::is_timeout(&e) => {
             Loaded::NoAnswer(format!("{}s", timeout.as_secs_f32()))
         }
@@ -310,5 +320,48 @@ mod tests {
             w[0].contains("did not answer") && w[0].contains("may still load"),
             "{w:?}"
         );
+    }
+
+    #[test]
+    fn a_malformed_reply_is_its_own_warning_not_an_absent_daemon() {
+        let (loaded, _) = load("{not json");
+        assert!(matches!(loaded, Loaded::BadReply(_)), "{loaded:?}");
+        let w = loaded.warnings_for(false);
+        assert_eq!(
+            w.len(),
+            1,
+            "a daemon that answered is news even when Sentinel is turned off"
+        );
+        assert!(
+            w[0].contains("cannot read") && !w[0].contains("not reachable"),
+            "{w:?}"
+        );
+    }
+
+    #[test]
+    fn an_oversized_reply_is_a_bad_reply_not_a_timeout() {
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("s");
+        let l = UnixListener::bind(&sock).unwrap();
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut b = [0u8; 1024];
+            let _ = s.read(&mut b);
+            let chunk = vec![b'x'; 1 << 20];
+            for _ in 0..=(sentinel_client::MAX_REPLY >> 20) {
+                if s.write_all(&chunk).is_err() {
+                    return;
+                }
+            }
+        });
+        let loaded = load_generation_within(
+            &sock,
+            "gen-0008",
+            &one_file(),
+            "",
+            "",
+            Duration::from_secs(20),
+        );
+        assert!(matches!(loaded, Loaded::BadReply(_)), "{loaded:?}");
     }
 }

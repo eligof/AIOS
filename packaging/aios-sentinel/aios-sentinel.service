@@ -44,8 +44,10 @@ RestartSec=1
 SuccessExitStatus=3
 RestartPreventExitStatus=3
 OOMScoreAdjust=-1000
-LogsDirectory=aios/sentinel
-LogsDirectoryMode=0700
+# No LogsDirectory= (or any setting that requires another unit): it adds
+# Requires= on the mount of /var/log, and the shutdown's stop of that mount
+# reached this unit, whose signals the guard refused at every reboot (S5 §4.5).
+# sentineld makes /var/log/aios/sentinel itself, mode 0700.
 # No seccomp sandboxing (S5 §1.1). sentineld is trusted by a mark the kernel
 # gives the exec of its binary, and an exec under a seccomp filter gets none:
 # the filter, or a user-notification supervisor behind it, could drive the

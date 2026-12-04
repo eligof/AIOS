@@ -25,7 +25,8 @@ INSTALLER_SCRIPTS := installer/aios-install installer/gen-keys.sh
 SH_SCRIPTS := initrd/aios-root.sh base/aios-health.sh
 BASH_SCRIPTS := initrd/install/aios tests/bats/fakes/btrfs tests/bats/fakes/record \
 	tests/bats/fakes/findmnt tests/bats/fakes/installer iso/profiledef.sh iso/build-profile.sh \
-	$(INSTALLER_LIBS)
+	tests/e2e/gauntlet/drivers/as_pid.sh tests/e2e/gauntlet/drivers/revshell_bash.sh \
+	tests/e2e/gauntlet/drivers/revshell_py.sh $(INSTALLER_LIBS)
 BATS_FILES := tests/bats/aios-root.bats tests/bats/install-hook.bats tests/bats/aios-health.bats \
 	tests/bats/installer-config.bats tests/bats/installer-disk.bats \
 	tests/bats/installer-target.bats tests/bats/installer-keys.bats \
@@ -49,7 +50,7 @@ ISO_RM_WORK = $(if $(SUDO),$(SUDO),unshare --map-auto --map-root-user) rm -rf --
 	exit 1; } >&2
 
 .PHONY: check rust-check sentinel-check release-check shell-check bats-check unit-check e2e-unit tools repo \
-	keys iso-build iso iso-check clean-iso e2e sentinel-vmtest FORCE
+	keys iso-build iso iso-check clean-iso e2e e2e-gauntlet sentinel-vmtest FORCE
 
 check: rust-check sentinel-check shell-check bats-check unit-check e2e-unit
 
@@ -115,9 +116,10 @@ unit-check:
 	ours=$$(printf '%s\n' "$$out" | grep -F 'build/unit-check/' || true); \
 	if [ -n "$$ours" ]; then printf '%s\n' "$$ours"; exit 1; fi
 
-# The e2e harness's own tests: no VM, no root (spec §9).
+# The e2e harness's own tests: no VM, no root (spec §9, S5 §4). pytester runs the conftest
+# tests in test_gauntlet_unit.py.
 e2e-unit: tools
-	$(PYTEST) -p no:cacheprovider -q tests/e2e/test_harness_unit.py
+	$(PYTEST) -p no:cacheprovider -p pytester -q tests/e2e/test_harness_unit.py tests/e2e/test_gauntlet_unit.py
 
 # bpf-linker links the eBPF object; clang compiles the C CO-RE shim. cargo install lands in
 # ~/.cargo/bin (on PATH above) and is a quick no-op when this version is already installed.
@@ -215,12 +217,23 @@ clean-iso:
 	rm -rf $(ISO_BUILD)
 	if [ -e $(ISO_WORK) ]; then $(ISO_RM_WORK); fi
 
-# Install the newest out/aios-*.iso into a VM and run spec §1 (a)-(g). No root, about an
-# hour. A failed run keeps the VM disk in build/e2e/; E2E_ARGS=--keep-vm keeps it after a pass too.
+# Install the newest out/aios-*.iso into a VM and run spec §1 (a)-(g), then install it again
+# into the Sentinel gauntlet's VM and run the gauntlet (S5 §4). No root; each suite installs
+# its own system (the package mirrors must answer). A failed run keeps the VM disks in
+# build/e2e/ and build/e2e/gauntlet/, and a failed gauntlet row its dump in
+# build/e2e/gauntlet/dumps/; E2E_ARGS=--keep-vm keeps the disks after a pass too.
 E2E_ARGS ?=
 e2e: tools
 	cd tests && $(PYTHON) -m e2e.vm
+	cd tests && $(PYTHON) -m e2e.assets --check-tools
 	$(PYTEST) -p no:cacheprovider -v -rs tests/e2e/test_e2e.py $(E2E_ARGS)
+	$(PYTEST) -p no:cacheprovider -v -rs tests/e2e/test_sentinel.py $(E2E_ARGS)
+
+# Only the gauntlet, on a fresh install of the newest ISO.
+e2e-gauntlet: tools
+	cd tests && $(PYTHON) -m e2e.vm
+	cd tests && $(PYTHON) -m e2e.assets --check-tools
+	$(PYTEST) -p no:cacheprovider -v -rs tests/e2e/test_sentinel.py $(E2E_ARGS)
 
 # Every Sentinel eBPF VM scenario under virtme-ng (needs KVM, a few minutes). Local only,
 # not part of `make check`; see sentinel/tests/vm/README.md.

@@ -32,9 +32,12 @@ from .vm import (
     E2E_INSTALL,
     FW_CFG_NAME,
     REPO,
+    Qmp,
+    QmpError,
     Vm,
     VmConfig,
     find_iso,
+    gauntlet_config,
     missing_requirements,
     qemu_argv,
     render_install_conf,
@@ -195,6 +198,79 @@ def test_the_boots_after_the_install_have_no_iso_or_install_config_and_the_same_
     assert len(install) - len(later) == 1 + 4 + 2
 
 
+def test_the_gauntlets_vm_has_a_keyboard_and_a_qmp_socket_on_every_boot(tmp_path: Path) -> None:
+    # S5 §4.1: the input rows open the keyboard's /dev/input/event*; the SysRq row sends its
+    # keys through QMP. The base suite's VM has neither.
+    cfg = gauntlet_config(VmConfig(workdir=tmp_path, iso=Path("/out/aios.iso")))
+
+    assert (cfg.workdir, cfg.iso, cfg.gauntlet) == (tmp_path / "gauntlet", Path("/out/aios.iso"), True)
+    install, later = qemu_argv(cfg, install=True), qemu_argv(cfg, install=False)
+    for argv in (install, later):
+        assert option(argv, "-device").count("virtio-keyboard-pci") == 1
+        assert option(argv, "-qmp") == [f"unix:{tmp_path}/gauntlet/qmp.sock,server=on,wait=off"]
+        assert option(argv, "-monitor") == ["none"]
+    assert len(install) - len(later) == 1 + 4 + 2
+    base = qemu_argv(VmConfig(workdir=tmp_path, iso=None), install=False)
+    assert "virtio-keyboard-pci" not in option(base, "-device") and "-qmp" not in base
+
+
+def test_the_gauntlet_assets_are_a_read_only_cdrom_on_a_boot_from_the_disk(tmp_path: Path) -> None:
+    cfg = VmConfig(workdir=tmp_path, iso=None)
+    assets = tmp_path / "assets.iso"
+
+    plain, with_assets = qemu_argv(cfg, install=False), qemu_argv(cfg, install=False, assets=assets)
+
+    assert f"if=none,id=assets,media=cdrom,readonly=on,format=raw,file={assets}" in option(with_assets, "-drive")
+    # No bootindex: the firmware keeps booting the disk.
+    assert "ide-cd,drive=assets" in option(with_assets, "-device")
+    assert len(with_assets) - len(plain) == 4
+    assert not any("id=assets" in a or "drive=assets" in a for a in plain)
+
+
+def test_the_install_boot_takes_no_assets_and_an_asset_path_no_comma(tmp_path: Path) -> None:
+    cfg = VmConfig(workdir=tmp_path, iso=Path("/out/aios.iso"))
+
+    with pytest.raises(ValueError, match="no gauntlet assets"):
+        qemu_argv(cfg, install=True, assets=tmp_path / "assets.iso")
+    with pytest.raises(ValueError, match="may not contain ','"):
+        qemu_argv(cfg, install=False, assets=tmp_path / "a,b.iso")
+
+
+def test_a_vms_assets_go_to_its_boots_from_the_disk_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, text in (("qemu", f"#!{sys.executable}\n{FAKE_QEMU}"), ("swtpm", f"#!{sys.executable}\n{FAKE_SWTPM}")):
+        (bin_dir / name).write_text(text)
+        (bin_dir / name).chmod(0o755)
+    (bin_dir / "qemu-img").write_text('#!/bin/sh\n: > "$5"\n')
+    (bin_dir / "qemu-img").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    (tmp_path / "VARS.fd").write_bytes(b"vars")
+    cfg = gauntlet_config(
+        VmConfig(
+            workdir=tmp_path / "vm",
+            iso=tmp_path / "aios.iso",
+            ovmf_code=tmp_path / "CODE.fd",
+            ovmf_vars=tmp_path / "VARS.fd",
+            qemu=str(bin_dir / "qemu"),
+            swtpm=str(bin_dir / "swtpm"),
+        )
+    )
+    assets = tmp_path / "assets.iso"
+    vm = Vm(cfg, assets=assets)
+    vm.prepare(E2E_INSTALL)
+
+    with vm:
+        vm.start(install=True)
+        vm.serial.expect(r"rebooting into AIOS", 5)
+        vm.wait_until_off(10)
+        vm.start(install=False)
+        vm.serial.expect(r"Please enter passphrase", 5)
+
+    started = [json.loads(line) for line in (cfg.workdir / "qemu-starts.jsonl").read_text().splitlines()]
+    assert started == [qemu_argv(cfg, install=True), qemu_argv(cfg, install=False, assets=assets)]
+
+
 # Stand-ins for swtpm and QEMU: they make their sockets the way the real ones do, record each
 # start, and the QEMU one prints the console of an install boot (which ends with the reboot,
 # as -no-reboot makes it) or of a boot from the disk.
@@ -346,6 +422,78 @@ def test_a_workdir_too_long_for_unix_sockets_is_reported(tmp_path: Path) -> None
     assert missing_requirements(cfg, which=lambda tool: tool)[-1] == (
         f"{deep} is too long for unix socket paths: set AIOS_E2E_DIR to a shorter one"
     )
+
+
+class FakeQmp:
+    """QEMU's side of a QMP socket: the greeting, then answer(request) -> the lines to send,
+    for each request line. Records every request."""
+
+    def __init__(self, path: Path, answer: Callable[[dict], list[dict]]):
+        self.requests: list[dict] = []
+        self._answer = answer
+        self._server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._server.bind(str(path))
+        self._server.listen(1)
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        conn, _ = self._server.accept()
+        with conn:
+            conn.sendall(b'{"QMP": {"version": {"qemu": {"major": 10}}, "capabilities": []}}\r\n')
+            buffer = b""
+            while True:
+                data = conn.recv(4096)
+                if not data:
+                    return
+                buffer += data
+                while b"\n" in buffer:
+                    line, buffer = buffer.split(b"\n", 1)
+                    request = json.loads(line)
+                    self.requests.append(request)
+                    conn.sendall(b"".join(json.dumps(r).encode() + b"\r\n" for r in self._answer(request)))
+
+    def join(self) -> None:
+        self._thread.join(timeout=10)
+        self._server.close()
+
+
+def test_qmp_negotiates_and_presses_keys_through_interleaved_events(tmp_path: Path) -> None:
+    def answer(request: dict) -> list[dict]:
+        if request["execute"] == "send-key":
+            return [{"event": "RTC_CHANGE", "data": {"offset": 0}}, {"return": {}}]
+        return [{"return": {}}]
+
+    fake = FakeQmp(tmp_path / "qmp.sock", answer)
+    qmp = Qmp.connect(tmp_path / "qmp.sock", timeout=5)
+    qmp.send_key("alt", "sysrq", "i")
+    qmp.close()
+    fake.join()
+
+    assert fake.requests == [
+        {"execute": "qmp_capabilities"},
+        {
+            "execute": "send-key",
+            "arguments": {
+                "keys": [{"type": "qcode", "data": k} for k in ("alt", "sysrq", "i")],
+                "hold-time": 200,
+            },
+        },
+    ]
+
+
+def test_a_qmp_error_names_the_command_and_qemus_description(tmp_path: Path) -> None:
+    def answer(request: dict) -> list[dict]:
+        if request["execute"] == "send-key":
+            return [{"error": {"class": "GenericError", "desc": "Parameter 'keys.0' does not accept value 'sysrqq'"}}]
+        return [{"return": {}}]
+
+    fake = FakeQmp(tmp_path / "qmp.sock", answer)
+    qmp = Qmp.connect(tmp_path / "qmp.sock", timeout=5)
+    with pytest.raises(QmpError, match=r"^send-key: Parameter 'keys.0' does not accept value 'sysrqq'$"):
+        qmp.send_key("sysrqq")
+    qmp.close()
+    fake.join()
 
 
 def test_find_iso_takes_the_newest(tmp_path: Path) -> None:
@@ -631,6 +779,8 @@ from .test_e2e import (  # noqa: E402
     bad_gens,
     expect_install,
     has_option,
+    install_from_iso,
+    is_network_failure,
     leaked_aios_mounts,
     should_delete_vm,
 )
@@ -717,6 +867,98 @@ def test_the_install_wait_returns_on_progress_and_the_next_wait_sees_a_later_err
         expect_install(serial, r"aios-install: installation complete", 5)
     serial.close()
     console.join()
+
+
+def test_only_a_failure_at_a_step_that_downloads_is_retried() -> None:
+    tail = " (while waiting for 'gen-0001 built'); last output:\n..."
+    for line in (
+        "aios-install: error: no network: https://geo.mirror.pkgbuild.com is unreachable (Wi-Fi: iwctl)",
+        "aios-install: error: no CachyOS mirror answered (tried the first 3 https Servers in /etc/x)",
+        "aios-install: error: the package mirrors are unreachable",
+        "aios-install: step 9 (bootstrap) failed (exit 1)",
+    ):
+        assert is_network_failure(line + tail), line
+    for line in (
+        "aios-install: step 3 (partition) failed (exit 1)",
+        "aios-install: error: /dev/vda is 10 GiB; AIOS needs at least 20 GiB",
+        "aios-install: step 10 (bootloader) failed (exit 1)",
+    ):
+        assert not is_network_failure(line + tail), line
+
+
+# QEMU for the install: the ISO's boot menu, then a first install that fails at the mirror
+# check and a second that completes; a boot from the disk shows the LUKS prompt.
+FAKE_QEMU_FLAKY = """
+import json, os, socket, sys
+argv = sys.argv
+chardevs = [argv[i + 1] for i, a in enumerate(argv) if a == "-chardev"]
+def path(name):
+    spec = next(c for c in chardevs if f"id={name}," in c)
+    return dict(kv.split("=", 1) for kv in spec.split(",")[1:])["path"]
+workdir = os.path.dirname(path("serial0"))
+with open(os.path.join(workdir, "qemu-starts.jsonl"), "a") as f:
+    f.write(json.dumps(argv) + "\\n")
+tpm = socket.socket(socket.AF_UNIX)
+tpm.connect(path("chrtpm"))
+server = socket.socket(socket.AF_UNIX)
+server.bind(path("serial0"))
+server.listen(1)
+conn, _ = server.accept()
+if "-no-reboot" not in argv:
+    conn.sendall(b"Please enter passphrase for disk aios: ")
+    conn.recv(1)
+    sys.exit(0)
+counter = os.path.join(workdir, "installs")
+n = int(open(counter).read()) + 1 if os.path.exists(counter) else 1
+open(counter, "w").write(str(n))
+conn.sendall(b"AIOS install medium (x86_64, UEFI, serial console)\\r\\n")
+while b"\\r" not in conn.recv(64):
+    pass
+conn.sendall(b"aios-install: step 1/13: preflight\\r\\n")
+if n == 1:
+    conn.sendall(b"aios-install: error: no network: https://geo.mirror.pkgbuild.com is unreachable (Wi-Fi: iwctl)\\r\\n")
+    conn.recv(1)  # until the harness powers it off
+    sys.exit(0)
+conn.sendall(
+    b"gen-0001 built in /mnt/aios-top\\r\\naios-install: installation complete\\r\\n"
+    b"aios-install: rebooting into AIOS\\r\\n"
+)
+"""
+
+
+def test_an_install_that_failed_at_the_mirror_check_starts_over_on_a_fresh_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, text in (("qemu", FAKE_QEMU_FLAKY), ("swtpm", FAKE_SWTPM)):
+        (bin_dir / name).write_text(f"#!{sys.executable}\n{text}")
+        (bin_dir / name).chmod(0o755)
+    (bin_dir / "qemu-img").write_text('#!/bin/sh\n: > "$5"\n')
+    (bin_dir / "qemu-img").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    (tmp_path / "VARS.fd").write_bytes(b"vars")
+    cfg = VmConfig(
+        workdir=tmp_path / "vm",
+        iso=tmp_path / "aios.iso",
+        ovmf_code=tmp_path / "CODE.fd",
+        ovmf_vars=tmp_path / "VARS.fd",
+        qemu=str(bin_dir / "qemu"),
+        swtpm=str(bin_dir / "swtpm"),
+    )
+    vm = Vm(cfg)
+    vm.prepare(E2E_INSTALL)
+    machine = Machine(vm)
+
+    with vm:
+        vm.start(install=True)
+        install_from_iso(machine)
+        machine.serial.expect(r"Please enter passphrase", 5)
+
+    starts = [json.loads(line) for line in (cfg.workdir / "qemu-starts.jsonl").read_text().splitlines()]
+    assert starts == [qemu_argv(cfg, install=True)] * 2 + [qemu_argv(cfg, install=False)]
+    assert "no network" in (cfg.workdir / "serial-attempt1.log").read_text()
+    assert "installation complete" in cfg.transcript.read_text()
 
 
 def test_the_serial_entry_is_the_second_in_the_iso_boot_menu() -> None:

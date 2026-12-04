@@ -13,7 +13,7 @@ use sentinel_sys::marks::FileIdKey;
 pub const PIN_ROOT: &str = "/sys/fs/bpf/aios-sentinel";
 
 /// Every map the daemon binds, from the S2 ABI and S5 §1.
-pub const MAP_NAMES: [&str; 28] = [
+pub const MAP_NAMES: [&str; 29] = [
     "EVENTS",
     "DROPS",
     "HEARTBEAT",
@@ -32,6 +32,7 @@ pub const MAP_NAMES: [&str; 28] = [
     "GUARDED_BPF",
     "GUARDED_MNTPTS",
     "SHUTDOWN_EXE",
+    "EXECUTOR_EXE",
     "GUARDED_SYSFILES",
     "BPF_LOADERS",
     "DENY_KFUNCS",
@@ -106,7 +107,7 @@ pub const OTHER_PROGRAMS: [&str; 12] = [
     "cgroup_move_v1_procs",
     "cgroup_move_v1_tasks",
     "memfd",
-    "write_refused_mount",
+    "write_refused_open",
     "write_refused_want",
     "process_exec",
 ];
@@ -123,10 +124,12 @@ pub const TRACING_PROGRAMS: [(&str, &str, bool); 8] = [
     ("cgroup_move_threads", "cgroup_threads_write", true),
     ("cgroup_move_v1_procs", "cgroup1_procs_write", true),
     ("cgroup_move_v1_tasks", "cgroup1_tasks_write", true),
-    // S5 §3.3: a refused write by the refusing mount's identity, from both
-    // write-access checks (binding amendment 10: mnt_want_write may inline
-    // mnt_get_write_access); the daemon merges a refusal both report.
-    ("write_refused_mount", "mnt_get_write_access", true),
+    // S5 §3.3: a refused write by the refusing mount's identity -- a
+    // write-open from vfs_open (do_dentry_open's write access), every other
+    // modification from mnt_want_write; the daemon merges a refusal both
+    // report. Never mnt_get_write_access: touch_atime asks it on every read
+    // of a read-only mount (S5 §4 gauntlet run 1).
+    ("write_refused_open", "vfs_open", true),
     ("write_refused_want", "mnt_want_write", true),
 ];
 
@@ -181,7 +184,7 @@ pub const PINNED_LINKS: [&str; 51] = [
     "exit",
     "process_exec",
     "write_refused",
-    "write_refused_mount",
+    "write_refused_open",
     "write_refused_want",
     "cgroup_move_start",
     "cgroup_move_procs",
@@ -666,6 +669,21 @@ impl RealKernel {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return ke(format!("cannot identify {}: {e}", shutdown_exe.display())),
         };
+        // systemd-executor (S5 §4 gauntlet, P1): it attaches a restarted
+        // daemon to the unit's cgroup, which this instance's marks guard
+        // once it is gone. Absent (no systemd 255 or later), nothing may.
+        let executor = match sentinel_sys::fileid::of_path(system.executor_exe) {
+            Ok(id) => id,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                sentinel_common::wire::FileId::NONE
+            }
+            Err(e) => {
+                return ke(format!(
+                    "cannot identify {}: {e}",
+                    system.executor_exe.display()
+                ))
+            }
+        };
         // S5 §3.1: the lockdown compares /usr's filesystem, cross-checked
         // with PID 1's executable; failing that, its mount, as before.
         let usr = read_usr_check(system.usr_dir)?;
@@ -724,6 +742,7 @@ impl RealKernel {
             usr,
             usr_dir: system.usr_dir.to_path_buf(),
             shutdown: shutdown.unwrap_or(sentinel_common::wire::FileId::NONE),
+            executor,
             sysfiles: guarded_sysfiles(root_dir, etc_dir, run_dir)?,
             system_dirs: vec![
                 PathBuf::from(USR_DIR),
@@ -871,6 +890,7 @@ impl RealKernel {
         }
         k.config(cfg)?;
         set_array(&mut k.bpf, "SHUTDOWN_EXE", 0, PodFileId(st.shutdown))?;
+        set_array(&mut k.bpf, "EXECUTOR_EXE", 0, PodFileId(st.executor))?;
         reseed_sysfiles(&mut k.bpf, &st.sysfiles)?;
         k.rules_at = k.swap_rules(st.tables)?;
         // The file guard, read afresh: OR-ed into what the previous
@@ -927,6 +947,7 @@ impl RealKernel {
         // 1. CONFIG, before attaching anything.
         set_array(&mut bpf, "CONFIG", 0, PodConfig(st.cfg))?;
         set_array(&mut bpf, "SHUTDOWN_EXE", 0, PodFileId(st.shutdown))?;
+        set_array(&mut bpf, "EXECUTOR_EXE", 0, PodFileId(st.executor))?;
         reseed_sysfiles(&mut bpf, &st.sysfiles)?;
 
         // 2. Rules and lookup tables: ACTIVE_SET is 0 in a fresh object, so
@@ -1524,6 +1545,9 @@ fn reseed_sysfiles(
 pub struct SystemPaths<'a> {
     /// systemd-shutdown: PID 1 running it may signal the daemon.
     pub shutdown_exe: &'a Path,
+    /// systemd-executor: what places a restarted daemon in its unit's
+    /// cgroup (S5 §4 gauntlet, P1).
+    pub executor_exe: &'a Path,
     /// The directory of `ld.so.preload`, `ld.so.cache` and `systemd/`.
     pub etc_dir: &'a Path,
     /// The directory of `systemd/system.conf.d`.
@@ -1548,6 +1572,7 @@ struct Start<'a> {
     usr_dir: PathBuf,
     shutdown: sentinel_common::wire::FileId,
     sysfiles: Vec<(sentinel_common::wire::FileId, u32)>,
+    executor: sentinel_common::wire::FileId,
     exe: sentinel_common::wire::FileId,
     on_overlayfs: bool,
     tables: &'a sentinel_rules::compile::Tables,
@@ -3154,7 +3179,8 @@ mod tests {
         assert!(PINNED_LINKS.contains(&"guard_sigio"));
         assert!(PINNED_LINKS.contains(&"guard_rlimit"));
         assert!(MAP_NAMES.contains(&"LOADER_GEN"));
-        assert_eq!(MAP_NAMES.len(), 28);
+        assert_eq!(MAP_NAMES.len(), 29);
+        assert!(MAP_NAMES.contains(&"EXECUTOR_EXE"));
         assert!(MAP_NAMES.contains(&"FILESYSTEMS"));
         assert!(!MAP_NAMES.contains(&"MOUNTS"));
         assert!(MAP_NAMES.contains(&"ACTIVE_SET"));
@@ -3164,15 +3190,21 @@ mod tests {
 
     #[test]
     fn a_refused_write_is_reported_from_both_write_access_checks() {
-        assert!(TRACING_PROGRAMS.contains(&("write_refused_mount", "mnt_get_write_access", true)));
+        assert!(TRACING_PROGRAMS.contains(&("write_refused_open", "vfs_open", true)));
         assert!(TRACING_PROGRAMS.contains(&("write_refused_want", "mnt_want_write", true)));
-        for p in ["write_refused_mount", "write_refused_want"] {
+        for p in ["write_refused_open", "write_refused_want"] {
             assert!(
                 OTHER_PROGRAMS.contains(&p) && PINNED_LINKS.contains(&p),
                 "{p}"
             );
         }
         assert!(MAP_NAMES.contains(&"HOME_BINDS"));
+        // S5 §4 gauntlet run 1: touch_atime asks mnt_get_write_access for
+        // every read of a read-only mount, and drops the -EROFS; an fexit on
+        // it called every login's reads of the home binds writes.
+        assert!(!TRACING_PROGRAMS
+            .iter()
+            .any(|(_, f, _)| *f == "mnt_get_write_access" || *f == "touch_atime"));
     }
 
     #[test]

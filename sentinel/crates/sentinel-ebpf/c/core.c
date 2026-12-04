@@ -241,6 +241,13 @@ int shim_bpf_prog_type(const void *attr, unsigned int *out) {
     return BPF_CORE_READ_INTO(out, a, prog_type);
 }
 
+/* BPF_PROG_LOAD's insn_cnt, from the kernel's copy of bpf_attr (S5 §4
+ * gauntlet, P3: a feature probe has at most two). */
+int shim_bpf_prog_insn_cnt(const void *attr, unsigned int *out) {
+    const union bpf_attr *a = attr;
+    return BPF_CORE_READ_INTO(out, a, insn_cnt);
+}
+
 /* struct filename->name (kernel string) into out, NUL-terminated (cap <= 256). */
 int shim_filename(const void *filename, unsigned char *out, int cap) {
     const struct filename *f = filename;
@@ -482,6 +489,45 @@ int shim_open_marks(const void *dentry)
 	if ((parent & (SENTINEL_GM_CG_ANCESTOR | SENTINEL_GM_CG_SELF)) && cg_kill_or_freeze(dentry))
 		m |= SENTINEL_GM_CG_SELF | SENTINEL_GM_CG_CTL;
 	return m;
+}
+
+/* Does a dentry's name equal the string literal `want` (`len` bytes with its
+ * NUL, at most 24)? An unreadable name is no match. */
+static __always_inline int dentry_name_is(const struct dentry *d, const char *want, int len)
+{
+	const unsigned char *name = 0;
+	char n[24] = {};
+	int i;
+
+	if (!d || BPF_CORE_READ_INTO(&name, d, d_name.name) || !name)
+		return 0;
+	if (bpf_probe_read_kernel_str(n, sizeof(n), name) < 0)
+		return 0;
+	for (i = 0; i < len && i < 24; i++)
+		if (n[i] != want[i])
+			return 0;
+	return 1;
+}
+#define DENTRY_NAME_IS(d, lit) dentry_name_is((d), (lit), sizeof(lit))
+
+/* 1 when a struct dentry* is aios_sentinel.slice/aios-sentinel.service/
+ * cgroup.procs -- the daemon's unit's own (sentinel_common::wire::
+ * DAEMON_SLICE, DAEMON_SERVICE), where systemd's executor attaches itself at
+ * a restart (S5 §4 gauntlet, P1) -- else 0. By name: the unit's cgroup is
+ * made again for every start, so no identity marks it beforehand. */
+int shim_cg_service_procs(const void *dentry)
+{
+	const struct dentry *d = dentry;
+	const struct dentry *svc = 0;
+	const struct dentry *slice = 0;
+
+	if (!DENTRY_NAME_IS(d, "cgroup.procs"))
+		return 0;
+	if (BPF_CORE_READ_INTO(&svc, d, d_parent) || !DENTRY_NAME_IS(svc, "aios-sentinel.service"))
+		return 0;
+	if (BPF_CORE_READ_INTO(&slice, svc, d_parent))
+		return 0;
+	return DENTRY_NAME_IS(slice, "aios_sentinel.slice");
 }
 
 /* s_magic of a struct super_block*: which filesystem a mount gets. */

@@ -157,6 +157,21 @@ fn err<T>(msg: impl Into<String>) -> Result<T, StoreError> {
     Err(StoreError(msg.into()))
 }
 
+/// Make the store's directory when it is missing, mode 0700 (its parents as
+/// `create_dir_all` makes them). The unit sets no `LogsDirectory=`: that
+/// gave it `Requires=` on the mount of `/var/log`, whose stop at every
+/// shutdown reached the daemon's unit (S5 §4.5).
+fn make_private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        r => r,
+    }
+}
+
 /// Write one record to `f` and make it durable. Tests can make it fail.
 fn write_and_sync(f: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
     #[cfg(test)]
@@ -193,8 +208,12 @@ pub struct Store {
 }
 
 impl Store {
-    /// Open (creating the directory if needed) and recover the chain head.
+    /// Open (creating the directory if needed, owner-only) and recover the
+    /// chain head.
     pub fn open(dir: &Path) -> Result<Store, StoreError> {
+        if let Err(e) = make_private_dir(dir) {
+            return err(format!("cannot create {}: {e}", dir.display()));
+        }
         let dir = match Dir::open(dir) {
             Ok(d) => d,
             Err(e) => return err(format!("cannot open {}: {e}", dir.display())),
@@ -1178,6 +1197,19 @@ mod tests {
         Store::open(d.path()).unwrap();
         assert!(d.path().join("alerts.jsonl").is_file());
         assert_eq!(Store::open(d.path()).unwrap().verify().unwrap(), 0);
+    }
+
+    // The unit makes no directory for the store (LogsDirectory= gave it a
+    // Requires= on var-log.mount, whose stop at every reboot reached the
+    // daemon's unit; S5 §4.5): `open` makes it, owner-only, as the unit did.
+    #[test]
+    fn open_makes_a_missing_directory_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("aios").join("sentinel");
+        Store::open(&dir).unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "mode {mode:o}");
     }
 
     // A write that fails part-way, or whose sync fails, is cut back to the

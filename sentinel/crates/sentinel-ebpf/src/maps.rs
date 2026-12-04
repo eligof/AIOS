@@ -86,6 +86,11 @@ pub static GUARDED_SYSFILES: HashMap<FileId, u32> =
 /// daemon only once it has exec'd that, at the very end of a shutdown.
 #[map]
 pub static SHUTDOWN_EXE: Array<FileId> = Array::with_max_entries(1, 0);
+/// systemd-executor, recorded by every start (S5 §4 gauntlet, P1): what
+/// systemd 262 runs to place a unit's process in its cgroup, a restart of
+/// the daemon included.
+#[map]
+pub static EXECUTOR_EXE: Array<FileId> = Array::with_max_entries(1, 0);
 
 /// Sentinel's own maps, programs and links, and the mounts its pins hang on,
 /// as `bpf_guard_key(kind, id)` (S5 §1.2): fds to the objects are refused to

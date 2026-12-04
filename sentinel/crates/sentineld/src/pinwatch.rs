@@ -23,11 +23,14 @@ const IDLE_CHECK: Duration = Duration::from_secs(5);
 /// How long one `poll` waits, so `stop` is seen.
 const POLL_MS: i32 = 500;
 
+/// `shutdown` is systemd-shutdown's identity as recorded at start: while PID 1
+/// runs it, what the watch finds raises nothing (`Daemon::on_pin_watch`).
 pub fn run(
     daemon: Arc<Mutex<Daemon>>,
     kernel: Arc<Mutex<Box<dyn Kernel>>>,
     handover: Arc<crate::handover::Handover>,
     stop: Arc<AtomicBool>,
+    shutdown: Option<sentinel_common::wire::FileId>,
 ) {
     let mountinfo = match std::fs::File::open("/proc/self/mountinfo") {
         Ok(f) => f,
@@ -68,7 +71,6 @@ pub fn run(
         };
         let now = k.wall_ms();
         drop(k);
-        eprintln!("sentineld: mount watch: {found}");
-        d.raise_bpffs(&found, now);
+        d.on_pin_watch(&found, now, crate::loader::pid1_is_shutdown(shutdown));
     }
 }

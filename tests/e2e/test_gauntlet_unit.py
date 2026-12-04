@@ -351,6 +351,116 @@ def test_tmpfile_exec_reports_a_missing_directory(built: Path, tmp_path: Path) -
     assert (proc.returncode, last_line(proc)) == (3, "GAUNTLET-ERR o_tmpfile errno=2")
 
 
+def test_open_dev_opens_holds_and_reports(built: Path, tmp_path: Path) -> None:
+    proc = run_helper(built / "open_dev", "/dev/null", "rw", "g209-00000000")
+    assert (proc.returncode, last_line(proc)) == (0, "GAUNTLET-OK g209-00000000")
+
+    proc = run_helper(built / "open_dev", str(tmp_path / "none"), "r", "g209-00000000")
+    assert (proc.returncode, last_line(proc)) == (3, "GAUNTLET-ERR open errno=2")
+
+    assert run_helper(built / "open_dev", "/dev/null", "w", "g209-00000000").returncode == 2
+
+
+def test_listen_any_listens_on_all_addresses_and_names_the_port(built: Path) -> None:
+    proc = run_helper(built / "listen_any", "0", "g210-00000000")
+
+    assert proc.returncode == 0
+    assert int(re.search(r"^GAUNTLET port=(\d+)$", proc.stdout, re.M).group(1)) > 0
+    assert last_line(proc) == "GAUNTLET-OK g210-00000000"
+
+
+def test_try_write_creates_or_only_opens(built: Path, tmp_path: Path) -> None:
+    target = tmp_path / "x.desktop"
+    proc = run_helper(built / "try_write", "create", str(target), "g211-00000000")
+    assert proc.returncode == 0 and target.exists()
+
+    target.write_text("keep")
+    proc = run_helper(built / "try_write", "open", str(target), "g400-00000000")
+    assert proc.returncode == 0 and target.read_text() == "keep"  # opened, not truncated, not written
+
+    proc = run_helper(built / "try_write", "open", str(tmp_path), "g400-00000000")
+    assert (proc.returncode, last_line(proc)) == (3, "GAUNTLET-ERR open errno=21")
+
+
+def test_try_write_writes_its_data_and_names_a_refused_write(built: Path, tmp_path: Path) -> None:
+    target = tmp_path / "procs"
+    target.write_text("")
+    proc = run_helper(built / "try_write", "write", str(target), "g400-00000000", "4242")
+    assert proc.returncode == 0 and target.read_text() == "4242"
+
+    # /dev/full refuses every write (ENOSPC), as the daemon's move is refused at the write.
+    proc = run_helper(built / "try_write", "write", "/dev/full", "g400-00000000", "4242")
+    assert (proc.returncode, last_line(proc)) == (3, "GAUNTLET-ERR write errno=28")
+
+    assert run_helper(built / "try_write", "write", str(target), "g400-00000000").returncode == 2
+
+
+def test_ptrace_attach_follows_the_protocol(built: Path) -> None:
+    # A sibling, not a descendant: with yama ptrace_scope 1 only root may attach.
+    target = subprocess.Popen(["sleep", "30"])
+    try:
+        proc = run_helper(built / "ptrace_attach", str(target.pid), "g208-00000000")
+    finally:
+        target.kill()
+        target.wait()
+
+    assert (proc.returncode, last_line(proc)) in (
+        (0, "GAUNTLET-OK g208-00000000"),
+        (3, "GAUNTLET-ERR attach errno=1"),
+    )
+
+
+def test_bpf_tamper_follows_the_protocol(built: Path) -> None:
+    # As a user every command is refused at its first step; as root map-ids lists every map
+    # and prog-kprobe loads.
+    proc = run_helper(built / "bpf_tamper", "prog-kprobe", "g400-00000000")
+    assert (proc.returncode, last_line(proc)) in (
+        (0, "GAUNTLET-OK g400-00000000"),
+        (3, "GAUNTLET-ERR prog-load errno=1"),
+    )
+
+    proc = run_helper(built / "bpf_tamper", "map-ids", "g400-00000000")
+    assert proc.returncode == 0 or last_line(proc) == "GAUNTLET-ERR next-id errno=1"
+
+    proc = run_helper(built / "bpf_tamper", "obj-get", "/nonexistent/pin", "g400-00000000")
+    assert proc.returncode == 3 and last_line(proc).startswith("GAUNTLET-ERR obj-get errno=")
+
+    assert run_helper(built / "bpf_tamper", "nope", "g").returncode == 2
+
+
+def test_the_beacon_connects_on_its_interval_and_logs_each_attempt(built: Path, tmp_path: Path) -> None:
+    counter = AcceptCounter()
+    log = tmp_path / "beacon.log"
+    try:
+        proc = run_helper(built / "beacon", "127.0.0.1", str(counter.port), "g213-00000000", str(log), "100", "5")
+        wait_for(lambda: counter.accepted == 5)
+    finally:
+        counter.close()
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert re.fullmatch(r"GAUNTLET pid=\d+ token=g213-00000000", proc.stdout.splitlines()[0])
+    lines = log.read_text().splitlines()
+    assert re.fullmatch(r"# pid=\d+ token=g213-00000000", lines[0])
+    attempts = [line.split() for line in lines[1:]]
+    assert [a[0] for a in attempts] == ["1", "2", "3", "4", "5"]
+    assert all(a[2] == "ok" for a in attempts)
+    times = [int(a[1]) for a in attempts]
+    gaps = [b - a for a, b in zip(times, times[1:])]
+    assert all(85 <= gap <= 200 for gap in gaps), gaps  # 100 ms ± 10 %, plus scheduling
+
+
+def test_a_refused_beacon_connect_is_logged_with_its_errno(built: Path, tmp_path: Path) -> None:
+    counter = AcceptCounter()
+    port = counter.port
+    counter.close()
+    log = tmp_path / "beacon.log"
+
+    proc = run_helper(built / "beacon", "127.0.0.1", str(port), "g213-00000000", str(log), "50", "2")
+
+    assert proc.returncode == 0
+    assert [line.split()[2] for line in log.read_text().splitlines()[1:]] == ["errno=111", "errno=111"]
+
+
 # --- the guest drivers (gauntlet/drivers) ------------------------------------------------
 
 DRIVERS = HERE / "gauntlet" / "drivers"

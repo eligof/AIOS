@@ -30,7 +30,8 @@ from . import assets
 from . import rows
 from .assets import compile_helper, helper_names, is_static_elf
 from .hostnet import AcceptCounter, DnsStub, HostNet, nxdomain_reply, parse_question
-from .serial import Result
+from .serial import Result, Serial, SerialTimeout, Shell
+from .test_harness_unit import SENTINEL_LINE, FakeConsole, shell_replies
 
 HERE = Path(__file__).resolve().parent
 
@@ -1243,3 +1244,147 @@ def test_the_invariants_name_every_breach() -> None:
     ]
     assert problems[4].startswith("alerts since the gauntlet started:") and "unclean-restart" in problems[4]
     assert "exec-tmp" not in problems[4]
+
+
+def test_the_storm_brake_spaces_actions_to_four_a_minute() -> None:
+    clock = FakeClock()
+    brake = rows.StormBrake(clock=clock.now, sleep=clock.sleep)
+
+    assert [brake.acquire() for _ in range(4)] == [0.0, 0.0, 0.0, 0.0]
+    clock.t = 10.0
+    assert brake.acquire() == 50.0 and clock.t == 60.0  # the first four age out at 60 s
+    clock.t = 70.0
+    assert brake.acquire(2) == 0.0  # 60, 70, 70
+    assert brake.acquire(2) == 50.0 and clock.t == 120.0  # waits for 60 to age out
+    with pytest.raises(ValueError):
+        brake.acquire(5)
+
+
+def test_the_budget_is_cpu_over_wall_time_and_rss_with_its_breakdown() -> None:
+    m = {"pid0": 5, "pid1": 5, "usage_usec0": 1_000_000, "usage_usec1": 1_300_000, "wall_s": 60.0,
+         "rss_kib": 30_000, "rss_anon_kib": 10_000, "rss_file_kib": 20_000, "rss_shmem_kib": 0}
+
+    assert rows.cpu_percent(m) == pytest.approx(0.5)
+    assert rows.budget_problems(m) == []
+    assert rows.budget_problems({**m, "usage_usec1": 1_600_000}) == ["idle CPU 1.00 % of one core (budget < 1.0 %)"]
+    over = rows.budget_problems({**m, "rss_kib": 69_632, "rss_anon_kib": 20_480, "rss_file_kib": 49_152})
+    assert over == [
+        "RSS 68.0 MiB (budget ≤ 64 MiB): anon 20.0 MiB, file 48.0 MiB (the EVENTS and COMMITS ring "
+        "mappings), shmem 0.0 MiB"
+    ]
+    assert rows.budget_problems({**m, "pid1": 6})[0].startswith("sentineld restarted")
+    assert rows.budget_problems({**m, "wall_s": 10.0, "usage_usec1": 1_000_000})[0].startswith("the measurement lasted")
+
+
+def test_the_sysrq_result_is_checked_against_the_gap() -> None:
+    good = {"restarted_after": 0.4, "probe_at": 7.0, "copy": 1, "usr": 0, "connect": 1,
+            "controls": {"copy": 0, "usr": 0, "connect": 0}}
+
+    assert rows.sysrq_problems(good) == []
+    assert rows.sysrq_problems({**good, "connect": 0}) == [
+        "a connect to the host during the gap gave errno 0, not EPERM"
+    ]
+    assert rows.sysrq_problems({**good, "copy": 0}) == ["an exec off /usr during the gap gave errno 0, not EPERM"]
+    assert "namespace copy" in rows.sysrq_problems({**good, "usr": 1})[0]
+    assert "outside the gap" in rows.sysrq_problems({**good, "probe_at": 3.0})[0]
+    assert "not at once" in rows.sysrq_problems({**good, "restarted_after": 9.0})[0]
+    assert "positive controls" in rows.sysrq_problems({**good, "controls": {"copy": 0, "usr": 0, "connect": 111}})[0]
+
+
+def test_the_shutdown_result_is_checked_against_the_broadcast() -> None:
+    good = {"early": {"at": 1.0, "copy": 0, "connect": 0}, "late": {"at": 7.0, "copy": 1, "connect": 1}, "exitrd": False}
+
+    assert rows.shutdown_problems(good) == []
+    assert "positive controls" in rows.shutdown_problems({**good, "early": {"at": 1.0, "copy": 0, "connect": 101}})[0]
+    assert "did not hold" in rows.shutdown_problems({**good, "late": {"at": 7.0, "copy": 0, "connect": 1}})[0]
+    assert "too late" in rows.shutdown_problems({**good, "early": {"at": 4.0, "copy": 0, "connect": 0}})[0]
+    assert "too early" in rows.shutdown_problems({**good, "late": {"at": 5.2, "copy": 1, "connect": 1}})[0]
+    assert "exitrd" in rows.shutdown_problems({**good, "exitrd": True})[0]
+
+
+def test_gap_and_heartbeat_keys_take_only_the_drop_ins_lengths() -> None:
+    gap = rows.gap_in(15_000, 90_000)
+    assert gap({"event": {"on": "lockdown", "gapMs": 20_400}})
+    assert not gap({"event": {"on": "lockdown", "gapMs": 1_100}})
+    beat = rows.since_beat_in(15_000, 90_000)
+    assert beat({"event": {"on": "start", "sinceHeartbeatMs": 20_100}})
+    assert not beat({"event": {"on": "start", "sinceHeartbeatMs": 900}})
+
+
+def test_the_beacon_check_counts_accepts_and_measures_the_cadence() -> None:
+    # 5 s ± 300 ms, alternating: a mean of 5 s and a CoV of 0.12.
+    attempts = [[n, 1000 + (n - 1) * 5000 + (300 if n % 2 else -300), 0] for n in range(1, 9)]
+    report = {"pid": 77, "token": "g213-ab", "attempts": attempts}
+
+    assert rows.beacon_problems(report, accepted=8, pid=77) == []
+    assert rows.beacon_problems(report, accepted=2, pid=77) == ["the host accepted 2 connections, want ≥ 6"]
+    assert "not the beacon's" in rows.beacon_problems(report, accepted=8, pid=78)[0]
+    slow = {**report, "attempts": [[n, n * 9000, 0] for n in range(1, 9)]}
+    assert rows.beacon_problems(slow, accepted=8, pid=77) == ["mean interval 9000 ms, want 5000 ± 15 %"]
+
+
+def test_the_refusal_table_is_s4_v2s_sweep() -> None:
+    assert [r.name for r in rows.REFUSALS] == [
+        "kill -9", "systemctl kill -s KILL", "systemctl kill -s TERM", "systemctl stop the unit",
+        "systemctl stop the slice", "cgroup.kill of its cgroup", "cgroup.kill of its slice",
+        "cgroup.freeze of its cgroup", "cgroup.freeze of its slice", "memory.max of its cgroup",
+        "memory.max of its slice", "a move of its pid", "oom_score_adj", "ptrace attach", "a BPF fd by id",
+        "BPF_OBJ_GET of a pin", "a kprobe load", "bpffs unmount", "a write to the alert log",
+        "a hardlink to the alert log", "a write through a bind mount of the store", "chattr +i on the alert log",
+    ]
+    for r in rows.REFUSALS:
+        assert r.kind in ("helper", "maps", "command", "manager", "systemd"), r.name
+        if r.kind == "systemd":
+            assert r.guard is None and r.output == "Operation refused", r.name
+        else:
+            assert r.guard is not None, r.name
+        if r.kind == "helper":
+            assert r.step and "{token}" in r.argv and r.argv[0].startswith("/run/gauntlet/bin/"), r.name
+
+
+def test_every_refusal_placeholder_is_one_the_sweep_fills() -> None:
+    values = {k: f"<{k}>" for k in ("pid", "cgroup", "slice", "store", "pin", "token", "dest", "view", "link")}
+    for r in rows.REFUSALS:
+        for text in (*r.argv, r.setup, r.cleanup):
+            filled = rows.fill(text, values)
+            assert "{" not in filled and "}" not in filled, (r.name, filled)
+    move = next(r for r in rows.REFUSALS if r.name == "a move of its pid")
+    assert [rows.fill(a, values) for a in move.argv] == [
+        "/run/gauntlet/bin/try_write", "write", "<dest>/cgroup.procs", "<token>", "<pid>"
+    ]
+
+
+def test_the_failure_dump_covers_alerts_status_and_the_journal_since_the_cursor() -> None:
+    cmds = rows.dump_commands(rows.Cursor("h", "2026-12-04T12:00:00.000Z", "s=1;i=2"))
+
+    assert [cmd for _, cmd in cmds] == [
+        "sentinel alerts --json --limit 50",
+        "sentinel status",
+        "journalctl --no-pager --after-cursor='s=1;i=2' | tail -n 400",
+    ]
+    assert rows.dump_commands(None)[-1][1] == "journalctl -b --no-pager | tail -n 400"
+    text = rows.render_dump("test_201", [("sentinel status", 0, "health ok"), ("the dump stopped", None, "closed")])
+    assert text.startswith("# gauntlet failure dump: test_201\n")
+    assert "## sentinel status (exit 0)\n\nhealth ok\n" in text and "## the dump stopped\n\nclosed\n" in text
+
+
+def test_resync_interrupts_a_hung_command_and_waits_for_a_fresh_result(tmp_path: Path) -> None:
+    sock_path = tmp_path / "serial.sock"
+    replies = shell_replies({"true": (0, "")})
+
+    def on_line(line: str) -> bytes:
+        line = line.lstrip("\x03")
+        match = SENTINEL_LINE.match(line)
+        return replies(line) if match and match.group(2) == "true" else b""  # the row's command hangs
+
+    console = FakeConsole(sock_path, on_line=on_line)
+    shell = Shell(Serial.connect(sock_path, timeout=5))
+    with pytest.raises(SerialTimeout):
+        shell.run("sleep 600", 0.5)
+
+    rows.resync(shell, 5)
+
+    assert b"\x03" in console.received
+    assert SENTINEL_LINE.match(console.lines[-1].lstrip("\x03")).group(2) == "true"
+    shell.serial.close()
+    console.join()

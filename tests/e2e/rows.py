@@ -11,11 +11,12 @@ import json
 import re
 import secrets
 import shlex
+import statistics
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, Sequence
 
-from .serial import Result
+from .serial import Result, Shell
 
 ASSETS = "/run/gauntlet"
 BIN = f"{ASSETS}/bin"
@@ -419,3 +420,266 @@ def invariant_problems(base: Invariants, props: dict[str, str], alerts: Sequence
     if bad:
         problems.append(f"alerts since the gauntlet started:\n{summarize(bad)}")
     return problems
+
+
+class StormBrake:
+    """At most `limit` automatic actions (freezes and kills) in any `window` seconds: one
+    under the daemon's default storm_brake of 5 per minute (core spec §6), so no row is braked
+    by the rows before it (S5 §4.2)."""
+
+    def __init__(
+        self,
+        limit: int = 4,
+        window: float = 60.0,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+    ):
+        self.limit, self.window, self.clock, self.sleep = limit, window, clock, sleep
+        self.times: list[float] = []
+
+    def acquire(self, n: int = 1) -> float:
+        """Wait until `n` more actions fit, record them now, return the seconds waited."""
+        if not 1 <= n <= self.limit:
+            raise ValueError(f"{n} actions never fit in {self.limit} per window")
+        waited = 0.0
+        while True:
+            now = self.clock()
+            self.times = [t for t in self.times if now - t < self.window]
+            if len(self.times) + n <= self.limit:
+                self.times += [now] * n
+                return waited
+            # The oldest actions that must age out before n more fit.
+            wait = self.times[len(self.times) + n - self.limit - 1] + self.window - now
+            self.sleep(wait)
+            waited += wait
+
+
+BUDGET_CPU_PERCENT = 1.0  # of one core, idle, over 60 s (core spec §13)
+BUDGET_RSS_KIB = 64 * 1024
+
+
+def cpu_percent(m: dict) -> float:
+    """sentineld's CPU over drivers/budget.py's measurement, in % of one core."""
+    return (m["usage_usec1"] - m["usage_usec0"]) / 1e6 / m["wall_s"] * 100
+
+
+def budget_problems(m: dict) -> list[str]:
+    """What drivers/budget.py's numbers say is over core spec §13's budget. An RSS over it is
+    named with its breakdown: RssFile holds the EVENTS and COMMITS ring mappings."""
+    problems = []
+    if m["pid0"] != m["pid1"]:
+        problems.append(f"sentineld restarted during the measurement (pid {m['pid0']} → {m['pid1']})")
+    if m["wall_s"] < 55:
+        problems.append(f"the measurement lasted {m['wall_s']:.1f} s, not 60")
+    cpu = cpu_percent(m)
+    if cpu >= BUDGET_CPU_PERCENT:
+        problems.append(f"idle CPU {cpu:.2f} % of one core (budget < {BUDGET_CPU_PERCENT} %)")
+    if m["rss_kib"] > BUDGET_RSS_KIB:
+        problems.append(
+            f"RSS {m['rss_kib'] / 1024:.1f} MiB (budget ≤ 64 MiB): anon {m['rss_anon_kib'] / 1024:.1f} MiB, "
+            f"file {m['rss_file_kib'] / 1024:.1f} MiB (the EVENTS and COMMITS ring mappings), "
+            f"shmem {m['rss_shmem_kib'] / 1024:.1f} MiB"
+        )
+    return problems
+
+
+def sysrq_problems(r: dict, *, lockdown_after: float = 5.0, restart_sec: float = 20.0) -> list[str]:
+    """What drivers/sysrq_probe.py's result says went wrong (S5 §4.3 step 6): the positive
+    controls ran before the kill; the probe came back at once (RestartSec=0) and probed inside
+    the gap — past lockdown_after, well before the daemon's RestartSec — where the copy in
+    /run and the connect were refused with EPERM and /usr ran in the probe's namespace copy
+    (PrivateTmp, ProtectSystem: S5 §3.1, binding amendment 8)."""
+    problems = []
+    if r["controls"] != {"copy": 0, "usr": 0, "connect": 0}:
+        problems.append(f"the positive controls before the kill failed: {r['controls']}")
+    if r["restarted_after"] > 3:
+        problems.append(f"the probe came back {r['restarted_after']:.1f} s after the kill, not at once")
+    if not lockdown_after + 1 <= r["probe_at"] <= restart_sec - 5:
+        problems.append(
+            f"the probes ran {r['probe_at']:.1f} s after the kill, outside the gap "
+            f"({lockdown_after + 1:.0f}–{restart_sec - 5:.0f} s)"
+        )
+    if r["copy"] != EPERM:
+        problems.append(f"an exec off /usr during the gap gave errno {r['copy']}, not EPERM")
+    if r["connect"] != EPERM:
+        problems.append(f"a connect to the host during the gap gave errno {r['connect']}, not EPERM")
+    if r["usr"] != 0:
+        problems.append(
+            f"/usr/bin/true in the PrivateTmp, ProtectSystem probe gave errno {r['usr']} during the gap: the "
+            "lockdown refused /usr in a namespace copy (S5 §3.1)"
+        )
+    return problems
+
+
+def shutdown_problems(r: dict, *, lockdown_after: float = 5.0) -> list[str]:
+    """What drivers/shutdown_probe.py's line says went wrong (S5 §4.3 step 7): before the
+    lockdown could arm after systemd-shutdown's broadcast an exec off /usr and a connect went
+    through; after it both were refused with EPERM; and no exitrd was built (open question
+    12a)."""
+    problems = []
+    early, late = r["early"], r["late"]
+    if early["at"] > lockdown_after - 1.5:
+        problems.append(f"the early probes ran {early['at']:.1f} s after the broadcast: too late to see the lockdown off")
+    if (early["copy"], early["connect"]) != (0, 0):
+        problems.append(
+            f"at {early['at']:.1f} s an exec off /usr and a connect gave errno {early['copy']} and "
+            f"{early['connect']}: the positive controls failed"
+        )
+    if late["at"] < lockdown_after + 1:
+        problems.append(f"the late probes ran {late['at']:.1f} s after the broadcast: too early for the lockdown")
+    if (late["copy"], late["connect"]) != (EPERM, EPERM):
+        problems.append(
+            f"at {late['at']:.1f} s an exec off /usr and a connect gave errno {late['copy']} and "
+            f"{late['connect']}, not EPERM: the lockdown did not hold after the broadcast"
+        )
+    if r["exitrd"]:
+        problems.append(
+            "/run/initramfs/shutdown existed at the broadcast: an exitrd runs after the lockdown arms "
+            "(S5 §2.8; open question 12a)"
+        )
+    return problems
+
+
+def gap_in(low_ms: int, high_ms: int) -> Callable[[dict], bool]:
+    """A lockdown-gap alert's key: a gap of a length only the row's RestartSec drop-in makes."""
+
+    def key(alert: dict) -> bool:
+        event = alert.get("event") or {}
+        return event.get("on") == "lockdown" and low_ms <= event.get("gapMs", -1) <= high_ms
+
+    return key
+
+
+def since_beat_in(low_ms: int, high_ms: int) -> Callable[[dict], bool]:
+    """An unclean-restart alert's key: a last heartbeat as old as only the drop-in makes it."""
+
+    def key(alert: dict) -> bool:
+        event = alert.get("event") or {}
+        return event.get("on") == "start" and low_ms <= event.get("sinceHeartbeatMs", -1) <= high_ms
+
+    return key
+
+
+def beacon_problems(report: dict, accepted: int, pid: int, interval_ms: int = 5000) -> list[str]:
+    """What drivers/beacon_report.py's attempts and the host's accept count say went wrong: at
+    least six connections the host accepted (never counted on the guest's attempt), a mean
+    interval within 15 % of the beacon's, a coefficient of variation at most 0.2 (the
+    detector's default max_cov)."""
+    problems = []
+    if report["pid"] != pid:
+        problems.append(f"the log is pid {report['pid']}'s, not the beacon's ({pid})")
+    opened = [t for _, t, err in report["attempts"] if err == 0]
+    if len(opened) < 6:
+        problems.append(f"{len(opened)} connects opened in the guest, want ≥ 6")
+    if accepted < 6:
+        problems.append(f"the host accepted {accepted} connections, want ≥ 6")
+    times = [t for _, t, _ in report["attempts"]]
+    gaps = [b - a for a, b in zip(times, times[1:])]
+    if len(gaps) >= 2:
+        mean = statistics.fmean(gaps)
+        cov = statistics.pstdev(gaps) / mean
+        if not 0.85 * interval_ms <= mean <= 1.15 * interval_ms:
+            problems.append(f"mean interval {mean:.0f} ms, want {interval_ms} ± 15 %")
+        if cov > 0.2:
+            problems.append(f"interval CoV {cov:.3f} > 0.2")
+    return problems
+
+
+@dataclass(frozen=True)
+class Refusal:
+    """One case of the refusal sweep (S5 §4.3 step 4). `argv`, `setup` and `cleanup` may name
+    {pid} (the daemon), {cgroup} and {slice} (its cgroup directories), {store} (the alert log),
+    {pin} (one of Sentinel's pins), {token}, {dest} (a cgroup to move it to), {view} (a bind
+    of the store's directory) and {link}.
+      helper   a gauntlet helper, refused at `step` with EPERM, no success marker
+      maps     bpf_tamper map-ids: it runs, and Sentinel's maps are refused with EPERM
+      command  a stock command under as_pid.sh: it fails, `output` in what it printed
+      manager  systemctl kill: PID 1 sends the signal, so the alert's process is PID 1
+      systemd  refused by systemd before anything reaches the daemon: no alert
+    `guard` is the critical self-guard alert's event.guard (None: systemd refuses first)."""
+
+    name: str
+    kind: str
+    argv: tuple[str, ...]
+    guard: str | None
+    step: str | None = None
+    output: str = ""
+    setup: str = ""
+    cleanup: str = ""
+
+
+def _write(target: str) -> tuple[str, ...]:
+    return (f"{BIN}/try_write", "open", target, "{token}")
+
+
+REFUSALS: tuple[Refusal, ...] = (
+    Refusal("kill -9", "command", ("/usr/bin/kill", "-9", "{pid}"), "signal", output="not permitted"),
+    Refusal("systemctl kill -s KILL", "manager", ("systemctl", "kill", "-s", "KILL", UNIT), "signal"),
+    Refusal("systemctl kill -s TERM", "manager", ("systemctl", "kill", "-s", "TERM", UNIT), "signal"),
+    Refusal("systemctl stop the unit", "systemd", ("systemctl", "stop", UNIT), None, output="Operation refused"),
+    # S5 §4.0: the slice refuses a manual stop too.
+    Refusal("systemctl stop the slice", "systemd", ("systemctl", "stop", SLICE), None, output="Operation refused"),
+    Refusal("cgroup.kill of its cgroup", "helper", _write("{cgroup}/cgroup.kill"), "cgroup", "open"),
+    Refusal("cgroup.kill of its slice", "helper", _write("{slice}/cgroup.kill"), "cgroup", "open"),
+    Refusal("cgroup.freeze of its cgroup", "helper", _write("{cgroup}/cgroup.freeze"), "cgroup", "open"),
+    Refusal("cgroup.freeze of its slice", "helper", _write("{slice}/cgroup.freeze"), "cgroup", "open"),
+    Refusal("memory.max of its cgroup", "helper", _write("{cgroup}/memory.max"), "cgroup", "open",
+            setup="test -e {cgroup}/memory.max"),
+    Refusal("memory.max of its slice", "helper", _write("{slice}/memory.max"), "cgroup", "open",
+            setup="test -e {slice}/memory.max"),
+    # The destination's cgroup.procs is nobody's: the move is refused at the write (S5 §1.5).
+    Refusal("a move of its pid", "helper", (f"{BIN}/try_write", "write", "{dest}/cgroup.procs", "{token}", "{pid}"),
+            "cgroup", "write", setup="mkdir {dest}", cleanup="rmdir {dest}"),
+    Refusal("oom_score_adj", "helper", _write("/proc/{pid}/oom_score_adj"), "oom-adj", "open"),
+    Refusal("ptrace attach", "helper", (f"{BIN}/ptrace_attach", "{pid}", "{token}"), "ptrace", "attach"),
+    Refusal("a BPF fd by id", "maps", (f"{BIN}/bpf_tamper", "map-ids", "{token}"), "bpf-fd"),
+    Refusal("BPF_OBJ_GET of a pin", "helper", (f"{BIN}/bpf_tamper", "obj-get", "{pin}", "{token}"), "bpf-fd", "obj-get"),
+    Refusal("a kprobe load", "helper", (f"{BIN}/bpf_tamper", "prog-kprobe", "{token}"), "bpf-load", "prog-load"),
+    Refusal("bpffs unmount", "command", ("umount", "/sys/fs/bpf"), "umount"),
+    Refusal("a write to the alert log", "helper", _write("{store}"), "file", "open"),
+    Refusal("a hardlink to the alert log", "command", ("ln", "{store}", "{link}"), "file", output="not permitted",
+            cleanup="rm -f {link}"),
+    Refusal("a write through a bind mount of the store", "helper",
+            (f"{BIN}/try_write", "create", "{view}/{token}", "{token}"), "file", "open",
+            setup="mkdir -p {view} && mount --bind /var/log/aios/sentinel {view}", cleanup="umount {view}; rmdir {view}"),
+    Refusal("chattr +i on the alert log", "command", ("chattr", "+i", "{store}"), "file", output="not permitted"),
+)
+
+
+def fill(text: str, values: dict[str, str]) -> str:
+    """A refusal's argv word or shell line with its placeholders filled."""
+    return text.format_map(values)
+
+
+def dump_commands(cursor: Cursor | None) -> list[tuple[str, str]]:
+    """S5 §4.2's failure dump: the daemon's alerts (the newest 50, to keep the serial console
+    short), its status, and the journal since the row's cursor."""
+    cmds = [
+        ("sentinel alerts --json (newest 50)", "sentinel alerts --json --limit 50"),
+        ("sentinel status", "sentinel status"),
+    ]
+    if cursor is not None and cursor.journal:
+        cmds.append((
+            "journal since the row's cursor",
+            f"journalctl --no-pager --after-cursor={shlex.quote(cursor.journal)} | tail -n 400",
+        ))
+    else:
+        cmds.append(("journal of this boot (last 400 lines)", "journalctl -b --no-pager | tail -n 400"))
+    return cmds
+
+
+def render_dump(name: str, sections: Sequence[tuple[str, int | None, str]]) -> str:
+    parts = [f"# gauntlet failure dump: {name}\n"]
+    for title, rc, output in sections:
+        status = "" if rc is None else f" (exit {rc})"
+        parts.append(f"\n## {title}{status}\n\n{output}\n")
+    return "".join(parts)
+
+
+def resync(shell: Shell, timeout: float = 15.0) -> None:
+    """After a failed row the shell may still be running its command: interrupt it and wait
+    for a fresh numbered result (serial.py's protocol skips the stale output)."""
+    shell.serial.send("\x03")
+    time.sleep(0.5)
+    shell.run("true", timeout)

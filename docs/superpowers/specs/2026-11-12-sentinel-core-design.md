@@ -559,7 +559,8 @@ Recorded at the end of S5 (spec `2026-12-02-sentinel-s5-design.md`; plans
 (S5 §1.8, §2.8, §3.9, §4.5); this is what S5 changed here.
 
 - §8.2's self-guard keys every exemption on an exec-time trust mark, guards Sentinel's BPF
-  objects, bpffs, its cgroup and its slice, and keys files by inode storage, so hardlinks,
+  objects, bpffs, its cgroup and its slice, and keys files by filesystem identity (`FileId`,
+  a hash — inode storage could not be walked in `file_open` on 7.3), so hardlinks,
   bind mounts and mount namespaces cannot dodge it; the kill switches and the kill routes
   past task_kill are refused (S5 §1). §8.3's lockdown exempts PID 1 as systemd-shutdown; a
   manual stop of the unit and, since S5 §4.0, of its slice is refused (a stop another

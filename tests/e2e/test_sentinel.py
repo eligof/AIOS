@@ -203,9 +203,13 @@ class Gauntlet:
         assert res.rc == 0, f"alerts.py after exited {res.rc}:\n{res.output}"
         return parse_alerts(res.output)
 
+    def loud_alerts(self) -> list[dict]:
+        """This boot's alerts of severity medium or above (4.3 step 1; binding amendment 7)."""
+        return parse_alerts(self.shell.check(sh(driver("alerts.py", "since-boot", "--min", "medium")), 60))
+
     def assert_quiet(self, when: str) -> None:
-        """No alert of severity medium or above in this boot (4.3 step 1; binding amendment 7)."""
-        loud = parse_alerts(self.shell.check(sh(driver("alerts.py", "since-boot", "--min", "medium")), 60))
+        """No alert of severity medium or above in this boot."""
+        loud = self.loud_alerts()
         assert not loud, f"{len(loud)} alert(s) of severity medium or above {when}:\n{summarize(loud)}"
 
     def user(self, argv: list[str], timeout: float = 120) -> Result:
@@ -462,14 +466,16 @@ def test_100_a_fresh_install_starts_quiet_and_the_beacon_starts(g: Gauntlet, net
     boot (binding amendment 7), and a benign workload — git clone of the manifest repository,
     journalctl, usbguard list-rules — adds none. The user rows' line lands in a scope of the
     user's own manager (binding amendment 5). The global invariants start here, then the
-    simulated beacon starts from /tmp in the background; test_213 checks it last."""
+    simulated beacon starts from /tmp in the background; test_213 checks it last. The quiet
+    checks are reported after both: a loud boot fails this row, not the invariants of every
+    later row and test_213 with it (gauntlet run 1)."""
     shell = g.shell
     state = shell.run("systemctl is-system-running --wait", 300)
     assert state.output == "running", shell.run("systemctl --failed --no-legend").output
     assert "enabled (user)" in shell.check("bootctl status 2>/dev/null | grep -i 'secure boot'")
     assert "[integrity]" in shell.check("cat /sys/kernel/security/lockdown")
     g.row = None
-    g.assert_quiet("in this boot")
+    boot = g.loud_alerts()
 
     out = g.user_check(["/usr/bin/sh", "-c", "id -u; cat /proc/self/cgroup"]).splitlines()
     assert out[0] == "1000", out
@@ -479,11 +485,18 @@ def test_100_a_fresh_install_starts_quiet_and_the_beacon_starts(g: Gauntlet, net
     shell.check(f"git clone -q /persist/aios/config {clone} && rm -rf {clone}", 180)
     shell.check("journalctl -b --no-pager -n 500 >/dev/null && usbguard list-rules >/dev/null")
     time.sleep(5)
-    g.assert_quiet("after the benign workload")
+    seen = {a["id"] for a in boot}
+    workload = [a for a in g.loud_alerts() if a["id"] not in seen]
 
     g.invariants = g.capture_invariants()
     g.start_beacon(net.beacon.port)
     assert shell.run(f"test -e /proc/{g.beacon.pid}").rc == 0, "the beacon exited at once"
+    noise = [
+        f"{len(alerts)} alert(s) of severity medium or above {when}:\n{summarize(alerts)}"
+        for when, alerts in (("in this boot", boot), ("after the benign workload", workload))
+        if alerts
+    ]
+    assert not noise, "\n".join(noise)
 
 
 # --- 2. Detection rows ---------------------------------------------------------------------
@@ -916,66 +929,73 @@ def test_600_sysrq_kills_the_daemon_and_the_lockdown_holds_until_its_restart(g: 
     old = g.daemon_props()
     assert old["NRestarts"] == "0", old
     row = g.begin("600")
-    g.install_restart_dropin()
-    shell.check(f"rm -rf {PROBE_DIR} && mkdir -p {PROBE_DIR} && install -m 0644 {DRIVERS}/sysrq_probe.py {PROBE_DIR}/")
-    probe = [
-        "/usr/bin/python3", "-I", f"{PROBE_DIR}/sysrq_probe.py", "--dir", PROBE_DIR, "--host", HOST_IP,
-        "--port", str(net.probe.port), "--probe-at", "7",
-    ]
-    shell.check(
-        system_unit_cmd(
-            probe,
-            unit=SYSRQ_PROBE.removesuffix(".service"),
-            properties=["Restart=always", "RestartSec=0", "PrivateTmp=yes", "ProtectSystem=strict", f"ReadWritePaths={PROBE_DIR}"],
-        )
-    )
-    wait_until(lambda: shell.run(f"test -s {PROBE_DIR}/alive").rc == 0, 30, "the SysRq probe never armed")
-    controls = json.loads(shell.check(f"cat {PROBE_DIR}/state.json"))["controls"]
-    assert controls == {"copy": 0, "usr": 0, "connect": 0}, controls
-    assert net.probe.accepted == 1
-    assert shell.check("sysctl -n kernel.sysrq") == "0", "the hardening default (base/sysctl.d)"
-    shell.check("sysctl -w kernel.sysrq=64")
-    assert shell.check("sysctl -n kernel.sysrq") == "64", "kernel.sysrq is not writable"
-
-    qmp = g.machine.vm.qmp()
     try:
-        qmp.send_key("alt", "sysrq", "i")
-    finally:
-        qmp.close()
-    g.machine.shell = None
-    g.machine.serial.expect(r"GAUNTLET-SYSRQ \{[^\r\n]*\}", 120)
-    shell = g.relogin()
-
-    def back() -> bool:
-        props = g.daemon_props()
-        return (
-            props["MainPID"] not in ("0", old["MainPID"])
-            and props["ActiveState"] == "active"
-            and shell.run(f"cat {STATE}").output == "ok"
+        g.install_restart_dropin()
+        shell.check(f"rm -rf {PROBE_DIR} && mkdir -p {PROBE_DIR} && install -m 0644 {DRIVERS}/sysrq_probe.py {PROBE_DIR}/")
+        probe = [
+            "/usr/bin/python3", "-I", f"{PROBE_DIR}/sysrq_probe.py", "--dir", PROBE_DIR, "--host", HOST_IP,
+            "--port", str(net.probe.port), "--probe-at", "7",
+        ]
+        shell.check(
+            system_unit_cmd(
+                probe,
+                unit=SYSRQ_PROBE.removesuffix(".service"),
+                properties=["Restart=always", "RestartSec=0", "PrivateTmp=yes", "ProtectSystem=strict", f"ReadWritePaths={PROBE_DIR}"],
+            )
         )
+        wait_until(lambda: shell.run(f"test -s {PROBE_DIR}/alive").rc == 0, 30, "the SysRq probe never armed")
+        controls = json.loads(shell.check(f"cat {PROBE_DIR}/state.json"))["controls"]
+        assert controls == {"copy": 0, "usr": 0, "connect": 0}, controls
+        assert net.probe.accepted == 1
+        assert shell.check("sysctl -n kernel.sysrq") == "0", "the hardening default (base/sysctl.d)"
+        shell.check("sysctl -w kernel.sysrq=64")
+        assert shell.check("sysctl -n kernel.sysrq") == "64", "kernel.sysrq is not writable"
 
-    wait_until(back, 90, f"sentineld did not come back {RESTART_SEC} s after the kill")
-    result = json.loads(shell.check(f"cat {PROBE_DIR}/result.json"))
-    problems = sysrq_problems(result, restart_sec=RESTART_SEC)
-    assert not problems, "\n".join(problems) + f"\n{result}"
-    assert net.probe.accepted == 1, "the host accepted a connection during the gap"
-    hits = g.watch.wait(
-        row,
-        [Expect("unclean-restart", where=since_beat_in(15_000, 90_000)), Expect("lockdown-gap", where=gap_in(15_000, 90_000))],
-        timeout=60,
-    )
-    counts = hits["lockdown-gap"][0]["event"]["counts"]
-    assert counts["connect"] >= 1 and counts["exec"] >= 1, counts
-    assert g.daemon_props()["NRestarts"] == "1"
-    journal = shell.check(f"journalctl -b -u {UNIT} --no-pager -o cat")
-    assert f"sentineld: restart: running from this boot's snapshot (generation {GEN})" in journal, journal[-2000:]
-    g.watch.absent(
-        row,
-        [Expect(rule, where=lambda a: True) for rule in ("restart-snapshot-missing", "restart-config-ignored")],
-        settle=0,
-    )
-    assert "alert chain is intact" in shell.check("sentinel verify")
-    shell.run(f"systemctl stop {SYSRQ_PROBE}; rm -f {DROPIN}; systemctl daemon-reload; sysctl -w kernel.sysrq=0")
+        qmp = g.machine.vm.qmp()
+        try:
+            qmp.send_key("alt", "sysrq", "i")
+        finally:
+            qmp.close()
+        g.machine.shell = None
+        g.machine.serial.expect(r"GAUNTLET-SYSRQ \{[^\r\n]*\}", 120)
+        shell = g.relogin()
+
+        def back() -> bool:
+            props = g.daemon_props()
+            return (
+                props["MainPID"] not in ("0", old["MainPID"])
+                and props["ActiveState"] == "active"
+                and shell.run(f"cat {STATE}").output == "ok"
+            )
+
+        wait_until(back, 90, f"sentineld did not come back {RESTART_SEC} s after the kill")
+        result = json.loads(shell.check(f"cat {PROBE_DIR}/result.json"))
+        problems = sysrq_problems(result, restart_sec=RESTART_SEC)
+        assert not problems, "\n".join(problems) + f"\n{result}"
+        assert net.probe.accepted == 1, "the host accepted a connection during the gap"
+        hits = g.watch.wait(
+            row,
+            [Expect("unclean-restart", where=since_beat_in(15_000, 90_000)), Expect("lockdown-gap", where=gap_in(15_000, 90_000))],
+            timeout=60,
+        )
+        counts = hits["lockdown-gap"][0]["event"]["counts"]
+        assert counts["connect"] >= 1 and counts["exec"] >= 1, counts
+        assert g.daemon_props()["NRestarts"] == "1"
+        journal = shell.check(f"journalctl -b -u {UNIT} --no-pager -o cat")
+        assert f"sentineld: restart: running from this boot's snapshot (generation {GEN})" in journal, journal[-2000:]
+        g.watch.absent(
+            row,
+            [Expect(rule, where=lambda a: True) for rule in ("restart-snapshot-missing", "restart-config-ignored")],
+            settle=0,
+        )
+        assert "alert chain is intact" in shell.check("sentinel verify")
+    finally:
+        # Even after a failure: the drop-in, the probe and kernel.sysrq=64 must not outlive the row
+        # into the reboot row (gauntlet run 1).
+        try:
+            g.shell.run(f"systemctl stop {SYSRQ_PROBE}; rm -f {DROPIN}; systemctl daemon-reload; sysctl -w kernel.sysrq=0", 60)
+        except AssertionError:
+            pass  # no root shell after a failed re-login: the failure dump says why
 
 
 # --- 7. Clean reboot with the lockdown probe -----------------------------------------------
@@ -990,6 +1010,9 @@ def test_700_a_clean_reboot_holds_the_lockdown_after_the_final_broadcast(g: Gaun
     the shutdown itself raised nothing of severity medium or above (exe-on-root-gone is low
     since S5 §3)."""
     shell = g.shell
+    # The probe needs the daemon's lockdown: after a failed SysRq row it may not have come back,
+    # and the journal says why (gauntlet run 1).
+    assert_sentinel_running(shell)
     g.row = g.begin("700")
     d = SHUTDOWN_DIR
     shell.check(f"rm -rf {d} && mkdir -p {d} && install -m 0644 {DRIVERS}/shutdown_probe.py {d}/")

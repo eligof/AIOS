@@ -789,7 +789,10 @@ def test_306_live_config_tightens_now_and_loosens_after_reboot(g: Gauntlet) -> N
         f" && {LIVE_CONFIG_EDIT} /etc/aios/sentinel/sentinel.toml >{d}/sentinel.toml"
     )
     out = shell.check(f"sentinel load-generation {GEN} {d}/rules --config {d}/sentinel.toml --commit {row.token}")
-    assert out.splitlines() == [LATER_LINE, NOW_LINE], out
+    # The daemon broadcasts its critical config-changed alert to every pty, the harness's root
+    # shell's among them, while the CLI waits for the reply: only the CLI's own change lines
+    # are compared. The alert itself is asserted through the row's cursor.
+    assert [line for line in out.splitlines() if line.startswith("[sentinel] ")] == [LATER_LINE, NOW_LINE], out
     g.watch.wait(row, [Expect("config-changed", event={"generation": GEN, "commit": row.token})], timeout=60)
 
     svc = g.begin("306")

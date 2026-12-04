@@ -193,5 +193,5 @@ done
 n=$(rule_count $D/alerts.json previous-generation)
 [ "$n" -eq 0 ] || { echo "ASSERT FAIL: $n previous-generation alerts"; exit 1; }
 echo "rule alerts: deny-shm 1, deny-net 1, previous-generation 0"
-expect_criticals $D/alerts.json "lockdown-gap 1" "unguarded-start 2"
+expect_criticals $D/alerts.json "lockdown-gap 1" "unclean-restart 1" "unguarded-start 2"
 echo "ring_full: PASS"

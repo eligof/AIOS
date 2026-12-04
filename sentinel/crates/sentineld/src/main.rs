@@ -320,6 +320,12 @@ fn main() -> Result<()> {
     // 4. Report whatever the kernel did while nobody was watching (§8.3).
     //    Read it before the first heartbeat of this instance.
     let gap = sentineld::lockdown::report(&mut real, lockdown_after_ns);
+    // A restart on pins whose heartbeat is still there (S5 §2.2).
+    let unclean = if real.reused_pins {
+        sentineld::lockdown::unclean_restart(&real)
+    } else {
+        None
+    };
 
     let kernel: Arc<Mutex<Box<dyn Kernel>>> = Arc::new(Mutex::new(Box::new(real)));
 
@@ -376,6 +382,10 @@ fn main() -> Result<()> {
         ),
     }
 
+    if let Some(ms) = unclean {
+        let now = kernel.lock().map(|k| k.wall_ms()).unwrap_or(0);
+        daemon.raise_unclean_restart(ms, now);
+    }
     if let Some(g) = gap {
         let now = kernel.lock().map(|k| k.wall_ms()).unwrap_or(0);
         let mut a = daemon.blank_alert("lockdown-gap", "critical", "alerted");

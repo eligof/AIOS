@@ -500,6 +500,22 @@ impl Daemon {
         self.raise(a);
     }
 
+    /// The previous instance of this boot died without a clean exit (S5 §2.2).
+    pub fn raise_unclean_restart(&mut self, since_beat_ms: u64, now_ms: u64) {
+        let mut a = self.blank_alert("unclean-restart", "critical", "alerted");
+        a.ts = Self::format_ts(now_ms);
+        a.message = format!(
+            "the previous sentineld of this boot stopped without a clean exit; its last \
+             heartbeat was {:.1} s ago",
+            since_beat_ms as f64 / 1000.0
+        );
+        a.event = serde_json::json!({
+            "on": "start",
+            "sinceHeartbeatMs": since_beat_ms,
+        });
+        self.raise(a);
+    }
+
     /// The pins' mount watch found Sentinel's bpffs taken, or the mounts it
     /// hangs on changed (S5 §1.2): critical, as every self-guard event.
     pub fn raise_bpffs(&mut self, what: &str, now_ms: u64) {
@@ -1024,6 +1040,21 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
         assert_eq!(a.outcome, "alerted");
         assert_eq!(a.event["guard"], "cgroup-v1");
         assert_eq!(a.message, guard_message(GuardReason::CgroupV1));
+    }
+
+    #[test]
+    fn an_unclean_restart_is_a_critical_alert() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        d.raise_unclean_restart(1_500, 1_000);
+        let alerts = d.read_view().alerts;
+        let a = alerts
+            .iter()
+            .find(|a| a.rule == "unclean-restart")
+            .expect("alerted");
+        assert_eq!(a.severity, "critical");
+        assert!(a.message.contains("1.5 s"), "{}", a.message);
+        assert_eq!(a.event["sinceHeartbeatMs"], 1_500);
     }
 
     #[test]

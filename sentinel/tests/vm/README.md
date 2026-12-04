@@ -86,7 +86,7 @@ the first failure, prints PASS/FAIL/SKIP per scenario and exits non-zero on fail
 | `listen` | Non-loopback `listen()` emits a Listen event; loopback does not. |
 | `lockdown` | After the heartbeat stops, non-loopback connect and non-`/usr` exec are denied; before, they work. |
 | `lockdown_pid1` | During a lockdown PID 1 may exec off `/usr` and connect off the loopback only while its executable is `SHUTDOWN_EXE` (here `--shutdown-exe /proc/1/exe` names virtme-ng-init; PID 1 is driven through `ptrace`, an allowed exec of a non-executable file failing with ENOEXEC): PID 1 as the manager, and another process running the `SHUTDOWN_EXE` file, are refused (EPERM), as is every other process. Exactly 1 `lockdown-gap` and 2 `unguarded-start` critical alerts. |
-| `lockdown_report` | After a SIGKILLed daemon, a non-`/usr` exec is refused during the gap, and the next daemon reports the gap as a critical alert. The daemon ignores SIGTERM unless PID 1 runs systemd-shutdown (here PID 1's own executable stands in for it, and SIGTERM ends the daemon). |
+| `lockdown_report` | After a SIGKILLed daemon, a non-`/usr` exec is refused during the gap, and the next daemon reports the gap as a critical alert. The daemon ignores SIGTERM unless PID 1 runs systemd-shutdown (here PID 1's own executable stands in for it, and SIGTERM ends the daemon). The restart also stores a critical `unclean-restart`. |
 | `memfd` | `memfd_create` emits a Memfd event with the memfd name. |
 | `module` | A module load attempt emits a Module event with a module name. |
 | `open` | Opening camera and input device nodes emits Open events; a regular file does not. |

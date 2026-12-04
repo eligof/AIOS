@@ -132,5 +132,5 @@ expect errno=8 "PID 1 as systemd-shutdown, lockdown: exec" $P pid1 exec $D/noexe
 expect "$OPEN" "PID 1 as systemd-shutdown, lockdown: connect" $P pid1 connect 10.0.2.99 9
 expect errno=1 "a process, lockdown: exec" $P self exec $D/noexec
 expect errno=1 "a process, lockdown: connect" $P self connect 10.0.2.99 9
-expect_criticals $D/alerts/alerts.jsonl "lockdown-gap 1" "unguarded-start 2"
+expect_criticals $D/alerts/alerts.jsonl "lockdown-gap 1" "unclean-restart 1" "unguarded-start 2"
 echo "lockdown_pid1: PASS"

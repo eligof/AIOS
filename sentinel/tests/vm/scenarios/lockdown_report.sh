@@ -76,6 +76,7 @@ grep -qF "sentineld: ready" /tmp/lk/err2 || { echo "ASSERT FAIL: second daemon n
 cat /tmp/lk/alerts.json
 assert_contains /tmp/lk/alerts.json "lockdown-gap"
 assert_contains /tmp/lk/alerts.json "critical"
+assert_contains /tmp/lk/alerts.json '"rule": "unclean-restart"'
 
 # The chain spans both daemons.
 "$CLI" --socket /tmp/lk/sock2 verify >/tmp/lk/verify 2>&1 || {

@@ -730,46 +730,122 @@ of §2 (`9a63aea`); routes closed since are not listed.
 
 ## 3. Detection accuracy, build, cleanup (S5a)
 
-### 3.1 argv and environment at exec commit
+**Council (2026-12-02).** The Critic showed that matching `exe_on` and the lockdown's
+`/usr` check by `mnt_id` is evadable: every mount-namespace copy (`unshare -Urm` needs no
+privilege; also PrivateTmp, ProtectSystem, bwrap) gives the same mounts new ids. The
+Skeptic showed that for refused writes no `struct file` exists and `nd->path` is already
+cleared at `path_openat`'s return. All three rejected exempting kernel-requested module
+loads and the in-kernel 64-string environment scan. Strongest dissent (Pragmatist): keep
+aya-build — adopted in 3.6.
 
-A new `sched_process_exec` BTF tracepoint emits an exec-commit event with argv (first
-256 bytes, read from the new mm) and `LD_PRELOAD` / `LD_LIBRARY_PATH` flags (scanned in
-the kernel over the first 64 environment strings). The daemon evaluates user exec rules
-on the commit event; kernel deny rules still decide at `bprm_check_security`. A denied
-exec has no commit event, so its alert keeps the executable only.
+**Council re-run after §1 and §2 (2026-12-04).** `FileId` now carries `dev`, so every key
+is `(kind, dev, id)`: `(kind, id)` alone would let any btrfs whose subvolume id matches
+`/usr`'s (a udisks-mounted stick) pass the lockdown. The Skeptic showed that the lockdown
+change is also an availability fix — today's `mnt_id` check refuses every exec inside a
+PrivateTmp/ProtectSystem service during a lockdown. Skeptic and Critic agreed that
+filesystem identity closes namespace *copies* but not *fresh* mounts made inside
+`unshare -Urm` (a new `s_dev`); treating every user-namespace filesystem as an `exe_on`
+match would deny rootless podman, flatpak and bwrap, so it becomes an alert-only fact.
+The Critic found the commit event's fixed reads overrun a short environment (EFAULT
+zeroes the buffer, hiding `env -i LD_PRELOAD=x`), that ~4.5 KiB commit events would let
+an exec storm crowd the kernel-rule alerts out of the shared ring, and that
+`RequiresMountsFor=/var/tmp` would keep Sentinel from starting if the mount failed. The
+Skeptic simplified 3.3 (emit from the refusing hook, no per-task scratch) and replaced
+3.4's tmpfs with a disk-backed nested subvolume (a 25% tmpfs breaks podman/buildah
+staging), and asked that `ld-preload` be narrowed before the commit event makes it see
+every short-lived exec. Strongest dissent (Pragmatist): move 3.3 to S6 — rejected, the
+simplified 3.3 is small; it ships last.
 
-### 3.2 Home-bind resolution
+### 3.1 Filesystem identity instead of mount ids
 
-Open events carry the kernel-resolved path of the opened file. For refused writes the
-daemon resolves the parent directory through the writer's `/proc/<pid>/root` and cwd with
-`openat2(RESOLVE_IN_ROOT)`; if the process is gone it falls back to lexical matching and
-marks the alert detail unresolved. Whether the path helper is allowed in the open hook on
-kernel 7.3 is settled by a VM spike first.
+- `exe_on` matches the executable's filesystem `(kind, dev, id)` (§1's `FileId` minus the
+  inode). The kernel table `MOUNTS` becomes `FILESYSTEMS`, keyed `(set, kind, dev, id)`
+  (§1.6's double buffer). Mount-namespace copies and bind mounts keep the same identity;
+  this also closes §1.8's mount-id reuse and remount limits.
+- An `exe_on` path must be a mount root (`STATX_ATTR_MOUNT_ROOT`); any other path would
+  widen to its whole filesystem (`/home/x/dl` would cover `/home`), so the compiler
+  rejects it at plan time and the daemon drops it with a critical alert at load — never
+  a wider match.
+- The lockdown's "exec only from `/usr`" check compares the executable's filesystem with
+  `/usr`'s generation subvolume. Before arming, the daemon cross-checks that identity
+  with PID 1's executable; on a mismatch it keeps the old `mnt_id` check and raises a
+  critical alert. The daemon re-resolves both when `/proc/self/mountinfo` changes.
+- New kernel fact `exe_userns_fs`: the executable's superblock was mounted in a
+  non-initial user namespace (`s_user_ns != &init_user_ns`). Available to rules; no
+  default rule uses it (rootless containers and flatpak exec from such filesystems
+  constantly). A fresh mount inside `unshare -Urm` therefore evades `exe_on` — a
+  documented limit; the lockdown's allowlist is unaffected.
 
-### 3.3 `/var/tmp` as its own mount
+### 3.2 One exec event, at commit
 
-Base adds `var-tmp.mount`, a bind of `/var/tmp` onto itself with `nosuid,nodev`, still on
-the throwaway root. It gets its own mount id, so `exe_on = ["/tmp", "/var/tmp"]` matches
-and the startup warning disappears.
+- A `sched_process_exec` BTF tracepoint emits the **exec-commit event**, the single
+  complete record of an exec: executable path, `FileId`, argv and an environment window
+  (each read clamped to `arg_end`/`env_end`, never past the stack top), the full
+  environment length, and `stdio_socket` flags computed in the kernel. Commit events go
+  to **their own ring**, so an exec storm drops commit records (counted) but never the
+  kernel-rule and guard records.
+- `bprm_check_security` records only on a kernel rule hit (deny or alert), as every
+  denying hook does since §2.5. User rules are evaluated on the commit event.
+- The daemon parses the window with `environ_has_ld`, extended to `LD_AUDIT`; an
+  environment larger than the window is `env_truncated` in the alert detail (padding past
+  the window is a documented limit).
+- `ld-preload` is narrowed in the same change: `LD_PRELOAD`/`LD_AUDIT` only (not
+  `LD_LIBRARY_PATH`), and only when a named library lies outside `/usr` — fakeroot,
+  gamemode and MangoHud stay quiet.
+- The rule compiler rejects `action = "deny"` on rules only user space can evaluate
+  (closes the §2.8 item "deny rules on user-space kinds validate but never deny").
 
-### 3.4 Quiet boot
+### 3.3 Refused writes matched by the refusing mount
 
-`module-load` gains exceptions for boot-time loading (the `systemd-udevd` and
-`systemd-modules-load` units) and kernel-requested module loads. Other loaders still
-alert at medium. The exact matchers are taken from the alerts of a real boot.
+Home binds are read-only bind mounts. An fexit on `mnt_get_write_access` emits a
+`write_refused` record directly when it returns `-EROFS` and the refusing mount root's
+`FileId` is in a small `HOME_BINDS` map the daemon fills (statx of the bind sources at
+start and on `LoadGeneration`). No per-task scratch, no pairing with `path_openat`; it
+also catches `unlink`, `rename` and `chmod` attempts, which `path_openat` never sees. The
+existing `path_openat` record still carries the path string when there is one.
 
-### 3.5 Reproducible eBPF build
+### 3.4 `/var/tmp` as its own filesystem
 
-The duplicated aya-build code in `sentineld/build.rs` and `ebpf-loadtest/build.rs` moves
-to one shared build helper that runs the inner cargo `--frozen` with
-`--remap-path-prefix`; a test asserts the embedded object contains no build-host path;
-`PKGBUILD` `prepare()` fetches everything the inner build needs.
+`initrd/aios-root.sh` creates `var/tmp` as a nested subvolume of the fresh root
+(best-effort, never fatal; it is deleted with the root at the next boot). It is disk
+backed (no RAM cap for podman/buildah staging) and has its own `(kind, dev, id)`, so
+`exe_on = ["/tmp", "/var/tmp"]` matches, PrivateTmp copies included. No
+`RequiresMountsFor`.
 
-### 3.6 Small items
+### 3.5 Module loads
 
-Review finding F10 (a malformed or oversized reply gets its own warning, distinct from no
-answer); remove dead `shim_filename`; VM scenarios for the two S2 paths never exercised
-(the quarantine `socket_sendmsg` refusal, and the daemon writing its own guarded files).
+- `module-load` (medium) fires only for a module loaded from memory (`init_module`,
+  `kernel_load_data`) or from a file whose filesystem is not `/usr`'s generation
+  subvolume. Signed modules from `/usr` loaded by udev at boot raise nothing.
+- New observer on LSM `kernel_module_request` and rule `module-autoload-user` (medium): a
+  non-root process caused a module autoload.
+
+### 3.6 Reproducible eBPF build
+
+One shared build helper for both crates; aya-build stays. Build paths removed with
+nightly `trim-paths` (eBPF crate) and `-ffile-prefix-map` (C shim); the inner build runs
+offline; `PKGBUILD` `prepare()` fetches from `sentinel-ebpf/`. A test asserts the
+embedded object contains no build-host path.
+
+### 3.7 Small items
+
+Review finding F10 (a malformed or oversized reply gets its own warning); remove the dead
+Rust wrapper of `shim_filename`; a VM scenario for the quarantine `socket_sendmsg`
+refusal; `beacon.rs` subtraction saturates; `eprintln!` on a closed stderr cannot panic.
+
+### 3.8 Order and tests
+
+Order: compiler deny check → 3.1 → 3.4 → 3.5 → 3.2 → 3.6/3.7 → 3.3. VM scenarios:
+`exe_on_namespace` (a namespace copy of `/dev/shm` is still matched; a fresh userns
+tmpfs sets `exe_userns_fs`), `exe_on_mount_root` (a non-root `exe_on` path is dropped
+with a critical alert), `lockdown_namespace` (a PrivateTmp-style namespace exec from
+`/usr` is allowed during a lockdown — fails on the old code), `exec_commit` (argv and
+`LD_PRELOAD`/`LD_AUDIT` of a short-lived `/usr/bin/true`; `env -i LD_PRELOAD=x` seen;
+padded environment reports `env_truncated`; a commit storm drops no kernel record),
+`stdio_socket_kernel`, `write_refused_identity` (symlinked path, foreign namespace,
+writer exited, unlink/rename), `module_sources` (memory load alerts, `/usr` load
+silent), `module_autoload_user`, plus the 3.7 scenarios. The lockdown and module
+scenarios run on a btrfs loop image so the btrfs identity branch is exercised.
 
 ## 4. End-to-end gauntlet (S5b)
 

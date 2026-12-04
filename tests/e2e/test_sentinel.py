@@ -795,3 +795,70 @@ def test_306_live_config_tightens_now_and_loosens_after_reboot(g: Gauntlet) -> N
     took = g.await_expiry(svc, q, timeout=40)
     assert 9 <= took <= 16, f"killed {took:.1f} s after the freeze, want the new service_freeze_timeout (10 s)"
     g.assert_unit_ended(q)
+
+
+# --- 4. Refusal sweep ----------------------------------------------------------------------
+
+
+def refuse(g: Gauntlet, row: Row, case: Refusal, values: dict[str, str]) -> None:
+    """One case of the sweep: its effect, then its alert — or, when systemd refuses first, no
+    signal from PID 1 at all."""
+    argv = [fill(word, values) for word in case.argv]
+    if case.setup:
+        g.shell.check(fill(case.setup, values))
+
+    def from_pid1(alert: dict) -> bool:
+        return (alert.get("process") or {}).get("pid") == 1
+
+    if case.kind == "systemd":
+        res = g.shell.run(sh(argv))
+        assert res.rc != 0 and case.output in res.output, f"`{sh(argv)}` exited {res.rc}:\n{res.output}"
+        g.watch.absent(row, [Expect("self-guard", where=from_pid1)])
+        return
+    if case.kind == "manager":
+        g.shell.run(sh(argv))  # systemctl's own status is the manager's business: the alert is the proof
+        g.watch.wait(row, [Expect("self-guard", "denied", event={"guard": case.guard}, where=from_pid1)])
+        return
+    if case.kind == "command":
+        res = g.run_as_pid(row, argv)
+        assert res.rc != 0 and case.output.lower() in res.output.lower(), f"`{sh(argv)}` exited {res.rc}:\n{res.output}"
+    elif case.kind == "maps":
+        res, out = g.run_helper(row, argv, user=False)
+        assert res.rc == 0 and out.ok, res.output
+        assert map_refusals(res.output), f"root opened every map by id:\n{res.output}"
+    else:
+        res, out = g.run_helper(row, argv, user=False)
+        assert_refused(res, out, case.step)
+    g.watch.wait(row, [Expect("self-guard", "denied", event={"guard": case.guard})])
+
+
+def test_400_every_tamper_path_is_refused_and_the_daemon_untouched(g: Gauntlet) -> None:
+    """(4.3 step 4) One table-driven sweep (rows.REFUSALS): each case is refused — by the
+    self-guard with its critical alert, keyed by the actor's pid (PID 1 for systemctl kill), or
+    by systemd before anything reaches the daemon (systemctl stop of the unit and, since S5
+    §4.0, of aios_sentinel.slice: no signal, no alert) — and after each the same daemon runs,
+    active, unfrozen, ok. Every case runs; the failures are reported together."""
+    pid = g.daemon_pid()
+    cgroup = f"/sys/fs/cgroup{g.shell.check(unit_prop_cmd(UNIT, 'ControlGroup'))}"
+    assert cgroup.endswith(f"/{SLICE}/{UNIT}"), cgroup
+    pin = g.shell.check("find /sys/fs/bpf/aios-sentinel -mindepth 1 ! -type d | head -n1")
+    assert pin, "no pin under /sys/fs/bpf/aios-sentinel"
+    failures: list[str] = []
+    for case in REFUSALS:
+        row = g.begin("400")
+        values = {
+            "pid": str(pid), "cgroup": cgroup, "slice": f"/sys/fs/cgroup/{SLICE}", "store": STORE, "pin": pin,
+            "token": row.token, "dest": f"/sys/fs/cgroup/{row.token}", "view": f"/tmp/{row.token}-view",
+            "link": f"/var/log/{row.token}",
+        }
+        try:
+            refuse(g, row, case, values)
+            g.assert_daemon_unchanged(pid)
+        except AssertionError as err:
+            failures.append(f"{case.name}: {err}")
+            resync(g.shell)
+        finally:
+            if case.cleanup:
+                g.shell.run(fill(case.cleanup, values))
+    assert not failures, f"{len(failures)} of {len(REFUSALS)} cases failed:\n\n" + "\n\n".join(failures)
+    assert "alert chain is intact" in g.shell.check("sentinel verify")

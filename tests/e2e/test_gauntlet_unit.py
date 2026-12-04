@@ -1452,6 +1452,7 @@ GAUNTLET_ROWS = [
     "test_304_a_usr_module_load_is_silent_and_a_users_autoload_alerts",
     "test_305_a_frozen_system_service_is_killed_at_its_deadline",
     "test_306_live_config_tightens_now_and_loosens_after_reboot",
+    "test_400_every_tamper_path_is_refused_and_the_daemon_untouched",
 ]
 
 

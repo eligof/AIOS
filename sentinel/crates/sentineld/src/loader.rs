@@ -13,7 +13,7 @@ use sentinel_sys::marks::FileIdKey;
 pub const PIN_ROOT: &str = "/sys/fs/bpf/aios-sentinel";
 
 /// Every map the daemon binds, from the S2 ABI and S5 §1.
-pub const MAP_NAMES: [&str; 25] = [
+pub const MAP_NAMES: [&str; 26] = [
     "EVENTS",
     "DROPS",
     "HEARTBEAT",
@@ -39,6 +39,7 @@ pub const MAP_NAMES: [&str; 25] = [
     "RCU_BARRIER",
     "RCU_INNER",
     "CGROUP_MOVE",
+    "LOADER_GEN",
 ];
 
 /// LSM programs as `(program name, kernel hook name)`. `Lsm::load` takes the
@@ -1694,7 +1695,8 @@ impl crate::heartbeat::Beat for HeartbeatWriter {
 /// warning, and so is a file on overlayfs, whose identity no exec matches
 /// (S5 §1 spike row f). What the config no longer lists goes first, so a
 /// restart drops it and the map never holds more than the list; an entry
-/// both lists hold stays in throughout.
+/// both lists hold stays in throughout. A start that drops an entry bumps
+/// LOADER_GEN (S5 §2.4).
 fn reseed_loaders(bpf: &mut aya::Ebpf, loaders: &[PathBuf]) -> Result<(), KernelError> {
     let mut ids = Vec::with_capacity(loaders.len());
     for p in loaders {
@@ -1713,21 +1715,51 @@ fn reseed_loaders(bpf: &mut aya::Ebpf, loaders: &[PathBuf]) -> Result<(), Kernel
             Err(e) => eprintln!("sentineld: bpf loader {} skipped: {e}", p.display()),
         }
     }
+    let removed = remove_loaders_not_in(bpf, &ids)?;
+    {
+        let mut m = hash_map::<PodFileId, u8>(bpf, "BPF_LOADERS")?;
+        for id in &ids {
+            m.insert(&PodFileId(*id), &1u8, 0)
+                .map_err(|e| KernelError(format!("BPF_LOADERS: {}", chain(&e))))?;
+        }
+    }
+    if removed > 0 {
+        let gen = bump_loader_gen(bpf)?;
+        eprintln!("sentineld: {removed} bpf loader(s) dropped; LOADER_GEN {gen}");
+    }
+    Ok(())
+}
+
+/// Remove every `BPF_LOADERS` entry whose identity is not in `keep`;
+/// returns how many went. First of the two steps of a revocation (S5 §2.4).
+fn remove_loaders_not_in(
+    bpf: &mut aya::Ebpf,
+    keep: &[sentinel_common::wire::FileId],
+) -> Result<usize, KernelError> {
     let mut m = hash_map::<PodFileId, u8>(bpf, "BPF_LOADERS")?;
     let stale: Vec<PodFileId> = m
         .keys()
         .filter_map(Result::ok)
-        .filter(|k| !ids.contains(&k.0))
+        .filter(|k| !keep.contains(&k.0))
         .collect();
-    for k in stale {
-        m.remove(&k)
+    for k in &stale {
+        m.remove(k)
             .map_err(|e| KernelError(format!("BPF_LOADERS: clear: {}", chain(&e))))?;
     }
-    for id in ids {
-        m.insert(&PodFileId(id), &1u8, 0)
-            .map_err(|e| KernelError(format!("BPF_LOADERS: {}", chain(&e))))?;
-    }
-    Ok(())
+    Ok(stale.len())
+}
+
+/// Bump `LOADER_GEN`, the second step (S5 §2.4): every loader mark made
+/// before stops counting. Returns the new generation.
+fn bump_loader_gen(bpf: &mut aya::Ebpf) -> Result<u32, KernelError> {
+    let mut a = array::<u32>(bpf, "LOADER_GEN")?;
+    let cur = a
+        .get(&0, 0)
+        .map_err(|e| KernelError(format!("LOADER_GEN: {e}")))?;
+    let next = sentinel_common::wire::next_loader_gen(cur);
+    a.set(0, &next, 0)
+        .map_err(|e| KernelError(format!("LOADER_GEN: {e}")))?;
+    Ok(next)
 }
 
 /// The vmlinux BTF id of the function `name`, if the kernel has one.
@@ -2418,6 +2450,18 @@ impl Kernel for RealKernel {
         write_tables(&mut self.bpf, tables)
     }
 
+    fn revoke_loaders(&mut self, keep: &[PathBuf]) -> Result<(), KernelError> {
+        // Identified now; a path that no longer identifies counts as removed.
+        let ids: Vec<sentinel_common::wire::FileId> = keep
+            .iter()
+            .filter_map(|p| sentinel_sys::fileid::of_path(p).ok())
+            .collect();
+        let removed = remove_loaders_not_in(&mut self.bpf, &ids)?;
+        let gen = bump_loader_gen(&mut self.bpf)?;
+        eprintln!("sentineld: bpf loaders now {keep:?} ({removed} removed); LOADER_GEN {gen}");
+        Ok(())
+    }
+
     fn quarantine_add(&mut self, cgroup_id: u64) -> Result<(), KernelError> {
         let mut m = hash_map::<u64, u8>(&mut self.bpf, "QUARANTINE")?;
         m.insert(&cgroup_id, &1u8, 0)
@@ -2671,7 +2715,8 @@ mod tests {
         assert!(PINNED_LINKS.contains(&"task_alloc"));
         assert!(PINNED_LINKS.contains(&"guard_sigio"));
         assert!(PINNED_LINKS.contains(&"guard_rlimit"));
-        assert_eq!(MAP_NAMES.len(), 25);
+        assert!(MAP_NAMES.contains(&"LOADER_GEN"));
+        assert_eq!(MAP_NAMES.len(), 26);
         assert!(MAP_NAMES.contains(&"ACTIVE_SET"));
         assert!(PINNED_LINKS.contains(&"guard_pivotroot"));
         assert_eq!(PINNED_LINKS.len(), 47);

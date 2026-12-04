@@ -53,6 +53,11 @@ pub trait Kernel: Send {
     /// daemon needs to name the rule of a kernel hit.
     fn swap_rules(&mut self, tables: &Tables) -> Result<ActiveSet, KernelError>;
 
+    /// Keep only these `bpf_loaders` in `BPF_LOADERS` and bump `LOADER_GEN`,
+    /// so every loader mark already given stops counting (S5 §2.4). Called
+    /// only when the list shrank.
+    fn revoke_loaders(&mut self, keep: &[std::path::PathBuf]) -> Result<(), KernelError>;
+
     fn quarantine_add(&mut self, cgroup_id: u64) -> Result<(), KernelError>;
     fn quarantine_remove(&mut self, cgroup_id: u64) -> Result<(), KernelError>;
 
@@ -111,6 +116,9 @@ pub struct FakeKernel {
     pub rule_swaps: usize,
     /// The set the last swap made active; the next swap uses the other.
     pub rules_set: u8,
+    /// The loader list after the last `revoke_loaders`, and the generation.
+    pub loaders: Vec<std::path::PathBuf>,
+    pub loader_gen: u32,
     now_ms: u64,
     next_cgroup_id: u64,
 }
@@ -167,6 +175,18 @@ impl Kernel for FakeKernel {
             set: self.rules_set,
             since_ns: self.monotonic_ns(),
         })
+    }
+    fn revoke_loaders(&mut self, keep: &[std::path::PathBuf]) -> Result<(), KernelError> {
+        self.record(format!(
+            "revoke_loaders {}",
+            keep.iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        ))?;
+        self.loaders = keep.to_vec();
+        self.loader_gen = sentinel_common::wire::next_loader_gen(self.loader_gen);
+        Ok(())
     }
     fn quarantine_add(&mut self, cgroup_id: u64) -> Result<(), KernelError> {
         self.record(format!("quarantine_add {cgroup_id}"))?;
@@ -344,5 +364,21 @@ mod tests {
         let mut k = FakeKernel::default();
         k.advance_ms(2_500);
         assert_eq!(k.boottime_ns(), 2_500_000_000);
+    }
+
+    #[test]
+    fn revoking_loaders_keeps_the_list_and_bumps_the_generation() {
+        use std::path::PathBuf;
+        let mut k = FakeKernel {
+            loaders: vec![PathBuf::from("/usr/bin/a"), PathBuf::from("/usr/bin/b")],
+            ..FakeKernel::default()
+        };
+        k.revoke_loaders(&[PathBuf::from("/usr/bin/a")]).unwrap();
+        assert_eq!(k.loaders, vec![PathBuf::from("/usr/bin/a")]);
+        assert_eq!(k.loader_gen, 1);
+        assert_eq!(k.calls, vec!["revoke_loaders /usr/bin/a".to_string()]);
+        k.revoke_loaders(&[]).unwrap();
+        assert!(k.loaders.is_empty());
+        assert_eq!(k.loader_gen, 2);
     }
 }

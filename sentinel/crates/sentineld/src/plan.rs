@@ -58,10 +58,19 @@ pub fn cidr_entry(net: &ipnet::IpNet, slot: usize) -> CidrEntry {
             e.addr[..4].copy_from_slice(&v.octets());
             e.family = 2;
         }
-        std::net::IpAddr::V6(v) => {
-            e.addr = v.octets();
-            e.family = 10;
-        }
+        // The kernel reports an IPv4-mapped address as the IPv4 one (core.c
+        // `unmap_v4`): a CIDR within ::ffff:0:0/96 is that IPv4 CIDR.
+        std::net::IpAddr::V6(v) => match v.to_ipv4_mapped() {
+            Some(v4) if net.prefix_len() >= 96 => {
+                e.addr[..4].copy_from_slice(&v4.octets());
+                e.prefix = net.prefix_len() - 96;
+                e.family = 2;
+            }
+            _ => {
+                e.addr = v.octets();
+                e.family = 10;
+            }
+        },
     }
     e
 }
@@ -284,6 +293,31 @@ mod tests {
             "/tmp-alias" => Some(20),
             _ => None,
         }
+    }
+
+    #[test]
+    fn an_ipv4_mapped_cidr_is_written_as_the_ipv4_one() {
+        // The kernel reports a connect to ::ffff:a.b.c.d as IPv4 (core.c
+        // `unmap_v4`): a rule written in the mapped form must match it there.
+        let net = |s: &str| s.parse::<ipnet::IpNet>().unwrap();
+        let e = cidr_entry(&net("::ffff:10.0.2.0/120"), 3);
+        assert_eq!((e.family, e.prefix, e.slot), (2, 24, 3));
+        assert_eq!(e.addr, [10, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let e = cidr_entry(&net("::ffff:0:0/96"), 0);
+        assert_eq!((e.family, e.prefix, e.addr), (2, 0, [0; 16]));
+        // Wider than the mapped range, or outside it: IPv6, as written.
+        let e = cidr_entry(&net("::fffe:0:0/95"), 0);
+        assert_eq!((e.family, e.prefix), (10, 95));
+        let e = cidr_entry(&net("2001:db8::/32"), 0);
+        assert_eq!(
+            (e.family, e.prefix, e.addr[..4].to_vec()),
+            (10, 32, vec![0x20, 1, 0xd, 0xb8])
+        );
+        let e = cidr_entry(&net("10.0.2.99/32"), 0);
+        assert_eq!(
+            (e.family, e.prefix, e.addr[..4].to_vec()),
+            (2, 32, vec![10, 0, 2, 99])
+        );
     }
 
     #[test]

@@ -116,11 +116,16 @@ const AF_UNIX: u16 = 1;
 const AF_INET: u16 = 2;
 const AF_INET6: u16 = 10;
 
+/// 127.0.0.0/8, ::1, and ::ffff:127.0.0.0/104 -- an IPv4-mapped loopback
+/// address, which the shims already report as IPv4.
 fn is_loopback(a: &shim::SockAddr) -> bool {
     if a.family == AF_INET {
         a.addr[0] == 127
     } else if a.family == AF_INET6 {
-        a.addr[..15].iter().all(|b| *b == 0) && a.addr[15] == 1
+        let v4_mapped =
+            a.addr[..10].iter().all(|b| *b == 0) && a.addr[10] == 0xff && a.addr[11] == 0xff;
+        (a.addr[..15].iter().all(|b| *b == 0) && a.addr[15] == 1)
+            || (v4_mapped && a.addr[12] == 127)
     } else {
         false
     }

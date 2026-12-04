@@ -26,6 +26,9 @@
  *                                              (bpf_send_signal_task) if given, and
  *                                              releases it (kfunc REL); a syscall
  *                                              program is then run (BPF_PROG_TEST_RUN)
+ *   bpf_ops after FILE OP...                   wait until FILE exists (30 s at
+ *                                              most), then run OP: a process
+ *                                              marked at its exec that acts later
  * Prints "ok" and exits 0, or "errno=N" and exits 1. A tracing, lsm or ext
  * load names no attach target, so the kernel fails it with EINVAL once the
  * self-guard lets it through: anything but errno=1 means "not refused". */
@@ -384,6 +387,11 @@ static int subprog(const char *type)
 
 int main(int argc, char **argv)
 {
+	if (argc >= 4 && !strcmp(argv[1], "after")) {
+		for (int i = 0; i < 600 && access(argv[2], F_OK) != 0; i++)
+			usleep(50000);
+		return main(argc - 2, argv + 2);
+	}
 	if (argc == 2 && !strcmp(argv[1], "own-map"))
 		return own_map();
 	if (argc == 4 && !strcmp(argv[1], "decoy"))

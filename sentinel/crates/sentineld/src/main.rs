@@ -524,11 +524,9 @@ fn main() -> Result<()> {
                 // Daemon before kernel, the one lock order.
                 if let Some(mut d) = handover.try_lock(&daemon) {
                     if let Ok(k) = kernel.try_lock() {
-                        d.refresh_status(
-                            k.as_ref(),
-                            dns_connected.load(Ordering::Relaxed),
-                            lockdown_after_ns,
-                        );
+                        // What CONFIG holds now, after any live change.
+                        let after = d.lockdown_after_ns;
+                        d.refresh_status(k.as_ref(), dns_connected.load(Ordering::Relaxed), after);
                     }
                 }
             }

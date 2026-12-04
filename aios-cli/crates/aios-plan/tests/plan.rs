@@ -528,3 +528,23 @@ fn a_hidden_toml_file_in_rules_d_is_not_a_rule_file() {
         plan.sentinel_changes
     );
 }
+
+#[test]
+fn a_tightening_change_is_worded_now_and_a_loosening_one_after_reboot() {
+    let old = sentinel_rules::config::SentinelConfig {
+        lockdown_after: "10s".into(),
+        ..Default::default()
+    };
+    let tighter = sentinel_rules::config::SentinelConfig {
+        lockdown_after: "5s".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        sentinel_config_summary(&old, &tighter),
+        ["[sentinel] lockdown_after 10s → 5s (now)"]
+    );
+    assert_eq!(
+        sentinel_config_summary(&tighter, &old),
+        ["[sentinel] lockdown_after 5s → 10s (after reboot)"]
+    );
+}

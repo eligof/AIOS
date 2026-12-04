@@ -2513,6 +2513,18 @@ impl Kernel for RealKernel {
         Ok(())
     }
 
+    fn set_lockdown_after(&mut self, ns: u64) -> Result<(), KernelError> {
+        // A read-modify-write: nothing else writes CONFIG while this
+        // instance holds the single-instance lock (S5 §1.1).
+        let mut a = array::<PodConfig>(&mut self.bpf, "CONFIG")?;
+        let mut cfg = a
+            .get(&0, 0)
+            .map_err(|e| KernelError(format!("CONFIG: {e}")))?;
+        cfg.0.lockdown_after_ns = ns.max(crate::kernel::MIN_LOCKDOWN_AFTER_NS);
+        a.set(0, &cfg, 0)
+            .map_err(|e| KernelError(format!("CONFIG: {e}")))
+    }
+
     fn quarantine_add(&mut self, cgroup_id: u64) -> Result<(), KernelError> {
         let mut m = hash_map::<u64, u8>(&mut self.bpf, "QUARANTINE")?;
         m.insert(&cgroup_id, &1u8, 0)

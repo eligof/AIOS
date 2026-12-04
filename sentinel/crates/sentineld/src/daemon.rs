@@ -25,12 +25,12 @@ pub struct Daemon {
     /// has since replaced.
     pub kernel_rules: KernelGenerations,
     pub config: SentinelConfig,
-    /// The `[sentinel]` config of the latest loaded generation. Config changes
-    /// are NOT applied live in this version: `config` (what the daemon
-    /// enforces) is what it booted with, and a changed `enable` or
-    /// `lockdown_after` takes effect after a reboot into that generation. This
-    /// is what the next `LoadGeneration` diffs against, so a repeated load
-    /// reports nothing.
+    /// The `[sentinel]` config of the latest loaded generation: what the next
+    /// `LoadGeneration` diffs against, so a repeated load reports nothing.
+    /// `config` (what the daemon enforces) is the boot config tightened by
+    /// every load since (S5 §2.4): a change that can only make Sentinel
+    /// stricter is in force at once, every other waits for a reboot into
+    /// that generation. `config` is therefore never looser than this.
     pub config_latest: SentinelConfig,
     pub table: Table,
     pub procs: Box<dyn ProcSource>,
@@ -56,6 +56,9 @@ pub struct Daemon {
     /// The run directory: quarantine records (S5 §2.3), the restart
     /// snapshot (§2.4). `None` in tests that do not need it.
     pub run: Option<crate::rundir::RunDir>,
+    /// What `CONFIG.lockdown_after_ns` holds (S5 §2.4): lowered by a live
+    /// change, read by the status snapshot.
+    pub lockdown_after_ns: u64,
 }
 
 /// Parse and validate a rendered `sentinel.toml`; every problem is prefixed so
@@ -160,6 +163,9 @@ impl Daemon {
     ) -> Daemon {
         let brake = StormBrake::new(config.storm_brake);
         let detectors = Detectors::new(&config.beacon, &config.dns_tunnel);
+        let lockdown_after_ns = sentinel_rules::validate::parse_duration_ms(&config.lockdown_after)
+            .unwrap_or(5_000)
+            .saturating_mul(1_000_000);
         Daemon {
             rules,
             kernel_rules: KernelGenerations::default(),
@@ -181,6 +187,7 @@ impl Daemon {
             status: None,
             last_wall_ms: 0,
             run: None,
+            lockdown_after_ns,
         }
     }
 
@@ -228,7 +235,7 @@ impl Daemon {
     /// Validate and swap a generation's rules (spec §11.3). `config` is the
     /// rendered `sentinel.toml` text and `commit` the manifest commit, both
     /// optional. On success the change summary (rule diff, then `[sentinel]`
-    /// config lines marked "after reboot") is returned, the generation is
+    /// config lines marked "(now)" or "(after reboot)", S5 §2.4) is returned, the generation is
     /// recorded, and a critical alert is raised only if something changed. On
     /// failure the errors come back, and everything stays as it was: a kernel
     /// write failure leaves the old rules active in the kernel (S5 §1.6).
@@ -270,15 +277,25 @@ impl Daemon {
         let mut changes =
             sentinel_rules::diff::diff_rules(&self.rules.rules, &next.rules).summary();
         if let Some(new) = &new_config {
-            changes.extend(
-                sentinel_rules::diff::diff_config(&self.config_latest, new)
-                    .into_iter()
-                    .map(|l| format!("[sentinel] {l} (after reboot)")),
-            );
+            // One wording for this reply and `aios plan` (S5 §2.4).
+            changes.extend(sentinel_rules::diff::config_summary(
+                &self.config_latest,
+                new,
+            ));
         }
 
         let at = {
             let mut k = kernel.lock().map_err(|_| vec!["kernel busy".to_string()])?;
+            // S5 §2.4: what can only make Sentinel stricter is put in force
+            // now, before the rules change; everything else waits for a
+            // reboot. A failure refuses the load with the rules untouched.
+            if let Some(new) = &new_config {
+                let tightened = sentinel_rules::config::tighten(&self.config, new);
+                if let Err(e) = self.apply_config(tightened, k.as_mut()) {
+                    self.live_config_failed(generation, &e);
+                    return Err(vec![format!("live config: {e}")]);
+                }
+            }
             k.swap_rules(&next.tables)
                 .map_err(|e| vec![e.to_string()])?
         };
@@ -638,6 +655,83 @@ impl Daemon {
             self.forget_quarantine(id);
         }
         adopted
+    }
+
+    /// Put a tightened configuration in force (S5 §2.4). `next` comes from
+    /// `tighten(&self.config, …)`, so every step makes Sentinel stricter; a
+    /// step that fails leaves the steps before it in force -- they are
+    /// stricter too -- and `self.config` saying exactly that.
+    pub fn apply_config(&mut self, next: SentinelConfig, k: &mut dyn Kernel) -> Result<(), String> {
+        let ms = |s: &str| sentinel_rules::validate::parse_duration_ms(s).unwrap_or(u64::MAX);
+        if ms(&next.lockdown_after) < ms(&self.config.lockdown_after) {
+            let ns = ms(&next.lockdown_after)
+                .saturating_mul(1_000_000)
+                .max(crate::kernel::MIN_LOCKDOWN_AFTER_NS);
+            k.set_lockdown_after(ns)
+                .map_err(|e| format!("lockdown_after: {e}"))?;
+            self.config.lockdown_after = next.lockdown_after.clone();
+            self.lockdown_after_ns = ns;
+        }
+        if next.bpf_loaders != self.config.bpf_loaders {
+            let keep: Vec<std::path::PathBuf> = next
+                .bpf_loaders
+                .iter()
+                .map(std::path::PathBuf::from)
+                .collect();
+            k.revoke_loaders(&keep)
+                .map_err(|e| format!("bpf_loaders: {e}"))?;
+            self.config.bpf_loaders = next.bpf_loaders.clone();
+        }
+        if next.never_act_on != self.config.never_act_on {
+            self.policy = self.policy.with_never_act_on(next.never_act_on.clone());
+            self.config.never_act_on = next.never_act_on.clone();
+        }
+        if ms(&next.service_freeze_timeout) < ms(&self.config.service_freeze_timeout) {
+            self.config.service_freeze_timeout = next.service_freeze_timeout.clone();
+            self.pull_in_deadlines();
+        }
+        Ok(())
+    }
+
+    /// After `service_freeze_timeout` shrank: a deadline later than
+    /// `frozen_at + timeout` comes in to it, and its record follows.
+    fn pull_in_deadlines(&mut self) {
+        let timeout = self.service_freeze_timeout_ns();
+        let ids: Vec<String> = self
+            .quarantines
+            .list()
+            .iter()
+            .map(|q| q.alert_id.clone())
+            .collect();
+        for id in ids {
+            let Some(mut q) = self.quarantines.take(&id) else {
+                continue;
+            };
+            if let Some(d) = q.deadline_ns {
+                let sooner = q.frozen_at_ns.saturating_add(timeout);
+                if sooner < d {
+                    q.deadline_ns = Some(sooner);
+                    self.record_quarantine(&q);
+                }
+            }
+            self.quarantines.insert(q);
+        }
+    }
+
+    /// A stricter setting could not be written to the kernel (S5 §2.4).
+    fn live_config_failed(&mut self, generation: &str, e: &str) {
+        let mut a = self.blank_alert("live-config-failed", "critical", "failed");
+        a.ts = Self::format_ts(self.last_wall_ms);
+        a.message = format!(
+            "{generation}: a stricter [sentinel] setting could not be put in force ({e}); \
+             the load was refused, and what was applied before the failure stays in force"
+        );
+        a.event = serde_json::json!({
+            "on": "config",
+            "generation": generation,
+            "error": e,
+        });
+        self.raise(a);
     }
 
     /// An alert that is not a rule hit: a lockdown report, a brake, an
@@ -1367,6 +1461,254 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
             "{:?}",
             k.calls
         );
+    }
+
+    #[test]
+    fn a_shorter_lockdown_after_is_written_to_the_kernel_at_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        let kernel = kernel_arc();
+        let changes = d
+            .load_generation(
+                "gen-0020",
+                &same_pack(),
+                Some("lockdown_after = \"3s\"\n"),
+                None,
+                kernel.clone(),
+            )
+            .unwrap();
+        assert_eq!(changes, vec!["[sentinel] lockdown_after 5s → 3s (now)"]);
+        assert_eq!(d.config.lockdown_after, "3s");
+        assert_eq!(d.lockdown_after_ns, 3_000_000_000);
+        assert!(kernel
+            .lock()
+            .unwrap()
+            .recorded()
+            .contains(&"set_lockdown_after 3000000000".to_string()));
+    }
+
+    #[test]
+    fn a_longer_lockdown_after_waits_for_a_reboot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        let kernel = kernel_arc();
+        let changes = d
+            .load_generation(
+                "gen-0021",
+                &same_pack(),
+                Some("lockdown_after = \"8s\"\n"),
+                None,
+                kernel.clone(),
+            )
+            .unwrap();
+        assert_eq!(
+            changes,
+            vec!["[sentinel] lockdown_after 5s → 8s (after reboot)"]
+        );
+        assert_eq!(d.config.lockdown_after, "5s");
+        assert_eq!(d.config_latest.lockdown_after, "8s");
+        assert!(!kernel
+            .lock()
+            .unwrap()
+            .recorded()
+            .iter()
+            .any(|c| c.starts_with("set_lockdown_after")));
+    }
+
+    #[test]
+    fn a_deferred_increase_never_loosens_a_later_load() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        d.load_generation(
+            "gen-0022",
+            &same_pack(),
+            Some("lockdown_after = \"8s\"\n"),
+            None,
+            kernel_arc(),
+        )
+        .unwrap();
+        let kernel = kernel_arc();
+        let changes = d
+            .load_generation(
+                "gen-0023",
+                &same_pack(),
+                Some("lockdown_after = \"6s\"\n"),
+                None,
+                kernel.clone(),
+            )
+            .unwrap();
+        // Worded against the latest load (8 s); enforced against what is in
+        // force (5 s), which is already stricter than 6 s.
+        assert_eq!(changes, vec!["[sentinel] lockdown_after 8s → 6s (now)"]);
+        assert_eq!(d.config.lockdown_after, "5s");
+        assert!(!kernel
+            .lock()
+            .unwrap()
+            .recorded()
+            .iter()
+            .any(|c| c.starts_with("set_lockdown_after")));
+    }
+
+    #[test]
+    fn removing_a_never_act_on_entry_unprotects_it_at_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        d.policy = crate::engine::Policy::new(7, 9, d.config.never_act_on.clone());
+        assert!(d.policy.is_protected(500, "dbus-broker.service"));
+        let changes = d
+            .load_generation(
+                "gen-0024",
+                &same_pack(),
+                Some("never_act_on = [\"systemd-*.service\"]\n"),
+                None,
+                kernel_arc(),
+            )
+            .unwrap();
+        assert_eq!(
+            changes,
+            vec!["[sentinel] never_act_on removes \"dbus-broker.service\" (now)"]
+        );
+        assert!(!d.policy.is_protected(500, "dbus-broker.service"));
+        assert!(d.policy.is_protected(500, "systemd-logind.service"));
+        let changes = d
+            .load_generation(
+                "gen-0025",
+                &same_pack(),
+                Some("never_act_on = [\"systemd-*.service\", \"dbus-broker.service\"]\n"),
+                None,
+                kernel_arc(),
+            )
+            .unwrap();
+        assert_eq!(
+            changes,
+            vec!["[sentinel] never_act_on adds \"dbus-broker.service\" (after reboot)"]
+        );
+        assert!(!d.policy.is_protected(500, "dbus-broker.service"));
+    }
+
+    #[test]
+    fn removing_a_bpf_loader_revokes_it_in_the_kernel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        d.config.bpf_loaders = vec!["/usr/bin/a".to_string(), "/usr/bin/b".to_string()];
+        d.config_latest = d.config.clone();
+        let kernel = kernel_arc();
+        let changes = d
+            .load_generation(
+                "gen-0026",
+                &same_pack(),
+                Some("bpf_loaders = [\"/usr/bin/a\"]\n"),
+                None,
+                kernel.clone(),
+            )
+            .unwrap();
+        assert_eq!(
+            changes,
+            vec!["[sentinel] bpf_loaders removes \"/usr/bin/b\" (now)"]
+        );
+        assert!(kernel
+            .lock()
+            .unwrap()
+            .recorded()
+            .contains(&"revoke_loaders /usr/bin/a".to_string()));
+        assert_eq!(d.config.bpf_loaders, vec!["/usr/bin/a".to_string()]);
+
+        let kernel = kernel_arc();
+        let changes = d
+            .load_generation(
+                "gen-0027",
+                &same_pack(),
+                Some("bpf_loaders = [\"/usr/bin/a\", \"/usr/bin/b\"]\n"),
+                None,
+                kernel.clone(),
+            )
+            .unwrap();
+        assert_eq!(
+            changes,
+            vec!["[sentinel] bpf_loaders adds \"/usr/bin/b\" (after reboot)"]
+        );
+        assert!(!kernel
+            .lock()
+            .unwrap()
+            .recorded()
+            .iter()
+            .any(|c| c.starts_with("revoke_loaders")));
+        assert_eq!(d.config.bpf_loaders, vec!["/usr/bin/a".to_string()]);
+    }
+
+    #[test]
+    fn a_shorter_service_freeze_timeout_pulls_existing_deadlines_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        with_run(&mut d, tmp.path());
+        k.pid_cgroups.insert(200, SERVICE.to_string());
+        d.on_event(&exec_event(200), k.as_mut());
+        let id = d.quarantines.list()[0].alert_id.clone();
+        assert_eq!(
+            d.quarantines.get(&id).unwrap().deadline_ns,
+            Some(30_000_000_000)
+        );
+        let changes = d
+            .load_generation(
+                "gen-0028",
+                &same_pack(),
+                Some("service_freeze_timeout = \"10s\"\n"),
+                None,
+                kernel_arc(),
+            )
+            .unwrap();
+        assert_eq!(
+            changes,
+            vec!["[sentinel] service_freeze_timeout 30s → 10s (now)"]
+        );
+        assert_eq!(
+            d.quarantines.get(&id).unwrap().deadline_ns,
+            Some(10_000_000_000)
+        );
+        assert_eq!(
+            d.run.as_ref().unwrap().records().0[&id].deadline_ns,
+            Some(10_000_000_000),
+            "the record follows"
+        );
+    }
+
+    #[test]
+    fn a_failed_live_write_refuses_the_load_with_the_rules_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        // FakeKernel has private fields: no struct-update literal from here.
+        let mut fake = FakeKernel::default();
+        fake.fail_all_prefixed = Some("set_lockdown_after".to_string());
+        let kernel: std::sync::Arc<std::sync::Mutex<Box<dyn Kernel>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Box::new(fake)));
+        let errs = d
+            .load_generation(
+                "gen-0029",
+                &files("p.toml", NEW_PACK),
+                Some("lockdown_after = \"3s\"\n"),
+                None,
+                kernel.clone(),
+            )
+            .unwrap_err();
+        assert!(
+            errs[0].starts_with("live config: lockdown_after"),
+            "{errs:?}"
+        );
+        assert_eq!(d.config.lockdown_after, "5s");
+        assert_eq!(d.rules.rules.len(), 2, "the rules were not swapped");
+        assert!(!kernel
+            .lock()
+            .unwrap()
+            .recorded()
+            .iter()
+            .any(|c| c.starts_with("swap_rules")));
+        assert_ne!(d.generation, "gen-0029");
+        let alerts = d.read_view().alerts;
+        let a = alerts
+            .iter()
+            .find(|a| a.rule == "live-config-failed")
+            .expect("a failed live write is alerted");
+        assert_eq!(a.severity, "critical");
     }
 
     /// An event the kernel marked as a self-guard event. The zeroed exec

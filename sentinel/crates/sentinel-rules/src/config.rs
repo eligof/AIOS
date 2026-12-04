@@ -210,3 +210,29 @@ pub fn validate(c: &SentinelConfig) -> Vec<String> {
 
     e
 }
+
+/// What a running daemon may put in force from `new` while it enforces
+/// `enforced` (S5 §2.4): only what can make Sentinel stricter -- a shorter
+/// `lockdown_after` or `service_freeze_timeout`, and the `never_act_on` and
+/// `bpf_loaders` entries of `enforced` that `new` still lists. Everything
+/// else keeps its enforced value until the next boot. Never looser than
+/// `enforced`, and `diff::diff_config` words exactly these changes "(now)".
+pub fn tighten(enforced: &SentinelConfig, new: &SentinelConfig) -> SentinelConfig {
+    let mut out = enforced.clone();
+    out.lockdown_after = shorter(&enforced.lockdown_after, &new.lockdown_after);
+    out.service_freeze_timeout = shorter(
+        &enforced.service_freeze_timeout,
+        &new.service_freeze_timeout,
+    );
+    out.never_act_on.retain(|e| new.never_act_on.contains(e));
+    out.bpf_loaders.retain(|e| new.bpf_loaders.contains(e));
+    out
+}
+
+/// `new` when it parses and is strictly shorter, else `enforced`.
+fn shorter(enforced: &str, new: &str) -> String {
+    match (parse_duration_ms(enforced), parse_duration_ms(new)) {
+        (Ok(e), Ok(n)) if n < e => new.to_string(),
+        _ => enforced.to_string(),
+    }
+}

@@ -1,4 +1,4 @@
-use sentinel_rules::config::{parse, validate, Beacon, SentinelConfig};
+use sentinel_rules::config::{parse, tighten, validate, Beacon, SentinelConfig};
 
 #[test]
 fn empty_config_is_the_documented_defaults() {
@@ -135,4 +135,87 @@ fn service_freeze_timeout_parses_from_toml() {
     let c = parse("service_freeze_timeout = \"2m\"\n").expect("parses");
     assert_eq!(c.service_freeze_timeout, "2m");
     assert!(validate(&c).is_empty());
+}
+
+#[test]
+fn tighten_takes_only_what_is_stricter() {
+    let enforced = SentinelConfig {
+        lockdown_after: "10s".into(),
+        never_act_on: vec!["a.service".into(), "b.service".into()],
+        bpf_loaders: vec!["/x".into(), "/y".into()],
+        service_freeze_timeout: "1m".into(),
+        ..Default::default()
+    };
+    let new = SentinelConfig {
+        lockdown_after: "20s".into(),
+        never_act_on: vec!["b.service".into(), "c.service".into()],
+        bpf_loaders: vec!["/y".into(), "/z".into()],
+        service_freeze_timeout: "20s".into(),
+        storm_brake: 99,
+        enable: false,
+        ..Default::default()
+    };
+    let t = tighten(&enforced, &new);
+    assert_eq!(
+        t.lockdown_after, "10s",
+        "a longer lockdown_after waits for a reboot"
+    );
+    assert_eq!(t.service_freeze_timeout, "20s");
+    assert_eq!(t.never_act_on, vec!["b.service".to_string()]);
+    assert_eq!(t.bpf_loaders, vec!["/y".to_string()]);
+    assert_eq!(t.storm_brake, enforced.storm_brake);
+    assert!(t.enable);
+    assert_eq!(tighten(&enforced, &enforced), enforced);
+}
+
+#[test]
+fn tighten_changes_exactly_what_the_wording_says_applies_now() {
+    use sentinel_rules::diff::{diff_config, Applies};
+    let old = SentinelConfig {
+        lockdown_after: "10s".into(),
+        never_act_on: vec!["a.service".into(), "b.service".into()],
+        bpf_loaders: vec!["/usr/bin/x".into()],
+        ..Default::default()
+    };
+    let cases = [
+        SentinelConfig {
+            lockdown_after: "5s".into(),
+            ..old.clone()
+        },
+        SentinelConfig {
+            lockdown_after: "20s".into(),
+            ..old.clone()
+        },
+        SentinelConfig {
+            never_act_on: vec!["b.service".into()],
+            ..old.clone()
+        },
+        SentinelConfig {
+            never_act_on: vec!["a.service".into(), "b.service".into(), "c.service".into()],
+            ..old.clone()
+        },
+        SentinelConfig {
+            bpf_loaders: vec![],
+            ..old.clone()
+        },
+        SentinelConfig {
+            service_freeze_timeout: "10s".into(),
+            ..old.clone()
+        },
+        SentinelConfig {
+            service_freeze_timeout: "1m".into(),
+            ..old.clone()
+        },
+        SentinelConfig {
+            storm_brake: 1,
+            enable: false,
+            ..old.clone()
+        },
+    ];
+    for new in cases {
+        let now = diff_config(&old, &new)
+            .iter()
+            .any(|c| c.applies == Applies::Now);
+        assert_eq!(tighten(&old, &new) != old, now, "{new:?}");
+    }
 }

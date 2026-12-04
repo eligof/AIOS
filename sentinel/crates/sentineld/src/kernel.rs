@@ -7,6 +7,10 @@ use sentinel_rules::compile::Tables;
 /// Number of enforcement hooks counted in `LOCKDOWN_COUNTS` (S2's `NHOOKS`).
 pub const NHOOKS: usize = 8;
 
+/// The lowest `lockdown_after` a live change may write (S5 §2.4): below a
+/// second the 500 ms heartbeat would race it.
+pub const MIN_LOCKDOWN_AFTER_NS: u64 = 1_000_000_000;
+
 #[derive(Debug)]
 pub struct KernelError(pub String);
 
@@ -57,6 +61,18 @@ pub trait Kernel: Send {
     /// so every loader mark already given stops counting (S5 §2.4). Called
     /// only when the list shrank.
     fn revoke_loaders(&mut self, keep: &[std::path::PathBuf]) -> Result<(), KernelError>;
+
+    /// Rewrite `CONFIG.lockdown_after_ns`, never below
+    /// [`MIN_LOCKDOWN_AFTER_NS`] (S5 §2.4: live, and only ever lower; the
+    /// caller decides that).
+    fn set_lockdown_after(&mut self, ns: u64) -> Result<(), KernelError>;
+
+    /// Every call made so far, for tests that hold only the trait object.
+    /// `FakeKernel` answers; nothing else records.
+    #[cfg(test)]
+    fn recorded(&self) -> Vec<String> {
+        Vec::new()
+    }
 
     fn quarantine_add(&mut self, cgroup_id: u64) -> Result<(), KernelError>;
     fn quarantine_remove(&mut self, cgroup_id: u64) -> Result<(), KernelError>;
@@ -119,6 +135,8 @@ pub struct FakeKernel {
     /// The loader list after the last `revoke_loaders`, and the generation.
     pub loaders: Vec<std::path::PathBuf>,
     pub loader_gen: u32,
+    /// The last `set_lockdown_after`.
+    pub lockdown_after_ns: u64,
     now_ms: u64,
     next_cgroup_id: u64,
 }
@@ -187,6 +205,15 @@ impl Kernel for FakeKernel {
         self.loaders = keep.to_vec();
         self.loader_gen = sentinel_common::wire::next_loader_gen(self.loader_gen);
         Ok(())
+    }
+    fn set_lockdown_after(&mut self, ns: u64) -> Result<(), KernelError> {
+        self.record(format!("set_lockdown_after {ns}"))?;
+        self.lockdown_after_ns = ns.max(MIN_LOCKDOWN_AFTER_NS);
+        Ok(())
+    }
+    #[cfg(test)]
+    fn recorded(&self) -> Vec<String> {
+        self.calls.clone()
     }
     fn quarantine_add(&mut self, cgroup_id: u64) -> Result<(), KernelError> {
         self.record(format!("quarantine_add {cgroup_id}"))?;
@@ -380,5 +407,24 @@ mod tests {
         k.revoke_loaders(&[]).unwrap();
         assert!(k.loaders.is_empty());
         assert_eq!(k.loader_gen, 2);
+    }
+
+    #[test]
+    fn a_lockdown_after_write_is_recorded_and_floored_at_one_second() {
+        let mut k = FakeKernel::default();
+        k.set_lockdown_after(3_000_000_000).unwrap();
+        assert_eq!(k.lockdown_after_ns, 3_000_000_000);
+        assert_eq!(
+            k.recorded(),
+            vec!["set_lockdown_after 3000000000".to_string()]
+        );
+        k.set_lockdown_after(10).unwrap();
+        assert_eq!(k.lockdown_after_ns, MIN_LOCKDOWN_AFTER_NS);
+        k.fail_all_prefixed = Some("set_lockdown_after".to_string());
+        assert!(k.set_lockdown_after(2_000_000_000).is_err());
+        assert_eq!(
+            k.lockdown_after_ns, MIN_LOCKDOWN_AFTER_NS,
+            "a failed write changes nothing"
+        );
     }
 }

@@ -3,7 +3,7 @@ use aya_ebpf::helpers::{bpf_ktime_get_ns, bpf_loop};
 use sentinel_common::event::{Action, Mode};
 use sentinel_common::facts::Facts;
 use sentinel_common::rule::{eval as rule_match, rule_slot, MAX_RULES};
-use sentinel_common::wire::{KVerdict, RawEvent, CFG_ENFORCE};
+use sentinel_common::wire::{FsId, KVerdict, RawEvent, CFG_ENFORCE};
 
 /// §8.3: lockdown is on when the heartbeat is stale by more than
 /// `lockdown_after_ns`. Before the first heartbeat (0) there is no lockdown.
@@ -20,8 +20,16 @@ pub fn lockdown_active() -> bool {
     now.saturating_sub(hb) > after
 }
 
-pub fn usr_mnt_id() -> u32 {
-    CONFIG.get(0).map(|c| c.usr_mnt_id).unwrap_or(0)
+/// Is a file on filesystem `fs`, reached through mount `mnt_id`, on `/usr`
+/// (S5 §3.1)? By filesystem when the daemon trusts `/usr`'s identity, by
+/// the mount otherwise, as before §3. False before `CONFIG` is written.
+#[inline(always)]
+pub fn on_usr(fs: &FsId, mnt_id: u32) -> bool {
+    match CONFIG.get(0) {
+        Some(c) if c.usr_fs.is_set() => *fs == c.usr_fs,
+        Some(c) => c.usr_mnt_id != 0 && mnt_id == c.usr_mnt_id,
+        None => false,
+    }
 }
 
 pub fn count_lockdown(hook: u32) {

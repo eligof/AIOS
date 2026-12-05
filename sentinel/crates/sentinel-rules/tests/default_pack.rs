@@ -9,13 +9,17 @@ fn pack_dir() -> std::path::PathBuf {
 #[test]
 fn default_pack_loads_validates_and_compiles() {
     let rules = load_dir(&pack_dir()).expect("default pack validates");
-    assert_eq!(rules.len(), 14, "the §5.5 table has 14 rules");
+    assert_eq!(
+        rules.len(),
+        15,
+        "the §5.5 table and S5 §3.5's module-autoload-user"
+    );
 
     let (tables, user) = compile_all(&rules).expect("default pack compiles");
     // 8 kernel rules, 6 user-space rules (exe/ancestors/managed_home, plus
     // env_ld and stdio_socket per spec amendment 8: S2 cannot fill either
     // fact in the kernel, so `ld-preload` (env_ld) is now a user rule too).
-    assert_eq!(tables.rules.len(), 8, "kernel rules");
+    assert_eq!(tables.rules.len(), 9, "kernel rules");
     assert_eq!(user.len(), 6, "user-space rules");
     assert!(tables.rules.len() <= sentinel_common::MAX_RULES);
     assert!(tables.cidrs.len() <= sentinel_common::MAX_CIDRS);
@@ -23,7 +27,16 @@ fn default_pack_loads_validates_and_compiles() {
     // spot checks: the amendment predicates are present and classified right
     assert!(rules
         .iter()
-        .any(|r| r.id == "module-load" && r.match_.any == Some(true)));
+        .any(|r| r.id == "module-load" && r.match_.module_outside_usr == Some(true)));
+    let kernel_ids: Vec<&str> = tables
+        .rules
+        .iter()
+        .map(|k| rules[k.index as usize].id.as_str())
+        .collect();
+    assert!(
+        kernel_ids.contains(&"module-autoload-user"),
+        "{kernel_ids:?}"
+    );
     let user_ids: Vec<&str> = user
         .iter()
         .map(|u| rules[u.index as usize].id.as_str())

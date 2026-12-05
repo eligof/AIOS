@@ -1,6 +1,6 @@
 //! Reading /proc, behind a trait (spec §7, §17.7).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// One process as the daemon knows it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -20,14 +20,6 @@ pub trait ProcSource: Send {
     fn read(&self, pid: u32) -> Option<Proc>;
     /// Every pid currently alive (the start-up scan).
     fn pids(&self) -> Vec<u32>;
-    /// `LD_PRELOAD` or `LD_LIBRARY_PATH` in the environment (`F_ENV_LD`).
-    fn has_env_ld(&self, pid: u32) -> bool;
-    /// fd 0, 1 or 2 is a NETWORK (inet/inet6, TCP or UDP) socket
-    /// (`F_STDIO_SOCKET`). AF_UNIX (journald's stream, which systemd hands
-    /// to every service), netlink and the like are not. A reverse shell
-    /// relayed over a local AF_UNIX socket is out of scope: this fact is
-    /// about a shell wired straight to the network.
-    fn has_stdio_socket(&self, pid: u32) -> bool;
     /// The canonical form of an absolute path (symlinks and `..` resolved),
     /// or `None` if it cannot be resolved (gone, unreadable). Exec rules
     /// match on this, so `/bin/sh` and `/usr/bin/../bin/bash` cannot dodge a
@@ -35,10 +27,22 @@ pub trait ProcSource: Send {
     fn canonical_path(&self, _path: &str) -> Option<String> {
         None
     }
-    /// The process's current directory (`/proc/<pid>/cwd`), best effort:
-    /// `None` when the process is gone or unreadable.
-    fn cwd(&self, _pid: u32) -> Option<String> {
+    /// The path `/proc/<pid>/exe` shows: the kernel's own name for the image
+    /// a live process runs (review F3); `None` once it is gone.
+    fn exe_link(&self, _pid: u32) -> Option<String> {
         None
+    }
+    /// Whether `path`, followed here, is the file `id` names: the same
+    /// `FileId`, or on overlayfs the same inode -- `statx` reports another
+    /// device there than the kernel's (S5 §1 spike row f).
+    fn is_file(&self, _path: &str, _id: &sentinel_common::wire::FileId) -> bool {
+        false
+    }
+    /// Whether `path`, followed here, is on the filesystem `fs` -- on
+    /// overlayfs any file of one, as `statx` reports another device there.
+    /// For a check record, which carries the image's filesystem only.
+    fn is_on(&self, _path: &str, _fs: &sentinel_common::wire::FsId) -> bool {
+        false
     }
 }
 
@@ -91,37 +95,88 @@ pub fn argv_from_cmdline(raw: &[u8]) -> String {
         .join(" ")
 }
 
-/// `LD_PRELOAD=` or `LD_LIBRARY_PATH=` at the start of a NUL-separated entry.
-pub fn environ_has_ld(raw: &[u8]) -> bool {
-    raw.split(|b| *b == 0)
-        .any(|e| e.starts_with(b"LD_PRELOAD=") || e.starts_with(b"LD_LIBRARY_PATH="))
+/// The libraries an environment asks the dynamic loader to load into the
+/// process (S5 §3.2): every entry of `LD_PRELOAD=` (separated by spaces or
+/// colons) and of `LD_AUDIT=` (colons), in order. The variable is matched
+/// at the start of a NUL-separated entry only. Every occurrence of a
+/// variable counts (review F2): ld.so takes the last `LD_PRELOAD` and every
+/// `LD_AUDIT`, so reading them all never misses what it loads, and a
+/// duplicate is suspicious in itself.
+pub fn ld_libraries(env: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    for e in env.split(|b| *b == 0) {
+        let (val, seps): (&[u8], &[u8]) = if let Some(v) = e.strip_prefix(b"LD_PRELOAD=") {
+            (v, b" :")
+        } else if let Some(v) = e.strip_prefix(b"LD_AUDIT=") {
+            (v, b":")
+        } else {
+            continue;
+        };
+        out.extend(
+            val.split(|b| seps.contains(b))
+                .filter(|l| !l.is_empty())
+                .map(|l| String::from_utf8_lossy(l).into_owned()),
+        );
+    }
+    out
 }
 
-/// The slice of `raw` to hand to [`environ_has_ld`] for the "first 4 KiB
-/// of environ" scan the spec describes (§4). A raw byte-offset cut at
-/// `window` would slice straight through whichever entry happens to sit
-/// on the boundary, e.g. turning a real `LD_PRELOAD=/tmp/evil.so` into a
-/// truncated `LD_PRELOA` with no `=` -- a false negative on exactly the
-/// thing this flag exists to catch. Instead: include every COMPLETE
-/// entry that STARTS before `window` (even one that extends past it),
-/// and exclude any entry that starts at or after `window`. If the naive
-/// `window`-byte prefix contains no `\0` at all, there is not even one
-/// entry boundary to trust, so the result is empty.
-pub fn environ_window(raw: &[u8], window: usize) -> &[u8] {
-    let cap = raw.len().min(window);
-    if !raw[..cap].contains(&0) {
-        return &[];
+/// The directories of every `LD_LIBRARY_PATH` in the environment, in order
+/// (review F2: ld.so searches the last one, the first was read); an empty
+/// entry is the current directory.
+pub fn ld_search_dirs(env: &[u8]) -> Vec<String> {
+    env.split(|b| *b == 0)
+        .filter_map(|e| e.strip_prefix(b"LD_LIBRARY_PATH="))
+        .flat_map(|v| v.split(|b| *b == b':' || *b == b';'))
+        .map(|d| String::from_utf8_lossy(d).into_owned())
+        .collect()
+}
+
+/// Is `p` an absolute path under `/usr/` once `.` and `..` are resolved
+/// lexically (the generation's read-only `/usr`: nothing can be planted
+/// there)? `$ORIGIN` never is: it expands to the program's directory, any
+/// number of components (`/` included), so a `..` after it cannot be
+/// counted. `$LIB` and `$PLATFORM` are one component each.
+fn under_usr(p: &str) -> bool {
+    if !p.starts_with('/') || p.contains("$ORIGIN") || p.contains("${ORIGIN}") {
+        return false;
     }
-    let mut end = 0usize;
-    let mut next_start = 0usize;
-    for entry in raw.split(|&b| b == 0) {
-        if next_start >= window {
-            break;
+    let mut parts: Vec<&str> = Vec::new();
+    for c in p.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            c => parts.push(c),
         }
-        end = next_start + entry.len();
-        next_start = end + 1;
     }
-    &raw[..end.min(raw.len())]
+    parts.len() >= 2 && parts[0] == "usr"
+}
+
+/// Does an environment make the dynamic loader load a library from outside
+/// `/usr` (S5 §3.2, `env_ld`)? A name with a `/` does unless it is under
+/// `/usr/` (a relative or `$ORIGIN` name does); a bare name is searched
+/// for, so it does when a directory of any `LD_LIBRARY_PATH` lies outside
+/// `/usr`.
+/// `LD_LIBRARY_PATH` alone loads nothing. fakeroot, gamemode and MangoHud
+/// preload from `/usr`: quiet. The input is any NUL-separated environment
+/// block: the exec-commit record's 4 KiB window (S5 §3.2).
+pub fn ld_outside_usr(env: &[u8]) -> bool {
+    let libs = ld_libraries(env);
+    if libs.is_empty() {
+        return false;
+    }
+    let search_outside = ld_search_dirs(env)
+        .iter()
+        .any(|d| !under_usr(&format!("{d}/x")));
+    libs.iter().any(|l| {
+        if l.contains('/') {
+            !under_usr(l)
+        } else {
+            search_outside
+        }
+    })
 }
 
 /// The real `/proc`.
@@ -199,77 +254,54 @@ impl ProcSource for RealProc {
         out
     }
 
-    fn has_env_ld(&self, pid: u32) -> bool {
-        // Only the first 4 KiB, as the spec's env_ld flag describes (§4);
-        // `environ_window` keeps that bound without chopping an entry
-        // that straddles it.
-        match Self::read_bytes(pid, "environ") {
-            Some(raw) => environ_has_ld(environ_window(&raw, 4096)),
-            None => false,
-        }
-    }
-
-    fn cwd(&self, pid: u32) -> Option<String> {
-        std::fs::read_link(format!("/proc/{pid}/cwd"))
-            .ok()
-            .map(|p| p.to_string_lossy().into_owned())
-    }
-
     fn canonical_path(&self, path: &str) -> Option<String> {
         std::fs::canonicalize(path)
             .ok()
             .map(|p| p.to_string_lossy().into_owned())
     }
 
-    fn has_stdio_socket(&self, pid: u32) -> bool {
-        let inodes: HashSet<u64> = (0..3)
-            .filter_map(|fd| std::fs::read_link(format!("/proc/{pid}/fd/{fd}")).ok())
-            .filter_map(|t| socket_inode(&t.to_string_lossy()))
-            .collect();
-        if inodes.is_empty() {
-            return false;
-        }
-        // The pid's own network namespace tables, not ours.
-        ["tcp", "tcp6", "udp", "udp6"].iter().any(|t| {
-            std::fs::read_to_string(format!("/proc/{pid}/net/{t}"))
-                .map(|text| inet_inodes(&text).iter().any(|i| inodes.contains(i)))
-                .unwrap_or(false)
-        })
+    fn exe_link(&self, pid: u32) -> Option<String> {
+        std::fs::read_link(format!("/proc/{pid}/exe"))
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned())
     }
-}
 
-/// The inode out of an fd symlink target such as `socket:[21577]`.
-/// Anything else (`/dev/null`, `pipe:[..]`, `anon_inode:..`) is `None`.
-pub fn socket_inode(target: &str) -> Option<u64> {
-    target
-        .strip_prefix("socket:[")?
-        .strip_suffix(']')?
-        .parse()
-        .ok()
-}
+    fn is_file(&self, path: &str, id: &sentinel_common::wire::FileId) -> bool {
+        let p = std::path::Path::new(path);
+        match sentinel_sys::fileid::of_path(p) {
+            Ok(f) if f == *id => true,
+            Ok(f) => {
+                f.ino == id.ino
+                    && id.kind == sentinel_common::wire::FILE_ID_DEV
+                    && sentinel_sys::fileid::on_overlayfs(p).unwrap_or(false)
+            }
+            Err(_) => false,
+        }
+    }
 
-/// The socket inodes listed in a `/proc/net/{tcp,tcp6,udp,udp6}` table.
-/// The first line is a header; `inode` is the 10th whitespace-separated
-/// column (`sl local rem st tx:rx tr:when retrnsmt uid timeout inode ..`).
-/// Malformed lines are skipped.
-pub fn inet_inodes(table_text: &str) -> HashSet<u64> {
-    table_text
-        .lines()
-        .skip(1)
-        .filter_map(|l| l.split_whitespace().nth(9)?.parse().ok())
-        .collect()
+    fn is_on(&self, path: &str, fs: &sentinel_common::wire::FsId) -> bool {
+        let p = std::path::Path::new(path);
+        match sentinel_sys::fileid::of_path(p) {
+            Ok(f) if f.fs() == *fs => true,
+            Ok(_) => {
+                fs.kind == sentinel_common::wire::FILE_ID_DEV
+                    && sentinel_sys::fileid::on_overlayfs(p).unwrap_or(false)
+            }
+            Err(_) => false,
+        }
+    }
 }
 
 /// A `ProcSource` built from literals, for tests.
 #[derive(Default)]
 pub struct FakeProc {
     pub procs: HashMap<u32, Proc>,
-    pub env_ld: HashSet<u32>,
-    pub stdio_socket: HashSet<u32>,
     /// Spelling -> canonical path, for `canonical_path`.
     pub canonical: HashMap<String, String>,
-    /// pid -> current directory, for `cwd`.
-    pub cwds: HashMap<u32, String>,
+    /// pid -> what `/proc/<pid>/exe` shows, for `exe_link`.
+    pub exes: HashMap<u32, String>,
+    /// path -> the file it names, for `is_file`.
+    pub files: HashMap<String, sentinel_common::wire::FileId>,
 }
 
 impl FakeProc {
@@ -287,17 +319,17 @@ impl ProcSource for FakeProc {
         v.sort_unstable();
         v
     }
-    fn has_env_ld(&self, pid: u32) -> bool {
-        self.env_ld.contains(&pid)
-    }
-    fn has_stdio_socket(&self, pid: u32) -> bool {
-        self.stdio_socket.contains(&pid)
-    }
     fn canonical_path(&self, path: &str) -> Option<String> {
         self.canonical.get(path).cloned()
     }
-    fn cwd(&self, pid: u32) -> Option<String> {
-        self.cwds.get(&pid).cloned()
+    fn exe_link(&self, pid: u32) -> Option<String> {
+        self.exes.get(&pid).cloned()
+    }
+    fn is_file(&self, path: &str, id: &sentinel_common::wire::FileId) -> bool {
+        self.files.get(path) == Some(id)
+    }
+    fn is_on(&self, path: &str, fs: &sentinel_common::wire::FsId) -> bool {
+        self.files.get(path).map(|f| f.fs()) == Some(*fs)
     }
 }
 
@@ -331,12 +363,138 @@ mod tests {
     }
 
     #[test]
-    fn env_ld_is_set_by_either_variable() {
-        assert!(environ_has_ld(b"PATH=/usr/bin\0LD_PRELOAD=/tmp/x.so\0"));
-        assert!(environ_has_ld(b"LD_LIBRARY_PATH=/tmp\0"));
-        assert!(!environ_has_ld(b"PATH=/usr/bin\0HOME=/root\0"));
-        // Must match only at the start of a variable, never inside a value.
-        assert!(!environ_has_ld(b"NOTE=see LD_PRELOAD docs\0"));
+    fn a_preload_or_audit_library_outside_usr_is_env_ld() {
+        assert!(ld_outside_usr(b"PATH=/usr/bin\0LD_PRELOAD=/tmp/x.so\0"));
+        assert!(ld_outside_usr(b"LD_AUDIT=/home/u/a.so\0"));
+        assert!(
+            ld_outside_usr(b"LD_PRELOAD=/usr/lib/a.so /tmp/b.so\0"),
+            "the second"
+        );
+        assert!(
+            ld_outside_usr(b"LD_PRELOAD=/usr/lib/a.so:./b.so\0"),
+            "relative"
+        );
+        assert!(ld_outside_usr(b"LD_PRELOAD=$ORIGIN/x.so\0"));
+        assert!(
+            ld_outside_usr(b"LD_PRELOAD=/usr/../tmp/x.so\0"),
+            "resolved lexically"
+        );
+        assert!(
+            ld_outside_usr(b"LD_LIBRARY_PATH=/tmp/l\0LD_PRELOAD=libx.so\0"),
+            "a bare name searched for outside /usr"
+        );
+    }
+
+    #[test]
+    fn what_fakeroot_gamemode_and_mangohud_set_is_quiet() {
+        assert!(!ld_outside_usr(
+            b"LD_LIBRARY_PATH=/usr/lib/libfakeroot:/usr/lib64/libfakeroot\0LD_PRELOAD=libfakeroot.so\0"
+        ));
+        assert!(!ld_outside_usr(b"LD_PRELOAD=libgamemodeauto.so.0\0"));
+        assert!(!ld_outside_usr(
+            b"LD_PRELOAD=/usr/$LIB/mangohud/libMangoHud_shim.so\0"
+        ));
+        assert!(
+            !ld_outside_usr(b"LD_LIBRARY_PATH=/tmp\0"),
+            "a search path alone loads nothing"
+        );
+        assert!(!ld_outside_usr(b"PATH=/usr/bin\0HOME=/root\0"));
+        // The variable name, at the start of an entry, never inside a value.
+        assert!(!ld_outside_usr(b"NOTE=see LD_PRELOAD=/tmp/x docs\0"));
+        assert!(!ld_outside_usr(b"MY_LD_PRELOAD=/tmp/x.so\0"));
+    }
+
+    #[test]
+    fn the_libraries_are_split_as_the_loader_splits_them() {
+        assert_eq!(
+            ld_libraries(b"LD_PRELOAD=a.so b.so:c.so\0LD_AUDIT=d.so:e.so\0X=1\0"),
+            vec!["a.so", "b.so", "c.so", "d.so", "e.so"]
+        );
+        assert!(ld_libraries(b"LD_PRELOAD=\0").is_empty());
+    }
+
+    // Review F2: ld.so takes the LAST LD_LIBRARY_PATH and LD_PRELOAD (and
+    // every LD_AUDIT); the first was read. Every occurrence counts now.
+    #[test]
+    fn a_duplicate_search_path_counts_whichever_comes_last() {
+        assert!(
+            ld_outside_usr(
+                b"LD_LIBRARY_PATH=/usr/lib\0LD_LIBRARY_PATH=/run/s3p/lib\0LD_PRELOAD=libs3probe.so\0"
+            ),
+            "the review's repro: ld.so searches the last one"
+        );
+        assert!(
+            ld_outside_usr(
+                b"LD_LIBRARY_PATH=/run/s3p/lib\0LD_LIBRARY_PATH=/usr/lib\0LD_PRELOAD=libs3probe.so\0"
+            ),
+            "the other order: a duplicate counts whichever way round"
+        );
+        assert!(!ld_outside_usr(
+            b"LD_LIBRARY_PATH=/usr/lib\0LD_LIBRARY_PATH=/usr/lib64\0LD_PRELOAD=libx.so\0"
+        ));
+        assert_eq!(
+            ld_search_dirs(b"LD_LIBRARY_PATH=/a:/b\0X=1\0LD_LIBRARY_PATH=/c;/d\0"),
+            vec!["/a", "/b", "/c", "/d"]
+        );
+        assert!(ld_search_dirs(b"PATH=/usr/bin\0").is_empty());
+    }
+
+    #[test]
+    fn a_duplicate_preload_or_audit_counts_every_occurrence() {
+        for env in [
+            &b"LD_PRELOAD=/usr/lib/a.so\0LD_PRELOAD=/tmp/b.so\0"[..],
+            b"LD_PRELOAD=/tmp/b.so\0LD_PRELOAD=/usr/lib/a.so\0",
+            b"LD_AUDIT=/usr/lib/a.so\0LD_AUDIT=/tmp/b.so\0",
+            b"LD_AUDIT=/tmp/b.so\0LD_AUDIT=/usr/lib/a.so\0",
+        ] {
+            assert!(ld_outside_usr(env), "{}", String::from_utf8_lossy(env));
+        }
+        assert!(!ld_outside_usr(
+            b"LD_PRELOAD=/usr/lib/a.so\0LD_PRELOAD=/usr/lib/b.so\0"
+        ));
+    }
+
+    #[test]
+    fn dots_are_resolved_before_a_path_is_judged() {
+        for (env, outside) in [
+            (&b"LD_PRELOAD=/usr/../tmp/x.so\0"[..], true),
+            (b"LD_PRELOAD=/usr/lib/../../tmp/x.so\0", true),
+            (b"LD_PRELOAD=/usr/lib/../../usr/lib/x.so\0", false),
+            (b"LD_PRELOAD=//usr/./lib//x.so\0", false),
+            (b"LD_PRELOAD=/../usr/lib/x.so\0", false),
+            (b"LD_PRELOAD=/usr\0", true),
+            (
+                b"LD_LIBRARY_PATH=/usr/lib/../../tmp\0LD_PRELOAD=libx.so\0",
+                true,
+            ),
+            (
+                b"LD_LIBRARY_PATH=/usr/lib/./x/..\0LD_PRELOAD=libx.so\0",
+                false,
+            ),
+        ] {
+            assert_eq!(
+                ld_outside_usr(env),
+                outside,
+                "{}",
+                String::from_utf8_lossy(env)
+            );
+        }
+    }
+
+    #[test]
+    fn an_origin_token_is_never_under_usr() {
+        // $ORIGIN expands to the program's directory -- any number of
+        // components, "/" included -- so `..` after it cannot be counted.
+        for env in [
+            &b"LD_PRELOAD=/usr/lib/$ORIGIN/../../tmp/x.so\0"[..],
+            b"LD_PRELOAD=/usr/lib/${ORIGIN}/x.so\0",
+            b"LD_LIBRARY_PATH=/usr/$ORIGIN\0LD_PRELOAD=libx.so\0",
+        ] {
+            assert!(ld_outside_usr(env), "{}", String::from_utf8_lossy(env));
+        }
+        // $LIB and $PLATFORM are one component each: MangoHud stays quiet.
+        assert!(!ld_outside_usr(b"LD_PRELOAD=/usr/${LIB}/mangohud/x.so\0"));
+        assert!(!ld_outside_usr(b"LD_PRELOAD=/usr/lib/$PLATFORM/x.so\0"));
     }
 
     #[test]
@@ -357,65 +515,12 @@ mod tests {
     }
 
     #[test]
-    fn fake_proc_reports_the_configured_facts() {
-        let mut p = FakeProc::default();
-        p.env_ld.insert(7);
-        p.stdio_socket.insert(7);
-        assert!(p.has_env_ld(7));
-        assert!(p.has_stdio_socket(7));
-        assert!(!p.has_env_ld(8));
-        assert!(!p.has_stdio_socket(8));
-    }
-
-    #[test]
     fn real_proc_reads_this_process() {
         let me = std::process::id();
         let p = RealProc.read(me).expect("own /proc entry");
         assert_eq!(p.pid, me);
         assert!(!p.exe.is_empty(), "exe should resolve for the test binary");
         assert!(RealProc.pids().contains(&me));
-    }
-
-    // Review finding 1: a hard byte cut at the window boundary can chop a
-    // genuine LD_PRELOAD entry in half, producing a false negative. Pin
-    // that it survives intact when it straddles the boundary: a filler
-    // entry ending at offset 4090, then the real entry running from 4091
-    // to past 4096.
-    #[test]
-    fn environ_window_completes_an_entry_that_straddles_the_boundary() {
-        let mut raw = vec![b'A'; 4090];
-        raw.push(0); // filler entry ends at offset 4090
-        raw.extend_from_slice(b"LD_PRELOAD=/tmp/evil.so"); // starts at 4091
-        raw.push(0);
-        assert!(
-            environ_has_ld(environ_window(&raw, 4096)),
-            "an entry starting before the window must be seen in full, even past it"
-        );
-    }
-
-    // Complement of the above: an entry that begins entirely after the
-    // window must stay out of scope, since the spec deliberately bounds
-    // the scan to the first 4 KiB.
-    #[test]
-    fn environ_window_excludes_an_entry_that_starts_after_the_boundary() {
-        let mut raw = vec![b'A'; 4090];
-        raw.push(0); // filler #1 ends at offset 4090
-        raw.extend_from_slice(&[b'B'; 10]); // filler #2: 4091..4101
-        raw.push(0); // filler #2 ends at offset 4101
-        raw.extend_from_slice(b"LD_PRELOAD=/tmp/x.so"); // starts at 4102
-        raw.push(0);
-        assert!(
-            !environ_has_ld(environ_window(&raw, 4096)),
-            "an entry starting at or after the window must not be seen at all"
-        );
-    }
-
-    // Pins the prefix-only semantics `env_ld_is_set_by_either_variable`
-    // already covers for "mentioned inside a value", extended to "a
-    // variable name that merely contains LD_PRELOAD as a substring".
-    #[test]
-    fn environ_has_ld_requires_the_variable_name_as_a_prefix() {
-        assert!(!environ_has_ld(b"MY_LD_PRELOAD=x\0"));
     }
 
     // Review finding 2: a hybrid host's legacy v1 cgroup lines
@@ -444,46 +549,6 @@ mod tests {
         assert_eq!(unit_from_cgroup("12:pids:/user.slice\n"), "");
     }
 
-    const TCP: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
-   0: 010B4D0A:0035 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 21577 1 0000000000000000 100 0 0 10 5
-   1: 0100007F:8427 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 59712 1 0000000000000000 100 0 0 10 0
-";
-    const TCP6: &str = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
-   0: 01C7062A003197724B0294DBB3E31BBC:E732 D04C0120002A00BC00000000DA010000:01BB 01 00000000:00000000 02:00000FAD 00000000  1000        0 2636916 2 0000000000000000 21 4 0 10 -1
-";
-
-    #[test]
-    fn inet_inodes_reads_the_inode_column_of_tcp_and_tcp6() {
-        assert_eq!(inet_inodes(TCP), HashSet::from([21577, 59712]));
-        assert_eq!(inet_inodes(TCP6), HashSet::from([2636916]));
-    }
-
-    #[test]
-    fn inet_inodes_skips_the_header_and_junk() {
-        assert!(inet_inodes("").is_empty());
-        assert!(inet_inodes("  sl  local_address rem_address st\n").is_empty());
-        assert!(inet_inodes("hdr\n   0: short line\n").is_empty());
-    }
-
-    #[test]
-    fn socket_inode_parses_only_socket_targets() {
-        assert_eq!(socket_inode("socket:[21577]"), Some(21577));
-        assert_eq!(socket_inode("pipe:[21577]"), None);
-        assert_eq!(socket_inode("/dev/null"), None);
-        assert_eq!(socket_inode("socket:[x]"), None);
-        assert_eq!(socket_inode("socket:[12"), None);
-    }
-
-    #[test]
-    fn an_af_unix_stdio_socket_is_not_in_the_inet_tables() {
-        // journald's stream: a socket inode that no tcp/udp table lists.
-        let unix_inode = socket_inode("socket:[88888]").unwrap();
-        assert!(!inet_inodes(TCP).contains(&unix_inode));
-        assert!(!inet_inodes(TCP6).contains(&unix_inode));
-        let tcp_inode = socket_inode("socket:[59712]").unwrap();
-        assert!(inet_inodes(TCP).contains(&tcp_inode));
-    }
-
     #[test]
     fn real_proc_canonicalizes_symlinked_and_dotdot_spellings() {
         let dir = std::env::temp_dir().join(format!("sentineld-canon-{}", std::process::id()));
@@ -499,21 +564,5 @@ mod tests {
         }
         assert_eq!(RealProc.canonical_path("/nonexistent/sentineld/x"), None);
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn real_proc_reads_its_own_cwd() {
-        let want = std::env::current_dir().unwrap();
-        assert_eq!(
-            RealProc.cwd(std::process::id()).as_deref(),
-            Some(want.to_string_lossy().as_ref())
-        );
-        assert_eq!(RealProc.cwd(u32::MAX), None);
-    }
-
-    #[test]
-    fn real_proc_stdio_socket_is_false_for_a_plain_process() {
-        // The test harness's own stdio is a pipe or a tty, never an inet socket.
-        assert!(!RealProc.has_stdio_socket(std::process::id()));
     }
 }

@@ -3,26 +3,28 @@
 use std::collections::HashSet;
 
 use sentinel_common::event::EventKind;
-use sentinel_common::facts::{Facts, F_DELETED, F_ENV_LD, F_MEMFD, F_STDIO_SOCKET, G_FLAGS};
-use sentinel_common::wire::{EventHeader, KVerdict, RawEvent};
+use sentinel_common::facts::{
+    Facts, F_DELETED, F_ENV_LD, F_MEMFD, F_OUTSIDE_USR, F_STDIO_SOCKET, F_USERNS_FS, G_FLAGS,
+};
+use sentinel_common::wire::{
+    EventHeader, ExecCommit, ExecPayload, FileId, KVerdict, RawEvent, ENV_WINDOW,
+};
 use sentinel_rules::matcher::ResolvedEvent;
 
-use crate::proc::ProcSource;
+use crate::proc::{argv_from_cmdline, ProcSource};
 use crate::table::Table;
 
-/// The manifest-managed home targets (Base ISO §4.4), which `sentineld` fills
-/// from the rendered home binds. `managed_home = true` holds for these paths
-/// (spec amendment 5).
-///
-/// A file entry matches exactly. A directory entry (written with a trailing
-/// `/`) matches the directory itself and everything beneath it: persistence is
-/// the creation of a new file inside a bound directory, which fails with
-/// EROFS on a path the list never names exactly.
+/// The manifest-managed home targets (Base ISO §4.4), from the rendered home
+/// binds file, and the identity each has while its bind is in place (S5
+/// §3.3): `managed_home = true` holds for a write the mount with that root
+/// refused, whatever path, symlink or namespace led there.
 #[derive(Debug, Clone, Default)]
 pub struct HomeBinds {
     files: HashSet<String>,
     /// Directory entries without their trailing slash.
     dirs: Vec<String>,
+    /// Each target whose bind is in place, by its root's identity.
+    ids: std::collections::HashMap<FileId, String>,
 }
 
 impl HomeBinds {
@@ -36,7 +38,7 @@ impl HomeBinds {
             }
             match line.strip_suffix('/') {
                 Some(dir) if !dir.is_empty() => b.dirs.push(dir.to_string()),
-                Some(_) => {} // a bare "/" would match every path
+                Some(_) => {} // a bare "/" is no bind
                 None => {
                     b.files.insert(line.to_string());
                 }
@@ -45,50 +47,36 @@ impl HomeBinds {
         b
     }
 
-    pub fn contains(&self, path: &str) -> bool {
-        self.files.contains(path)
-            || self.dirs.iter().any(|d| {
-                path.strip_prefix(d.as_str())
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-            })
+    /// Every target, sorted: what the kernel side looks up (S5 §3.3).
+    pub fn targets(&self) -> Vec<String> {
+        let mut t: Vec<String> = self.files.iter().chain(&self.dirs).cloned().collect();
+        t.sort();
+        t
     }
-}
 
-/// `path` as an absolute, lexically normalised path: a relative one is
-/// joined onto `cwd`, then `//` collapses, `.` drops and `..` pops a
-/// component (never above `/`). The filesystem is not touched: the file a
-/// write was refused on may not exist. `None` for a relative path with no
-/// known cwd (it cannot be placed, so it must not match anything) and for
-/// an empty one.
-pub fn normalize_path(path: &str, cwd: Option<&str>) -> Option<String> {
-    if path.is_empty() {
-        return None;
+    /// The binds in place now, as `(target, identity of its root)`.
+    pub fn set_ids(&mut self, found: Vec<(String, FileId)>) {
+        self.ids = found.into_iter().map(|(t, id)| (id, t)).collect();
     }
-    let joined;
-    let full = if path.starts_with('/') {
-        path
-    } else {
-        let cwd = cwd.filter(|c| c.starts_with('/'))?;
-        joined = format!("{cwd}/{path}");
-        &joined
-    };
-    let mut parts: Vec<&str> = Vec::new();
-    for c in full.split('/') {
-        match c {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            c => parts.push(c),
-        }
+
+    /// The target whose bind's root has identity `id`.
+    pub fn bind_of(&self, id: &FileId) -> Option<&str> {
+        self.ids.get(id).map(String::as_str)
     }
-    Some(format!("/{}", parts.join("/")))
+
+    /// How many binds are in place now.
+    pub fn in_place(&self) -> usize {
+        self.ids.len()
+    }
 }
 
 /// An event with every string resolved and every fact filled.
 #[derive(Debug, Clone)]
 pub struct Resolved {
     pub kind: EventKind,
+    /// An exec-commit record (S5 §3.2): the user exec rules run on this,
+    /// never on an exec's check record.
+    pub commit: bool,
     pub facts: Facts,
     pub pid: u32,
     pub ppid: u32,
@@ -131,6 +119,7 @@ fn kind_name(k: EventKind) -> &'static str {
         EventKind::Bpf => "bpf",
         EventKind::Signal => "signal",
         EventKind::Dns => "dns",
+        EventKind::ExecCommit => "exec",
     }
 }
 
@@ -143,6 +132,11 @@ fn device_name(c: u8) -> &'static str {
         5 => "hidraw",
         _ => "none",
     }
+}
+
+/// A `FileId` in an alert's detail, every field (S5 §3.3).
+fn file_id_json(id: &FileId) -> serde_json::Value {
+    serde_json::json!({ "kind": id.kind, "dev": id.dev, "id": id.id, "ino": id.ino })
 }
 
 /// `addr` as text: dotted quad for family 2, bracketed groups for family 10.
@@ -161,6 +155,176 @@ fn render_addr(family: u16, addr: &[u8; 16]) -> String {
 fn field_str(buf: &[u8], len: usize) -> String {
     let n = len.min(buf.len());
     String::from_utf8_lossy(&buf[..n]).into_owned()
+}
+
+/// `p` with `.`, `..` and repeated `/` resolved lexically.
+fn lexical(p: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for c in p.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            c => parts.push(c),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+/// Does the absolute path `p` name the reader's own files -- its fds, its
+/// executable? Followed in the daemon, `/dev/fd/N` is the daemon's fd N and
+/// `/proc/self/exe` its binary (review F3).
+fn reader_relative(p: &str) -> bool {
+    let p = lexical(p);
+    let under = |dir: &str| p == dir || p.starts_with(&format!("{dir}/"));
+    under("/dev/fd")
+        || under("/proc/self")
+        || under("/proc/thread-self")
+        || matches!(p.as_str(), "/dev/stdin" | "/dev/stdout" | "/dev/stderr")
+}
+
+/// What a spelling that names the reader's own files means in the process
+/// `pid` (thread `tid`): `/dev/fd/N` and `/dev/std*` are its fds,
+/// `/proc/self/...` its `/proc/<pid>/...`, `/proc/thread-self/...` its
+/// thread's.
+fn in_process(p: &str, pid: u32, tid: u32) -> Option<String> {
+    let p = lexical(p);
+    for (dir, own) in [
+        ("/dev/fd", format!("/proc/{pid}/fd")),
+        ("/proc/self", format!("/proc/{pid}")),
+        ("/proc/thread-self", format!("/proc/{pid}/task/{tid}")),
+    ] {
+        if p == dir {
+            return Some(own);
+        }
+        if let Some(rest) = p.strip_prefix(&format!("{dir}/")) {
+            return Some(format!("{own}/{rest}"));
+        }
+    }
+    let fd = match p.as_str() {
+        "/dev/stdin" => 0,
+        "/dev/stdout" => 1,
+        "/dev/stderr" => 2,
+        _ => return None,
+    };
+    Some(format!("/proc/{pid}/fd/{fd}"))
+}
+
+/// The executable a check record (a kernel hit) names, and whether it is
+/// resolved -- the file the exec named -- or only the kernel's spelling;
+/// `None` for a relative spelling, which the table answers (S5 §3.2). As
+/// for a commit (review F3), a spelling that names the reader's own files
+/// is never followed here: it is read through the process's own `/proc`
+/// entries -- its fd, while still open -- and `/proc/<pid>/exe` vouches once
+/// the exec has run: never for a denied exec, unless it re-ran the caller's
+/// own image (`/proc/self/exe`). Every candidate is checked against the
+/// record's filesystem, the only identity it carries.
+pub fn check_exe(x: &ExecPayload, h: &EventHeader, src: &dyn ProcSource) -> Option<(String, bool)> {
+    let raw = field_str(&x.exe, x.exe_len as usize);
+    if !raw.starts_with('/') {
+        return None;
+    }
+    let f = Facts(h.facts);
+    if f.has(G_FLAGS, F_MEMFD) || f.has(G_FLAGS, F_DELETED) {
+        return Some((raw, true));
+    }
+    let on_fs = |p: &str| !x.fs.is_set() || src.is_on(p, &x.fs);
+    if !reader_relative(&raw) {
+        return Some(match src.canonical_path(&raw) {
+            Some(p) if on_fs(&p) => (p, true),
+            _ => (raw, false),
+        });
+    }
+    if let Some(p) = in_process(&raw, h.pid, h.tid).and_then(|own| src.canonical_path(&own)) {
+        if on_fs(&p) {
+            return Some((p, true));
+        }
+    }
+    let self_exe = matches!(
+        lexical(&raw).as_str(),
+        "/proc/self/exe" | "/proc/thread-self/exe"
+    );
+    if h.kverdict != KVerdict::Denied as u8 || self_exe {
+        if let Some(p) = src.exe_link(h.pid) {
+            if on_fs(&format!("/proc/{}/exe", h.pid)) {
+                return Some((p, true));
+            }
+        }
+    }
+    Some((raw, false))
+}
+
+/// The executable a commit names, as exec rules match it, and whether it is
+/// resolved -- the file the exec ran -- or only the kernel's spelling
+/// (review F3: `execveat(AT_EMPTY_PATH)` arrives as `/dev/fd/N`, and
+/// followed in the daemon that named the daemon's own fd). `prev` is the
+/// image the table holds for the pid: what `/proc/self/exe` re-runs. Every
+/// candidate is checked against the image's `FileId`, when the kernel read
+/// one:
+/// 1. `/proc/<pid>/exe`, while the process still runs that image -- the
+///    kernel's own name for it, from any mount namespace;
+/// 2. the path as spelled, followed here, unless it names the reader's own
+///    files (a symlink to one fails the check);
+/// 3. `prev`.
+///
+/// A memfd or deleted image keeps the kernel's string: there is no path,
+/// and the facts say what it is. Otherwise, past the three, the kernel's
+/// string is kept and marked unresolved.
+pub fn commit_exe(c: &ExecCommit, src: &dyn ProcSource, prev: Option<&str>) -> (String, bool) {
+    let raw = field_str(&c.exe, c.exe_len as usize);
+    let f = Facts(c.hdr.facts);
+    if f.has(G_FLAGS, F_MEMFD) || f.has(G_FLAGS, F_DELETED) {
+        return (raw, true);
+    }
+    let id = c.exe_id;
+    let is_it = |path: &str| !id.is_set() || src.is_file(path, &id);
+    if let Some(p) = src.exe_link(c.hdr.pid) {
+        if is_it(&format!("/proc/{}/exe", c.hdr.pid)) {
+            return (p, true);
+        }
+    }
+    if raw.starts_with('/') && !reader_relative(&raw) {
+        if let Some(p) = src.canonical_path(&raw) {
+            if is_it(&p) {
+                return (p, true);
+            }
+        }
+    }
+    if id.is_set() {
+        if let Some(p) = prev.filter(|p| p.starts_with('/') && src.is_file(p, &id)) {
+            return (p.to_string(), true);
+        }
+    }
+    (raw, false)
+}
+
+/// A commit's argv, NUL-separated in the record, joined with spaces.
+pub fn commit_argv(c: &ExecCommit) -> String {
+    argv_from_cmdline(&c.argv[..(c.argv_len as usize).min(c.argv.len())])
+}
+
+/// A commit record of `pid` running `exe`, with `env` as its environment
+/// window and stdio on a TCP socket when `stdio` -- for the tests.
+#[cfg(test)]
+pub(crate) fn test_commit(pid: u32, exe: &str, env: &[u8], stdio: bool) -> ExecCommit {
+    // SAFETY: ExecCommit is plain data; all-zero is a valid value.
+    let mut c: ExecCommit = unsafe { std::mem::zeroed() };
+    c.hdr.kind = EventKind::ExecCommit as u8;
+    c.hdr.pid = pid;
+    c.hdr.ppid = 1;
+    c.hdr.uid = 1000;
+    c.hdr.matched_rule = -1;
+    c.exe[..exe.len()].copy_from_slice(exe.as_bytes());
+    c.exe_len = exe.len() as u16;
+    c.env[..env.len()].copy_from_slice(env);
+    c.env_len = env.len() as u32;
+    c.env_total = env.len() as u64;
+    if stdio {
+        c.stdio_inet = 0b111;
+        c.hdr.facts[G_FLAGS] |= F_STDIO_SOCKET;
+    }
+    c
 }
 
 /// A NUL-terminated byte field as a string.
@@ -186,7 +350,7 @@ impl Resolved {
     ) -> Option<Resolved> {
         let h: &EventHeader = &ev.hdr;
         let kind = EventKind::from_u8(h.kind)?;
-        let mut facts = Facts(h.facts);
+        let facts = Facts(h.facts);
 
         let me = table.get(h.pid);
         let mut exe = me.map(|p| p.exe.clone()).unwrap_or_default();
@@ -199,6 +363,7 @@ impl Resolved {
 
         let mut detail = serde_json::json!({ "on": kind_name(kind) });
         let mut path = String::new();
+        let mut bind: Option<String> = None;
         let mut net = None;
 
         match kind {
@@ -216,30 +381,27 @@ impl Resolved {
                 // `bprm->filename` is also the spelling the caller used:
                 // `/bin/sh` (a symlink to usr/bin, then to bash on Arch) or
                 // `/usr/bin/../bin/bash` would sail past an `exe` glob for
-                // `/usr/bin/bash`. So an absolute path is canonicalised. A
-                // memfd or deleted image has no path worth resolving
-                // (`/proc/self/fd/N` would be read against the daemon), and
-                // an unresolvable one keeps the raw string.
-                let from_kernel = field_str(&x.exe, x.exe_len as usize);
-                if from_kernel.starts_with('/') {
-                    let no_path = facts.has(G_FLAGS, F_MEMFD) || facts.has(G_FLAGS, F_DELETED);
-                    exe = if no_path {
-                        from_kernel
-                    } else {
-                        src.canonical_path(&from_kernel).unwrap_or(from_kernel)
-                    };
-                }
-                if src.has_env_ld(h.pid) {
-                    facts.set(G_FLAGS, F_ENV_LD);
-                }
-                if src.has_stdio_socket(h.pid) {
-                    facts.set(G_FLAGS, F_STDIO_SOCKET);
-                }
+                // `/usr/bin/bash`. So an absolute path is resolved -- in the
+                // process's context, never the daemon's (`check_exe`); a
+                // memfd or deleted image has no path worth resolving, and
+                // what cannot be resolved keeps the raw string, marked.
+                let unresolved = match check_exe(&x, h, src) {
+                    Some((p, resolved)) => {
+                        exe = p;
+                        !resolved
+                    }
+                    None => true,
+                };
+                detail["exe_unresolved"] = unresolved.into();
                 detail["mnt_id"] = x.mnt_id.into();
+                detail["fs"] = format!("{}:{}:{}", x.fs.kind, x.fs.dev, x.fs.id).into();
                 detail["memfd"] = facts.has(G_FLAGS, sentinel_common::facts::F_MEMFD).into();
                 detail["deleted"] = facts.has(G_FLAGS, sentinel_common::facts::F_DELETED).into();
                 detail["outside_usr"] = facts
                     .has(G_FLAGS, sentinel_common::facts::F_OUTSIDE_USR)
+                    .into();
+                detail["userns_fs"] = facts
+                    .has(G_FLAGS, sentinel_common::facts::F_USERNS_FS)
                     .into();
                 detail["env_ld"] = facts.has(G_FLAGS, F_ENV_LD).into();
                 detail["stdio_socket"] = facts.has(G_FLAGS, F_STDIO_SOCKET).into();
@@ -267,6 +429,13 @@ impl Resolved {
                 detail["path"] = path.clone().into();
                 detail["device"] = device_name(o.dev_class).into();
                 detail["mode"] = o.mode.into();
+                if o.mount_root.is_set() {
+                    detail["mount_root"] = file_id_json(&o.mount_root);
+                    bind = binds.bind_of(&o.mount_root).map(str::to_string);
+                    if let Some(b) = &bind {
+                        detail["bind"] = b.clone().into();
+                    }
+                }
             }
             EventKind::Memfd => {
                 // SAFETY: the kernel wrote the memfd variant for this kind.
@@ -286,6 +455,19 @@ impl Resolved {
                 let m = unsafe { ev.payload.module };
                 detail["name"] = cstr(&m.name).into();
                 detail["read_id"] = m.read_id.into();
+                detail["source"] = match m.source {
+                    sentinel_common::wire::MODULE_FROM_FILE => "file",
+                    sentinel_common::wire::MODULE_FROM_MEMORY => "memory",
+                    sentinel_common::wire::MODULE_REQUEST => "request",
+                    _ => "unknown",
+                }
+                .into();
+                detail["outside_usr"] = facts
+                    .has(G_FLAGS, sentinel_common::facts::F_OUTSIDE_USR)
+                    .into();
+                detail["module_request"] = facts
+                    .has(G_FLAGS, sentinel_common::facts::F_MODULE_REQUEST)
+                    .into();
             }
             EventKind::Bpf => {
                 // SAFETY: the kernel wrote the bpf variant for this kind.
@@ -310,22 +492,23 @@ impl Resolved {
                 detail["target_pid"] = s.target_pid.into();
                 detail["sig"] = s.sig.into();
             }
+            // A commit is never a RawEvent: it comes off the COMMITS ring as
+            // an `ExecCommit`. One claiming the kind here is forged.
+            EventKind::ExecCommit => return None,
             // No kernel program emits Dns: the DNS detector synthesizes it in
             // user space from port-53 connects, so the union holds no variant
             // for it and there is nothing here to decode.
             EventKind::Dns => {}
         }
 
-        // The bind list is absolute and canonical, but a process says
-        // `open("evil.desktop")` from inside the bound directory, or
-        // `//home/u/./x`, so the path is placed (cwd) and normalised first.
-        // The recorded `path` stays as the process spelled it.
-        let managed_home = matches!(kind, EventKind::WriteRefused | EventKind::Open)
-            && normalize_path(&path, src.cwd(h.pid).as_deref())
-                .is_some_and(|abs| binds.contains(&abs));
+        // S5 §3.3: a refused write is on a home bind when the mount that
+        // refused it has a bind's root -- matched by identity, never by the
+        // path the writer spelled (a symlink, another namespace).
+        let managed_home = kind == EventKind::WriteRefused && bind.is_some();
 
         Some(Resolved {
             kind,
+            commit: false,
             facts,
             pid: h.pid,
             ppid: h.ppid,
@@ -350,6 +533,79 @@ impl Resolved {
             net,
             detail,
         })
+    }
+
+    /// Resolve an exec-commit record (S5 §3.2). The path and argv come from
+    /// the record, read in the kernel as the exec happened; the chain from
+    /// the table (`Daemon::on_commit` has already put this exec in it).
+    pub fn from_commit(c: &ExecCommit, table: &Table, src: &dyn ProcSource) -> Resolved {
+        let prev = table.get_any(c.hdr.pid).map(|p| p.exe.clone());
+        let (exe, resolved) = commit_exe(c, src, prev.as_deref());
+        Self::from_commit_with(c, &exe, resolved, table)
+    }
+
+    /// [`Resolved::from_commit`] with the executable already resolved
+    /// ([`commit_exe`], before the table took this exec in).
+    pub fn from_commit_with(c: &ExecCommit, exe: &str, resolved: bool, table: &Table) -> Resolved {
+        let h = &c.hdr;
+        let mut facts = Facts(h.facts);
+        // A pid whose exit was handled first is a tombstone or gone: its
+        // entry is still what the commit names.
+        let me = table.get_any(h.pid);
+        let exe = if exe.is_empty() {
+            me.map(|p| p.exe.clone()).unwrap_or_default()
+        } else {
+            exe.to_string()
+        };
+        let argv = commit_argv(c);
+        let unit = me.map(|p| p.unit.clone()).unwrap_or_default();
+        let chain = table.ancestors(h.pid);
+        let env = &c.env[..(c.env_len as usize).min(ENV_WINDOW)];
+        let libs = crate::proc::ld_libraries(env);
+        if crate::proc::ld_outside_usr(env) {
+            facts.set(G_FLAGS, F_ENV_LD);
+        }
+        let fds: Vec<u32> = (0..3).filter(|i| c.stdio_inet & (1 << i) != 0).collect();
+        let detail = serde_json::json!({
+            "on": "exec",
+            "commit": true,
+            "argv": argv,
+            "exe_id": file_id_json(&c.exe_id),
+            "exe_unresolved": !resolved,
+            "memfd": facts.has(G_FLAGS, F_MEMFD),
+            "deleted": facts.has(G_FLAGS, F_DELETED),
+            "outside_usr": facts.has(G_FLAGS, F_OUTSIDE_USR),
+            "userns_fs": facts.has(G_FLAGS, F_USERNS_FS),
+            "env_ld": facts.has(G_FLAGS, F_ENV_LD),
+            "ld_libraries": libs,
+            "env_truncated": c.env_total > u64::from(c.env_len),
+            "env_bytes": c.env_total,
+            "stdio_socket": facts.has(G_FLAGS, F_STDIO_SOCKET),
+            "stdio_inet_fds": fds,
+        });
+        Resolved {
+            kind: EventKind::Exec,
+            commit: true,
+            facts,
+            pid: h.pid,
+            ppid: h.ppid,
+            uid: h.uid,
+            cgroup_id: h.cgroup_id,
+            ts_ns: h.ts_ns,
+            set: h.set,
+            matched_rule: -1,
+            kverdict: KVerdict::None,
+            exe,
+            argv,
+            parent_exe: chain.first().map(|p| p.exe.clone()).unwrap_or_default(),
+            ancestors: chain.iter().map(|p| p.exe.clone()).collect(),
+            ancestor_pids: chain.iter().map(|p| p.pid).collect(),
+            unit,
+            path: String::new(),
+            managed_home: false,
+            net: None,
+            detail,
+        }
     }
 
     /// The borrowed view `sentinel-rules` matches against.
@@ -395,6 +651,7 @@ mod tests {
                 exe_len: 0,
                 argv_len: 0,
                 mnt_id,
+                fs: sentinel_common::wire::FsId::NONE,
             },
         }
     }
@@ -409,6 +666,7 @@ mod tests {
                 dev_class,
                 _pad: 0,
                 mode: 0,
+                mount_root: FileId::NONE,
             },
         }
     }
@@ -484,6 +742,7 @@ mod tests {
                 exe_len: path.len() as u16,
                 argv_len: 0,
                 mnt_id: 0,
+                fs: sentinel_common::wire::FsId::NONE,
             },
         }
     }
@@ -571,28 +830,8 @@ mod tests {
     }
 
     #[test]
-    fn exec_adds_the_user_space_facts() {
-        let (t, mut src) = fixture();
-        src.env_ld.insert(200);
-        src.stdio_socket.insert(200);
-        let ev = RawEvent {
-            hdr: hdr(EventKind::Exec, 200),
-            payload: exec_payload(0),
-        };
-        let r = Resolved::from_raw(&ev, &t, &src, &HomeBinds::default()).expect("a known kind");
-        assert!(
-            r.facts.has(G_FLAGS, F_ENV_LD),
-            "env_ld filled in user space"
-        );
-        assert!(r.facts.has(G_FLAGS, F_STDIO_SOCKET));
-        assert_eq!(r.detail["env_ld"], true);
-        assert_eq!(r.detail["stdio_socket"], true);
-    }
-
-    #[test]
     fn non_exec_kinds_do_not_pay_for_the_proc_fact_reads() {
-        let (t, mut src) = fixture();
-        src.env_ld.insert(200);
+        let (t, src) = fixture();
         let ev = RawEvent {
             hdr: hdr(EventKind::Connect, 200),
             payload: EventPayload {
@@ -650,39 +889,47 @@ mod tests {
         assert_eq!(r.detail["device"], "camera");
     }
 
+    fn refused_by(root: FileId) -> RawEvent {
+        let mut p = open_payload(b"", 0);
+        // A write to a union field is safe; open_payload built this variant.
+        p.open.mount_root = root;
+        RawEvent {
+            hdr: hdr(EventKind::WriteRefused, 200),
+            payload: p,
+        }
+    }
+
     #[test]
-    fn write_refused_sets_managed_home_for_a_bind_target() {
+    fn a_refusal_by_a_home_binds_mount_is_managed_home_and_names_the_bind() {
+        let (t, src) = fixture();
+        let mut binds = HomeBinds::parse("/home/user/.config/autostart/\n/home/user/.bashrc\n");
+        let id = FileId::dev(0, 40, 7);
+        binds.set_ids(vec![("/home/user/.bashrc".to_string(), id)]);
+        let r = Resolved::from_raw(&refused_by(id), &t, &src, &binds).unwrap();
+        assert!(r.managed_home);
+        assert_eq!(r.detail["bind"], "/home/user/.bashrc");
+        let other =
+            Resolved::from_raw(&refused_by(FileId::dev(0, 41, 7)), &t, &src, &binds).unwrap();
+        assert!(!other.managed_home, "another read-only mount");
+    }
+
+    #[test]
+    fn a_path_record_matches_no_bind_by_its_spelling() {
+        // The mount-identity record is what says managed_home (S5 §3.3): the
+        // path_openat record of the same refusal carries the path only.
         let (t, src) = fixture();
         let binds = HomeBinds::parse("/home/user/.bashrc\n");
         let ev = RawEvent {
             hdr: hdr(EventKind::WriteRefused, 200),
             payload: open_payload(b"/home/user/.bashrc", 0),
         };
-        let r = Resolved::from_raw(&ev, &t, &src, &binds).expect("a known kind");
-        assert!(r.managed_home);
-
-        let other = RawEvent {
-            hdr: hdr(EventKind::WriteRefused, 200),
-            payload: open_payload(b"/home/user/notes.txt", 0),
-        };
-        let r2 = Resolved::from_raw(&other, &t, &src, &binds).expect("a known kind");
-        assert!(!r2.managed_home);
+        let r = Resolved::from_raw(&ev, &t, &src, &binds).unwrap();
+        assert!(!r.managed_home);
+        assert_eq!(r.path, "/home/user/.bashrc");
     }
 
     #[test]
-    fn write_refused_under_a_bound_directory_is_managed_home() {
-        let (t, src) = fixture();
-        let binds = HomeBinds::parse("/home/user/.config/autostart/\n");
-        let ev = RawEvent {
-            hdr: hdr(EventKind::WriteRefused, 200),
-            payload: open_payload(b"/home/user/.config/autostart/evil.desktop", 0),
-        };
-        let r = Resolved::from_raw(&ev, &t, &src, &binds).expect("a known kind");
-        assert!(r.managed_home);
-    }
-
-    #[test]
-    fn a_refused_create_in_a_bound_directory_reaches_persistence_write() {
+    fn a_refusal_on_a_bind_reaches_persistence_write() {
         let rules_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../manifest/sentinel/rules");
         let rules = sentinel_rules::load_dir(&rules_dir).expect("default pack");
@@ -691,113 +938,20 @@ mod tests {
             .iter()
             .find(|u| rules[u.index as usize].id == "persistence-write")
             .expect("persistence-write is a user rule");
-
         let (t, src) = fixture();
-        let binds =
-            HomeBinds::parse("# Written by aios. Do not edit.\n/home/user/.config/autostart/\n");
-        let hit = RawEvent {
-            hdr: hdr(EventKind::WriteRefused, 200),
-            payload: open_payload(b"/home/user/.config/autostart/evil.desktop", 0),
-        };
-        let r = Resolved::from_raw(&hit, &t, &src, &binds).expect("a known kind");
+        let mut binds = HomeBinds::parse("/home/user/.config/autostart/\n");
+        let id = FileId::dev(0, 40, 9);
+        binds.set_ids(vec![("/home/user/.config/autostart".to_string(), id)]);
+        let r = Resolved::from_raw(&refused_by(id), &t, &src, &binds).unwrap();
         assert!(rule.matches(&r.as_event()));
-
-        let miss = RawEvent {
-            hdr: hdr(EventKind::WriteRefused, 200),
-            payload: open_payload(b"/home/user/Documents/x.txt", 0),
-        };
-        let r = Resolved::from_raw(&miss, &t, &src, &binds).expect("a known kind");
-        assert!(!rule.matches(&r.as_event()));
-    }
-
-    fn managed(path: &[u8], cwd: Option<&str>) -> bool {
-        let (t, mut src) = fixture();
-        if let Some(c) = cwd {
-            src.cwds.insert(200, c.to_string());
-        }
-        let binds = HomeBinds::parse("/home/user/.config/autostart/\n/home/user/.bashrc\n");
-        let ev = RawEvent {
-            hdr: hdr(EventKind::WriteRefused, 200),
-            payload: open_payload(path, 0),
-        };
-        Resolved::from_raw(&ev, &t, &src, &binds)
-            .expect("a known kind")
-            .managed_home
     }
 
     #[test]
-    fn a_relative_path_is_joined_onto_the_actors_cwd() {
-        let cwd = Some("/home/user/.config/autostart");
-        assert!(managed(b"evil.desktop", cwd));
-        assert!(managed(b"./evil.desktop", cwd));
-        assert!(managed(b"../autostart/evil.desktop", cwd));
-        assert!(!managed(b"../other/x", cwd));
-        assert!(managed(b".bashrc", Some("/home/user")));
-        assert!(!managed(b"notes.txt", Some("/home/user")));
-    }
-
-    #[test]
-    fn slashes_dots_and_dotdots_are_normalised() {
-        let p: &[u8] = b"//home/user//.config/./autostart/x/../evil.desktop";
-        assert!(managed(p, None));
-        assert!(managed(b"/home/user/Documents/../.bashrc", None));
-        assert!(managed(b"/home/user/.config/autostart/./", None));
-        assert!(!managed(b"/home/user/.config/autostart/../x", None));
-        assert!(!managed(b"/../home/user/Documents", None));
-    }
-
-    #[test]
-    fn a_relative_path_with_no_known_cwd_matches_nothing() {
-        assert!(!managed(b"evil.desktop", None));
-        assert!(!managed(b"../autostart/evil.desktop", None));
-        assert!(!managed(b"", None));
-    }
-
-    #[test]
-    fn the_recorded_path_stays_as_spelled() {
-        let (t, mut src) = fixture();
-        src.cwds
-            .insert(200, "/home/user/.config/autostart".to_string());
-        let binds = HomeBinds::parse("/home/user/.config/autostart/\n");
-        let ev = RawEvent {
-            hdr: hdr(EventKind::WriteRefused, 200),
-            payload: open_payload(b"evil.desktop", 0),
-        };
-        let r = Resolved::from_raw(&ev, &t, &src, &binds).expect("a known kind");
-        assert_eq!(r.path, "evil.desktop");
-        assert!(r.managed_home);
-    }
-
-    #[test]
-    fn normalize_path_never_climbs_above_root() {
-        assert_eq!(normalize_path("/a/../../b", None).as_deref(), Some("/b"));
-        assert_eq!(normalize_path("/", None).as_deref(), Some("/"));
-        assert_eq!(normalize_path("x", Some("relative")), None);
-    }
-
-    #[test]
-    fn home_binds_parse_skips_comments_and_blanks() {
-        let b =
-            HomeBinds::parse("# Written by aios. Do not edit.\n\n  /home/u/.bashrc  \n   # x\n");
-        assert!(b.contains("/home/u/.bashrc"));
-        assert!(!b.contains("# Written by aios. Do not edit."));
-        assert!(!b.contains(""));
-    }
-
-    #[test]
-    fn home_binds_directory_entries_match_by_prefix() {
-        let b = HomeBinds::parse("/home/u/.local/bin/\n/home/u/.bashrc\n");
-        assert!(b.contains("/home/u/.local/bin"), "the directory itself");
-        assert!(b.contains("/home/u/.local/bin/evil"));
-        assert!(b.contains("/home/u/.local/bin/a/b/c"), "any depth");
-        assert!(!b.contains("/home/u/.local/binx"), "sibling prefix");
-        assert!(!b.contains("/home/u/.local"));
-        assert!(b.contains("/home/u/.bashrc"), "exact file");
-        assert!(
-            !b.contains("/home/u/.bashrc/x"),
-            "a file entry is not a prefix"
+    fn home_binds_list_their_targets_without_comments_or_slashes() {
+        let b = HomeBinds::parse(
+            "# Written by aios. Do not edit.\n\n  /home/u/.local/bin/  \n/home/u/.bashrc\n   # x\n/\n",
         );
-        assert!(!b.contains("/home/u/.bashrcx"));
+        assert_eq!(b.targets(), vec!["/home/u/.bashrc", "/home/u/.local/bin"]);
     }
 
     #[test]
@@ -883,5 +1037,270 @@ mod tests {
             r.detail.get("id").is_none(),
             "a program load names no object"
         );
+    }
+
+    #[test]
+    fn a_raw_event_claiming_to_be_a_commit_is_dropped() {
+        let (t, src) = fixture();
+        let ev = RawEvent {
+            hdr: hdr(EventKind::ExecCommit, 200),
+            payload: exec_payload(0),
+        };
+        assert!(Resolved::from_raw(&ev, &t, &src, &HomeBinds::default()).is_none());
+    }
+
+    #[test]
+    fn a_commit_carries_argv_and_the_environment_facts() {
+        let (t, src) = fixture();
+        let mut c = test_commit(
+            200,
+            "/usr/bin/true",
+            b"PATH=/usr/bin\0LD_AUDIT=/tmp/a.so\0",
+            true,
+        );
+        let argv = b"/usr/bin/true\0-x\0";
+        c.argv[..argv.len()].copy_from_slice(argv);
+        c.argv_len = argv.len() as u16;
+        let r = Resolved::from_commit(&c, &t, &src);
+        assert_eq!(r.kind, EventKind::Exec);
+        assert!(r.commit);
+        assert_eq!(r.matched_rule, -1);
+        assert_eq!(r.exe, "/usr/bin/true");
+        assert_eq!(r.argv, "/usr/bin/true -x");
+        assert!(
+            r.facts.has(G_FLAGS, F_ENV_LD),
+            "LD_AUDIT outside /usr counts"
+        );
+        assert!(r.facts.has(G_FLAGS, F_STDIO_SOCKET));
+        assert_eq!(r.detail["commit"], true);
+        assert_eq!(r.detail["argv"], "/usr/bin/true -x");
+        assert_eq!(r.detail["ld_libraries"], serde_json::json!(["/tmp/a.so"]));
+        assert_eq!(r.detail["env_truncated"], false);
+        assert_eq!(r.detail["stdio_inet_fds"], serde_json::json!([0, 1, 2]));
+    }
+
+    #[test]
+    fn an_environment_past_the_window_is_truncated_and_its_tail_unseen() {
+        let (t, src) = fixture();
+        let mut c = test_commit(200, "/usr/bin/true", b"PATH=/usr/bin\0", false);
+        c.env_total = 5000;
+        let r = Resolved::from_commit(&c, &t, &src);
+        assert_eq!(r.detail["env_truncated"], true);
+        assert_eq!(r.detail["env_bytes"], 5000);
+        assert!(!r.facts.has(G_FLAGS, F_ENV_LD));
+    }
+
+    #[test]
+    fn a_commit_path_is_canonicalised_like_a_check_path() {
+        let (t, mut src) = fixture();
+        src.canonical
+            .insert("/bin/sh".to_string(), "/usr/bin/bash".to_string());
+        let r = Resolved::from_commit(&test_commit(200, "/bin/sh", b"", false), &t, &src);
+        assert_eq!(r.exe, "/usr/bin/bash");
+    }
+
+    #[test]
+    fn a_memfd_commit_keeps_the_kernels_spelling() {
+        let (t, mut src) = fixture();
+        src.canonical
+            .insert("/dev/fd/7".to_string(), "/memfd:x (deleted)".to_string());
+        let mut c = test_commit(200, "/dev/fd/7", b"", false);
+        c.hdr.facts[G_FLAGS] |= F_MEMFD;
+        let r = Resolved::from_commit(&c, &t, &src);
+        assert_eq!(r.exe, "/dev/fd/7");
+        assert_eq!(r.detail["memfd"], true);
+    }
+
+    #[test]
+    fn a_module_event_says_where_the_module_came_from() {
+        let (t, src) = fixture();
+        let mut ev = RawEvent {
+            hdr: hdr(EventKind::Module, 200),
+            payload: EventPayload {
+                module: sentinel_common::wire::ModulePayload {
+                    name: [0; 64],
+                    read_id: 0,
+                    source: sentinel_common::wire::MODULE_FROM_MEMORY,
+                },
+            },
+        };
+        ev.hdr.facts[G_FLAGS] = sentinel_common::facts::F_OUTSIDE_USR;
+        let r = Resolved::from_raw(&ev, &t, &src, &HomeBinds::default()).unwrap();
+        assert_eq!(r.detail["source"], "memory");
+        assert_eq!(r.detail["outside_usr"], true);
+    }
+
+    fn image(ino: u64) -> FileId {
+        FileId::dev(0, 30, ino)
+    }
+
+    // Review F3: followed in the daemon, /dev/fd/7 is the daemon's own fd 7.
+    #[test]
+    fn a_fexecve_is_named_by_the_image_the_live_process_runs() {
+        let (t, mut src) = fixture();
+        let mut c = test_commit(200, "/dev/fd/7", b"", true);
+        c.exe_id = image(42);
+        src.canonical
+            .insert("/dev/fd/7".to_string(), "/run/aios-sentinel".to_string());
+        src.exes.insert(200, "/usr/bin/bash".to_string());
+        src.files.insert("/proc/200/exe".to_string(), image(42));
+        let r = Resolved::from_commit(&c, &t, &src);
+        assert_eq!(r.exe, "/usr/bin/bash");
+        assert_eq!(r.detail["exe_unresolved"], false);
+    }
+
+    #[test]
+    fn a_path_that_means_the_readers_own_files_is_never_followed_here() {
+        let (t, mut src) = fixture();
+        for raw in [
+            "/dev/fd/7",
+            "/proc/self/exe",
+            "/proc/thread-self/exe",
+            "/proc/./self/exe",
+            "//dev/fd/3",
+            "/dev/stdin",
+        ] {
+            // What the daemon would find there -- even its own files, were
+            // they the image -- is never looked at.
+            src.canonical
+                .insert(raw.to_string(), "/usr/lib/aios/sentineld".to_string());
+            src.files
+                .insert("/usr/lib/aios/sentineld".to_string(), image(42));
+            let mut c = test_commit(4242, raw, b"", false);
+            c.exe_id = image(42);
+            let r = Resolved::from_commit(&c, &t, &src);
+            assert_eq!(r.exe, raw, "kept as spelled");
+            assert_eq!(r.detail["exe_unresolved"], true, "{raw}");
+        }
+    }
+
+    #[test]
+    fn proc_self_exe_names_the_image_the_process_ran_before() {
+        let (t, mut src) = fixture(); // the table: 200 runs /usr/bin/bash
+        src.files.insert("/usr/bin/bash".to_string(), image(42));
+        let mut c = test_commit(200, "/proc/self/exe", b"", false);
+        c.exe_id = image(42);
+        let r = Resolved::from_commit(&c, &t, &src);
+        assert_eq!(r.exe, "/usr/bin/bash");
+        assert_eq!(r.detail["exe_unresolved"], false);
+        // Not when that earlier image is another file.
+        c.exe_id = image(43);
+        let r = Resolved::from_commit(&c, &t, &src);
+        assert_eq!(r.exe, "/proc/self/exe");
+        assert_eq!(r.detail["exe_unresolved"], true);
+    }
+
+    #[test]
+    fn a_symlink_into_the_daemons_own_files_fails_the_identity_check() {
+        let (t, mut src) = fixture();
+        // /tmp/l -> /proc/self/exe: followed here, the daemon's binary.
+        src.canonical
+            .insert("/tmp/l".to_string(), "/usr/lib/aios/sentineld".to_string());
+        src.files
+            .insert("/usr/lib/aios/sentineld".to_string(), image(99));
+        let mut c = test_commit(4242, "/tmp/l", b"", false);
+        c.exe_id = image(42);
+        let r = Resolved::from_commit(&c, &t, &src);
+        assert_eq!(r.exe, "/tmp/l");
+        assert_eq!(r.detail["exe_unresolved"], true);
+    }
+
+    #[test]
+    fn a_process_that_ran_on_is_named_by_its_path_not_its_new_image() {
+        let (t, mut src) = fixture();
+        // 200 has exec'd again since: /proc/200/exe is another file.
+        src.exes.insert(200, "/usr/bin/python3".to_string());
+        src.files.insert("/proc/200/exe".to_string(), image(7));
+        src.canonical
+            .insert("/bin/sh".to_string(), "/usr/bin/bash".to_string());
+        src.files.insert("/usr/bin/bash".to_string(), image(42));
+        let mut c = test_commit(200, "/bin/sh", b"", false);
+        c.exe_id = image(42);
+        let r = Resolved::from_commit(&c, &t, &src);
+        assert_eq!(r.exe, "/usr/bin/bash");
+        assert_eq!(r.detail["exe_unresolved"], false);
+    }
+
+    /// A check record of pid 200 (thread 201) spelling `path`, on `fs`.
+    fn check(path: &[u8], fs: sentinel_common::wire::FsId, v: KVerdict) -> RawEvent {
+        let mut h = hdr(EventKind::Exec, 200);
+        h.tid = 201;
+        h.matched_rule = 0;
+        h.kverdict = v as u8;
+        let mut payload = exec_payload_with_path(path);
+        payload.exec.fs = fs; // a write to a union field is safe
+        RawEvent { hdr: h, payload }
+    }
+
+    // The final §3 cleanup: review F3 for the check record. Followed in the
+    // daemon, /dev/fd/7 is the daemon's own fd 7.
+    #[test]
+    fn a_kernel_hit_spelled_by_fd_is_read_through_the_processs_own_fd() {
+        let (t, mut src) = fixture();
+        let shm = FileId::dev(0, 26, 9);
+        src.canonical
+            .insert("/dev/fd/7".to_string(), "/run/aios-sentinel".to_string());
+        src.canonical
+            .insert("/proc/200/fd/7".to_string(), "/dev/shm/x".to_string());
+        src.files.insert("/dev/shm/x".to_string(), shm);
+        let ev = check(b"/dev/fd/7", shm.fs(), KVerdict::Denied);
+        let r = Resolved::from_raw(&ev, &t, &src, &HomeBinds::default()).unwrap();
+        assert_eq!(r.exe, "/dev/shm/x");
+        assert_eq!(r.detail["exe_unresolved"], false);
+    }
+
+    #[test]
+    fn a_denied_exec_is_never_named_after_the_callers_image() {
+        let (t, mut src) = fixture();
+        let shm = FileId::dev(0, 26, 9);
+        // The fd is closed by now; the caller runs on, on the same fs.
+        src.canonical
+            .insert("/dev/fd/7".to_string(), "/run/aios-sentinel".to_string());
+        src.exes.insert(200, "/dev/shm/caller".to_string());
+        src.files
+            .insert("/proc/200/exe".to_string(), FileId::dev(0, 26, 10));
+        let ev = check(b"/dev/fd/7", shm.fs(), KVerdict::Denied);
+        let r = Resolved::from_raw(&ev, &t, &src, &HomeBinds::default()).unwrap();
+        assert_eq!(r.exe, "/dev/fd/7", "kept as spelled");
+        assert_eq!(r.detail["exe_unresolved"], true);
+        // An alert-only hit has run by now: /proc/200/exe is its image.
+        let ev = check(b"/dev/fd/7", shm.fs(), KVerdict::None);
+        let r = Resolved::from_raw(&ev, &t, &src, &HomeBinds::default()).unwrap();
+        assert_eq!(r.exe, "/dev/shm/caller");
+        assert_eq!(r.detail["exe_unresolved"], false);
+    }
+
+    #[test]
+    fn a_denied_exec_of_proc_self_exe_is_the_callers_own_image() {
+        let (t, mut src) = fixture();
+        let bash = FileId::dev(0, 30, 42);
+        src.canonical.insert(
+            "/proc/self/exe".to_string(),
+            "/usr/lib/aios/sentineld".to_string(),
+        );
+        src.canonical
+            .insert("/proc/200/exe".to_string(), "/usr/bin/bash".to_string());
+        src.files.insert("/usr/bin/bash".to_string(), bash);
+        let ev = check(b"/proc/self/exe", bash.fs(), KVerdict::Denied);
+        let r = Resolved::from_raw(&ev, &t, &src, &HomeBinds::default()).unwrap();
+        assert_eq!(r.exe, "/usr/bin/bash");
+        assert_eq!(r.detail["exe_unresolved"], false);
+    }
+
+    #[test]
+    fn a_kernel_hit_followed_off_its_filesystem_keeps_its_spelling() {
+        let (t, mut src) = fixture();
+        // /tmp/l -> /proc/self/exe: followed here, the daemon's binary, on
+        // another filesystem than the exec's.
+        src.canonical
+            .insert("/tmp/l".to_string(), "/usr/lib/aios/sentineld".to_string());
+        src.files.insert(
+            "/usr/lib/aios/sentineld".to_string(),
+            FileId::dev(0, 40, 99),
+        );
+        let ev = check(b"/tmp/l", FileId::dev(0, 51, 1).fs(), KVerdict::Denied);
+        let r = Resolved::from_raw(&ev, &t, &src, &HomeBinds::default()).unwrap();
+        assert_eq!(r.exe, "/tmp/l");
+        assert_eq!(r.detail["exe_unresolved"], true);
     }
 }

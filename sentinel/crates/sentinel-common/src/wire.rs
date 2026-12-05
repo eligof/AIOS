@@ -48,7 +48,11 @@ pub struct ExecPayload {
     pub argv: [u8; ARGV_LEN],
     pub exe_len: u16,
     pub argv_len: u16,
+    /// The mount the image was reached through: the lockdown's check until
+    /// the daemon trusts `/usr`'s filesystem (S5 §3.1), and the detail.
     pub mnt_id: u32,
+    /// The image's filesystem (S5 §3.1): what `exe_on` matches.
+    pub fs: FsId,
 }
 
 #[repr(C)]
@@ -69,6 +73,10 @@ pub struct OpenPayload {
     pub dev_class: u8, // 0 none,1 camera,2 mic,3 input,4 uinput,5 hidraw
     pub _pad: u8,
     pub mode: u32,
+    /// A refused write's refusing mount, by the `FileId` of its root (S5
+    /// §3.3): set by `write_refused_mount` and `write_refused_want`,
+    /// `FileId::NONE` on every other record.
+    pub mount_root: FileId,
 }
 
 #[repr(C)]
@@ -93,8 +101,17 @@ pub struct ProcPayload {
 pub struct ModulePayload {
     pub name: [u8; NAME_LEN],
     pub read_id: u32,
-    pub _pad: u32,
+    /// Where the module comes from: `MODULE_FROM_FILE`, `MODULE_FROM_MEMORY`
+    /// or `MODULE_REQUEST` (S5 §3.5).
+    pub source: u32,
 }
+
+/// `ModulePayload.source` (S5 §3.5): `kernel_read_file` (`finit_module`).
+pub const MODULE_FROM_FILE: u32 = 1;
+/// `kernel_load_data` (`init_module`): no file, so never from `/usr`.
+pub const MODULE_FROM_MEMORY: u32 = 2;
+/// `kernel_module_request`: a module autoload was asked for.
+pub const MODULE_REQUEST: u32 = 3;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -144,6 +161,39 @@ pub struct RawEvent {
     pub payload: EventPayload,
 }
 
+/// Bytes of the exec-commit event's environment window (S5 §3.2).
+pub const ENV_WINDOW: usize = 4096;
+
+/// The exec-commit event (S5 §3.2): one per exec that happened, emitted at
+/// `sched_process_exec` in the new image's context once its arguments and
+/// environment are in place, on the `COMMITS` ring. Not a `RawEvent`
+/// variant: its environment window would make every event 4 KiB larger.
+/// Bytes past `exe_len`, `argv_len` and `env_len` are unspecified.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ExecCommit {
+    pub hdr: EventHeader,
+    /// `bprm->filename`: the path `execve` was given.
+    pub exe: [u8; EXE_LEN],
+    /// The start of the argument block, NUL-separated, read no further than
+    /// `arg_end`.
+    pub argv: [u8; ARGV_LEN],
+    /// The start of the environment block, NUL-separated, read no further
+    /// than `env_end`.
+    pub env: [u8; ENV_WINDOW],
+    /// The image that runs (`bprm->file`: the interpreter, for a script).
+    pub exe_id: FileId,
+    pub exe_len: u16,
+    pub argv_len: u16,
+    pub env_len: u32,
+    /// `env_end - env_start`: the whole environment. More than `env_len`
+    /// means it did not fit the window.
+    pub env_total: u64,
+    /// Bit i set: fd i (0..=2) is an `AF_INET` or `AF_INET6` socket.
+    pub stdio_inet: u32,
+    pub _pad: u32,
+}
+
 // ---- map value types (shared so the loader fills them identically) ----
 
 #[repr(C)]
@@ -177,13 +227,18 @@ pub struct KConfig {
     /// inode or a perf event names is not one. 0 = not set.
     pub daemon_tgid: u32,
     pub flags: u32,
-    /// mnt_id of the read-only /usr mount (lockdown allows exec only from it).
+    /// The mount `/usr` is reached through (S5 §3.1): what the lockdown and
+    /// the module source check compare when `usr_fs` is `FsId::NONE`.
     pub usr_mnt_id: u32,
     /// nsfs inode of the daemon's mount namespace -- PID 1's (S5 §1.2): a
     /// mount moved within it may carry the pins' bpffs away, and a mount
     /// over Sentinel's files that reaches it is reported (S5 §1.4). 0 = not
     /// set.
     pub mnt_ns_inum: u32,
+    /// `/usr`'s filesystem (S5 §3.1): the lockdown allows exec only from
+    /// it, a namespace copy and a bind included. `FsId::NONE`: the daemon
+    /// did not trust it, and `usr_mnt_id` decides, as before §3.
+    pub usr_fs: FsId,
 }
 
 /// `statx` mask bit for `stx_ino` (stable kernel ABI value).
@@ -277,6 +332,52 @@ impl FileId {
     pub const fn is_set(&self) -> bool {
         self.kind != 0
     }
+
+    /// The filesystem this file is on (S5 §3.1).
+    pub const fn fs(&self) -> FsId {
+        FsId {
+            kind: self.kind,
+            dev: self.dev,
+            id: self.id,
+        }
+    }
+}
+
+/// A filesystem's identity (S5 §3.1): a `FileId` without the inode. On
+/// btrfs the subvolume's anonymous device and its id, elsewhere the
+/// superblock's `s_dev` (twice). Every mount-namespace copy and every bind
+/// mount of a filesystem keep it; a fresh mount of a new one gets another
+/// `dev`. `exe_on` and the lockdown's `/usr` check compare this, never a
+/// mount id. No padding: the kernel hashes it byte for byte.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FsId {
+    pub kind: u32,
+    pub dev: u32,
+    pub id: u64,
+}
+
+impl FsId {
+    /// No filesystem: `kind == 0` never equals a real one.
+    pub const NONE: FsId = FsId {
+        kind: 0,
+        dev: 0,
+        id: 0,
+    };
+
+    pub const fn is_set(&self) -> bool {
+        self.kind != 0
+    }
+}
+
+/// `FILESYSTEMS` key (S5 §3.1): a rule-table set (§1.6) and a filesystem.
+/// `_pad` is always 0, written by both sides: the kernel hashes every byte.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FsKey {
+    pub set: u32,
+    pub _pad: u32,
+    pub fs: FsId,
 }
 
 /// `TRUST` task-storage value bits (S5 §1.1, §1.3): set at exec commit for
@@ -374,6 +475,9 @@ pub const BPF_KIND_MOUNT: u32 = 4;
 pub const MAX_GUARDED_BPF: usize = 256;
 /// Capacity of `BPF_LOADERS` (`[sentinel] bpf_loaders`, S5 §1.3).
 pub const MAX_BPF_LOADERS: usize = 16;
+
+/// Capacity of `HOME_BINDS` (S5 §3.3): the home binds watched by identity.
+pub const MAX_HOME_BINDS: usize = 64;
 
 /// The `bpf_prog_type`s a `bpf_loaders` executable may load (S5 §1.3):
 /// kprobe (2), tracepoint (5), perf event (7) and raw tracepoint (17).
@@ -758,16 +862,24 @@ const _: () = {
     assert_copy::<MemfdPayload>();
     assert_copy::<EventPayload>();
     assert_copy::<RawEvent>();
+    assert_copy::<ExecCommit>();
     assert_copy::<CidrEntry>();
     assert_copy::<PortRange>();
     assert_copy::<KConfig>();
     assert_copy::<FileId>();
+    assert_copy::<FsId>();
+    assert_copy::<FsKey>();
 
     use core::mem::size_of;
     assert!(size_of::<EventHeader>() == 80);
     assert!(size_of::<RawEvent>() % 8 == 0);
-    assert!(size_of::<KConfig>() == 24);
+    assert!(size_of::<ExecCommit>() == 4736);
+    assert!(size_of::<ExecCommit>() % 8 == 0);
+    assert!(size_of::<KConfig>() == 40);
     assert!(size_of::<FileId>() == 24);
+    assert!(size_of::<FsId>() == 16);
+    assert!(size_of::<FsKey>() == 24);
+    assert!(core::mem::offset_of!(ExecPayload, fs) == 520);
     assert!(core::mem::align_of::<FileId>() == 8);
     let m = size_of::<ExecPayload>();
     assert!(size_of::<NetPayload>() <= m);
@@ -799,6 +911,17 @@ mod tests {
         assert_eq!(core::mem::offset_of!(EventHeader, set), 3);
         assert_eq!(core::mem::offset_of!(EventHeader, matched_rule), 4);
         assert_eq!(size_of::<EventHeader>(), 80);
+    }
+    #[test]
+    fn a_refused_write_carries_the_refusing_mounts_root() {
+        assert_eq!(core::mem::offset_of!(OpenPayload, mount_root), 264);
+        assert_eq!(size_of::<OpenPayload>(), 288);
+        assert!(size_of::<OpenPayload>() <= size_of::<ExecPayload>());
+        // The exec variant stays the largest: RawEvent does not grow.
+        assert_eq!(
+            size_of::<RawEvent>(),
+            size_of::<EventHeader>() + size_of::<ExecPayload>()
+        );
     }
     #[test]
     fn exec_is_the_largest_payload() {
@@ -1021,7 +1144,7 @@ mod tests {
         assert_eq!(size_of::<BpfPayload>(), 16);
         assert!(size_of::<BpfPayload>() <= size_of::<ExecPayload>());
         assert_eq!(core::mem::offset_of!(BpfPayload, id), 8);
-        assert_eq!(size_of::<KConfig>(), 24);
+        assert_eq!(size_of::<KConfig>(), 40);
         assert_eq!(core::mem::offset_of!(KConfig, mnt_ns_inum), 20);
     }
 
@@ -1352,5 +1475,61 @@ mod tests {
             MARK_LOADER,
             "the generation stays out of the mark bits"
         );
+    }
+
+    #[test]
+    fn a_filesystem_is_a_file_id_without_its_inode() {
+        let f = FileId::btrfs(0, 45, 256, 9);
+        assert_eq!(
+            f.fs(),
+            FsId {
+                kind: FILE_ID_BTRFS,
+                dev: 45,
+                id: 256
+            }
+        );
+        // Another file of the same subvolume: the same filesystem.
+        assert_eq!(FileId { ino: 10, ..f }.fs(), f.fs());
+        // The same subvolume id on another btrfs (another anon_dev): another one.
+        assert_ne!(FileId { dev: 46, ..f }.fs(), f.fs());
+        // Another subvolume of the same btrfs is another filesystem too.
+        assert_ne!(FileId { id: 257, ..f }.fs(), f.fs());
+        assert!(!FsId::NONE.is_set());
+        assert!(!FileId::NONE.fs().is_set());
+    }
+
+    #[test]
+    fn the_filesystem_key_is_unpadded() {
+        assert_eq!(size_of::<FsId>(), 16);
+        assert_eq!(size_of::<FsKey>(), 24);
+        assert_eq!(core::mem::offset_of!(FsKey, _pad), 4);
+        assert_eq!(core::mem::offset_of!(FsKey, fs), 8);
+        assert_eq!(core::mem::offset_of!(FsId, id), 8);
+    }
+
+    #[test]
+    fn the_exec_payload_carries_the_images_filesystem() {
+        assert_eq!(core::mem::offset_of!(ExecPayload, fs), 520);
+        assert_eq!(size_of::<ExecPayload>(), 536);
+        assert_eq!(size_of::<RawEvent>(), 616);
+    }
+
+    #[test]
+    fn the_config_carries_usrs_filesystem() {
+        assert_eq!(core::mem::offset_of!(KConfig, usr_mnt_id), 16);
+        assert_eq!(core::mem::offset_of!(KConfig, mnt_ns_inum), 20);
+        assert_eq!(core::mem::offset_of!(KConfig, usr_fs), 24);
+        assert_eq!(size_of::<KConfig>(), 40);
+    }
+
+    #[test]
+    fn the_exec_commit_record_is_4736_unpadded_bytes() {
+        assert_eq!(size_of::<ExecCommit>(), 4736);
+        assert_eq!(core::mem::offset_of!(ExecCommit, exe), 80);
+        assert_eq!(core::mem::offset_of!(ExecCommit, env), 592);
+        assert_eq!(core::mem::offset_of!(ExecCommit, exe_id), 4688);
+        assert_eq!(core::mem::offset_of!(ExecCommit, env_total), 4720);
+        assert_eq!(core::mem::offset_of!(ExecCommit, _pad), 4732);
+        assert_eq!(ENV_WINDOW, 4096);
     }
 }

@@ -48,6 +48,10 @@ pub trait Kernel: Send {
     fn heartbeat(&mut self, ns: u64) -> Result<(), KernelError>;
     fn heartbeat_value(&self) -> Result<u64, KernelError>;
     fn drops(&self) -> Result<u64, KernelError>;
+    /// Exec-commit records lost to a full `COMMITS` ring (S5 §3.2).
+    fn commit_drops(&self) -> Result<u64, KernelError> {
+        Ok(0)
+    }
     fn lockdown_counts(&self) -> Result<[u64; NHOOKS], KernelError>;
 
     /// Replace the kernel rule tables (spec §11.3, S5 §1.6): write the set
@@ -56,6 +60,17 @@ pub trait Kernel: Send {
     /// leaves the old set active. Returns where the new rules are, which the
     /// daemon needs to name the rule of a kernel hit.
     fn swap_rules(&mut self, tables: &Tables) -> Result<ActiveSet, KernelError>;
+
+    /// What an `exe_on` path names now (S5 §3.1): what `swap_rules`'s
+    /// planner asks too, so the daemon reports exactly what it left out.
+    fn resolve_exe_on(&self, path: &str) -> crate::plan::ExeOn;
+
+    /// Re-resolve `/usr`'s filesystem and mount after a mount-table change
+    /// (S5 §3.1), rewriting `CONFIG` when they moved. `Some(why)` when the
+    /// filesystem just stopped being trusted, for a critical alert.
+    fn refresh_usr(&mut self) -> Result<Option<String>, KernelError> {
+        Ok(None)
+    }
 
     /// Keep only these `bpf_loaders` in `BPF_LOADERS` and bump `LOADER_GEN`,
     /// so every loader mark already given stops counting (S5 §2.4). Called
@@ -105,6 +120,14 @@ pub trait Kernel: Send {
     fn check_pins(&mut self) -> Result<Option<String>, KernelError> {
         Ok(None)
     }
+
+    /// The home binds in place now (S5 §3.3): each target that is a mount
+    /// root, by the identity of its root -- the bind's source -- written to
+    /// `HOME_BINDS`. Returns `(target, identity)` for each.
+    fn refresh_home_binds(
+        &mut self,
+        targets: &[String],
+    ) -> Result<Vec<(String, sentinel_common::wire::FileId)>, KernelError>;
 }
 
 /// A `Kernel` that records calls instead of making them.
@@ -127,6 +150,7 @@ pub struct FakeKernel {
     pub cgroup_pids: HashMap<String, Vec<u32>>,
     pub heartbeat_ns: u64,
     pub drops_value: u64,
+    pub commit_drops_value: u64,
     pub lockdown: [u64; NHOOKS],
     pub destroyed: Vec<u32>,
     pub rule_swaps: usize,
@@ -137,6 +161,12 @@ pub struct FakeKernel {
     pub loader_gen: u32,
     /// The last `set_lockdown_after`.
     pub lockdown_after_ns: u64,
+    /// What `resolve_exe_on` answers, by path; `Missing` for any other.
+    pub exe_on: HashMap<String, crate::plan::ExeOn>,
+    /// What the next `refresh_usr` answers (then `None`).
+    pub usr_alert: Option<String>,
+    /// The home binds in place, by target (S5 §3.3).
+    pub home_binds: HashMap<String, sentinel_common::wire::FileId>,
     now_ms: u64,
     next_cgroup_id: u64,
 }
@@ -182,6 +212,9 @@ impl Kernel for FakeKernel {
     fn drops(&self) -> Result<u64, KernelError> {
         Ok(self.drops_value)
     }
+    fn commit_drops(&self) -> Result<u64, KernelError> {
+        Ok(self.commit_drops_value)
+    }
     fn lockdown_counts(&self) -> Result<[u64; NHOOKS], KernelError> {
         Ok(self.lockdown)
     }
@@ -193,6 +226,16 @@ impl Kernel for FakeKernel {
             set: self.rules_set,
             since_ns: self.monotonic_ns(),
         })
+    }
+    fn resolve_exe_on(&self, path: &str) -> crate::plan::ExeOn {
+        self.exe_on
+            .get(path)
+            .copied()
+            .unwrap_or(crate::plan::ExeOn::Missing)
+    }
+    fn refresh_usr(&mut self) -> Result<Option<String>, KernelError> {
+        self.record("refresh_usr".to_string())?;
+        Ok(self.usr_alert.take())
     }
     fn revoke_loaders(&mut self, keep: &[std::path::PathBuf]) -> Result<(), KernelError> {
         self.record(format!(
@@ -210,6 +253,16 @@ impl Kernel for FakeKernel {
         self.record(format!("set_lockdown_after {ns}"))?;
         self.lockdown_after_ns = ns.max(MIN_LOCKDOWN_AFTER_NS);
         Ok(())
+    }
+    fn refresh_home_binds(
+        &mut self,
+        targets: &[String],
+    ) -> Result<Vec<(String, sentinel_common::wire::FileId)>, KernelError> {
+        self.record(format!("refresh_home_binds {}", targets.len()))?;
+        Ok(targets
+            .iter()
+            .filter_map(|t| self.home_binds.get(t).map(|id| (t.clone(), *id)))
+            .collect())
     }
     #[cfg(test)]
     fn recorded(&self) -> Vec<String> {

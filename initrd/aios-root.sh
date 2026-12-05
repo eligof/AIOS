@@ -2,7 +2,8 @@
 # aios-root.sh: runs in the initrd via aios-root.service, before sysroot.mount (spec §3 step 6).
 # Recreates @root-live from @blank and @etc-live from @etc-gen-N for the generation named by
 # aios.gen=N, after deleting stale live subvolumes and leftover apply candidates.
-# Needs only sh, cat and mkdir (busybox from the base hook), mount and umount, and btrfs.
+# Needs only sh, cat, mkdir, rmdir and chmod (busybox from the base hook), mount and umount,
+# and btrfs.
 #
 # Environment overrides (tests only):
 #   AIOS_CMDLINE_FILE  kernel cmdline        (default /proc/cmdline)
@@ -111,4 +112,28 @@ log "snapshot @blank -> @root-live"
 btrfs subvolume snapshot "$TOP/@blank" "$TOP/@root-live"
 log "snapshot @etc-gen-$gen -> @etc-live"
 btrfs subvolume snapshot "$TOP/@etc-gen-$gen" "$TOP/@etc-live"
+
+# S5 §3.4: /var/tmp as a subvolume nested in the fresh root -- a filesystem
+# identity of its own for Sentinel's exe_on, disk backed (no RAM cap for
+# podman or buildah staging), deleted with @root-live at the next boot by
+# the recursive delete above. Best effort: a failure leaves the plain
+# directory @blank gave, mode 1777, and never stops the boot. No unit needs
+# it (no RequiresMountsFor=): it is a directory either way, never a mount.
+make_var_tmp() (
+    vt="$TOP/@root-live/var/tmp"
+    if ! rmdir "$vt" 2>/dev/null && [ -e "$vt" ]; then
+        log "warning: $vt is not an empty directory; /var/tmp stays on the root subvolume"
+        exit 0
+    fi
+    if btrfs subvolume create "$vt" >/dev/null; then
+        chmod 1777 "$vt" || log "warning: chmod 1777 $vt failed"
+        log "/var/tmp is a subvolume of its own"
+    else
+        log "warning: cannot make $vt a subvolume; /var/tmp stays on the root subvolume"
+        # Puts back the directory rmdir took (its parent, var, is there).
+        mkdir -m 1777 "$vt" || log "warning: cannot recreate $vt"
+    fi
+)
+# The guard keeps it best effort even if a line above ever fails unguarded.
+make_var_tmp || log "warning: /var/tmp setup failed; the boot goes on"
 log "generation $gen ready"

@@ -5,7 +5,10 @@
 //! This thread wakes on every change of the daemon's mount table
 //! (`POLLPRI` on `/proc/self/mountinfo`), and on a slow timer besides,
 //! has the kernel check its pins and re-pin what was taken, and raises
-//! what it finds as a critical alert.
+//! what it finds as a critical alert. The same wake-ups re-resolve
+//! `exe_on` and `/usr` by filesystem identity (S5 §3.1,
+//! `Daemon::filesystems_changed`), and which home binds are in place
+//! (S5 §3.3).
 
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -55,6 +58,9 @@ pub fn run(
         let Ok(mut k) = kernel.lock() else {
             continue;
         };
+        // S5 §3.1: what exe_on and /usr name may have moved; S5 §3.3:
+        // which home binds are in place.
+        d.filesystems_changed(k.as_mut());
         let found = match k.check_pins() {
             Ok(None) => continue,
             Ok(Some(what)) => what,

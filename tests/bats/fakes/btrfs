@@ -2,7 +2,8 @@
 # Fake btrfs for tests/bats/aios-root.bats.
 # A "subvolume" is a directory under $AIOS_TOP that contains a .subvol marker file.
 # Like btrfs-progs, which resolves paths with realpath(3), show and delete follow a symlink
-# at PATH: deleting through one deletes its target.
+# at PATH: deleting through one deletes its target. create makes a subvolume where its
+# parent exists, as btrfs-progs does.
 # Every call is appended to $CALLS as one line: "btrfs <args>". A call whose line also
 # appears verbatim in the file $FAILS exits 1 without doing anything (failure injection).
 set -euo pipefail
@@ -59,6 +60,15 @@ case "${2:-}" in
         fi
         rm -rf "$target"
         echo "Delete subvolume '$target'"
+        ;;
+    create)
+        [ "$#" -eq 3 ] || { echo "fake btrfs: only 'create PATH' is supported" >&2; exit 2; }
+        [ ! -e "$3" ] || { echo "ERROR: target path already exists: $3" >&2; exit 1; }
+        parent=$(dirname -- "$3")
+        [ -d "$parent" ] || { echo "ERROR: cannot access '$parent': No such file or directory" >&2; exit 1; }
+        mkdir -- "$3"
+        : >"$3/.subvol"
+        echo "Create subvolume '$3'"
         ;;
     *)
         echo "fake btrfs: unsupported: $*" >&2

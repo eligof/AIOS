@@ -33,8 +33,7 @@ globset.workspace = true
 ipnet.workspace = true
 
 [build-dependencies]
-aya-build.workspace = true
-cargo_metadata.workspace = true
+sentinel-ebpf-build.workspace = true
 anyhow.workspace = true
 
 [dev-dependencies]

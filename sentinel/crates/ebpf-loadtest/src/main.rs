@@ -1,14 +1,14 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
-const MAP_NAMES: [&str; 26] = [
+const MAP_NAMES: [&str; 28] = [
     "EVENTS",
     "DROPS",
     "HEARTBEAT",
     "LOCKDOWN_COUNTS",
     "RULES",
     "RULE_COUNT",
-    "MOUNTS",
+    "FILESYSTEMS",
     "CIDRS",
     "PORTS",
     "UID_LITERALS",
@@ -28,6 +28,8 @@ const MAP_NAMES: [&str; 26] = [
     "RCU_INNER",
     "CGROUP_MOVE",
     "LOADER_GEN",
+    "HOME_BINDS",
+    "COMMITS",
 ];
 
 #[derive(Parser)]
@@ -43,8 +45,13 @@ enum Cmd {
     /// Single-process heartbeat/lockdown check (fresh -> stale).
     HeartbeatSelftest,
     /// Single-process quarantine check: a forked child in a quarantined
-    /// cgroup gets EPERM on connect, the parent does not.
-    QuarantineSelftest,
+    /// cgroup gets EPERM on the probe, the parent does not. `--probe
+    /// sendmsg` sends a UDP datagram on an unconnected socket, which only
+    /// socket_sendmsg sees (S5 §3.7).
+    QuarantineSelftest {
+        #[arg(long, default_value = "connect")]
+        probe: String,
+    },
     /// Attach the observers and stream every ring-buffer event as a JSON line
     /// on stdout until SIGINT/SIGTERM.
     Load {
@@ -71,7 +78,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::HeartbeatSelftest => heartbeat_selftest(),
-        Cmd::QuarantineSelftest => quarantine_selftest(),
+        Cmd::QuarantineSelftest { probe } => quarantine_selftest(&probe),
         Cmd::Load {
             enforce,
             selfguard,
@@ -111,6 +118,13 @@ struct PodFileId(sentinel_common::wire::FileId);
 // SAFETY: FileId is repr(C), Copy, with an explicit pad that is always 0.
 unsafe impl aya::Pod for PodFileId {}
 
+/// A `FILESYSTEMS` key (S5 §3.1).
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+struct PodFsKey(sentinel_common::wire::FsKey);
+// SAFETY: FsKey is repr(C), Copy, with an explicit pad that is always 0.
+unsafe impl aya::Pod for PodFsKey {}
+
 /// Load the embedded object. aya 0.16 refuses its task-storage map (`TRUST`)
 /// unless asked to keep it as `Map::Unsupported` (S5 §1 spike, finding 1).
 fn load_object(data: &[u8]) -> Result<aya::Ebpf> {
@@ -136,48 +150,32 @@ struct PodPort(sentinel_common::wire::PortRange);
 // SAFETY: PortRange is repr(C), Copy, explicit padding field.
 unsafe impl aya::Pod for PodPort {}
 
-/// Mount id of the mount whose mount point is exactly `path`, from
-/// /proc/self/mountinfo (field 1 = mount id, field 5 = mount point). When
-/// several mounts share a mount point the last (topmost) one wins.
-fn mount_id_for(path: &str) -> Result<Option<u64>> {
-    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
-    let canon = canon.to_string_lossy().into_owned();
-    let info = std::fs::read_to_string("/proc/self/mountinfo")?;
-    let mut found = None;
-    for line in info.lines() {
-        let f: Vec<&str> = line.split(' ').collect();
-        if f.len() < 5 {
-            continue;
-        }
-        // mountinfo escapes space as \040.
-        let mp = f[4].replace("\\040", " ");
-        if mp == canon {
-            found = f[0].parse::<u64>().ok();
-        }
-    }
-    Ok(found)
-}
-
-/// Write the runtime-resolved MOUNTS and the static CIDRS/PORTS/UID_LITERALS.
+/// Write the runtime-resolved FILESYSTEMS and the static
+/// CIDRS/PORTS/UID_LITERALS.
 fn populate_lookups(bpf: &mut aya::Ebpf, t: &sentinel_rules::compile::Tables) -> Result<()> {
     use sentinel_common::facts::slot_bit;
     use sentinel_common::rule::{MAX_CIDRS, MAX_PORT_SETS, MAX_UID_LITERALS};
     use sentinel_common::wire::{CidrEntry, PortRange};
     {
-        let mut m = aya::maps::HashMap::<_, u64, u32>::try_from(
-            bpf.map_mut("MOUNTS")
-                .ok_or_else(|| anyhow::anyhow!("MOUNTS missing"))?,
+        let mut m = aya::maps::HashMap::<_, PodFsKey, u32>::try_from(
+            bpf.map_mut("FILESYSTEMS")
+                .ok_or_else(|| anyhow::anyhow!("FILESYSTEMS missing"))?,
         )?;
         for (slot, path) in t.mounts.iter().enumerate() {
-            match mount_id_for(path)? {
-                Some(id) => {
-                    let cur = m.get(&id, 0).unwrap_or(0);
-                    m.insert(&id, &(cur | slot_bit(slot)), 0)?;
-                    eprintln!("mount slot {slot}: {path} -> mnt_id {id}");
+            match sentinel_sys::fileid::fs_root(std::path::Path::new(path)) {
+                Ok(Some(fs)) => {
+                    let key = PodFsKey(sentinel_common::rule::fs_key(0, fs));
+                    let cur = m.get(&key, 0).unwrap_or(0);
+                    m.insert(&key, &(cur | slot_bit(slot)), 0)?;
+                    eprintln!(
+                        "exe_on slot {slot}: {path} -> filesystem {}:{}:{}",
+                        fs.kind, fs.dev, fs.id
+                    );
                 }
-                None => eprintln!(
-                    "warning: exe_on path {path} is not a mount point; rules on it cannot match"
+                Ok(None) => eprintln!(
+                    "warning: exe_on path {path} is not the root of a filesystem; rules on it cannot match"
                 ),
+                Err(e) => eprintln!("warning: exe_on path {path}: {e}; rules on it cannot match"),
             }
         }
     }
@@ -335,6 +333,7 @@ fn heartbeat_selftest() -> Result<()> {
         flags: 0,
         usr_mnt_id: 0,
         mnt_ns_inum: 0,
+        usr_fs: sentinel_common::wire::FsId::NONE,
     };
     {
         let mut config = Array::<_, PodConfig>::try_from(
@@ -388,7 +387,39 @@ fn probe_connect() -> i32 {
     }
 }
 
-fn quarantine_selftest() -> Result<()> {
+/// sendto() of one UDP datagram to a non-loopback address on an unconnected
+/// socket: socket_sendmsg's path, never socket_connect's (S5 §3.7). Returns
+/// errno (0 if it was sent).
+fn probe_sendto() -> i32 {
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_NONBLOCK, 0);
+        if fd < 0 {
+            return -1;
+        }
+        let mut sa: libc::sockaddr_in = std::mem::zeroed();
+        sa.sin_family = libc::AF_INET as u16;
+        sa.sin_port = 9u16.to_be();
+        sa.sin_addr.s_addr = u32::from_ne_bytes([10, 0, 2, 2]);
+        let r = libc::sendto(
+            fd,
+            b"x".as_ptr() as *const libc::c_void,
+            1,
+            0,
+            &sa as *const _ as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_in>() as u32,
+        );
+        let e = if r >= 0 { 0 } else { *libc::__errno_location() };
+        libc::close(fd);
+        e
+    }
+}
+
+fn quarantine_selftest(probe: &str) -> Result<()> {
+    let probe_fn: fn() -> i32 = match probe {
+        "connect" => probe_connect,
+        "sendmsg" => probe_sendto,
+        other => anyhow::bail!("unknown probe {other:?} (connect|sendmsg)"),
+    };
     use std::os::unix::fs::MetadataExt;
     let data = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/sentinel-ebpf"));
     let mut bpf = load_object(data)?;
@@ -400,6 +431,7 @@ fn quarantine_selftest() -> Result<()> {
             flags: sentinel_common::wire::CFG_ENFORCE,
             usr_mnt_id: 0,
             mnt_ns_inum: 0,
+            usr_fs: sentinel_common::wire::FsId::NONE,
         };
         let mut config = aya::maps::Array::<_, PodConfig>::try_from(
             bpf.map_mut("CONFIG")
@@ -430,7 +462,7 @@ fn quarantine_selftest() -> Result<()> {
     if pid == 0 {
         let code =
             match std::fs::write(format!("{cg}/cgroup.procs"), std::process::id().to_string()) {
-                Ok(()) => probe_connect(),
+                Ok(()) => probe_fn(),
                 Err(_) => 255,
             };
         unsafe { libc::_exit(code) };
@@ -442,9 +474,9 @@ fn quarantine_selftest() -> Result<()> {
     } else {
         -1
     };
-    let parent = probe_connect();
+    let parent = probe_fn();
     let _ = std::fs::remove_dir(cg);
-    println!("quarantine: child errno {child}, parent errno {parent}");
+    println!("quarantine ({probe}): child errno {child}, parent errno {parent}");
     if child == libc::EPERM && parent != libc::EPERM {
         println!("quarantine: PASS");
         Ok(())
@@ -514,9 +546,8 @@ fn attach_btf_tp(bpf: &mut aya::Ebpf, btf: &aya::Btf, name: &str, tp: &str) -> R
 /// per kind by later observers.
 fn event_json(ev: &sentinel_common::wire::RawEvent) -> String {
     use sentinel_common::event::EventKind;
-    use sentinel_common::facts::{F_DELETED, F_LISTEN_NON_LOOPBACK, F_MEMFD, G_FLAGS};
+    use sentinel_common::facts::{F_LISTEN_NON_LOOPBACK, G_FLAGS};
     let h = &ev.hdr;
-    let facts = h.facts.map(|f| f.to_string()).join(",");
     let flags = h.facts[G_FLAGS];
     let proc_json = if h.kind == EventKind::Fork as u8 || h.kind == EventKind::Exit as u8 {
         // SAFETY: for Fork/Exit events the kernel side wrote the proc_ variant.
@@ -554,7 +585,10 @@ fn event_json(ev: &sentinel_common::wire::RawEvent) -> String {
     } else if h.kind == EventKind::Exec as u8 {
         // SAFETY: for Exec events the kernel side wrote the exec variant.
         let x = unsafe { ev.payload.exec };
-        format!(",\"mnt_id\":{}", x.mnt_id)
+        format!(
+            ",\"mnt_id\":{},\"fs\":\"{}:{}:{}\"",
+            x.mnt_id, x.fs.kind, x.fs.dev, x.fs.id
+        )
     } else if h.kind == EventKind::Open as u8 {
         // SAFETY: for Open events the kernel side wrote the open variant.
         let o = unsafe { ev.payload.open };
@@ -577,7 +611,11 @@ fn event_json(ev: &sentinel_common::wire::RawEvent) -> String {
         let o = unsafe { ev.payload.open };
         let n = (o.path_len as usize).min(o.path.len());
         let path = String::from_utf8_lossy(&o.path[..n]).replace(['"', '\\'], "?");
-        format!(",\"path\":\"{}\"", path)
+        format!(
+            ",\"path\":\"{}\",\"mount_root\":{}",
+            path,
+            o.mount_root.is_set()
+        )
     } else if h.kind == EventKind::Ptrace as u8 {
         use sentinel_common::facts::{G_PTRACE, P_ANY, P_NON_DESCENDANT, P_OTHER_UID};
         // SAFETY: for Ptrace events the kernel side wrote the ptrace variant.
@@ -597,7 +635,13 @@ fn event_json(ev: &sentinel_common::wire::RawEvent) -> String {
         let m = unsafe { ev.payload.module };
         let end = m.name.iter().position(|b| *b == 0).unwrap_or(m.name.len());
         let name = String::from_utf8_lossy(&m.name[..end]).replace(['"', '\\'], "?");
-        format!(",\"read_id\":{},\"module_name\":\"{}\"", m.read_id, name)
+        format!(
+            ",\"read_id\":{},\"module_name\":\"{}\",\"source\":{},\"outside_usr\":{}",
+            m.read_id,
+            name,
+            m.source,
+            flags & sentinel_common::facts::F_OUTSIDE_USR != 0
+        )
     } else if h.kind == EventKind::Bpf as u8 {
         // SAFETY: for Bpf events the kernel side wrote the bpf variant.
         let b = unsafe { ev.payload.bpf };
@@ -618,13 +662,65 @@ fn event_json(ev: &sentinel_common::wire::RawEvent) -> String {
     } else {
         String::new()
     };
+    header_json(h, &proc_json)
+}
+
+/// The header fields every JSON line carries, then `extra` (`,"k":v…`).
+fn header_json(h: &sentinel_common::wire::EventHeader, extra: &str) -> String {
+    use sentinel_common::facts::{F_DELETED, F_MEMFD, G_FLAGS};
+    let facts = h.facts.map(|f| f.to_string()).join(",");
+    let flags = h.facts[G_FLAGS];
     format!(
         "{{\"kind\":{},\"pid\":{},\"tid\":{},\"ppid\":{},\"uid\":{},\"euid\":{},\"cgroup\":{},\"ts_ns\":{},\"matched_rule\":{},\"kverdict\":{},\"guard\":{},\"facts\":[{}],\"flags_memfd\":{},\"flags_deleted\":{}{}}}",
-        h.kind, h.pid, h.tid, h.ppid, h.uid, h.euid, h.cgroup_id, h.ts_ns,
-        h.matched_rule, h.kverdict, h.guard, facts,
+        h.kind,
+        h.pid,
+        h.tid,
+        h.ppid,
+        h.uid,
+        h.euid,
+        h.cgroup_id,
+        h.ts_ns,
+        h.matched_rule,
+        h.kverdict,
+        h.guard,
+        facts,
         flags & F_MEMFD != 0,
         flags & F_DELETED != 0,
-        proc_json,
+        extra,
+    )
+}
+
+/// One exec-commit record as a JSON line (S5 §3.2).
+fn commit_json(c: &sentinel_common::wire::ExecCommit) -> String {
+    use sentinel_common::facts::{F_STDIO_SOCKET, G_FLAGS};
+    let text = |b: &[u8]| {
+        String::from_utf8_lossy(b)
+            .replace('\0', " ")
+            .replace(['"', '\\'], "?")
+            .trim_end()
+            .to_string()
+    };
+    let exe = text(&c.exe[..(c.exe_len as usize).min(c.exe.len())]);
+    let argv = text(&c.argv[..(c.argv_len as usize).min(c.argv.len())]);
+    let env = &c.env[..(c.env_len as usize).min(c.env.len())];
+    let has = |name: &[u8]| env.split(|b| *b == 0).any(|e| e.starts_with(name));
+    header_json(
+        &c.hdr,
+        &format!(
+            ",\"exe\":\"{}\",\"argv\":\"{}\",\"fs\":\"{}:{}:{}\",\"ino\":{},\"env_len\":{},\"env_total\":{},\"env_ld_preload\":{},\"env_ld_audit\":{},\"stdio_inet\":{},\"flags_stdio_socket\":{}",
+            exe,
+            argv,
+            c.exe_id.kind,
+            c.exe_id.dev,
+            c.exe_id.id,
+            c.exe_id.ino,
+            c.env_len,
+            c.env_total,
+            has(b"LD_PRELOAD="),
+            has(b"LD_AUDIT="),
+            c.stdio_inet,
+            c.hdr.facts[G_FLAGS] & F_STDIO_SOCKET != 0
+        ),
     )
 }
 
@@ -637,7 +733,12 @@ fn load(enforce: bool, selfguard: bool, guard_dir: Option<std::path::PathBuf>) -
     let btf = aya::Btf::from_sys_fs()?;
     {
         let usr = usr_mnt_id()?;
-        eprintln!("load: /usr mnt_id {usr}");
+        let usr_fs = sentinel_sys::fileid::fs_root(std::path::Path::new("/usr"))?
+            .unwrap_or(sentinel_common::wire::FsId::NONE);
+        eprintln!(
+            "load: /usr mnt_id {usr} filesystem {}:{}:{}",
+            usr_fs.kind, usr_fs.dev, usr_fs.id
+        );
         let cfg = sentinel_common::wire::KConfig {
             lockdown_after_ns: 1_500_000_000,
             daemon_tgid: 0,
@@ -652,6 +753,7 @@ fn load(enforce: bool, selfguard: bool, guard_dir: Option<std::path::PathBuf>) -
             }),
             usr_mnt_id: usr,
             mnt_ns_inum: 0,
+            usr_fs,
         };
         let mut config = aya::maps::Array::<_, PodConfig>::try_from(
             bpf.map_mut("CONFIG")
@@ -714,6 +816,7 @@ fn load(enforce: bool, selfguard: bool, guard_dir: Option<std::path::PathBuf>) -
     attach_lsm(&mut bpf, &btf, "ptrace", "ptrace_access_check")?;
     attach_lsm(&mut bpf, &btf, "module_read", "kernel_read_file")?;
     attach_lsm(&mut bpf, &btf, "module_data", "kernel_load_data")?;
+    attach_lsm(&mut bpf, &btf, "module_request", "kernel_module_request")?;
     attach_lsm(&mut bpf, &btf, "signal", "task_kill")?;
     for (prog, hook) in [
         ("guard_sigio", "file_send_sigiotask"),
@@ -738,6 +841,7 @@ fn load(enforce: bool, selfguard: bool, guard_dir: Option<std::path::PathBuf>) -
     }
     attach_btf_tp(&mut bpf, &btf, "fork", "sched_process_fork")?;
     attach_btf_tp(&mut bpf, &btf, "exit", "sched_process_exit")?;
+    attach_btf_tp(&mut bpf, &btf, "process_exec", "sched_process_exec")?;
 
     {
         let prog: &mut aya::programs::FExit = bpf
@@ -759,6 +863,10 @@ fn load(enforce: bool, selfguard: bool, guard_dir: Option<std::path::PathBuf>) -
     let mut ring = aya::maps::RingBuf::try_from(
         bpf.take_map("EVENTS")
             .ok_or_else(|| anyhow::anyhow!("EVENTS missing"))?,
+    )?;
+    let mut commits = aya::maps::RingBuf::try_from(
+        bpf.take_map("COMMITS")
+            .ok_or_else(|| anyhow::anyhow!("COMMITS missing"))?,
     )?;
 
     // Attach last so the loader's own setup bpf() calls are not observed.
@@ -796,6 +904,18 @@ fn load(enforce: bool, selfguard: bool, guard_dir: Option<std::path::PathBuf>) -
                 core::ptr::read_unaligned(item.as_ptr() as *const sentinel_common::wire::RawEvent)
             };
             writeln!(out, "{}", event_json(&ev))?;
+        }
+        // The exec commits, a ring of their own (S5 §3.2).
+        while let Some(item) = commits.next() {
+            if item.len() < core::mem::size_of::<sentinel_common::wire::ExecCommit>() {
+                continue;
+            }
+            // SAFETY: length checked above; ExecCommit is repr(C) POD and
+            // the ring item is not necessarily aligned.
+            let c = unsafe {
+                core::ptr::read_unaligned(item.as_ptr() as *const sentinel_common::wire::ExecCommit)
+            };
+            writeln!(out, "{}", commit_json(&c))?;
         }
         out.flush()?;
         drop(out);

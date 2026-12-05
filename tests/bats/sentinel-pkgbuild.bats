@@ -144,3 +144,19 @@ namespace_lines() {
     grep -Fq 'packaging/aios-sentinel/aios_sentinel.slice' "$PKGBUILD"
     grep -Fq '/usr/lib/systemd/system/aios_sentinel.slice' "$PKGBUILD"
 }
+
+@test "prepare() fetches the eBPF crate from its own directory, where its build-std config is read" {
+    FAKES=$BATS_TEST_TMPDIR/bin
+    LOG=$BATS_TEST_TMPDIR/cargo.log
+    mkdir -p "$FAKES"
+    printf '#!/bin/sh\necho "$PWD $*" >>"%s"\n' "$LOG" >"$FAKES/cargo"
+    chmod +x "$FAKES/cargo"
+    run bash -c 'error() { echo "ERROR: $*" >&2; }
+        PATH=$1:$PATH
+        AIOS_SRC_ROOT=$2
+        source "$3"
+        prepare' _ "$FAKES" "$ROOT" "$PKGBUILD"
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    grep -qx "$ROOT/sentinel fetch --locked" "$LOG"
+    grep -qx "$ROOT/sentinel/crates/sentinel-ebpf fetch --locked" "$LOG"
+}

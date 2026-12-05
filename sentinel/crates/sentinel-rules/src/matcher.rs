@@ -178,6 +178,15 @@ pub fn compile_all(rules: &[Rule]) -> Result<(Tables, Vec<UserRule>), Vec<RuleEr
 
     for (i, r) in rules.iter().enumerate() {
         let on = parse_on(&r.on).expect("validated");
+        // S5 §3.2: whoever compiles without validating gets the same answer.
+        if let Some(message) = crate::validate::deny_problem(r) {
+            errors.push(RuleError {
+                file: r.source.clone(),
+                rule: Some(r.id.clone()),
+                message,
+            });
+            continue;
+        }
         let action = r
             .action
             .as_deref()

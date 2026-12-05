@@ -1,0 +1,11 @@
+[package]
+name = "sentinel-ebpf-build"
+description = "Builds the Sentinel eBPF object for the crates that embed it (S5 §3.6)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+aya-build.workspace = true
+anyhow.workspace = true

@@ -68,7 +68,7 @@ rust-check:
 # S1 covers the three pure crates; S2 extends this to build the eBPF object too. sentineld
 # is also built statically linked, as packaging/aios-sentinel ships it and the VM harness
 # runs it (S5 §1.1); --target keeps +crt-static off build scripts and proc macros.
-sentinel-check:
+sentinel-check: build/tools/.sentinel-ebpf-fetch
 	cd sentinel && $(CARGO) fmt --all -- --check
 	cd sentinel && $(CARGO) clippy --workspace --all-targets -- -D warnings
 	cd sentinel && $(CARGO) test --workspace
@@ -126,10 +126,18 @@ BPF_LINKER_VERSION ?= 0.9.13
 # The pinned nightly (with rust-src, which -Z build-std needs for the bpfel target) is
 # what sentinel/rust-toolchain.toml names; rustup installs it into ~/.rustup, no root. The
 # stamp is keyed on that file, so bumping the channel installs the new one.
-tools: $(SHELLCHECK) $(BATS) $(filter build/venv/bin/pytest,$(PYTEST)) build/tools/.bpf-linker-$(BPF_LINKER_VERSION) build/tools/.sentinel-toolchain
+tools: $(SHELLCHECK) $(BATS) $(filter build/venv/bin/pytest,$(PYTEST)) build/tools/.bpf-linker-$(BPF_LINKER_VERSION) build/tools/.sentinel-toolchain \
+	build/tools/.sentinel-ebpf-fetch
 
 build/tools/.sentinel-toolchain: sentinel/rust-toolchain.toml
 	cd sentinel && rustup toolchain install --profile minimal
+	mkdir -p build/tools && touch $@
+
+# The eBPF crate's own lock, fetched where its .cargo/config.toml (bpfel
+# target, build-std) is read: the inner build sentineld's and ebpf-loadtest's
+# build scripts run is offline (S5 §3.6). Keyed on the lock.
+build/tools/.sentinel-ebpf-fetch: sentinel/crates/sentinel-ebpf/Cargo.lock build/tools/.sentinel-toolchain
+	cd sentinel/crates/sentinel-ebpf && $(CARGO) fetch --locked
 	mkdir -p build/tools && touch $@
 
 build/tools/.bpf-linker-$(BPF_LINKER_VERSION):
@@ -216,6 +224,6 @@ e2e: tools
 
 # Every Sentinel eBPF VM scenario under virtme-ng (needs KVM, a few minutes). Local only,
 # not part of `make check`; see sentinel/tests/vm/README.md.
-sentinel-vmtest:
+sentinel-vmtest: build/tools/.sentinel-ebpf-fetch
 	cd sentinel && PATH="$$HOME/.cargo/bin:$$PATH:$$PWD/../build/hosttools/root/usr/bin" \
 		$(CARGO) run -p xtask -- vmtest all

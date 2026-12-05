@@ -1,6 +1,6 @@
 use aya_ebpf::helpers::{bpf_get_current_cgroup_id, bpf_get_current_task};
 use core::ffi::c_void;
-use sentinel_common::wire::FileId;
+use sentinel_common::wire::{FileId, FsId};
 
 #[repr(C)]
 pub struct TaskCore {
@@ -14,11 +14,18 @@ pub struct TaskCore {
 
 #[repr(C)]
 pub struct ExecInfo {
+    /// The image's filesystem (S5 §3.1).
+    pub fs: FsId,
+    /// The mount it was reached through.
     pub mnt_id: u32,
     pub nlink: i32,
     pub is_memfd: i32,
-    pub name: [u8; 64],
-    pub name_len: i32,
+    /// Its superblock was mounted in a user namespace other than the
+    /// initial one (S5 §3.1, `exe_userns_fs`).
+    pub userns: i32,
+    /// The image's dentry (`f_path.dentry`): where the subvolume walk starts
+    /// (S5 §3.1, review F1).
+    pub dentry: u64,
 }
 
 #[repr(C)]
@@ -42,6 +49,15 @@ pub struct MountWalk {
     pub _pad: u32,
 }
 
+/// The argument and environment block bounds of a task's mm (S5 §3.2).
+#[repr(C)]
+pub struct ExecMm {
+    pub arg_start: u64,
+    pub arg_end: u64,
+    pub env_start: u64,
+    pub env_end: u64,
+}
+
 #[repr(C)]
 pub struct SockAddr {
     pub family: u16,
@@ -55,6 +71,7 @@ unsafe extern "C" {
     fn shim_msg_dest(msg: *const c_void, out: *mut SockAddr) -> i32;
     fn shim_current_core(task: *const c_void, out: *mut TaskCore) -> i32;
     fn shim_exec_info(bprm: *const c_void, out: *mut ExecInfo) -> i32;
+    fn shim_file_fs(file: *const c_void, fs: *mut FsId, mnt_id: *mut u32) -> i32;
     fn shim_file_dev(file: *const c_void, out: *mut FileDev) -> i32;
     fn shim_path_parts(
         path: *const c_void,
@@ -69,7 +86,6 @@ unsafe extern "C" {
     ) -> i32;
     fn shim_dentry_step(dentry: *const c_void, ino: *mut u64, parent: *mut *const c_void) -> i32;
     fn shim_file_name(file: *const c_void, out: *mut u8, cap: i32) -> i32;
-    fn shim_filename(filename: *const c_void, out: *mut u8, cap: i32) -> i32;
     fn shim_exec_path(bprm: *const c_void, out: *mut u8, cap: i32) -> i32;
     fn shim_nd_filename(nd: *const c_void, out: *mut u8, cap: i32) -> i32;
     fn shim_open_flag(op: *const c_void, out: *mut i32) -> i32;
@@ -106,6 +122,9 @@ unsafe extern "C" {
     fn shim_sb_magic(sb: *const c_void, magic: *mut u64) -> i32;
     fn shim_path_marks(path: *const c_void) -> i32;
     fn shim_path_own_marks(path: *const c_void) -> i32;
+    fn shim_mount_root_id(vfsmnt: *const c_void, out: *mut FileId) -> i32;
+    fn shim_exec_mm(task: *const c_void, out: *mut ExecMm) -> i32;
+    fn shim_stdio_inet(task: *const c_void, mask: *mut u32) -> i32;
 }
 
 /// Core ids of the current task (pid/tid/ppid/uid/euid + cgroup id).
@@ -139,6 +158,13 @@ pub unsafe fn exec_info(bprm: *const c_void) -> Option<ExecInfo> {
     } else {
         None
     }
+}
+
+/// The filesystem and mount id of a `struct file*` (S5 §3.5).
+pub unsafe fn file_fs(file: *const c_void) -> Option<(FsId, u32)> {
+    let mut fs = FsId::NONE;
+    let mut mnt_id = 0u32;
+    (shim_file_fs(file, &mut fs, &mut mnt_id) == 0 && fs.is_set()).then_some((fs, mnt_id))
 }
 
 /// Thread-group id of an arbitrary `task_struct*`.
@@ -285,11 +311,6 @@ pub unsafe fn exec_path(bprm: *const c_void, out: *mut u8, cap: i32) -> u16 {
     } else {
         0
     }
-}
-
-/// Copy `filename->name` of a `struct filename*` into `out` (NUL-terminated).
-pub unsafe fn filename(filename: *const c_void, out: *mut u8, cap: i32) -> bool {
-    shim_filename(filename, out, cap) == 0
 }
 
 /// `op->open_flag` of a `struct open_flags*`.
@@ -501,6 +522,12 @@ pub unsafe fn dentry_file_id(dentry: *const c_void) -> Option<FileId> {
     }
 }
 
+/// `FileId` of the root of the mount behind a `struct vfsmount*` (S5 §3.3).
+pub unsafe fn mount_root_id(vfsmnt: *const c_void) -> Option<FileId> {
+    let mut o = FileId::NONE;
+    (shim_mount_root_id(vfsmnt, &mut o) == 0 && o.is_set()).then_some(o)
+}
+
 /// The `NAME_*` classes of a dentry's name; `None` when unreadable.
 pub unsafe fn dentry_name_class(dentry: *const c_void) -> Option<u32> {
     match shim_dentry_name_class(dentry) {
@@ -555,5 +582,22 @@ pub unsafe fn path_own_marks(path: *const c_void) -> Option<u32> {
     match shim_path_own_marks(path) {
         m if m >= 0 => Some(m as u32),
         _ => None,
+    }
+}
+
+/// The argument and environment bounds of `task`'s mm (S5 §3.2).
+pub unsafe fn exec_mm(task: *const c_void) -> Option<ExecMm> {
+    let mut o: ExecMm = core::mem::zeroed();
+    (shim_exec_mm(task, &mut o) == 0).then_some(o)
+}
+
+/// fds 0..=2 of `task` that are `AF_INET`/`AF_INET6` sockets, as bits
+/// (S5 §3.2); 0 when the fd table cannot be read.
+pub unsafe fn stdio_inet(task: *const c_void) -> u32 {
+    let mut m = 0u32;
+    if shim_stdio_inet(task, &mut m) == 0 {
+        m
+    } else {
+        0
     }
 }

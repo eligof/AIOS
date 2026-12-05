@@ -1,7 +1,7 @@
 use crate::{emit, facts_kern, shim};
 use aya_ebpf::{
     cty::c_int,
-    helpers::bpf_probe_read_user_str_bytes,
+    helpers::{bpf_probe_read_kernel_str_bytes, bpf_probe_read_user_str_bytes},
     macros::{btf_tracepoint, fexit, lsm, tracepoint},
     programs::{BtfTracePointContext, FExitContext, LsmContext, TracePointContext},
 };
@@ -9,8 +9,10 @@ use aya_ebpf::bindings::task_struct;
 use core::ffi::c_void;
 use sentinel_common::event::EventKind;
 use sentinel_common::facts::*;
-use sentinel_common::rule::mount_key;
-use sentinel_common::wire::{GuardReason, KVerdict, RawEvent, GM_GUARD};
+use sentinel_common::wire::{
+    FileId, FsId, GuardReason, KVerdict, RawEvent, GM_GUARD, MODULE_FROM_FILE, MODULE_FROM_MEMORY,
+    MODULE_REQUEST,
+};
 
 #[lsm(hook = "bprm_check_security")]
 pub fn exec(ctx: LsmContext) -> i32 {
@@ -30,18 +32,18 @@ unsafe fn try_exec(ctx: &LsmContext) -> Result<i32, i32> {
     let bprm: *const c_void = ctx.arg(0);
     // S5 §2.5: decide before the ring -- the lockdown, then the rules over
     // facts on the stack. The reservations below only record: a full ring
-    // loses the record, never the verdict. Scalars, not the ExecInfo, so
-    // its 64-byte name leaves the stack before the walk.
-    let (have, mnt_id, memfd, deleted) = match shim::exec_info(bprm) {
-        Some(i) => (true, i.mnt_id, i.is_memfd != 0, i.nlink == 0),
-        None => (false, 0, false, false),
+    // loses the record, never the verdict.
+    let info = shim::exec_info(bprm);
+    let (fs, mnt_id) = match &info {
+        Some(i) => (i.fs, i.mnt_id),
+        None => (FsId::NONE, 0),
     };
     // S5 §2.1: PID 1 running systemd-shutdown is exempt -- the exitrd's
     // shutdown must run however long ago the daemon stopped. PID 1 as the
     // manager is not, nor anything else running that file.
-    if have
+    if info.is_some()
         && crate::engine::lockdown_active()
-        && mnt_id != crate::engine::usr_mnt_id()
+        && !crate::engine::on_usr(&fs, mnt_id)
         && !crate::guard::pid1_shutting_down()
     {
         crate::engine::count_lockdown(1);
@@ -50,7 +52,7 @@ unsafe fn try_exec(ctx: &LsmContext) -> Result<i32, i32> {
             match facts_kern::fill_header(p, EventKind::Exec as u8) {
                 Some(core) => {
                     facts_kern::set_uid_facts(p, core.uid);
-                    exec_payload(p, bprm, mnt_id);
+                    exec_payload(p, bprm, mnt_id, fs);
                     (*p).hdr.kverdict = KVerdict::Denied as u8;
                     e.submit(0);
                 }
@@ -60,28 +62,26 @@ unsafe fn try_exec(ctx: &LsmContext) -> Result<i32, i32> {
         return Err(-1);
     }
     let mut j = facts_kern::judge();
-    if have {
-        if memfd {
-            j.facts.0[G_FLAGS] |= F_MEMFD;
-        } else if deleted {
-            j.facts.0[G_FLAGS] |= F_DELETED;
-        }
-        // exe_on: (set, mnt_id) -> slot bits of the set this event reads.
-        if let Some(bit) = crate::maps::MOUNTS.get(&mount_key(j.set, mnt_id as u64)) {
-            j.facts.0[G_MOUNT] |= *bit;
-        }
-        // env_ld / stdio_socket: 0 here; S3: enrich from /proc
+    // The image's facts, shared with its exec-commit record (S5 §3.2):
+    // env_ld and stdio_socket are the commit's alone.
+    if let Some(i) = &info {
+        facts_kern::exec_file_facts(&mut j.facts, j.set, i);
     }
     let v = crate::engine::evaluate(EventKind::Exec as u8, &j.facts, j.set);
     let deny = crate::engine::deny_of(&v);
-    if let Some(mut e) = emit::reserve() {
-        let p = e.as_mut_ptr();
-        if facts_kern::fill_header_judged(p, EventKind::Exec as u8, &j) {
-            exec_payload(p, bprm, mnt_id);
-            crate::engine::record_verdict(p, &v, deny.is_some());
-            e.submit(0);
-        } else {
-            e.discard(0);
+    // S5 §3.2: the exec-commit record reports every exec that happens; the
+    // check records only what a kernel rule matched (deny, would-deny or
+    // alert), as every hook that can deny does (§2.5).
+    if deny.is_some() || v.matched >= 0 {
+        if let Some(mut e) = emit::reserve() {
+            let p = e.as_mut_ptr();
+            if facts_kern::fill_header_judged(p, EventKind::Exec as u8, &j) {
+                exec_payload(p, bprm, mnt_id, fs);
+                crate::engine::record_verdict(p, &v, deny.is_some());
+                e.submit(0);
+            } else {
+                e.discard(0);
+            }
         }
     }
     match deny {
@@ -90,10 +90,11 @@ unsafe fn try_exec(ctx: &LsmContext) -> Result<i32, i32> {
     }
 }
 
-/// The exec payload: the path execve was given -- from bprm, since this
-/// hook runs before the new image is installed and a /proc read would name
-/// the caller's -- and its mount. argv still comes from /proc.
-unsafe fn exec_payload(p: *mut RawEvent, bprm: *const c_void, mnt_id: u32) {
+/// A check record's payload: the path execve was given -- from bprm, since
+/// this hook runs before the new image is installed and a /proc read would
+/// name the caller's -- its mount and its filesystem (S5 §3.1). argv is the
+/// commit's (S5 §3.2).
+unsafe fn exec_payload(p: *mut RawEvent, bprm: *const c_void, mnt_id: u32, fs: FsId) {
     (*p).payload.exec.exe_len = shim::exec_path(
         bprm,
         (*p).payload.exec.exe.as_mut_ptr(),
@@ -101,6 +102,93 @@ unsafe fn exec_payload(p: *mut RawEvent, bprm: *const c_void, mnt_id: u32) {
     );
     (*p).payload.exec.argv_len = 0;
     (*p).payload.exec.mnt_id = mnt_id;
+    (*p).payload.exec.fs = fs;
+}
+
+/// sched_process_exec(p, old_pid, bprm) (S5 §3.2): the exec-commit event,
+/// the one complete record of an exec that happened -- past the point of no
+/// return, after create_elf_tables, in the new image's context. An exec that
+/// failed never gets here; a script gets here once. Observe only. Its own
+/// program and stack: the 4736-byte record lives in the ring.
+#[btf_tracepoint(function = "sched_process_exec")]
+pub fn process_exec(ctx: BtfTracePointContext) -> i32 {
+    unsafe { try_process_exec(ctx.arg(0), ctx.arg(2)) };
+    0
+}
+
+/// Copy `[start, end)` of user memory into `dst`: at most `cap` bytes (a
+/// power of two) and never past `end` (S5 §3.2: a fixed read of a short
+/// environment runs past the stack top, fails, and zeroes the buffer). The
+/// bytes copied; 0 when the range is empty or unreadable. The mask keeps the
+/// size provably in 1..=cap for the verifier.
+#[inline(always)]
+unsafe fn read_user_window(dst: *mut u8, cap: u64, start: u64, end: u64) -> u64 {
+    if end <= start {
+        return 0;
+    }
+    let n = if end - start > cap { cap } else { end - start };
+    let size = ((n - 1) & (cap - 1)) + 1;
+    if aya_ebpf::helpers::generated::bpf_probe_read_user(
+        dst as *mut c_void,
+        size as u32,
+        start as *const c_void,
+    ) == 0
+    {
+        size
+    } else {
+        0
+    }
+}
+
+/// The exec-commit record of the current task, which `bprm` just became.
+unsafe fn try_process_exec(task: *const c_void, bprm: *const c_void) {
+    let Some(mut e) = emit::reserve_commit() else {
+        return;
+    };
+    let c = e.as_mut_ptr();
+    let h = core::ptr::addr_of_mut!((*c).hdr);
+    let Some(core) = facts_kern::fill_hdr(h, EventKind::ExecCommit as u8) else {
+        e.discard(0);
+        return;
+    };
+    // The header's facts, in place: `Facts` wraps the group array
+    // (`facts_kern::set_uid_facts` asserts the layout).
+    let f = &mut *(core::ptr::addr_of_mut!((*h).facts) as *mut Facts);
+    let set = (*h).set as u32;
+    facts_kern::uid_facts(f, set, core.uid);
+    (*c).exe_len = shim::exec_path(
+        bprm,
+        (*c).exe.as_mut_ptr(),
+        sentinel_common::wire::EXE_LEN as i32,
+    );
+    (*c).exe_id = shim::exec_file_id(bprm).unwrap_or(FileId::NONE);
+    if let Some(i) = shim::exec_info(bprm) {
+        facts_kern::exec_file_facts(f, set, &i);
+    }
+    (*c).argv_len = 0;
+    (*c).env_len = 0;
+    (*c).env_total = 0;
+    if let Some(mm) = shim::exec_mm(task) {
+        (*c).argv_len = read_user_window(
+            (*c).argv.as_mut_ptr(),
+            sentinel_common::wire::ARGV_LEN as u64,
+            mm.arg_start,
+            mm.arg_end,
+        ) as u16;
+        (*c).env_len = read_user_window(
+            (*c).env.as_mut_ptr(),
+            sentinel_common::wire::ENV_WINDOW as u64,
+            mm.env_start,
+            mm.env_end,
+        ) as u32;
+        (*c).env_total = mm.env_end.saturating_sub(mm.env_start);
+    }
+    (*c).stdio_inet = shim::stdio_inet(task);
+    if (*c).stdio_inet != 0 {
+        f.0[G_FLAGS] |= F_STDIO_SOCKET;
+    }
+    (*c)._pad = 0;
+    e.submit(0);
 }
 
 /// A connect's or a listen's payload.
@@ -388,6 +476,7 @@ unsafe fn try_open(ctx: &LsmContext) -> Result<i32, i32> {
             (*p).payload.open.dev_class = class;
             (*p).payload.open._pad = 0;
             (*p).payload.open.mode = d.mode;
+            (*p).payload.open.mount_root = sentinel_common::wire::FileId::NONE;
             (*p).payload.open.path_len = len as u16;
             let mut i = 0;
             while i < 64 {
@@ -575,21 +664,75 @@ unsafe fn try_module(ctx: &LsmContext, has_file: bool) -> Result<i32, i32> {
         e.discard(0);
         return Ok(0);
     };
-    facts_kern::set_uid_facts(p, core.uid);
+    // Module events judge the effective uid (review F6): the privileges the
+    // load or the request runs with -- a setuid-root helper's are root's.
+    facts_kern::set_uid_facts(p, core.euid);
     let mut i = 0;
     while i < 64 {
         (*p).payload.module.name[i] = 0;
         i += 1;
     }
+    // S5 §3.5: where the module comes from. Memory (init_module) is never
+    // /usr; a file is outside /usr unless its filesystem is /usr's.
     if has_file {
         let file: *const c_void = ctx.arg(0);
         let _ = shim::file_name(file, (*p).payload.module.name.as_mut_ptr(), 64);
+        (*p).payload.module.source = MODULE_FROM_FILE;
+        let on_usr = match shim::file_fs(file) {
+            Some((fs, mnt_id)) => crate::engine::on_usr(&fs, mnt_id),
+            None => false,
+        };
+        if !on_usr {
+            (*p).hdr.facts[G_FLAGS] |= F_OUTSIDE_USR;
+        }
+    } else {
+        (*p).payload.module.source = MODULE_FROM_MEMORY;
+        (*p).hdr.facts[G_FLAGS] |= F_OUTSIDE_USR;
     }
     (*p).payload.module.read_id = id;
-    (*p).payload.module._pad = 0;
     (*p).hdr.matched_rule = crate::engine::evaluate_event(p).matched;
     e.submit(0);
     Ok(0)
+}
+
+/// kernel_module_request(char *kmod_name, ret@1) (S5 §3.5): the kernel is
+/// about to ask for a module. It runs in the context of the task whose
+/// request caused it, so the event's uid is the requester's. Observe only.
+#[lsm(hook = "kernel_module_request")]
+pub fn module_request(ctx: LsmContext) -> i32 {
+    let ret: i64 = ctx.arg(1);
+    if ret != 0 {
+        return ret as c_int;
+    }
+    unsafe { emit_module_request(ctx.arg(0)) };
+    0
+}
+
+/// A Module event for an autoload request of `name` (a kernel string).
+unsafe fn emit_module_request(name: *const u8) {
+    let Some(mut e) = emit::reserve() else {
+        return;
+    };
+    let p = e.as_mut_ptr();
+    let Some(core) = facts_kern::fill_header(p, EventKind::Module as u8) else {
+        e.discard(0);
+        return;
+    };
+    // The effective uid (review F6): fusermount3, setuid root, asking for
+    // fuse on a user's first mount is root's request, not the user's.
+    facts_kern::set_uid_facts(p, core.euid);
+    let mut i = 0;
+    while i < 64 {
+        (*p).payload.module.name[i] = 0;
+        i += 1;
+    }
+    let buf = core::slice::from_raw_parts_mut((*p).payload.module.name.as_mut_ptr(), 64);
+    let _ = bpf_probe_read_kernel_str_bytes(name, buf);
+    (*p).payload.module.read_id = 0;
+    (*p).payload.module.source = MODULE_REQUEST;
+    (*p).hdr.facts[G_FLAGS] |= F_MODULE_REQUEST;
+    (*p).hdr.matched_rule = crate::engine::evaluate_event(p).matched;
+    e.submit(0);
 }
 
 #[lsm(hook = "bpf")]
@@ -757,6 +900,7 @@ unsafe fn try_write_refused(ctx: &FExitContext) -> Result<(), ()> {
     path.dev_class = 0;
     path._pad = 0;
     path.mode = 0;
+    path.mount_root = sentinel_common::wire::FileId::NONE;
     if shim::nd_filename(nd, path.path.as_mut_ptr(), path.path.len() as i32) {
         let mut n = 0;
         while n < path.path.len() && path.path[n] != 0 {
@@ -764,6 +908,60 @@ unsafe fn try_write_refused(ctx: &FExitContext) -> Result<(), ()> {
         }
         path.path_len = n as u16;
     }
+    (*p).hdr.matched_rule = crate::engine::evaluate_event(p).matched;
+    e.submit(0);
+    Ok(())
+}
+
+/// fexit mnt_get_write_access(struct vfsmount *m) -> int (S5 §3.3): a write
+/// refused because the mount is read-only.
+#[fexit(function = "mnt_get_write_access")]
+pub fn write_refused_mount(ctx: FExitContext) -> i32 {
+    unsafe {
+        let _ = try_write_refused_mount(&ctx);
+    }
+    0
+}
+
+/// fexit mnt_want_write(struct vfsmount *m) -> int (S5 §3.3, binding
+/// amendment 10): the same, where `mnt_get_write_access` may be inlined --
+/// create, unlink, rename, chmod. The daemon merges a refusal both report.
+#[fexit(function = "mnt_want_write")]
+pub fn write_refused_want(ctx: FExitContext) -> i32 {
+    unsafe {
+        let _ = try_write_refused_mount(&ctx);
+    }
+    0
+}
+
+/// Report a `-EROFS` whose refusing mount's root is a home bind
+/// (`HOME_BINDS`), whatever path, symlink or mount namespace led there.
+/// Observe only.
+unsafe fn try_write_refused_mount(ctx: &FExitContext) -> Result<(), ()> {
+    // An int return: only the low 32 bits of the slot are the value.
+    let ret: i64 = ctx.arg(1);
+    if ret as i32 != EROFS_RET as i32 {
+        return Err(());
+    }
+    let m: *const c_void = ctx.arg(0);
+    let id = shim::mount_root_id(m).ok_or(())?;
+    if crate::maps::HOME_BINDS.get(&id).is_none() {
+        return Err(());
+    }
+    let mut e = emit::reserve().ok_or(())?;
+    let p = e.as_mut_ptr();
+    let Some(core) = facts_kern::fill_header(p, EventKind::WriteRefused as u8) else {
+        e.discard(0);
+        return Err(());
+    };
+    facts_kern::set_uid_facts(p, core.uid);
+    let o = &mut (*p).payload.open;
+    o.path[0] = 0;
+    o.path_len = 0;
+    o.dev_class = 0;
+    o._pad = 0;
+    o.mode = 0;
+    o.mount_root = id;
     (*p).hdr.matched_rule = crate::engine::evaluate_event(p).matched;
     e.submit(0);
     Ok(())

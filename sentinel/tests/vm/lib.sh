@@ -28,3 +28,40 @@ wait_ready() {
         sleep 0.2
     done
 }
+
+# critical_counts FILE: "rule count" for every rule that raised a critical
+# alert, sorted by rule, one per line. FILE is `sentinel alerts --json`
+# output (a JSON array) or a store's alerts.jsonl (one object per line).
+critical_counts() {
+    python3 - "$1" <<'PY'
+import collections
+import json
+import sys
+
+text = open(sys.argv[1]).read().strip()
+if text.startswith("["):
+    alerts = json.loads(text)
+else:
+    alerts = [json.loads(line) for line in text.splitlines() if line.strip()]
+c = collections.Counter(a["rule"] for a in alerts if a.get("severity") == "critical")
+for rule in sorted(c):
+    print(rule, c[rule])
+PY
+}
+
+# expect_criticals FILE ["rule n"]...: the critical alerts in FILE are
+# exactly these, by rule and count (none when no pair is given).
+expect_criticals() {
+    _ec_f=$1
+    shift
+    _ec_want=$(printf '%s\n' "$@" | LC_ALL=C sort)
+    _ec_got=$(critical_counts "$_ec_f")
+    [ "$_ec_got" = "$_ec_want" ] || {
+        echo "ASSERT FAIL: the critical alerts in $_ec_f are:"
+        echo "$_ec_got"
+        echo "want:"
+        echo "$_ec_want"
+        exit 1
+    }
+    echo "critical alerts: $(echo "$_ec_got" | tr '\n' ' ')"
+}

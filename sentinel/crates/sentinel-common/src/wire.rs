@@ -284,6 +284,30 @@ impl FileId {
 pub const MARK_DAEMON: u32 = 1 << 0;
 pub const MARK_LOADER: u32 = 1 << 1;
 
+/// Bits 8..31 of a loader mark hold the `LOADER_GEN` it was made under (S5
+/// §2.4); bits 0..7 are the marks themselves.
+pub const LOADER_GEN_SHIFT: u32 = 8;
+/// The generation bits a mark has room for.
+pub const LOADER_GEN_MASK: u32 = 0x00ff_ffff;
+
+/// The `TRUST` bits a `bpf_loaders` image gets at exec commit while
+/// `LOADER_GEN[0]` is `gen`.
+pub const fn loader_mark(gen: u32) -> u32 {
+    MARK_LOADER | ((gen & LOADER_GEN_MASK) << LOADER_GEN_SHIFT)
+}
+
+/// Whether `marks` hold a loader mark that still counts while
+/// `LOADER_GEN[0]` is `gen`: a `LoadGeneration` that removes a loader bumps
+/// the generation, and every loader mark made before it stops counting.
+pub const fn loader_mark_counts(marks: u32, gen: u32) -> bool {
+    marks & MARK_LOADER != 0 && (marks >> LOADER_GEN_SHIFT) == (gen & LOADER_GEN_MASK)
+}
+
+/// The generation after `gen`, within the bits a mark has room for.
+pub const fn next_loader_gen(gen: u32) -> u32 {
+    gen.wrapping_add(1) & LOADER_GEN_MASK
+}
+
 /// `GUARDED_SYSFILES` value bits (S5 §1.2), by the file's `FileId`.
 /// A kernel interface that kills processes outside task_kill: write-opens
 /// refused.
@@ -1296,5 +1320,37 @@ mod tests {
         assert!(!is_err_ptr(0xffff_8880_0000_0000));
         // NULL is not an error pointer; the caller checks it on its own.
         assert!(!is_err_ptr(0));
+    }
+
+    #[test]
+    fn a_loader_mark_counts_only_under_its_own_generation() {
+        let m = loader_mark(7);
+        assert_ne!(m & MARK_LOADER, 0);
+        assert_eq!(m & MARK_DAEMON, 0);
+        assert!(loader_mark_counts(m, 7));
+        assert!(!loader_mark_counts(m, 8));
+        assert!(loader_mark_counts(loader_mark(0), 0));
+        assert!(
+            !loader_mark_counts(MARK_DAEMON, 0),
+            "no loader bit, no loader"
+        );
+        assert!(!loader_mark_counts(0, 0));
+        assert!(
+            loader_mark_counts(loader_mark(3) | MARK_DAEMON, 3),
+            "the daemon bit beside it changes nothing"
+        );
+    }
+
+    #[test]
+    fn the_loader_generation_wraps_inside_the_mark() {
+        assert_eq!(next_loader_gen(0), 1);
+        assert_eq!(next_loader_gen(LOADER_GEN_MASK), 0);
+        let top = loader_mark(LOADER_GEN_MASK);
+        assert!(loader_mark_counts(top, LOADER_GEN_MASK));
+        assert_eq!(
+            top & (MARK_DAEMON | MARK_LOADER),
+            MARK_LOADER,
+            "the generation stays out of the mark bits"
+        );
     }
 }

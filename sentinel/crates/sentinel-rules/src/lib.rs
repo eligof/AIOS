@@ -53,12 +53,16 @@ pub fn is_rule_file_name(name: &str) -> bool {
             .is_some_and(|stem| !stem.is_empty())
 }
 
-/// Read every rule file ([`is_rule_file_name`]) directly under `dir` and load
-/// them as [`load_files`]. A matching entry must be a regular file of at most
-/// 1 MiB: a symlink (to `/dev/zero`, say), fifo, device or directory is an
-/// error, not something to open and read. Returns the rules in load order, or
-/// every problem found.
-pub fn load_dir(dir: &Path) -> Result<Vec<Rule>, Vec<RuleError>> {
+/// The rule files ([`is_rule_file_name`]) directly under `dir`, name ->
+/// text, and one error per matching entry that could not be read: a
+/// matching entry must be a regular file of at most 1 MiB (a symlink -- to
+/// `/dev/zero`, say --, fifo, device or directory is an error, not something
+/// to open and read). `Err` when `dir` itself cannot be read. What
+/// [`load_dir`] loads and a restart snapshot keeps (S5 §2.4).
+#[allow(clippy::type_complexity)]
+pub fn read_files(
+    dir: &Path,
+) -> Result<(BTreeMap<String, String>, Vec<RuleError>), Vec<RuleError>> {
     let entries: Vec<_> = match std::fs::read_dir(dir) {
         Ok(rd) => rd.filter_map(|e| e.ok().map(|e| e.path())).collect(),
         Err(e) => {
@@ -71,7 +75,7 @@ pub fn load_dir(dir: &Path) -> Result<Vec<Rule>, Vec<RuleError>> {
     };
 
     let mut files = BTreeMap::new();
-    let mut errors = Vec::new();
+    let mut errors: Vec<RuleError> = Vec::new();
     for p in &entries {
         let name = p.file_name().unwrap().to_string_lossy().into_owned();
         if !is_rule_file_name(&name) {
@@ -106,6 +110,14 @@ pub fn load_dir(dir: &Path) -> Result<Vec<Rule>, Vec<RuleError>> {
             Err(e) => errors.push(fail(e)),
         }
     }
+    Ok((files, errors))
+}
+
+/// Read every rule file directly under `dir` ([`read_files`]) and load them
+/// as [`load_files`]. Returns the rules in load order, or every problem
+/// found.
+pub fn load_dir(dir: &Path) -> Result<Vec<Rule>, Vec<RuleError>> {
+    let (files, mut errors) = read_files(dir)?;
     match load_files(&files) {
         Ok(rules) if errors.is_empty() => Ok(rules),
         Ok(_) => Err(errors),

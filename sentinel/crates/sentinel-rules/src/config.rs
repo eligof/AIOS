@@ -16,6 +16,10 @@ pub struct SentinelConfig {
     pub storm_brake: u32,
     pub never_act_on: Vec<String>,
     pub bpf_loaders: Vec<String>,
+    /// How long a quarantine holding a service's process stays frozen before
+    /// it is killed (S5 §2.3): a manager may be waiting on that process, and
+    /// nobody is at the keyboard during boot or shutdown. 5s..=10m.
+    pub service_freeze_timeout: String,
     pub beacon: Beacon,
     pub dns_tunnel: DnsTunnel,
 }
@@ -32,6 +36,7 @@ impl Default for SentinelConfig {
                 "dbus-broker.service".to_string(),
             ],
             bpf_loaders: Vec::new(),
+            service_freeze_timeout: "30s".to_string(),
             beacon: Beacon::default(),
             dns_tunnel: DnsTunnel::default(),
         }
@@ -135,6 +140,16 @@ pub fn validate(c: &SentinelConfig) -> Vec<String> {
         }
     }
 
+    // service_freeze_timeout (S5 §2.3)
+    match parse_duration_ms(&c.service_freeze_timeout) {
+        Ok(ms) if (5_000..=600_000).contains(&ms) => {}
+        Ok(_) => e.push(format!(
+            "service_freeze_timeout {:?} must be 5s..=10m",
+            c.service_freeze_timeout
+        )),
+        Err(m) => e.push(format!("service_freeze_timeout: {m}")),
+    }
+
     // beacon
     if !(0.0..=1.0).contains(&c.beacon.max_cov) {
         e.push(format!(
@@ -194,4 +209,30 @@ pub fn validate(c: &SentinelConfig) -> Vec<String> {
     }
 
     e
+}
+
+/// What a running daemon may put in force from `new` while it enforces
+/// `enforced` (S5 §2.4): only what can make Sentinel stricter -- a shorter
+/// `lockdown_after` or `service_freeze_timeout`, and the `never_act_on` and
+/// `bpf_loaders` entries of `enforced` that `new` still lists. Everything
+/// else keeps its enforced value until the next boot. Never looser than
+/// `enforced`, and `diff::diff_config` words exactly these changes "(now)".
+pub fn tighten(enforced: &SentinelConfig, new: &SentinelConfig) -> SentinelConfig {
+    let mut out = enforced.clone();
+    out.lockdown_after = shorter(&enforced.lockdown_after, &new.lockdown_after);
+    out.service_freeze_timeout = shorter(
+        &enforced.service_freeze_timeout,
+        &new.service_freeze_timeout,
+    );
+    out.never_act_on.retain(|e| new.never_act_on.contains(e));
+    out.bpf_loaders.retain(|e| new.bpf_loaders.contains(e));
+    out
+}
+
+/// `new` when it parses and is strictly shorter, else `enforced`.
+fn shorter(enforced: &str, new: &str) -> String {
+    match (parse_duration_ms(enforced), parse_duration_ms(new)) {
+        (Ok(e), Ok(n)) if n < e => new.to_string(),
+        _ => enforced.to_string(),
+    }
 }

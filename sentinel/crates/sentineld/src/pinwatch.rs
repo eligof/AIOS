@@ -20,7 +20,12 @@ const IDLE_CHECK: Duration = Duration::from_secs(5);
 /// How long one `poll` waits, so `stop` is seen.
 const POLL_MS: i32 = 500;
 
-pub fn run(daemon: Arc<Mutex<Daemon>>, kernel: Arc<Mutex<Box<dyn Kernel>>>, stop: Arc<AtomicBool>) {
+pub fn run(
+    daemon: Arc<Mutex<Daemon>>,
+    kernel: Arc<Mutex<Box<dyn Kernel>>>,
+    handover: Arc<crate::handover::Handover>,
+    stop: Arc<AtomicBool>,
+) {
     let mountinfo = match std::fs::File::open("/proc/self/mountinfo") {
         Ok(f) => f,
         Err(e) => {
@@ -42,8 +47,12 @@ pub fn run(daemon: Arc<Mutex<Daemon>>, kernel: Arc<Mutex<Box<dyn Kernel>>>, stop
             continue;
         }
         last = Instant::now();
-        // Lock order is daemon then kernel, everywhere.
-        let (Ok(mut d), Ok(mut k)) = (daemon.lock(), kernel.lock()) else {
+        // Lock order is daemon then kernel, everywhere; the daemon through
+        // the hand-over, so a flood's drain makes room (S5 §2.6).
+        let Ok(mut d) = handover.lock(&daemon) else {
+            continue;
+        };
+        let Ok(mut k) = kernel.lock() else {
             continue;
         };
         let found = match k.check_pins() {

@@ -13,10 +13,10 @@
 # dropped. The maps the swap added (ACTIVE_SET and the RCU barrier) are
 # pinned and guarded like every other.
 #
-# The loops are paced so the daemon drains every event: a hook that finds
-# the ring full evaluates no rule (rule deny is fail-open, spec §8), and
-# unpaced loops overflow it within a second -- which says nothing about the
-# swap. The ring must report no drop.
+# The loops are paced so the daemon drains every event: every denial must
+# reach the store, named by the rule that judged it. A full ring would lose
+# the record, never the verdict (S5 §2.5, ring_full), and unpaced loops
+# overflow it within a second. The ring must report no drop.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 SENTINEL=$(cd "$HERE/../../.." && pwd)
@@ -122,13 +122,12 @@ cat $D/exec.out $D/connect.out
 swaps=$(wc -l <$D/swaps)
 echo "swaps: $swaps in $(cat $D/swap_ms) ms"
 
-# Every event found room in the ring, so every attempt was evaluated against
-# a rule set: what follows is about the swap, not a full ring. Status is
-# refreshed every 500 ms.
+# Every event found room in the ring, so every attempt was recorded and the
+# tally below is complete. Status is refreshed every 500 ms.
 sleep 1.5
 timeout 20 $CLI --socket $D/sock status >$D/status 2>&1 || { echo "ASSERT FAIL: status failed"; cat $D/status; exit 1; }
 grep "ring drops" $D/status
-grep -Eq "^ring drops +0$" $D/status || { echo "ASSERT FAIL: the ring overflowed; rules were skipped, not swapped"; exit 1; }
+grep -Eq "^ring drops +0$" $D/status || { echo "ASSERT FAIL: the ring overflowed; denials went unrecorded and the tally is incomplete"; exit 1; }
 
 # The property: nothing got through while the rules were being swapped.
 grep -q "^ran=0 " $D/exec.out || { echo "ASSERT FAIL: an exec from /dev/shm ran during a swap"; exit 1; }

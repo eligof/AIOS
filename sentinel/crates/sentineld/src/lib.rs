@@ -8,7 +8,10 @@ pub mod alert;
 pub mod daemon;
 pub mod dns;
 pub mod engine;
+pub mod handover;
+pub mod heartbeat;
 pub mod kernel;
+pub mod lifecycle;
 pub mod loader;
 pub mod lockdown;
 pub mod pinwatch;
@@ -16,26 +19,94 @@ pub mod plan;
 pub mod proc;
 pub mod report;
 pub mod resolve;
+pub mod rundir;
 pub mod sockdestroy;
 pub mod status;
 pub mod table;
 pub mod threads;
 pub mod varlink;
 
+/// The most events one batch takes before the drain releases the daemon
+/// lock (S5 §2.6).
+pub const BATCH_EVENTS: usize = 256;
+/// The longest a batch holds the lock: a new event is taken only while less
+/// than this has passed (the first one always is).
+pub const BATCH_NS: u64 = 10_000_000;
+
+/// Take one batch: events from `next` until it has none, [`BATCH_EVENTS`]
+/// were taken, or `elapsed_ns` reached [`BATCH_NS`]; each goes to `each`.
+/// Returns how many it took.
+pub fn take_batch(
+    mut next: impl FnMut() -> Option<sentinel_common::wire::RawEvent>,
+    elapsed_ns: impl Fn() -> u64,
+    mut each: impl FnMut(&sentinel_common::wire::RawEvent),
+) -> usize {
+    let mut n = 0;
+    while n < BATCH_EVENTS && (n == 0 || elapsed_ns() < BATCH_NS) {
+        let Some(ev) = next() else {
+            break;
+        };
+        each(&ev);
+        n += 1;
+    }
+    n
+}
+
+/// The debug-only wedge trigger (see [`drain`]): once `on` exists, never
+/// return -- iterate no more and hold no lock, as a wedged daemon would.
+fn wedge_if(on: Option<&std::path::Path>) {
+    if on.is_some_and(std::path::Path::exists) {
+        eprintln!("sentineld: test wedge: the drain stops");
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(3600));
+        }
+    }
+}
+
+/// The next whole event in the ring; a short item is skipped.
+fn next_event(
+    ring: &mut aya::maps::RingBuf<aya::maps::MapData>,
+) -> Option<sentinel_common::wire::RawEvent> {
+    loop {
+        let item = ring.next()?;
+        if item.len() < core::mem::size_of::<sentinel_common::wire::RawEvent>() {
+            continue;
+        }
+        // SAFETY: length checked above; RawEvent is repr(C) plain data and
+        // a ring item is not necessarily aligned.
+        return Some(unsafe {
+            core::ptr::read_unaligned(item.as_ptr() as *const sentinel_common::wire::RawEvent)
+        });
+    }
+}
+
 /// Drain the `EVENTS` ring until `stop`. Blocks in `poll` on the ring fd, so
-/// an idle daemon costs nothing (spec §13: under 1 % of one core).
+/// an idle daemon costs nothing (spec §13: under 1 % of one core). Takes the
+/// daemon and kernel locks once per batch and hands them over between
+/// batches (S5 §2.6); `progress` counts every iteration, for the
+/// heartbeat's gate. `wedge_on` is a debug-only test trigger (`None` in a
+/// release build): when that path appears the drain stops iterating,
+/// holding no lock, as a wedged daemon would -- seen before every batch, so
+/// a backlog left by a flood does not put it off. A poisoned lock -- a thread
+/// panicked holding the daemon, which the panic hook should already have
+/// prevented -- ends the daemon ([`threads::fatal`]), for systemd to restart.
 pub fn drain(
     ring: &mut aya::maps::RingBuf<aya::maps::MapData>,
     daemon: std::sync::Arc<std::sync::Mutex<daemon::Daemon>>,
     kernel: std::sync::Arc<std::sync::Mutex<Box<dyn kernel::Kernel>>>,
+    handover: std::sync::Arc<handover::Handover>,
+    progress: std::sync::Arc<std::sync::atomic::AtomicU64>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    wedge_on: Option<std::path::PathBuf>,
 ) {
     use std::os::fd::AsRawFd;
     use std::sync::atomic::Ordering;
 
+    const POISONED: &str = "the daemon's state is poisoned";
     let fd = ring.as_raw_fd();
     let mut quiet_rounds = 0u32;
     while !stop.load(Ordering::Relaxed) {
+        wedge_if(wedge_on.as_deref());
         let mut pfd = libc::pollfd {
             fd,
             events: libc::POLLIN,
@@ -44,30 +115,99 @@ pub fn drain(
         // SAFETY: pfd is a valid single-element pollfd array; the 250 ms
         // timeout is what lets `stop` be noticed while the ring stays quiet.
         let rc = unsafe { libc::poll(&mut pfd, 1, 250) };
+        progress.fetch_add(1, Ordering::Relaxed);
         if rc < 0 {
             continue;
         }
-        while let Some(item) = ring.next() {
-            if item.len() < core::mem::size_of::<sentinel_common::wire::RawEvent>() {
-                continue;
-            }
-            // SAFETY: length checked above; RawEvent is repr(C) plain data and
-            // a ring item is not necessarily aligned.
-            let ev = unsafe {
-                core::ptr::read_unaligned(item.as_ptr() as *const sentinel_common::wire::RawEvent)
+        // Batches until the ring is empty; none after a quiet poll, so an
+        // idle daemon does not take the locks.
+        let mut more = rc > 0;
+        while more {
+            wedge_if(wedge_on.as_deref());
+            handover.yield_to_waiters();
+            let n = {
+                let (Ok(mut d), Ok(mut k)) = (daemon.lock(), kernel.lock()) else {
+                    threads::fatal(POISONED);
+                };
+                let t0 = std::time::Instant::now();
+                take_batch(
+                    || next_event(ring),
+                    || t0.elapsed().as_nanos() as u64,
+                    |ev| d.on_event(ev, k.as_mut()),
+                )
             };
-            drop(item);
-            if let (Ok(mut d), Ok(mut k)) = (daemon.lock(), kernel.lock()) {
-                d.on_event(&ev, k.as_mut());
-            }
+            progress.fetch_add(1, Ordering::Relaxed);
+            more = n > 0;
         }
         quiet_rounds += 1;
         // Roughly every 4 s of polling, or sooner under load.
         if quiet_rounds >= 16 {
             quiet_rounds = 0;
-            if let (Ok(mut d), Ok(mut k)) = (daemon.lock(), kernel.lock()) {
-                d.check_drops(k.as_mut());
-            }
+            handover.yield_to_waiters();
+            let (Ok(mut d), Ok(mut k)) = (daemon.lock(), kernel.lock()) else {
+                threads::fatal(POISONED);
+            };
+            d.check_drops(k.as_mut());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sentinel_common::wire::RawEvent;
+    use std::cell::Cell;
+
+    fn ev() -> RawEvent {
+        // SAFETY: RawEvent is plain data; all-zero is a valid value.
+        unsafe { std::mem::zeroed() }
+    }
+
+    #[test]
+    fn a_batch_stops_at_256_events() {
+        let mut left = 300;
+        let mut seen = 0;
+        let n = take_batch(
+            || {
+                (left > 0).then(|| {
+                    left -= 1;
+                    ev()
+                })
+            },
+            || 0,
+            |_| seen += 1,
+        );
+        assert_eq!((n, seen), (BATCH_EVENTS, BATCH_EVENTS));
+        assert_eq!(
+            left,
+            300 - BATCH_EVENTS,
+            "the rest waits for the next batch"
+        );
+    }
+
+    #[test]
+    fn a_batch_stops_once_10_ms_have_passed() {
+        let clock = Cell::new(0u64);
+        let n = take_batch(
+            || Some(ev()),
+            || clock.get(),
+            |_| clock.set(clock.get() + 4_000_000),
+        );
+        assert_eq!(
+            n, 3,
+            "4 ms an event: the third ends at 12 ms, past the 10 ms bound"
+        );
+    }
+
+    #[test]
+    fn a_slow_first_event_is_still_one_batch() {
+        let clock = Cell::new(0u64);
+        let n = take_batch(|| Some(ev()), || clock.get(), |_| clock.set(50_000_000));
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn an_empty_ring_is_an_empty_batch() {
+        assert_eq!(take_batch(|| None, || 0, |_| panic!("no event")), 0);
     }
 }

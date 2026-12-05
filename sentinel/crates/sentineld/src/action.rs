@@ -13,8 +13,10 @@ pub const QUARANTINE_SLICE: &str = "/sys/fs/cgroup/aios-sentinel.slice";
 /// keeps forking faster than this is a `kill` case, not a `freeze` case.
 const RESCAN_ROUNDS: usize = 4;
 
-/// One live quarantine.
-#[derive(Debug, Clone)]
+/// One quarantine. Serialised, it is its record in the run directory
+/// (`quarantine/<alert-id>.json`, S5 §2.3).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Quarantine {
     /// The alert that caused it; also the cgroup's name suffix.
     pub alert_id: String,
@@ -22,11 +24,46 @@ pub struct Quarantine {
     pub cgroup_id: u64,
     /// Every pid moved into the quarantine cgroup.
     pub pids: Vec<u32>,
-    /// Where each pid came from, so `release` can put it back.
+    /// Where each pid came from, so `release` can put it back and the
+    /// deadline knows which came from a service.
     pub original: HashMap<u32, String>,
     /// The process the rule actually hit.
     pub root_pid: u32,
     pub killed: bool,
+    /// When it was frozen, `CLOCK_BOOTTIME` ns (S5 §2.3).
+    #[serde(default)]
+    pub frozen_at_ns: u64,
+    /// When it is killed unless released first, `CLOCK_BOOTTIME` ns: set when
+    /// it holds a service's process, or when it was adopted without a record.
+    #[serde(default)]
+    pub deadline_ns: Option<u64>,
+}
+
+/// Whether a process in this cgroup belongs to a service (S5 §2.3): the
+/// innermost unit on the path -- the last component naming a `.service` or
+/// a `.scope` -- is a `.service`. Under a user manager that is an app's own
+/// service (`user@1000.service/app.slice/foo.service`), not the manager's
+/// `user@1000.service` around a session's scope; transient `systemd-run`
+/// units (`run-u12.service`) count; a delegated sub-cgroup inside a service
+/// (`docker.service/inner`) counts as its service.
+pub fn origin_is_service(cgroup: &str) -> bool {
+    for part in cgroup.rsplit('/') {
+        if part.ends_with(".scope") {
+            return false;
+        }
+        if part.ends_with(".service") {
+            return true;
+        }
+    }
+    false
+}
+
+impl Quarantine {
+    /// Any of its processes came from a service, so a manager may be waiting
+    /// on it and it gets a deadline (S5 §2.3).
+    pub fn holds_a_service(&self) -> bool {
+        self.original.values().any(|c| origin_is_service(c))
+    }
 }
 
 /// What a half-finished freeze has done so far, so it can be undone.
@@ -100,6 +137,8 @@ pub fn freeze(
             original: st.original,
             root_pid,
             killed: kill,
+            frozen_at_ns: 0,
+            deadline_ns: None,
         }),
         Err(e) => {
             st.undo(k);
@@ -189,11 +228,27 @@ fn attach(k: &mut dyn Kernel, st: &mut Partial, pid: u32) -> Result<bool, Kernel
 /// Unfreeze, drop the quarantine map entry, put every process back in its
 /// original cgroup and remove the quarantine cgroup (spec §6 `release`).
 pub fn release(k: &mut dyn Kernel, q: &Quarantine) -> Result<(), KernelError> {
+    // A quarantine adopted without a record (S5 §2.3) does not know where its
+    // processes came from: thawing them would leave them running inside the
+    // quarantine slice. Refuse before changing anything.
+    if q.original.is_empty() && !q.pids.is_empty() {
+        return Err(KernelError(format!(
+            "quarantine {} was adopted without a record of where its processes came from: \
+             kill it, or let its deadline pass",
+            q.alert_id
+        )));
+    }
+    // Only the recorded processes the quarantine still holds, read while it
+    // is frozen and before anything changes (S5 §2 review, F3): a process
+    // killed in the freezer leaves a pid the kernel may give to an unrelated
+    // process, and moving that by number would put it into the recorded
+    // origin -- a user-delegated cgroup, whose user may cgroup.kill it.
+    let held = k.cgroup_procs(&q.cgroup)?;
     k.quarantine_remove(q.cgroup_id)?;
     k.cgroup_freeze(&q.cgroup, false)?;
-    for pid in &q.pids {
+    for pid in q.pids.iter().filter(|p| held.contains(p)) {
         if let Some(from) = q.original.get(pid) {
-            // A process that exited while frozen cannot be moved; that is not
+            // A process that exits before it is moved cannot be; that is not
             // a failure of the release.
             let _ = k.cgroup_attach(from, *pid);
         }
@@ -427,6 +482,7 @@ mod tests {
     fn release_unfreezes_restores_cgroups_and_clears_the_map() {
         let (t, mut k, src) = setup();
         let q = freeze(&mut k, &t, &src, "A4", 200, false).unwrap();
+        k.cgroup_pids.insert(q.cgroup.clone(), q.pids.clone());
         k.calls.clear();
         release(&mut k, &q).expect("release succeeds");
         assert!(!k.frozen.contains(&q.cgroup));
@@ -438,6 +494,31 @@ mod tests {
             k.calls
         );
         assert!(k.calls.contains(&format!("cgroup_remove {}", q.cgroup)));
+    }
+
+    #[test]
+    fn release_moves_only_the_recorded_processes_the_quarantine_still_holds() {
+        let (t, mut k, src) = setup();
+        let q = freeze(&mut k, &t, &src, "A5", 200, false).unwrap();
+        assert_eq!(q.pids, vec![200, 201]);
+        // 200's owner killed it in the freezer; its pid may now name an
+        // unrelated process anywhere. The quarantine holds 201 only.
+        k.cgroup_pids.insert(q.cgroup.clone(), vec![201]);
+        k.calls.clear();
+        release(&mut k, &q).expect("release succeeds");
+        assert!(
+            k.calls
+                .contains(&"cgroup_attach /user.slice/session-2.scope 201".to_string()),
+            "{:?}",
+            k.calls
+        );
+        assert!(
+            !k.calls
+                .iter()
+                .any(|c| c.starts_with("cgroup_attach") && c.ends_with(" 200")),
+            "a pid the quarantine no longer holds is not moved: {:?}",
+            k.calls
+        );
     }
 
     #[test]
@@ -461,6 +542,77 @@ mod tests {
         assert_eq!(taken.alert_id, "A6");
         assert!(reg.list().is_empty());
         assert!(reg.take("A6").is_none());
+    }
+
+    #[test]
+    fn a_service_origin_is_the_innermost_unit_being_a_service() {
+        for s in [
+            "/sys/fs/cgroup/system.slice/foo.service",
+            "/sys/fs/cgroup/system.slice/run-u12.service",
+            "/sys/fs/cgroup/system.slice/docker.service/inner",
+            "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/foo.service",
+            "/sys/fs/cgroup/qa-victim.service",
+        ] {
+            assert!(origin_is_service(s), "{s}");
+        }
+        for s in [
+            "/sys/fs/cgroup/user.slice/user-1000.slice/session-2.scope",
+            "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/app-x-1.scope",
+            "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/init.scope",
+            "/sys/fs/cgroup/init.scope",
+            "/sys/fs/cgroup/fake.slice",
+            "/sys/fs/cgroup",
+            "",
+        ] {
+            assert!(!origin_is_service(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn a_quarantine_holds_a_service_when_any_process_came_from_one() {
+        let (t, mut k, src) = setup();
+        let mut q = freeze(&mut k, &t, &src, "S1", 200, false).unwrap();
+        assert!(!q.holds_a_service(), "both came from session-2.scope");
+        q.original
+            .insert(201, "/sys/fs/cgroup/system.slice/foo.service".to_string());
+        assert!(q.holds_a_service());
+        assert_eq!(q.frozen_at_ns, 0, "freeze leaves the clock to its caller");
+        assert_eq!(q.deadline_ns, None);
+    }
+
+    #[test]
+    fn a_quarantine_round_trips_as_its_record() {
+        let (t, mut k, src) = setup();
+        let mut q = freeze(&mut k, &t, &src, "S2", 200, false).unwrap();
+        q.frozen_at_ns = 5;
+        q.deadline_ns = Some(30_000_000_005);
+        let text = serde_json::to_string(&q).unwrap();
+        assert!(text.contains("\"alertId\":\"S2\""), "{text}");
+        assert!(text.contains("\"deadlineNs\":30000000005"), "{text}");
+        assert_eq!(serde_json::from_str::<Quarantine>(&text).unwrap(), q);
+    }
+
+    #[test]
+    fn a_quarantine_without_origins_is_not_released() {
+        let mut k = FakeKernel::default();
+        let q = Quarantine {
+            alert_id: "O".to_string(),
+            cgroup: format!("{QUARANTINE_SLICE}/q-O"),
+            cgroup_id: 9,
+            pids: vec![300],
+            original: HashMap::new(),
+            root_pid: 300,
+            killed: false,
+            frozen_at_ns: 0,
+            deadline_ns: Some(1),
+        };
+        let e = release(&mut k, &q).unwrap_err();
+        assert!(e.to_string().contains("without a record"), "{e}");
+        assert!(
+            k.calls.is_empty(),
+            "nothing was thawed or moved: {:?}",
+            k.calls
+        );
     }
 
     /// A `/proc` that reveals one more process on each scan, which is what a

@@ -99,6 +99,12 @@ impl Policy {
     }
 
     /// PID 1, PID 2, the daemon, journald and `never_act_on` units.
+    /// The same daemon and journald pids with another `never_act_on` list
+    /// (S5 §2.4: a removed entry is unprotected at once).
+    pub fn with_never_act_on(&self, never_act_on: Vec<String>) -> Policy {
+        Policy::new(self.self_tgid, self.journald_pid, never_act_on)
+    }
+
     pub fn is_protected(&self, pid: u32, unit: &str) -> bool {
         pid <= 2
             || pid == self.self_tgid
@@ -592,6 +598,16 @@ impl Detectors {
 mod tests {
     use super::*;
     use crate::proc::{FakeProc, Proc};
+
+    #[test]
+    fn a_policy_can_be_rebuilt_with_another_never_act_on() {
+        let p = Policy::new(7, 9, vec!["a.service".to_string()]);
+        let q = p.with_never_act_on(vec![]);
+        assert!(p.is_protected(500, "a.service"));
+        assert!(!q.is_protected(500, "a.service"));
+        assert!(q.is_protected(7, ""), "the daemon itself stays protected");
+        assert!(q.is_protected(9, ""), "and journald");
+    }
     use crate::resolve::{HomeBinds, Resolved};
     use crate::table::Table;
     use sentinel_common::event::EventKind;

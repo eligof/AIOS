@@ -10,7 +10,7 @@ use core::ffi::c_void;
 use sentinel_common::event::EventKind;
 use sentinel_common::facts::*;
 use sentinel_common::rule::mount_key;
-use sentinel_common::wire::{GuardReason, GM_GUARD};
+use sentinel_common::wire::{GuardReason, KVerdict, RawEvent, GM_GUARD};
 
 #[lsm(hook = "bprm_check_security")]
 pub fn exec(ctx: LsmContext) -> i32 {
@@ -28,65 +28,104 @@ unsafe fn try_exec(ctx: &LsmContext) -> Result<i32, i32> {
         return Err(ret as c_int);
     }
     let bprm: *const c_void = ctx.arg(0);
-    let Some(mut e) = emit::reserve() else {
-        return Ok(0);
+    // S5 §2.5: decide before the ring -- the lockdown, then the rules over
+    // facts on the stack. The reservations below only record: a full ring
+    // loses the record, never the verdict. Scalars, not the ExecInfo, so
+    // its 64-byte name leaves the stack before the walk.
+    let (have, mnt_id, memfd, deleted) = match shim::exec_info(bprm) {
+        Some(i) => (true, i.mnt_id, i.is_memfd != 0, i.nlink == 0),
+        None => (false, 0, false, false),
     };
-    let p = e.as_mut_ptr();
-    let Some(core) = facts_kern::fill_header(p, EventKind::Exec as u8) else {
-        e.discard(0);
-        return Ok(0);
-    };
-    facts_kern::set_uid_facts(p, core.uid);
-    // The path execve was given. It has to come from bprm: this hook runs
-    // before the new image is installed, so a user-space read of
-    // /proc/<pid>/exe returns the caller's old image and an `exe` rule would
-    // match the wrong program. argv still comes from /proc.
-    (*p).payload.exec.exe_len = shim::exec_path(
-        bprm,
-        (*p).payload.exec.exe.as_mut_ptr(),
-        sentinel_common::wire::EXE_LEN as i32,
-    );
-    (*p).payload.exec.argv_len = 0;
-    (*p).payload.exec.mnt_id = 0;
-    if let Some(info) = shim::exec_info(bprm) {
-        (*p).payload.exec.mnt_id = info.mnt_id;
-        if crate::engine::lockdown_active() && info.mnt_id != crate::engine::usr_mnt_id() {
-            crate::engine::count_lockdown(1);
-            (*p).hdr.kverdict = sentinel_common::wire::KVerdict::Denied as u8;
-            e.submit(0);
-            return Err(-1);
+    // S5 §2.1: PID 1 running systemd-shutdown is exempt -- the exitrd's
+    // shutdown must run however long ago the daemon stopped. PID 1 as the
+    // manager is not, nor anything else running that file.
+    if have
+        && crate::engine::lockdown_active()
+        && mnt_id != crate::engine::usr_mnt_id()
+        && !crate::guard::pid1_shutting_down()
+    {
+        crate::engine::count_lockdown(1);
+        if let Some(mut e) = emit::reserve() {
+            let p = e.as_mut_ptr();
+            match facts_kern::fill_header(p, EventKind::Exec as u8) {
+                Some(core) => {
+                    facts_kern::set_uid_facts(p, core.uid);
+                    exec_payload(p, bprm, mnt_id);
+                    (*p).hdr.kverdict = KVerdict::Denied as u8;
+                    e.submit(0);
+                }
+                None => e.discard(0),
+            }
         }
-        if info.is_memfd != 0 {
-            (*p).hdr.facts[G_FLAGS] |= F_MEMFD;
-        } else if info.nlink == 0 {
-            (*p).hdr.facts[G_FLAGS] |= F_DELETED;
+        return Err(-1);
+    }
+    let mut j = facts_kern::judge();
+    if have {
+        if memfd {
+            j.facts.0[G_FLAGS] |= F_MEMFD;
+        } else if deleted {
+            j.facts.0[G_FLAGS] |= F_DELETED;
         }
         // exe_on: (set, mnt_id) -> slot bits of the set this event reads.
-        if let Some(bit) =
-            crate::maps::MOUNTS.get(&mount_key((*p).hdr.set as u32, info.mnt_id as u64))
-        {
-            (*p).hdr.facts[G_MOUNT] |= *bit;
+        if let Some(bit) = crate::maps::MOUNTS.get(&mount_key(j.set, mnt_id as u64)) {
+            j.facts.0[G_MOUNT] |= *bit;
         }
         // env_ld / stdio_socket: 0 here; S3: enrich from /proc
     }
-    let v = crate::engine::evaluate_event(p);
-    let deny = crate::engine::apply_verdict(p, &v);
-    e.submit(0);
+    let v = crate::engine::evaluate(EventKind::Exec as u8, &j.facts, j.set);
+    let deny = crate::engine::deny_of(&v);
+    if let Some(mut e) = emit::reserve() {
+        let p = e.as_mut_ptr();
+        if facts_kern::fill_header_judged(p, EventKind::Exec as u8, &j) {
+            exec_payload(p, bprm, mnt_id);
+            crate::engine::record_verdict(p, &v, deny.is_some());
+            e.submit(0);
+        } else {
+            e.discard(0);
+        }
+    }
     match deny {
         Some(err) => Err(err),
         None => Ok(0),
     }
 }
 
+/// The exec payload: the path execve was given -- from bprm, since this
+/// hook runs before the new image is installed and a /proc read would name
+/// the caller's -- and its mount. argv still comes from /proc.
+unsafe fn exec_payload(p: *mut RawEvent, bprm: *const c_void, mnt_id: u32) {
+    (*p).payload.exec.exe_len = shim::exec_path(
+        bprm,
+        (*p).payload.exec.exe.as_mut_ptr(),
+        sentinel_common::wire::EXE_LEN as i32,
+    );
+    (*p).payload.exec.argv_len = 0;
+    (*p).payload.exec.mnt_id = mnt_id;
+}
+
+/// A connect's or a listen's payload.
+unsafe fn net_payload(p: *mut RawEvent, a: &shim::SockAddr, port: u16) {
+    (*p).payload.net.family = a.family;
+    (*p).payload.net.proto = 0;
+    (*p).payload.net.addr = a.addr;
+    (*p).payload.net.port = port;
+    (*p).payload.net._pad = 0;
+}
+
 const AF_UNIX: u16 = 1;
 const AF_INET: u16 = 2;
 const AF_INET6: u16 = 10;
 
+/// 127.0.0.0/8, ::1, and ::ffff:127.0.0.0/104 -- an IPv4-mapped loopback
+/// address, which the shims already report as IPv4.
 fn is_loopback(a: &shim::SockAddr) -> bool {
     if a.family == AF_INET {
         a.addr[0] == 127
     } else if a.family == AF_INET6 {
-        a.addr[..15].iter().all(|b| *b == 0) && a.addr[15] == 1
+        let v4_mapped =
+            a.addr[..10].iter().all(|b| *b == 0) && a.addr[10] == 0xff && a.addr[11] == 0xff;
+        (a.addr[..15].iter().all(|b| *b == 0) && a.addr[15] == 1)
+            || (v4_mapped && a.addr[12] == 127)
     } else {
         false
     }
@@ -115,35 +154,80 @@ unsafe fn try_connect(ctx: &LsmContext) -> Result<i32, i32> {
     if a.family == AF_UNIX || is_loopback(&a) {
         return Ok(0);
     }
-    let Some(mut e) = emit::reserve() else {
-        return Ok(0);
-    };
-    let p = e.as_mut_ptr();
-    let Some(core) = facts_kern::fill_header(p, EventKind::Connect as u8) else {
-        e.discard(0);
-        return Ok(0);
-    };
-    facts_kern::set_uid_facts(p, core.uid);
+    decide_dest(&a, 0, true)
+}
+
+/// The verdict on traffic to `a`, not loopback (S5 §2.5: the lockdown, then
+/// the rules, before the ring), for a connect and for a send that names its
+/// destination. `slot` is the hook's `LOCKDOWN_COUNTS` slot. `record_all`
+/// records an attempt no rule matched too, as every connect is; a send
+/// records only what a rule matched or what is refused -- a busy UDP server
+/// sends to every peer.
+#[inline(always)]
+unsafe fn decide_dest(a: &shim::SockAddr, slot: u32, record_all: bool) -> Result<i32, i32> {
     let port = u16::from_be(a.port_be);
-    (*p).payload.net.family = a.family;
-    (*p).payload.net.proto = 0;
-    (*p).payload.net.addr = a.addr;
-    (*p).payload.net.port = port;
-    (*p).payload.net._pad = 0;
-    facts_kern::set_dest_facts(p, &a);
-    facts_kern::set_port_facts(p, port);
-    let v = crate::engine::evaluate_event(p);
-    let deny = crate::engine::apply_verdict(p, &v);
-    if crate::engine::lockdown_active() {
-        crate::engine::count_lockdown(0);
-        (*p).hdr.kverdict = sentinel_common::wire::KVerdict::Denied as u8;
-        e.submit(0);
+    // S5 §2.1: systemd-shutdown's NFS and iSCSI unmounts reach the network.
+    if crate::engine::lockdown_active() && !crate::guard::pid1_shutting_down() {
+        crate::engine::count_lockdown(slot);
+        if let Some(mut e) = emit::reserve() {
+            let p = e.as_mut_ptr();
+            match facts_kern::fill_header(p, EventKind::Connect as u8) {
+                Some(core) => {
+                    facts_kern::set_uid_facts(p, core.uid);
+                    net_payload(p, a, port);
+                    (*p).hdr.kverdict = KVerdict::Denied as u8;
+                    e.submit(0);
+                }
+                None => e.discard(0),
+            }
+        }
         return Err(-1);
     }
-    e.submit(0);
+    let mut j = facts_kern::judge();
+    facts_kern::dest_facts(&mut j.facts, j.set, a);
+    facts_kern::port_facts(&mut j.facts, j.set, port);
+    let v = crate::engine::evaluate(EventKind::Connect as u8, &j.facts, j.set);
+    let deny = crate::engine::deny_of(&v);
+    if record_all || deny.is_some() || v.matched >= 0 {
+        if let Some(mut e) = emit::reserve() {
+            let p = e.as_mut_ptr();
+            if facts_kern::fill_header_judged(p, EventKind::Connect as u8, &j) {
+                net_payload(p, a, port);
+                crate::engine::record_verdict(p, &v, deny.is_some());
+                e.submit(0);
+            } else {
+                e.discard(0);
+            }
+        }
+    }
     match deny {
         Some(err) => Err(err),
         None => Ok(0),
+    }
+}
+
+/// socket_sendmsg's destination check (S5 §2 review, F1). A send that names
+/// its destination -- UDP's sendto(2), sendmsg(2) and sendmmsg(2), TCP's
+/// MSG_FASTOPEN, which connects without socket_connect, and io_uring's sends
+/// -- is judged as a connect to it, and recorded as one: the lockdown, then
+/// the connect rules' destinations and ports. A connected socket's send
+/// names none and passes. Only IPv4 and IPv6 are judged: a netlink or packet
+/// socket's address names no network destination, and refusing netlink
+/// during the lockdown would stop systemd. Fails closed: a destination
+/// that cannot be read is refused.
+#[inline(always)]
+pub unsafe fn judge_send(msg: *const c_void) -> i32 {
+    let a = match shim::msg_dest(msg) {
+        Ok(Some(a)) => a,
+        Ok(None) => return 0,
+        Err(()) => return -1, // -EPERM
+    };
+    if (a.family != AF_INET && a.family != AF_INET6) || is_loopback(&a) {
+        return 0;
+    }
+    match decide_dest(&a, 2, false) {
+        Ok(v) => v,
+        Err(v) => v,
     }
 }
 
@@ -167,25 +251,22 @@ unsafe fn try_listen(ctx: &LsmContext) -> Result<i32, i32> {
     if a.family == AF_UNIX || is_loopback(&a) {
         return Ok(0);
     }
-    let Some(mut e) = emit::reserve() else {
-        return Ok(0);
-    };
-    let p = e.as_mut_ptr();
-    let Some(core) = facts_kern::fill_header(p, EventKind::Listen as u8) else {
-        e.discard(0);
-        return Ok(0);
-    };
-    facts_kern::set_uid_facts(p, core.uid);
     let port = u16::from_be(a.port_be);
-    (*p).payload.net.family = a.family;
-    (*p).payload.net.proto = 0;
-    (*p).payload.net.addr = a.addr;
-    (*p).payload.net.port = port;
-    (*p).payload.net._pad = 0;
-    (*p).hdr.facts[G_FLAGS] |= F_LISTEN_NON_LOOPBACK;
-    let v = crate::engine::evaluate_event(p);
-    let deny = crate::engine::apply_verdict(p, &v);
-    e.submit(0);
+    // S5 §2.5: decide before the ring.
+    let mut j = facts_kern::judge();
+    j.facts.0[G_FLAGS] |= F_LISTEN_NON_LOOPBACK;
+    let v = crate::engine::evaluate(EventKind::Listen as u8, &j.facts, j.set);
+    let deny = crate::engine::deny_of(&v);
+    if let Some(mut e) = emit::reserve() {
+        let p = e.as_mut_ptr();
+        if facts_kern::fill_header_judged(p, EventKind::Listen as u8, &j) {
+            net_payload(p, &a, port);
+            crate::engine::record_verdict(p, &v, deny.is_some());
+            e.submit(0);
+        } else {
+            e.discard(0);
+        }
+    }
     match deny {
         Some(err) => Err(err),
         None => Ok(0),
@@ -296,28 +377,29 @@ unsafe fn try_open(ctx: &LsmContext) -> Result<i32, i32> {
     let Some((class, bit)) = facts_kern::device_class(major, &d.name, len) else {
         return Ok(0);
     };
-    let Some(mut e) = emit::reserve() else {
-        return Ok(0);
-    };
-    let p = e.as_mut_ptr();
-    let Some(core) = facts_kern::fill_header(p, EventKind::Open as u8) else {
-        e.discard(0);
-        return Ok(0);
-    };
-    facts_kern::set_uid_facts(p, core.uid);
-    (*p).payload.open.dev_class = class;
-    (*p).payload.open._pad = 0;
-    (*p).payload.open.mode = d.mode;
-    (*p).payload.open.path_len = len as u16;
-    let mut i = 0;
-    while i < 64 {
-        (*p).payload.open.path[i] = d.name[i];
-        i += 1;
+    // S5 §2.5: decide before the ring.
+    let mut j = facts_kern::judge();
+    j.facts.0[G_DEVICE] |= bit;
+    let v = crate::engine::evaluate(EventKind::Open as u8, &j.facts, j.set);
+    let deny = crate::engine::deny_of(&v);
+    if let Some(mut e) = emit::reserve() {
+        let p = e.as_mut_ptr();
+        if facts_kern::fill_header_judged(p, EventKind::Open as u8, &j) {
+            (*p).payload.open.dev_class = class;
+            (*p).payload.open._pad = 0;
+            (*p).payload.open.mode = d.mode;
+            (*p).payload.open.path_len = len as u16;
+            let mut i = 0;
+            while i < 64 {
+                (*p).payload.open.path[i] = d.name[i];
+                i += 1;
+            }
+            crate::engine::record_verdict(p, &v, deny.is_some());
+            e.submit(0);
+        } else {
+            e.discard(0);
+        }
     }
-    (*p).hdr.facts[G_DEVICE] |= bit;
-    let v = crate::engine::evaluate_event(p);
-    let deny = crate::engine::apply_verdict(p, &v);
-    e.submit(0);
     match deny {
         Some(err) => Err(err),
         None => Ok(0),
@@ -411,25 +493,28 @@ unsafe fn try_ptrace(ctx: &LsmContext) -> Result<i32, i32> {
     if !is_attach && !guard_target {
         return Ok(0);
     }
-    let mut deny = None;
+    // S5 §2.5: the rules decide before the ring, as the guard already did.
+    let mut j = facts_kern::judge();
+    let mut bits = P_ANY;
+    if j.known {
+        if uid != j.uid {
+            bits |= P_OTHER_UID;
+        }
+        if !shim::is_descendant(child as *const c_void, j.pid) {
+            bits |= P_NON_DESCENDANT;
+        }
+    }
+    j.facts.0[G_PTRACE] |= bits;
+    let v = crate::engine::evaluate(EventKind::Ptrace as u8, &j.facts, j.set);
+    let deny = crate::engine::deny_of(&v);
     if let Some(mut e) = emit::reserve() {
         let p = e.as_mut_ptr();
-        if let Some(core) = facts_kern::fill_header(p, EventKind::Ptrace as u8) {
-            facts_kern::set_uid_facts(p, core.uid);
-            let mut bits = P_ANY;
-            if uid != core.uid {
-                bits |= P_OTHER_UID;
-            }
-            if !shim::is_descendant(child as *const c_void, core.pid) {
-                bits |= P_NON_DESCENDANT;
-            }
-            (*p).hdr.facts[G_PTRACE] |= bits;
+        if facts_kern::fill_header_judged(p, EventKind::Ptrace as u8, &j) {
             (*p).payload.ptrace.target_pid = tgid;
             (*p).payload.ptrace.target_uid = uid;
             (*p).payload.ptrace.mode = mode;
             (*p).payload.ptrace._pad = 0;
-            let v = crate::engine::evaluate_event(p);
-            deny = crate::engine::apply_verdict(p, &v);
+            crate::engine::record_verdict(p, &v, deny.is_some());
             if guard_target {
                 crate::guard::mark_refused(p, GuardReason::Ptrace);
             }
@@ -543,17 +628,18 @@ unsafe fn try_bpf(ctx: &LsmContext) -> Result<i32, i32> {
     };
     let refusal = crate::guard::bpf_refusal(cmd, prog_type, id);
     let id = id.unwrap_or(0);
-    let mut deny = None;
+    // S5 §2.5: the rules decide before the ring, as the guard already did.
+    let j = facts_kern::judge();
+    let v = crate::engine::evaluate(EventKind::Bpf as u8, &j.facts, j.set);
+    let deny = crate::engine::deny_of(&v);
     if let Some(mut e) = emit::reserve() {
         let p = e.as_mut_ptr();
-        if let Some(core) = facts_kern::fill_header(p, EventKind::Bpf as u8) {
-            facts_kern::set_uid_facts(p, core.uid);
+        if facts_kern::fill_header_judged(p, EventKind::Bpf as u8, &j) {
             (*p).payload.bpf.cmd = cmd;
             (*p).payload.bpf.prog_type = prog_type;
             (*p).payload.bpf.id = id;
             (*p).payload.bpf._pad = 0;
-            let v = crate::engine::evaluate_event(p);
-            deny = crate::engine::apply_verdict(p, &v);
+            crate::engine::record_verdict(p, &v, deny.is_some());
             if let Some(r) = refusal {
                 crate::guard::mark_refused(p, r);
             }
@@ -597,15 +683,16 @@ unsafe fn try_signal(ctx: &LsmContext) -> Result<i32, i32> {
     // signals for `systemctl kill`; the unit's slice keeps it from stopping
     // the daemon at shutdown.
     let refuse = crate::guard::selfguard_on() && !crate::guard::shutdown_exempt();
-    let mut deny = None;
+    // S5 §2.5: the rules decide before the ring, as the guard already did.
+    let j = facts_kern::judge();
+    let v = crate::engine::evaluate(EventKind::Signal as u8, &j.facts, j.set);
+    let deny = crate::engine::deny_of(&v);
     if let Some(mut e) = emit::reserve() {
         let p = e.as_mut_ptr();
-        if let Some(core) = facts_kern::fill_header(p, EventKind::Signal as u8) {
-            facts_kern::set_uid_facts(p, core.uid);
+        if facts_kern::fill_header_judged(p, EventKind::Signal as u8, &j) {
             (*p).payload.signal.target_pid = target_tgid;
             (*p).payload.signal.sig = sig;
-            let v = crate::engine::evaluate_event(p);
-            deny = crate::engine::apply_verdict(p, &v);
+            crate::engine::record_verdict(p, &v, deny.is_some());
             if refuse {
                 crate::guard::mark_refused(p, GuardReason::Signal);
             }

@@ -200,6 +200,94 @@ impl Dir {
         Ok(())
     }
 
+    /// `renameat` within the directory, replacing `to` if it exists: the
+    /// second half of [`Dir::write_atomic`].
+    pub fn replace(&self, from: &str, to: &str) -> io::Result<()> {
+        let (f, t) = (plain_name(from)?, plain_name(to)?);
+        let dfd = self.fd.as_raw_fd();
+        // SAFETY: a live dirfd and NUL-terminated names that outlive the call.
+        if unsafe { libc::renameat(dfd, f.as_ptr(), dfd, t.as_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// `unlinkat` a file in the directory. A name that is not there is not
+    /// an error: the caller wanted it gone.
+    pub fn remove(&self, name: &str) -> io::Result<()> {
+        let c = plain_name(name)?;
+        // SAFETY: a live dirfd and a NUL-terminated name.
+        if unsafe { libc::unlinkat(self.fd.as_raw_fd(), c.as_ptr(), 0) } != 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::NotFound {
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// Replace `name` with `bytes` in one step: write `.name.tmp`, flush it
+    /// and rename it over `name`. A reader, or a restart after a crash, sees
+    /// the old file or the new one, never a torn one.
+    pub fn write_atomic(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        use std::io::Write;
+        plain_name(name)?;
+        let tmp = format!(".{name}.tmp");
+        let mut f = self.open_file(&tmp, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, 0o600)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        self.replace(&tmp, name)
+    }
+
+    /// The whole of `name`, as text.
+    pub fn read_to_string(&self, name: &str) -> io::Result<String> {
+        use std::io::Read;
+        let mut s = String::new();
+        self.open_file(name, libc::O_RDONLY, 0)?
+            .read_to_string(&mut s)?;
+        Ok(s)
+    }
+
+    /// Create the directory `name` in this one if missing (mode 0750) and
+    /// hold it open -- relative to this fd, never through a path, never
+    /// through a symlink -- under the ownership rule of [`Dir::open`].
+    pub fn subdir(&self, name: &str) -> io::Result<Dir> {
+        let c = plain_name(name)?;
+        // SAFETY: a live dirfd and a NUL-terminated name.
+        if unsafe { libc::mkdirat(self.fd.as_raw_fd(), c.as_ptr(), 0o750) } != 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::AlreadyExists {
+                return Err(e);
+            }
+        }
+        // SAFETY: as above; O_NOFOLLOW refuses a symlink planted there.
+        let fd = owned(unsafe {
+            libc::openat(
+                self.fd.as_raw_fd(),
+                c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        })?;
+        let f = File::from(fd);
+        let m = f.metadata()?;
+        // SAFETY: geteuid cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        if !m.is_dir() || m.uid() != euid || m.mode() & 0o022 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{}: must be a directory of uid {euid} that no one else can write",
+                    self.display_of(name)
+                ),
+            ));
+        }
+        Ok(Dir {
+            fd: f.into(),
+            path: self.path.join(name),
+        })
+    }
+
     /// The names in the directory, without `.` and `..` (lossily decoded:
     /// a name that is not UTF-8 is listed, but not by its exact bytes).
     pub fn names(&self) -> io::Result<Vec<String>> {
@@ -592,5 +680,52 @@ mod tests {
             assert!(dir.rename("sub", bad).is_err(), "{bad:?}");
         }
         assert!(dir.exists("sub"), "a rename with a bad name must not run");
+    }
+
+    #[test]
+    fn write_atomic_replaces_whole_and_remove_forgets() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = Dir::open(&d.path().join("run")).unwrap();
+        dir.write_atomic("r.json", b"one").unwrap();
+        dir.write_atomic("r.json", b"two").unwrap();
+        assert_eq!(dir.read_to_string("r.json").unwrap(), "two");
+        assert_eq!(
+            dir.names().unwrap(),
+            vec!["r.json".to_string()],
+            "no temporary file is left"
+        );
+        dir.remove("r.json").unwrap();
+        assert!(!dir.exists("r.json"));
+        dir.remove("r.json")
+            .expect("removing what is gone is not an error");
+        assert!(dir.remove("../escape").is_err());
+        assert!(dir.read_to_string("missing").is_err());
+    }
+
+    #[test]
+    fn a_subdirectory_is_held_through_its_parent() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = Dir::open(&d.path().join("run")).unwrap();
+        let q = dir.subdir("quarantine").unwrap();
+        q.write_atomic("a.json", b"x").unwrap();
+        assert!(d.path().join("run/quarantine/a.json").is_file());
+        assert_eq!(q.path(), d.path().join("run/quarantine"));
+        let again = dir.subdir("quarantine").expect("an existing one is opened");
+        assert_eq!(again.read_to_string("a.json").unwrap(), "x");
+        std::os::unix::fs::symlink(d.path(), d.path().join("run/link")).unwrap();
+        assert!(dir.subdir("link").is_err(), "a symlink is not followed");
+        assert!(dir.subdir("../x").is_err());
+    }
+
+    #[test]
+    fn replace_renames_over_an_existing_name() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = Dir::open(&d.path().join("run")).unwrap();
+        dir.write_atomic("a", b"a").unwrap();
+        dir.write_atomic("b", b"b").unwrap();
+        assert!(dir.rename("a", "b").is_err(), "rename never replaces");
+        dir.replace("a", "b").unwrap();
+        assert_eq!(dir.read_to_string("b").unwrap(), "a");
+        assert!(!dir.exists("a"));
     }
 }

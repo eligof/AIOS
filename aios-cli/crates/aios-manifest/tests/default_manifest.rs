@@ -223,3 +223,19 @@ fn nftables_accepts_mld_listener_query() {
     let conf = default_file("nftables.conf");
     assert!(conf.contains("mld-listener-query"), "{conf}");
 }
+
+#[test]
+fn default_manifest_masks_soft_reboot() {
+    // S5 §2.2: a soft reboot would start the next generation's sentineld
+    // over pins that do not trust it, and never run systemd-shutdown, the
+    // only process the kernel lets stop the old one.
+    let m = parse_ok(&substitute(&template(), ""));
+    assert!(
+        m.services
+            .mask
+            .iter()
+            .any(|u| u == "systemd-soft-reboot.service"),
+        "{:?}",
+        m.services.mask
+    );
+}

@@ -8,7 +8,7 @@
 
 use crate::maps::{
     BPF_LOADERS, CGROUP_MOVE, CONFIG, DENY_KFUNCS, GUARDED_BPF, GUARDED_MNTPTS, GUARDED_SYSFILES,
-    SENTINEL_EXE, SHUTDOWN_EXE, TRUST,
+    LOADER_GEN, SENTINEL_EXE, SHUTDOWN_EXE, TRUST,
 };
 use crate::{emit, facts_kern, shim};
 use aya_ebpf::bindings::task_struct;
@@ -22,11 +22,12 @@ use core::ffi::c_void;
 use sentinel_common::event::EventKind;
 use sentinel_common::wire::{
     all_kfuncs_refused, bpf_guard_key, cgroup_move_refused, cgroup_v1_superblock, ctx_write_refused, is_err_ptr,
+    loader_mark, loader_mark_counts,
     loader_prog_type, prog_insn_refused, struct_ops_refused, write_check_without_open, FileId,
     GuardReason, KVerdict, RawEvent, BPF_CMD_MAP_FD_HOOK, BPF_CMD_PROG_FD_HOOK,
     BPF_CMD_PROG_LOAD_HOOK, BPF_KIND_LINK, BPF_KIND_MAP, BPF_KIND_MOUNT, BPF_KIND_PROG,
     BPF_PROG_TYPE_STRUCT_OPS, CFG_SELFGUARD, DENY_KFUNCS_RESOLVED, GM_ANCESTOR, GM_CG_CTL,
-    GM_GUARD, MARK_DAEMON, MARK_LOADER, SYSFILE_KEEP, SYSFILE_KILL_SWITCH, SYSFILE_LOADER,
+    GM_GUARD, MARK_DAEMON, SYSFILE_KEEP, SYSFILE_KILL_SWITCH, SYSFILE_LOADER,
     SYSFILE_USR,
 };
 
@@ -328,12 +329,29 @@ pub unsafe fn refuse(reason: GuardReason) -> i32 {
     -1 // -EPERM
 }
 
+/// The generation loader marks are made under (S5 §2.4).
+#[inline(always)]
+pub fn loader_gen() -> u32 {
+    LOADER_GEN.get(0).copied().unwrap_or(0)
+}
+
+/// The current task holds a loader mark that still counts: made under the
+/// `LOADER_GEN` in force (S5 §1.3, §2.4).
+#[inline(always)]
+pub fn current_is_loader() -> bool {
+    loader_mark_counts(current_marks(), loader_gen())
+}
+
 /// The TRUST marks an executable earns: `MARK_DAEMON` for the recorded
-/// `SENTINEL_EXE` (S5 §1.1), `MARK_LOADER` for a `bpf_loaders` entry
-/// (§1.3). `exec_commit` asks only for an exec nobody else drives, so the
-/// loader mark is withheld from a traced, fs-sharing or seccomp'd exec
-/// exactly as the daemon's is (plan amendment 7).
+/// `SENTINEL_EXE` (S5 §1.1), a loader mark for a `bpf_loaders` entry (§1.3)
+/// carrying the `LOADER_GEN` it was made under (§2.4). `exec_commit` asks
+/// only for an exec nobody else drives, so the loader mark is withheld from
+/// a traced, fs-sharing or seccomp'd exec exactly as the daemon's is (plan
+/// amendment 7). The generation is read before the list: the daemon removes
+/// a loader and then bumps the generation, so a mark made from a list that
+/// still held a removed loader carries the generation the bump invalidates.
 fn marks_for(id: &FileId) -> u32 {
+    let gen = loader_gen();
     let mut m = 0;
     if let Some(exe) = SENTINEL_EXE.get(0) {
         if exe.is_set() && exe == id {
@@ -341,7 +359,7 @@ fn marks_for(id: &FileId) -> u32 {
         }
     }
     if unsafe { BPF_LOADERS.get(id) }.is_some() {
-        m |= MARK_LOADER;
+        m |= loader_mark(gen);
     }
     m
 }
@@ -1025,7 +1043,8 @@ pub unsafe fn deny_quarantined(hook: u32) -> i32 {
 }
 
 /// socket_sendmsg(sock, msg, size, ret@3): quarantined cgroups cannot send
-/// (closes connectionless UDP during the SOCK_DESTROY race).
+/// (closes connectionless UDP during the SOCK_DESTROY race), and a send that
+/// names its destination is judged as a connect to it (S5 §2 review, F1).
 #[lsm(hook = "socket_sendmsg")]
 pub fn sendmsg(ctx: LsmContext) -> i32 {
     unsafe {
@@ -1036,7 +1055,8 @@ pub fn sendmsg(ctx: LsmContext) -> i32 {
         if quarantined() {
             return deny_quarantined(2);
         }
-        0
+        let msg: *const c_void = ctx.arg(1);
+        crate::observe::judge_send(msg)
     }
 }
 
@@ -1091,7 +1111,7 @@ pub fn bpf_refusal(cmd: u32, prog_type: u32, id: Option<u32>) -> Option<GuardRea
         // not the daemon, so every refusal below applies to it unchanged.
         BPF_PROG_LOAD
             if is_hostile_prog_type(prog_type)
-                && !(current_marks() & MARK_LOADER != 0 && loader_prog_type(prog_type)) =>
+                && !(current_is_loader() && loader_prog_type(prog_type)) =>
         {
             Some(GuardReason::BpfLoad)
         }
@@ -1252,7 +1272,7 @@ pub fn guard_prog_load(ctx: LsmContext) -> i32 {
             }
         }
         let all = all_kfuncs_refused(
-            current_marks() & MARK_LOADER != 0 && loader_prog_type(prog_type),
+            current_is_loader() && loader_prog_type(prog_type),
             known,
             current_tgid() == 1,
         );
@@ -1297,7 +1317,7 @@ pub fn guard_bpf_prog(ctx: LsmContext) -> i32 {
         // Amendment 15b: the verifier has run, so a program that writes its
         // context (a uprobe zeroing pt_regs' ip) is known by now.
         let prog: *const c_void = ctx.arg(0);
-        let loader = current_marks() & MARK_LOADER != 0;
+        let loader = current_is_loader();
         if ctx_write_refused(shim::prog_writes_ctx(prog), loader) {
             let id = shim::bpf_prog_id(prog).unwrap_or(0);
             return refuse_bpf_as(BPF_CMD_PROG_FD_HOOK, 0, id, GuardReason::BpfLoad);

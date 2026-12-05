@@ -82,7 +82,26 @@ int shim_task_exit_code(const void *task, int *out) {
     return BPF_CORE_READ_INTO(out, t, exit_code);
 }
 
-/* sockaddr: family, address (v4 in addr[0..4]), port (network byte order). */
+/* An IPv4-mapped IPv6 address, ::ffff:a.b.c.d (RFC 4291 2.5.5.2), is the
+ * IPv4 host a.b.c.d: a dual-stack AF_INET6 socket reaches it through that
+ * address. Report it as AF_INET, so the rules' IPv4 CIDRs, the lockdown and
+ * its loopback exemption judge the host it reaches. */
+static __always_inline void unmap_v4(struct sentinel_addr *o) {
+    const unsigned char *a = o->addr;
+    if (a[0] | a[1] | a[2] | a[3] | a[4] | a[5] | a[6] | a[7] | a[8] | a[9])
+        return;
+    if (a[10] != 0xff || a[11] != 0xff)
+        return;
+    o->family = 2;
+    o->addr[0] = a[12];
+    o->addr[1] = a[13];
+    o->addr[2] = a[14];
+    o->addr[3] = a[15];
+    __builtin_memset(&o->addr[4], 0, 12);
+}
+
+/* sockaddr: family, address (v4 in addr[0..4]), port (network byte order).
+ * An IPv4-mapped address comes back as the IPv4 one. */
 int shim_sockaddr(const void *address, struct sentinel_addr *o) {
     const struct sockaddr *sa = address;
     unsigned short fam = 0;
@@ -99,12 +118,27 @@ int shim_sockaddr(const void *address, struct sentinel_addr *o) {
         const struct sockaddr_in6 *s6 = address;
         e |= bpf_core_read(o->addr, 16, &s6->sin6_addr);
         e |= BPF_CORE_READ_INTO(&o->port_be, s6, sin6_port);
+        unmap_v4(o);
     }
     return e;
 }
 
+/* The destination a send names (struct msghdr*): msg_name, the kernel's
+ * copy of what sendto(2), sendmsg(2), sendmmsg(2) or io_uring was given --
+ * read as shim_sockaddr reads a connect's, an IPv4-mapped address as IPv4.
+ * 1 when the send names none (a connected socket's), 0 when read, -1 when
+ * it cannot be read. */
+int shim_msg_dest(const void *msg, struct sentinel_addr *o) {
+    const struct msghdr *m = msg;
+    const void *name = 0;
+    if (BPF_CORE_READ_INTO(&name, m, msg_name)) return -1;
+    if (!name) return 1;
+    return shim_sockaddr(name, o) ? -1 : 0;
+}
+
 /* Bound local address of a struct socket*. Port is returned big-endian
- * (skc_num is host order) so it shares the SockAddr convention. */
+ * (skc_num is host order) so it shares the SockAddr convention; an
+ * IPv4-mapped address comes back as the IPv4 one. */
 int shim_sock_laddr(const void *sock, struct sentinel_addr *o) {
     const struct socket *so = sock;
     const struct sock *sk = 0;
@@ -121,6 +155,7 @@ int shim_sock_laddr(const void *sock, struct sentinel_addr *o) {
         __builtin_memcpy(o->addr, &a4, 4);
     } else if (fam == 10) {
         e |= bpf_core_read(o->addr, 16, &sk->__sk_common.skc_v6_rcv_saddr);
+        unmap_v4(o);
     }
     return e;
 }

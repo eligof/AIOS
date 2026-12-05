@@ -13,7 +13,7 @@ use sentinel_sys::marks::FileIdKey;
 pub const PIN_ROOT: &str = "/sys/fs/bpf/aios-sentinel";
 
 /// Every map the daemon binds, from the S2 ABI and S5 §1.
-pub const MAP_NAMES: [&str; 25] = [
+pub const MAP_NAMES: [&str; 26] = [
     "EVENTS",
     "DROPS",
     "HEARTBEAT",
@@ -39,6 +39,7 @@ pub const MAP_NAMES: [&str; 25] = [
     "RCU_BARRIER",
     "RCU_INNER",
     "CGROUP_MOVE",
+    "LOADER_GEN",
 ];
 
 /// LSM programs as `(program name, kernel hook name)`. `Lsm::load` takes the
@@ -182,13 +183,67 @@ pub fn link_pin_path(program: &str) -> PathBuf {
     Path::new(PIN_ROOT).join("links").join(program)
 }
 
-/// Is a complete pin set already in place — that is, did a previous instance
-/// attach everything (spec §8.1)?
-pub fn pins_complete(root: &Path) -> bool {
+/// The LSM programs of `attached`, and those missing from it, in
+/// `LSM_PROGRAMS` order.
+pub fn lsm_attached(attached: &[String]) -> (Vec<&'static str>, Vec<&'static str>) {
+    LSM_PROGRAMS
+        .iter()
+        .map(|(p, _)| *p)
+        .partition(|p| attached.iter().any(|a| a == p))
+}
+
+/// The `degraded` alert's text (spec §12). An LSM program that does not
+/// attach stops the attaching there: what it and the ones after it enforce
+/// is off, and what the ones before it enforce -- their rule denies, their
+/// self-guards, the lockdown in exec and connect -- still holds.
+pub fn degraded_message(attached: &[String]) -> String {
+    let (on, off) = lsm_attached(attached);
+    let list = |v: &[&str]| {
+        if v.is_empty() {
+            "none".to_string()
+        } else {
+            v.join(", ")
+        }
+    };
+    format!(
+        "LSM programs missing ({}/{}), so what they enforce is off: {}; attached and \
+         enforcing ({}): {}",
+        off.len(),
+        LSM_PROGRAMS.len(),
+        list(&off),
+        on.len(),
+        list(&on)
+    )
+}
+
+/// Does `root` hold a kernel side a start reuses (spec §8.1, S5 §2 review
+/// F2): every map and the anchor link? A previous instance pinned them,
+/// whole or degraded -- a degraded one attached, and pinned, the LSM
+/// programs up to the one the kernel refused, and a restart drives that,
+/// degraded, rather than refuse the live side. Whether the pins are the live
+/// side and not a forged set is `settle_kernel_sides`'s call. A set without
+/// the anchor (the refusal came before it) is no live side: a first start
+/// replaces it.
+pub fn pins_reusable(root: &Path) -> bool {
+    pins_hold(root, &[ANCHOR_LINK])
+}
+
+/// The links pinned under `root`, and those that are not, each in
+/// `PINNED_LINKS` order: what a restart drives, and what a degraded previous
+/// instance never attached.
+pub fn split_pinned_links(root: &Path) -> (Vec<&'static str>, Vec<&'static str>) {
+    PINNED_LINKS
+        .iter()
+        .partition(|p| root.join("links").join(p).exists())
+}
+
+/// Are every map and each of `links` pinned under `root`? The mount watch
+/// checks an instance's pins against the links it holds: a degraded one
+/// attached, and pinned, only some, and asked for every link it would find
+/// its own pin set short forever and re-pin it on every pass.
+pub fn pins_hold(root: &Path, links: &[&str]) -> bool {
     MAP_NAMES.iter().all(|m| root.join("maps").join(m).exists())
-        && PINNED_LINKS
-            .iter()
-            .all(|p| root.join("links").join(p).exists())
+        && links.iter().all(|p| root.join("links").join(p).exists())
 }
 
 /// The cgroup v2 path out of a `/proc/<pid>/cgroup` body: its `0::` line
@@ -214,6 +269,37 @@ pub fn own_cgroup_of(body: &str) -> Option<String> {
 /// in a new cgroup of the same unit.
 fn own_cgroup() -> Option<String> {
     own_cgroup_of(&std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default())
+}
+
+/// `CLOCK_BOOTTIME` now, in ns.
+fn boottime_ns_now() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: ts is a valid out-pointer.
+    unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+/// The subdirectories of `dir`, sorted: a cgroup's child cgroups.
+pub fn child_dirs(dir: &Path) -> std::io::Result<Vec<String>> {
+    let mut v = Vec::new();
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        if e.file_type()?.is_dir() {
+            if let Some(n) = e.file_name().to_str() {
+                v.push(n.to_string());
+            }
+        }
+    }
+    v.sort();
+    Ok(v)
+}
+
+/// The pids of a `cgroup.procs` body, one per line.
+pub fn parse_procs(body: &str) -> Vec<u32> {
+    body.lines().filter_map(|l| l.trim().parse().ok()).collect()
 }
 
 /// The cgroup2 mount the cgroup guard marks under (S5 §1.5).
@@ -300,6 +386,29 @@ fn restart_needs_self_mark(marked_at_exec: bool, on_overlayfs: bool) -> Result<b
         "this sentineld was not marked at exec: it is traced, shares its fs_struct, or runs \
         under seccomp, and a process someone else can drive does not take the kernel side",
     )
+}
+
+/// The `CONFIG` a restart writes (S5 §2.4 (A)): what it was told, never
+/// looser than what the pinned kernel side holds -- a set `CFG_SELFGUARD` or
+/// `CFG_ENFORCE` stays set, `lockdown_after_ns` never rises. Its own tgid,
+/// `/usr` mount and namespace are taken as they are now. The snapshot says
+/// the same as the pin; this is what holds when the snapshot was lost.
+pub fn restart_config(
+    pinned: &sentinel_common::wire::KConfig,
+    wanted: &sentinel_common::wire::KConfig,
+) -> sentinel_common::wire::KConfig {
+    use sentinel_common::wire::{CFG_ENFORCE, CFG_SELFGUARD};
+    let keep = pinned.flags & (CFG_ENFORCE | CFG_SELFGUARD);
+    let after = if pinned.lockdown_after_ns != 0 {
+        wanted.lockdown_after_ns.min(pinned.lockdown_after_ns)
+    } else {
+        wanted.lockdown_after_ns
+    };
+    sentinel_common::wire::KConfig {
+        flags: wanted.flags | keep,
+        lockdown_after_ns: after,
+        ..*wanted
+    }
 }
 
 /// The start-up warning for an executable on overlayfs (S5 §1 spike row f).
@@ -484,11 +593,13 @@ impl RealKernel {
             guarded,
             files: files.files,
             loaders,
+            skip_attach: system.skip_attach,
         };
-        // A complete pin set means the previous instance is still attached.
-        // Re-open its maps rather than attaching again, so a restart leaves no
-        // window in which nothing is observing (spec §8.1).
-        if pins_complete(Path::new(PIN_ROOT)) {
+        // Pins with the anchor mean the previous instance is still attached,
+        // whole or degraded. Re-open its maps rather than attaching again, so
+        // a restart leaves no window in which nothing is observing (spec
+        // §8.1), and never unpins a live side (S5 §2 review F2).
+        if pins_reusable(Path::new(PIN_ROOT)) {
             Self::restart(data, start)
         } else {
             Self::first_start(data, start)
@@ -558,17 +669,31 @@ impl RealKernel {
                 chain(&e)
             ))
         })?;
-        let mut links = Vec::with_capacity(PINNED_LINKS.len());
-        for name in PINNED_LINKS {
+        // A degraded previous instance pinned only the links it held (S5 §2
+        // review F2): drive those, degraded, as it ran.
+        let (pinned, missing) = split_pinned_links(Path::new(PIN_ROOT));
+        let mut links = Vec::with_capacity(pinned.len());
+        for name in pinned {
             let l = aya::programs::links::PinnedLink::from_pin(link_pin_path(name))
                 .map_err(|e| KernelError(format!("pinned link {name}: {}", chain(&e))))?;
             links.push((name, aya::programs::links::FdLink::from(l)));
         }
+        let mode = if missing.is_empty() {
+            Mode::Full
+        } else {
+            eprintln!(
+                "sentineld: restart: the pinned kernel side is degraded: {} {} not pinned",
+                missing.join(", "),
+                if missing.len() == 1 { "is" } else { "are" }
+            );
+            Mode::Degraded
+        };
+        let attached = links.iter().map(|(n, _)| (*n).to_string()).collect();
         let (ring, events) = take_events(&mut bpf)?;
         let mut k = RealKernel {
             bpf,
-            mode: Mode::Full,
-            attached: PINNED_LINKS.iter().map(|p| (*p).to_string()).collect(),
+            mode,
+            attached,
             ring: Some(ring),
             reused_pins: true,
             // Set by the swap below, before anything reads it.
@@ -586,7 +711,16 @@ impl RealKernel {
             system_dirs: st.system_dirs.clone(),
             mounts: Vec::new(),
         };
-        k.config(st.cfg)?;
+        // S5 §2.4 (A): never looser than the pinned kernel side.
+        let pinned = array::<PodConfig>(&mut k.bpf, "CONFIG")?
+            .get(&0, 0)
+            .map_err(|e| KernelError(format!("pinned CONFIG: {e}")))?
+            .0;
+        let cfg = restart_config(&pinned, &st.cfg);
+        if cfg.flags != st.cfg.flags || cfg.lockdown_after_ns != st.cfg.lockdown_after_ns {
+            eprintln!("sentineld: restart: CONFIG kept no looser than the pinned kernel side");
+        }
+        k.config(cfg)?;
         set_array(&mut k.bpf, "SHUTDOWN_EXE", 0, PodFileId(st.shutdown))?;
         reseed_sysfiles(&mut k.bpf, &st.sysfiles)?;
         k.rules_at = k.swap_rules(st.tables)?;
@@ -752,10 +886,13 @@ impl RealKernel {
                 Ok(p) => p,
                 Err(e) => return ke(format!("{name} is not an LSM program: {e}")),
             };
-            let one = prog
-                .load(hook, &btf)
-                .map_err(|e| e.to_string())
-                .and_then(|()| prog.attach().map_err(|e| e.to_string()));
+            let one = if st.skip_attach == Some(name) {
+                Err("skipped (--test-skip-attach)".to_string())
+            } else {
+                prog.load(hook, &btf)
+                    .map_err(|e| e.to_string())
+                    .and_then(|()| prog.attach().map_err(|e| e.to_string()))
+            };
             match one {
                 Ok(id) => {
                     let link = prog
@@ -846,6 +983,35 @@ impl RealKernel {
             ids,
             held: sentinel_sys::marks::HeldMarks::default(),
         }))
+    }
+
+    /// The `CONFIG` the kernel holds now: after a restart, what
+    /// `restart_config` made of this start's (S5 §2.4).
+    pub fn kconfig(&mut self) -> Result<sentinel_common::wire::KConfig, KernelError> {
+        array::<PodConfig>(&mut self.bpf, "CONFIG")?
+            .get(&0, 0)
+            .map(|c| c.0)
+            .map_err(|e| KernelError(format!("CONFIG: {e}")))
+    }
+
+    /// A handle on `HEARTBEAT` for the heartbeat thread, taken before this
+    /// becomes the shared `Kernel` (S5 §2.6).
+    pub fn heartbeat_writer(&self) -> Result<HeartbeatWriter, KernelError> {
+        use std::os::fd::AsFd;
+        let data = match self.bpf.map("HEARTBEAT") {
+            Some(aya::maps::Map::Array(d)) => d,
+            _ => return ke("HEARTBEAT is missing or not an array"),
+        };
+        let dup = data
+            .fd()
+            .as_fd()
+            .try_clone_to_owned()
+            .map_err(|e| KernelError(format!("HEARTBEAT: {e}")))?;
+        let data = aya::maps::MapData::from_fd(dup)
+            .map_err(|e| KernelError(format!("HEARTBEAT: {}", chain(&e))))?;
+        aya::maps::Array::try_from(aya::maps::Map::Array(data))
+            .map(HeartbeatWriter)
+            .map_err(|e| KernelError(format!("HEARTBEAT: {e}")))
     }
 
     /// Take the ring buffer for the drain thread.
@@ -969,7 +1135,10 @@ impl RealKernel {
                 .map(|i| i.id())
                 .ok()
                 == Some(own)
-            && pins_complete(Path::new(PIN_ROOT));
+            && pins_hold(
+                Path::new(PIN_ROOT),
+                &self.links.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+            );
         if !pinned {
             return self.repin().map(Some);
         }
@@ -1180,6 +1349,10 @@ pub struct SystemPaths<'a> {
     pub run_dir: &'a Path,
     /// The directory of `lib64`, `lib`, `bin`, `sbin`, `usr`, `etc`, `run`.
     pub root_dir: &'a Path,
+    /// Debug builds only (`--test-skip-attach`): this LSM program is not
+    /// attached, as if the kernel had refused it -- a degraded start for the
+    /// VM scenarios. A release build always passes `None`.
+    pub skip_attach: Option<&'a str>,
 }
 
 /// What both start paths need.
@@ -1194,6 +1367,7 @@ struct Start<'a> {
     files: Vec<GuardedFile>,
     loaders: &'a [PathBuf],
     system_dirs: Vec<PathBuf>,
+    skip_attach: Option<&'a str>,
 }
 
 /// The pinned link a restart anchors the kernel side on: an LSM program of
@@ -1625,12 +1799,26 @@ impl crate::alert::FileMarker for StoreMarker {
     }
 }
 
+/// The heartbeat thread's own handle on `HEARTBEAT` (S5 §2.6): a dup of
+/// this instance's map fd, so it needs no `BPF_OBJ_GET`, no lock, and
+/// outlives a re-pin onto a fresh bpffs.
+pub struct HeartbeatWriter(aya::maps::Array<aya::maps::MapData, u64>);
+
+impl crate::heartbeat::Beat for HeartbeatWriter {
+    fn beat(&mut self, ns: u64) -> Result<(), KernelError> {
+        self.0
+            .set(0, &ns, 0)
+            .map_err(|e| KernelError(format!("HEARTBEAT: {e}")))
+    }
+}
+
 /// Make `BPF_LOADERS` the `FileId`s of `[sentinel] bpf_loaders` (S5 §1.3).
 /// A path that cannot be identified -- not there (yet) -- is skipped with a
 /// warning, and so is a file on overlayfs, whose identity no exec matches
 /// (S5 §1 spike row f). What the config no longer lists goes first, so a
 /// restart drops it and the map never holds more than the list; an entry
-/// both lists hold stays in throughout.
+/// both lists hold stays in throughout. A start that drops an entry bumps
+/// LOADER_GEN (S5 §2.4).
 fn reseed_loaders(bpf: &mut aya::Ebpf, loaders: &[PathBuf]) -> Result<(), KernelError> {
     let mut ids = Vec::with_capacity(loaders.len());
     for p in loaders {
@@ -1649,21 +1837,51 @@ fn reseed_loaders(bpf: &mut aya::Ebpf, loaders: &[PathBuf]) -> Result<(), Kernel
             Err(e) => eprintln!("sentineld: bpf loader {} skipped: {e}", p.display()),
         }
     }
+    let removed = remove_loaders_not_in(bpf, &ids)?;
+    {
+        let mut m = hash_map::<PodFileId, u8>(bpf, "BPF_LOADERS")?;
+        for id in &ids {
+            m.insert(&PodFileId(*id), &1u8, 0)
+                .map_err(|e| KernelError(format!("BPF_LOADERS: {}", chain(&e))))?;
+        }
+    }
+    if removed > 0 {
+        let gen = bump_loader_gen(bpf)?;
+        eprintln!("sentineld: {removed} bpf loader(s) dropped; LOADER_GEN {gen}");
+    }
+    Ok(())
+}
+
+/// Remove every `BPF_LOADERS` entry whose identity is not in `keep`;
+/// returns how many went. First of the two steps of a revocation (S5 §2.4).
+fn remove_loaders_not_in(
+    bpf: &mut aya::Ebpf,
+    keep: &[sentinel_common::wire::FileId],
+) -> Result<usize, KernelError> {
     let mut m = hash_map::<PodFileId, u8>(bpf, "BPF_LOADERS")?;
     let stale: Vec<PodFileId> = m
         .keys()
         .filter_map(Result::ok)
-        .filter(|k| !ids.contains(&k.0))
+        .filter(|k| !keep.contains(&k.0))
         .collect();
-    for k in stale {
-        m.remove(&k)
+    for k in &stale {
+        m.remove(k)
             .map_err(|e| KernelError(format!("BPF_LOADERS: clear: {}", chain(&e))))?;
     }
-    for id in ids {
-        m.insert(&PodFileId(id), &1u8, 0)
-            .map_err(|e| KernelError(format!("BPF_LOADERS: {}", chain(&e))))?;
-    }
-    Ok(())
+    Ok(stale.len())
+}
+
+/// Bump `LOADER_GEN`, the second step (S5 §2.4): every loader mark made
+/// before stops counting. Returns the new generation.
+fn bump_loader_gen(bpf: &mut aya::Ebpf) -> Result<u32, KernelError> {
+    let mut a = array::<u32>(bpf, "LOADER_GEN")?;
+    let cur = a
+        .get(&0, 0)
+        .map_err(|e| KernelError(format!("LOADER_GEN: {e}")))?;
+    let next = sentinel_common::wire::next_loader_gen(cur);
+    a.set(0, &next, 0)
+        .map_err(|e| KernelError(format!("LOADER_GEN: {e}")))?;
+    Ok(next)
 }
 
 /// The vmlinux BTF id of the function `name`, if the kernel has one.
@@ -2182,7 +2400,7 @@ fn map_err(name: &str, i: impl std::fmt::Display, e: impl std::fmt::Display) -> 
 
 impl TableSink for BpfSink<'_> {
     fn monotonic_ns(&mut self) -> u64 {
-        monotonic_ns_now()
+        crate::heartbeat::monotonic_ns()
     }
     fn active_set(&mut self) -> Result<u32, KernelError> {
         array::<u32>(self.0, "ACTIVE_SET")?
@@ -2289,19 +2507,9 @@ fn mount_id_for(path: &str) -> Option<u64> {
     found
 }
 
-fn monotonic_ns_now() -> u64 {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: ts is a valid out-pointer; CLOCK_MONOTONIC matches bpf_ktime_get_ns.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
-}
-
 impl Kernel for RealKernel {
     fn monotonic_ns(&self) -> u64 {
-        monotonic_ns_now()
+        crate::heartbeat::monotonic_ns()
     }
 
     fn wall_ms(&self) -> u64 {
@@ -2309,6 +2517,10 @@ impl Kernel for RealKernel {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0)
+    }
+
+    fn boottime_ns(&self) -> u64 {
+        boottime_ns_now()
     }
 
     fn heartbeat(&mut self, ns: u64) -> Result<(), KernelError> {
@@ -2360,6 +2572,30 @@ impl Kernel for RealKernel {
         write_tables(&mut self.bpf, tables)
     }
 
+    fn revoke_loaders(&mut self, keep: &[PathBuf]) -> Result<(), KernelError> {
+        // Identified now; a path that no longer identifies counts as removed.
+        let ids: Vec<sentinel_common::wire::FileId> = keep
+            .iter()
+            .filter_map(|p| sentinel_sys::fileid::of_path(p).ok())
+            .collect();
+        let removed = remove_loaders_not_in(&mut self.bpf, &ids)?;
+        let gen = bump_loader_gen(&mut self.bpf)?;
+        eprintln!("sentineld: bpf loaders now {keep:?} ({removed} removed); LOADER_GEN {gen}");
+        Ok(())
+    }
+
+    fn set_lockdown_after(&mut self, ns: u64) -> Result<(), KernelError> {
+        // A read-modify-write: nothing else writes CONFIG while this
+        // instance holds the single-instance lock (S5 §1.1).
+        let mut a = array::<PodConfig>(&mut self.bpf, "CONFIG")?;
+        let mut cfg = a
+            .get(&0, 0)
+            .map_err(|e| KernelError(format!("CONFIG: {e}")))?;
+        cfg.0.lockdown_after_ns = ns.max(crate::kernel::MIN_LOCKDOWN_AFTER_NS);
+        a.set(0, &cfg, 0)
+            .map_err(|e| KernelError(format!("CONFIG: {e}")))
+    }
+
     fn quarantine_add(&mut self, cgroup_id: u64) -> Result<(), KernelError> {
         let mut m = hash_map::<u64, u8>(&mut self.bpf, "QUARANTINE")?;
         m.insert(&cgroup_id, &1u8, 0)
@@ -2407,6 +2643,23 @@ impl Kernel for RealKernel {
         Ok(format!("/sys/fs/cgroup{}", cgroup_rel(&body)))
     }
 
+    fn cgroup_children(&self, path: &str) -> Result<Vec<String>, KernelError> {
+        child_dirs(Path::new(path)).map_err(|e| KernelError(format!("cgroup_children {path}: {e}")))
+    }
+
+    fn cgroup_procs(&self, path: &str) -> Result<Vec<u32>, KernelError> {
+        std::fs::read_to_string(format!("{path}/cgroup.procs"))
+            .map(|b| parse_procs(&b))
+            .map_err(|e| KernelError(format!("cgroup_procs {path}: {e}")))
+    }
+
+    fn cgroup_id(&self, path: &str) -> Result<u64, KernelError> {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path)
+            .map(|m| m.ino())
+            .map_err(|e| KernelError(format!("cgroup_id {path}: {e}")))
+    }
+
     fn destroy_sockets(&mut self, pids: &[u32]) -> Result<usize, KernelError> {
         crate::sockdestroy::destroy_for_pids(pids)
     }
@@ -2433,25 +2686,77 @@ mod tests {
     }
 
     #[test]
-    fn the_pin_set_is_complete_only_with_every_map_and_link() {
+    fn a_pin_set_is_reused_with_every_map_and_the_anchor_link() {
         let dir = tempfile::tempdir().unwrap();
+        let links = dir.path().join("links");
         std::fs::create_dir_all(dir.path().join("maps")).unwrap();
-        std::fs::create_dir_all(dir.path().join("links")).unwrap();
+        std::fs::create_dir_all(&links).unwrap();
         assert!(
-            !pins_complete(dir.path()),
+            !pins_reusable(dir.path()),
             "an empty directory is not a pin set"
         );
         for m in MAP_NAMES {
             std::fs::write(dir.path().join("maps").join(m), b"").unwrap();
         }
-        assert!(!pins_complete(dir.path()), "maps alone are not enough");
-        for (prog, _) in LSM_PROGRAMS {
-            std::fs::write(dir.path().join("links").join(prog), b"").unwrap();
+        assert!(!pins_reusable(dir.path()), "maps alone are not enough");
+        // S5 §2 review F2: a degraded instance -- `bpf`, the last LSM
+        // program, refused -- pinned every link but that one, the anchor
+        // among them. A restart drives it, degraded; it used to take it for
+        // a first start and refuse to load a second kernel side.
+        for p in PINNED_LINKS.iter().filter(|p| **p != "bpf") {
+            std::fs::write(links.join(p), b"").unwrap();
         }
-        for p in OTHER_PROGRAMS {
+        assert!(pins_reusable(dir.path()), "a degraded live side is reused");
+        let (pinned, missing) = split_pinned_links(dir.path());
+        assert_eq!(missing, vec!["bpf"]);
+        assert_eq!(pinned.len(), PINNED_LINKS.len() - 1);
+        assert!(pinned.contains(&"guard_umount") && !pinned.contains(&"bpf"));
+        std::fs::write(links.join("bpf"), b"").unwrap();
+        let (pinned, missing) = split_pinned_links(dir.path());
+        assert!(
+            missing.is_empty(),
+            "a whole set misses nothing: {missing:?}"
+        );
+        assert_eq!(pinned, PINNED_LINKS.to_vec());
+        std::fs::remove_file(links.join("guard_umount")).unwrap();
+        assert!(
+            !pins_reusable(dir.path()),
+            "without the anchor there is no kernel side to reuse"
+        );
+    }
+
+    #[test]
+    fn a_degraded_instance_checks_its_pins_against_the_links_it_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("maps")).unwrap();
+        std::fs::create_dir_all(dir.path().join("links")).unwrap();
+        // `open` did not attach: the LSM programs before it and the tracing
+        // ones did, and are what it pinned.
+        let held = [
+            "fork",
+            "exit",
+            "exec_commit",
+            "task_alloc",
+            "exec",
+            "connect",
+            "sendmsg",
+            "listen",
+        ];
+        for p in held {
             std::fs::write(dir.path().join("links").join(p), b"").unwrap();
         }
-        assert!(pins_complete(dir.path()));
+        assert!(!pins_hold(dir.path(), &held), "the maps are not pinned");
+        for m in MAP_NAMES {
+            std::fs::write(dir.path().join("maps").join(m), b"").unwrap();
+        }
+        assert!(pins_hold(dir.path(), &held), "its own pin set is whole");
+        assert!(
+            !pins_reusable(dir.path()),
+            "`open` comes before the anchor: a start after it finds no live side, and \
+             replaces the set"
+        );
+        std::fs::remove_file(dir.path().join("links").join("exec")).unwrap();
+        assert!(!pins_hold(dir.path(), &held), "a taken pin is still seen");
     }
 
     #[test]
@@ -2596,7 +2901,8 @@ mod tests {
         assert!(PINNED_LINKS.contains(&"task_alloc"));
         assert!(PINNED_LINKS.contains(&"guard_sigio"));
         assert!(PINNED_LINKS.contains(&"guard_rlimit"));
-        assert_eq!(MAP_NAMES.len(), 25);
+        assert!(MAP_NAMES.contains(&"LOADER_GEN"));
+        assert_eq!(MAP_NAMES.len(), 26);
         assert!(MAP_NAMES.contains(&"ACTIVE_SET"));
         assert!(PINNED_LINKS.contains(&"guard_pivotroot"));
         assert_eq!(PINNED_LINKS.len(), 47);
@@ -3026,6 +3332,114 @@ mod tests {
             PINNED_LINKS.len(),
             LSM_PROGRAMS.len() + OTHER_PROGRAMS.len() - 1,
             "every program's link but memfd's"
+        );
+    }
+
+    #[test]
+    fn the_degraded_alert_names_what_attached_and_what_did_not() {
+        let attached: Vec<String> = [
+            "fork",
+            "exit",
+            "exec_commit",
+            "task_alloc",
+            "exec",
+            "connect",
+            "sendmsg",
+            "listen",
+            "memfd",
+        ]
+        .map(String::from)
+        .to_vec();
+        let (on, off) = lsm_attached(&attached);
+        assert_eq!(
+            on,
+            [
+                "exec_commit",
+                "task_alloc",
+                "exec",
+                "connect",
+                "sendmsg",
+                "listen"
+            ]
+        );
+        assert_eq!(&off[..2], ["open", "ptrace"]);
+        assert_eq!(on.len() + off.len(), LSM_PROGRAMS.len());
+        let m = degraded_message(&attached);
+        let head = format!(
+            "LSM programs missing ({}/{}), so what they enforce is off: open, ptrace, ",
+            off.len(),
+            LSM_PROGRAMS.len()
+        );
+        assert!(m.starts_with(&head), "{m}");
+        assert!(
+            m.ends_with(
+                "; attached and enforcing (6): exec_commit, task_alloc, exec, connect, \
+                 sendmsg, listen"
+            ),
+            "{m}"
+        );
+        let m = degraded_message(&[]);
+        assert!(m.ends_with("attached and enforcing (0): none"), "{m}");
+    }
+
+    #[test]
+    fn the_heartbeat_handle_is_a_beat() {
+        fn is_beat<T: crate::heartbeat::Beat>() {}
+        is_beat::<HeartbeatWriter>();
+    }
+
+    #[test]
+    fn child_dirs_lists_only_directories_sorted() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("q-B")).unwrap();
+        std::fs::create_dir(d.path().join("q-A")).unwrap();
+        std::fs::write(d.path().join("cgroup.procs"), "").unwrap();
+        assert_eq!(child_dirs(d.path()).unwrap(), vec!["q-A", "q-B"]);
+        assert!(child_dirs(&d.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn parse_procs_reads_one_pid_per_line() {
+        assert_eq!(parse_procs("12\n345\n"), vec![12, 345]);
+        assert!(parse_procs("").is_empty());
+    }
+
+    #[test]
+    fn the_boot_clock_is_not_behind_the_monotonic_one() {
+        // Read the monotonic clock first: boottime is monotonic plus the
+        // time spent suspended, so it can only be ahead.
+        let mono = crate::heartbeat::monotonic_ns();
+        assert!(boottime_ns_now() >= mono);
+    }
+
+    #[test]
+    fn a_restart_never_writes_a_looser_config_than_the_pinned_one() {
+        use sentinel_common::wire::{KConfig, CFG_ENFORCE, CFG_SELFGUARD};
+        let cfg = |flags, after| KConfig {
+            lockdown_after_ns: after,
+            daemon_tgid: 7,
+            flags,
+            usr_mnt_id: 3,
+            mnt_ns_inum: 4,
+        };
+        let pinned = cfg(CFG_ENFORCE | CFG_SELFGUARD, 5_000_000_000);
+        let wanted = KConfig {
+            daemon_tgid: 8,
+            ..cfg(0, 30_000_000_000)
+        };
+        let got = restart_config(&pinned, &wanted);
+        assert_eq!(got.flags, CFG_ENFORCE | CFG_SELFGUARD);
+        assert_eq!(got.lockdown_after_ns, 5_000_000_000);
+        assert_eq!(got.daemon_tgid, 8, "this instance's own tgid");
+        let tighter = cfg(CFG_ENFORCE | CFG_SELFGUARD, 2_000_000_000);
+        assert_eq!(
+            restart_config(&pinned, &tighter).lockdown_after_ns,
+            2_000_000_000
+        );
+        let never_written = cfg(0, 0);
+        assert_eq!(
+            restart_config(&never_written, &wanted).lockdown_after_ns,
+            30_000_000_000
         );
     }
 }

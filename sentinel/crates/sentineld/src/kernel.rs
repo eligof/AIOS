@@ -7,6 +7,10 @@ use sentinel_rules::compile::Tables;
 /// Number of enforcement hooks counted in `LOCKDOWN_COUNTS` (S2's `NHOOKS`).
 pub const NHOOKS: usize = 8;
 
+/// The lowest `lockdown_after` a live change may write (S5 §2.4): below a
+/// second the 500 ms heartbeat would race it.
+pub const MIN_LOCKDOWN_AFTER_NS: u64 = 1_000_000_000;
+
 #[derive(Debug)]
 pub struct KernelError(pub String);
 
@@ -37,6 +41,9 @@ pub trait Kernel: Send {
     fn monotonic_ns(&self) -> u64;
     /// Wall clock in ms since the epoch, for an alert's `ts`.
     fn wall_ms(&self) -> u64;
+    /// `CLOCK_BOOTTIME` in ns: quarantine deadlines (S5 §2.3) keep counting
+    /// through a suspend, which `CLOCK_MONOTONIC` does not.
+    fn boottime_ns(&self) -> u64;
 
     fn heartbeat(&mut self, ns: u64) -> Result<(), KernelError>;
     fn heartbeat_value(&self) -> Result<u64, KernelError>;
@@ -50,6 +57,23 @@ pub trait Kernel: Send {
     /// daemon needs to name the rule of a kernel hit.
     fn swap_rules(&mut self, tables: &Tables) -> Result<ActiveSet, KernelError>;
 
+    /// Keep only these `bpf_loaders` in `BPF_LOADERS` and bump `LOADER_GEN`,
+    /// so every loader mark already given stops counting (S5 §2.4). Called
+    /// only when the list shrank.
+    fn revoke_loaders(&mut self, keep: &[std::path::PathBuf]) -> Result<(), KernelError>;
+
+    /// Rewrite `CONFIG.lockdown_after_ns`, never below
+    /// [`MIN_LOCKDOWN_AFTER_NS`] (S5 §2.4: live, and only ever lower; the
+    /// caller decides that).
+    fn set_lockdown_after(&mut self, ns: u64) -> Result<(), KernelError>;
+
+    /// Every call made so far, for tests that hold only the trait object.
+    /// `FakeKernel` answers; nothing else records.
+    #[cfg(test)]
+    fn recorded(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     fn quarantine_add(&mut self, cgroup_id: u64) -> Result<(), KernelError>;
     fn quarantine_remove(&mut self, cgroup_id: u64) -> Result<(), KernelError>;
 
@@ -62,6 +86,14 @@ pub trait Kernel: Send {
     /// The cgroup path of a live process, recorded before a freeze so
     /// `release` can put it back (spec §6).
     fn cgroup_of(&self, pid: u32) -> Result<String, KernelError>;
+    /// The names of the direct child cgroups of `path`, sorted (S5 §2.3:
+    /// the `q-*` quarantines a previous instance left). A missing `path`
+    /// is an error the caller reads as "none".
+    fn cgroup_children(&self, path: &str) -> Result<Vec<String>, KernelError>;
+    /// The pids in `path`'s `cgroup.procs`.
+    fn cgroup_procs(&self, path: &str) -> Result<Vec<u32>, KernelError>;
+    /// A cgroup's id (its inode): the key of the `QUARANTINE` map.
+    fn cgroup_id(&self, path: &str) -> Result<u64, KernelError>;
 
     /// Destroy the TCP and UDP sockets of these pids (spec §17.2). Returns how
     /// many were destroyed.
@@ -91,6 +123,8 @@ pub struct FakeKernel {
     pub killed: HashSet<String>,
     /// What `cgroup_of` answers, per pid.
     pub pid_cgroups: HashMap<u32, String>,
+    /// What `cgroup_procs` answers, per cgroup path.
+    pub cgroup_pids: HashMap<String, Vec<u32>>,
     pub heartbeat_ns: u64,
     pub drops_value: u64,
     pub lockdown: [u64; NHOOKS],
@@ -98,6 +132,11 @@ pub struct FakeKernel {
     pub rule_swaps: usize,
     /// The set the last swap made active; the next swap uses the other.
     pub rules_set: u8,
+    /// The loader list after the last `revoke_loaders`, and the generation.
+    pub loaders: Vec<std::path::PathBuf>,
+    pub loader_gen: u32,
+    /// The last `set_lockdown_after`.
+    pub lockdown_after_ns: u64,
     now_ms: u64,
     next_cgroup_id: u64,
 }
@@ -130,6 +169,9 @@ impl Kernel for FakeKernel {
     fn wall_ms(&self) -> u64 {
         self.now_ms
     }
+    fn boottime_ns(&self) -> u64 {
+        self.now_ms * 1_000_000
+    }
     fn heartbeat(&mut self, ns: u64) -> Result<(), KernelError> {
         self.heartbeat_ns = ns;
         Ok(())
@@ -151,6 +193,27 @@ impl Kernel for FakeKernel {
             set: self.rules_set,
             since_ns: self.monotonic_ns(),
         })
+    }
+    fn revoke_loaders(&mut self, keep: &[std::path::PathBuf]) -> Result<(), KernelError> {
+        self.record(format!(
+            "revoke_loaders {}",
+            keep.iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        ))?;
+        self.loaders = keep.to_vec();
+        self.loader_gen = sentinel_common::wire::next_loader_gen(self.loader_gen);
+        Ok(())
+    }
+    fn set_lockdown_after(&mut self, ns: u64) -> Result<(), KernelError> {
+        self.record(format!("set_lockdown_after {ns}"))?;
+        self.lockdown_after_ns = ns.max(MIN_LOCKDOWN_AFTER_NS);
+        Ok(())
+    }
+    #[cfg(test)]
+    fn recorded(&self) -> Vec<String> {
+        self.calls.clone()
     }
     fn quarantine_add(&mut self, cgroup_id: u64) -> Result<(), KernelError> {
         self.record(format!("quarantine_add {cgroup_id}"))?;
@@ -199,6 +262,27 @@ impl Kernel for FakeKernel {
             .get(&pid)
             .cloned()
             .ok_or_else(|| KernelError(format!("no cgroup recorded for pid {pid}")))
+    }
+    fn cgroup_children(&self, path: &str) -> Result<Vec<String>, KernelError> {
+        let prefix = format!("{path}/");
+        let mut v: Vec<String> = self
+            .cgroups
+            .keys()
+            .filter_map(|p| p.strip_prefix(prefix.as_str()))
+            .filter(|rest| !rest.contains('/'))
+            .map(str::to_string)
+            .collect();
+        v.sort();
+        Ok(v)
+    }
+    fn cgroup_procs(&self, path: &str) -> Result<Vec<u32>, KernelError> {
+        Ok(self.cgroup_pids.get(path).cloned().unwrap_or_default())
+    }
+    fn cgroup_id(&self, path: &str) -> Result<u64, KernelError> {
+        self.cgroups
+            .get(path)
+            .copied()
+            .ok_or_else(|| KernelError(format!("no cgroup {path}")))
     }
     fn destroy_sockets(&mut self, pids: &[u32]) -> Result<usize, KernelError> {
         self.record(format!(
@@ -285,5 +369,62 @@ mod tests {
             .insert(42, "/user.slice/session-2.scope".to_string());
         assert_eq!(k.cgroup_of(42).unwrap(), "/user.slice/session-2.scope");
         assert!(k.cgroup_of(43).is_err());
+    }
+
+    #[test]
+    fn the_fake_lists_child_cgroups_with_their_pids_and_ids() {
+        let mut k = FakeKernel::default();
+        let a = k.cgroup_create("/s/q-A").unwrap();
+        k.cgroup_create("/s/q-B").unwrap();
+        k.cgroup_create("/s/q-B/inner").unwrap();
+        k.cgroup_pids.insert("/s/q-A".to_string(), vec![5, 6]);
+        assert_eq!(k.cgroup_children("/s").unwrap(), vec!["q-A", "q-B"]);
+        assert_eq!(k.cgroup_procs("/s/q-A").unwrap(), vec![5, 6]);
+        assert!(k.cgroup_procs("/s/q-B").unwrap().is_empty());
+        assert_eq!(k.cgroup_id("/s/q-A").unwrap(), a);
+        assert!(k.cgroup_id("/s/none").is_err());
+        assert!(k.cgroup_children("/nowhere").unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_fake_boot_clock_follows_the_fake_clock() {
+        let mut k = FakeKernel::default();
+        k.advance_ms(2_500);
+        assert_eq!(k.boottime_ns(), 2_500_000_000);
+    }
+
+    #[test]
+    fn revoking_loaders_keeps_the_list_and_bumps_the_generation() {
+        use std::path::PathBuf;
+        let mut k = FakeKernel {
+            loaders: vec![PathBuf::from("/usr/bin/a"), PathBuf::from("/usr/bin/b")],
+            ..FakeKernel::default()
+        };
+        k.revoke_loaders(&[PathBuf::from("/usr/bin/a")]).unwrap();
+        assert_eq!(k.loaders, vec![PathBuf::from("/usr/bin/a")]);
+        assert_eq!(k.loader_gen, 1);
+        assert_eq!(k.calls, vec!["revoke_loaders /usr/bin/a".to_string()]);
+        k.revoke_loaders(&[]).unwrap();
+        assert!(k.loaders.is_empty());
+        assert_eq!(k.loader_gen, 2);
+    }
+
+    #[test]
+    fn a_lockdown_after_write_is_recorded_and_floored_at_one_second() {
+        let mut k = FakeKernel::default();
+        k.set_lockdown_after(3_000_000_000).unwrap();
+        assert_eq!(k.lockdown_after_ns, 3_000_000_000);
+        assert_eq!(
+            k.recorded(),
+            vec!["set_lockdown_after 3000000000".to_string()]
+        );
+        k.set_lockdown_after(10).unwrap();
+        assert_eq!(k.lockdown_after_ns, MIN_LOCKDOWN_AFTER_NS);
+        k.fail_all_prefixed = Some("set_lockdown_after".to_string());
+        assert!(k.set_lockdown_after(2_000_000_000).is_err());
+        assert_eq!(
+            k.lockdown_after_ns, MIN_LOCKDOWN_AFTER_NS,
+            "a failed write changes nothing"
+        );
     }
 }

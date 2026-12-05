@@ -1,4 +1,5 @@
-"""pytest setup for tests/e2e: ordered e2e steps and the --keep-vm option."""
+"""pytest setup for tests/e2e: ordered e2e steps, pass and failure counting, the --keep-vm
+option."""
 
 from __future__ import annotations
 
@@ -24,13 +25,16 @@ def pytest_configure(config: pytest.Config) -> None:
 def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo):
     outcome = yield
     report = outcome.get_result()
-    if "incremental" not in item.keywords:
-        return
-    if call.when == "call" and call.excinfo is not None:
-        item.parent._aios_failed = item.name  # type: ignore[attr-defined]
+    # Each phase's report, for fixtures that act on a failed test (the gauntlet's dump).
+    setattr(item, f"rep_{report.when}", report)
+    if report.failed:
+        # A failed setup or teardown (the gauntlet's invariant check) keeps the VM too.
+        item.parent._aios_any_failed = True  # type: ignore[attr-defined]
     if call.when == "call" and report.passed:
-        # The module's fixture deletes the VM disk only if all of its tests passed.
+        # A module's VM fixture deletes its disk only if all of the module's tests passed.
         item.parent._aios_passed = getattr(item.parent, "_aios_passed", 0) + 1  # type: ignore[attr-defined]
+    if "incremental" in item.keywords and call.when == "call" and call.excinfo is not None:
+        item.parent._aios_failed = item.name  # type: ignore[attr-defined]
 
 
 def pytest_runtest_setup(item: pytest.Item) -> None:

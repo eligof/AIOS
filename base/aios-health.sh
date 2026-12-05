@@ -8,11 +8,17 @@
 #   AIOS_CMDLINE_FILE  kernel cmdline         (default /proc/cmdline)
 #   AIOS_GEN_FILE      generation metadata    (default /etc/aios/generation.toml)
 #   AIOS_FINDMNT       findmnt executable     (default findmnt)
+#   AIOS_SENTINEL_CONF  sentinel config     (default /etc/aios/sentinel/sentinel.toml)
+#   AIOS_SENTINEL_STATE sentinel state file (default /run/aios-sentinel/state)
+#   AIOS_SYSTEMCTL      systemctl           (default systemctl)
 set -eu
 
 CMDLINE_FILE="${AIOS_CMDLINE_FILE:-/proc/cmdline}"
 GEN_FILE="${AIOS_GEN_FILE:-/etc/aios/generation.toml}"
 FINDMNT="${AIOS_FINDMNT:-findmnt}"
+SENTINEL_CONF="${AIOS_SENTINEL_CONF:-/etc/aios/sentinel/sentinel.toml}"
+SENTINEL_STATE="${AIOS_SENTINEL_STATE:-/run/aios-sentinel/state}"
+SYSTEMCTL="${AIOS_SYSTEMCTL:-systemctl}"
 
 fail() {
     printf 'aios-health: %s\n' "$*" >&2
@@ -89,5 +95,19 @@ id=$(sed -n 's/^id[[:space:]]*=[[:space:]]*\([0-9][0-9]*\)[[:space:]]*$/\1/p' "$
 [ -n "$id" ] || fail "no id in $GEN_FILE"
 [ "$(strip_zeros "$id")" = "$(strip_zeros "$gen")" ] ||
     fail "$GEN_FILE has id $id but the cmdline says aios.gen=$gen"
+
+# Sentinel (spec §11.5), after every check above so a Sentinel problem never masks a
+# subvolume or generation mismatch. Only when this generation enabled it: one that never
+# rendered the file, or set enable = false, has nothing to check. "degraded" fails on
+# purpose: the LSM programs did not attach, so the generation enforces nothing (§12), and
+# §11.5 counts that as a failed health check so the three-boot fallback returns to the
+# previous generation.
+if [ -f "$SENTINEL_CONF" ] && grep -qE '^[[:space:]]*enable[[:space:]]*=[[:space:]]*true' "$SENTINEL_CONF"; then
+    "$SYSTEMCTL" is-active --quiet aios-sentinel.service ||
+        fail "aios-sentinel.service is not active"
+    [ -r "$SENTINEL_STATE" ] || fail "$SENTINEL_STATE is missing"
+    state=$(cat "$SENTINEL_STATE")
+    [ "$state" = ok ] || fail "sentineld reports $state"
+fi
 
 printf 'aios-health: generation %s is healthy\n' "$gen"

@@ -1,0 +1,3626 @@
+//! The daemon state and the hot path: one raw event in, alerts and actions out.
+
+use sentinel_common::event::{Action, EventKind};
+use sentinel_common::wire::{GuardReason, KVerdict, RawEvent};
+use sentinel_rules::config::SentinelConfig;
+
+use crate::action::{self, Registry};
+use crate::alert::{Alert, ProcRef, Store};
+use crate::engine::{
+    Decision, Detectors, KernelGenerations, Outcome, Policy, RuleSet, StormBrake,
+    PREVIOUS_GENERATION,
+};
+use crate::kernel::Kernel;
+use crate::proc::ProcSource;
+use crate::report::Sink;
+use crate::resolve::{HomeBinds, Resolved};
+use crate::table::Table;
+
+/// When the daemon looks at what its `exe_on` paths name (review F5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExeOnLook {
+    /// At the start or a `LoadGeneration`: the rules are new.
+    Load,
+    /// After a change of the mount table: the rules are not.
+    MountChange,
+}
+
+/// Everything the daemon owns. The threads share one `Mutex<Daemon>`.
+pub struct Daemon {
+    pub rules: RuleSet,
+    /// The kernel rule generations a kernel hit is named by (S5 §1.6): the
+    /// kernel judges an event by the set it read, which may be one `rules`
+    /// has since replaced.
+    pub kernel_rules: KernelGenerations,
+    pub config: SentinelConfig,
+    /// The `[sentinel]` config of the latest loaded generation: what the next
+    /// `LoadGeneration` diffs against, so a repeated load reports nothing.
+    /// `config` (what the daemon enforces) is the boot config tightened by
+    /// every load since (S5 §2.4): a change that can only make Sentinel
+    /// stricter is in force at once, every other waits for a reboot into
+    /// that generation. `config` is therefore never looser than this.
+    pub config_latest: SentinelConfig,
+    pub table: Table,
+    pub procs: Box<dyn ProcSource>,
+    pub sink: Box<dyn Sink>,
+    pub store: Store,
+    pub policy: Policy,
+    pub binds: HomeBinds,
+    pub quarantines: Registry,
+    pub brake: StormBrake,
+    pub detectors: Detectors,
+    /// The last `DROPS` value seen, so only an increase alerts (spec §4).
+    last_drops: u64,
+    /// The last COMMITS drop count seen (S5 §3.2).
+    last_commit_drops: u64,
+    /// Alerts kept in memory for `WatchAlerts` subscribers (Task 17).
+    pub recent: std::collections::VecDeque<Alert>,
+    /// Set when the store is failing, for `Status` (spec §12).
+    pub store_failing: Option<String>,
+    /// The generation whose rules are loaded, for `Status` (spec §10.1).
+    pub generation: String,
+    /// The last `Status` built, so the varlink thread does not need a kernel.
+    pub status: Option<crate::status::Status>,
+    /// The last wall clock the hot path saw, for alerts raised off it.
+    pub last_wall_ms: u64,
+    /// The run directory: quarantine records (S5 §2.3), the restart
+    /// snapshot (§2.4). `None` in tests that do not need it.
+    pub run: Option<crate::rundir::RunDir>,
+    /// What `CONFIG.lockdown_after_ns` holds (S5 §2.4): lowered by a live
+    /// change, read by the status snapshot.
+    pub lockdown_after_ns: u64,
+    /// The restart snapshot (S5 §2.4 (A)), kept current by every
+    /// `LoadGeneration`. `None` in tests that do not need it.
+    pub snapshot: Option<crate::rundir::Snapshot>,
+    /// What each `exe_on` path of `rules` named at the last look (S5 §3.1).
+    pub exe_on: std::collections::BTreeMap<String, crate::plan::ExeOn>,
+    /// The last refused write by mount identity per thread (S5 §3.3), to
+    /// merge one refusal the two write-access fexits both report.
+    refusals: std::collections::HashMap<(u32, sentinel_common::wire::FileId), u64>,
+}
+
+/// Parse and validate a rendered `sentinel.toml`; every problem is prefixed so
+/// the caller can tell it from a rule error.
+fn parse_config(raw: &str) -> Result<SentinelConfig, Vec<String>> {
+    let cfg =
+        sentinel_rules::config::parse(raw).map_err(|e| vec![format!("sentinel.toml: {e}")])?;
+    let problems = sentinel_rules::config::validate(&cfg);
+    if problems.is_empty() {
+        Ok(cfg)
+    } else {
+        Err(problems
+            .into_iter()
+            .map(|m| format!("sentinel.toml: {m}"))
+            .collect())
+    }
+}
+
+/// Where a `LoadGeneration` gets its rules from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuleSource {
+    /// File name -> TOML text, sent by the caller. The normal case: the caller
+    /// may live in another mount namespace, so a path would mean nothing here.
+    Files(std::collections::BTreeMap<String, String>),
+    /// A directory the daemon reads itself (manual use, and the `--rules` dir).
+    Dir(std::path::PathBuf),
+}
+
+/// How many alerts stay in memory for watchers.
+const RECENT_CAP: usize = 256;
+
+/// What a self-guard event means, for its alert (S5 §1).
+pub fn guard_message(reason: GuardReason) -> &'static str {
+    match reason {
+        GuardReason::File => {
+            "refused: a write, rename, link, unlink, truncate or attribute change of Sentinel's \
+             files, its executable or PID 1's code"
+        }
+        GuardReason::Signal => "refused: a signal to sentineld",
+        GuardReason::Ptrace => "refused: ptrace attach of sentineld",
+        GuardReason::BpfLoad => "refused: a BPF program able to observe or blind the system",
+        GuardReason::BpfProbe => {
+            "refused: a BPF feature probe (two instructions of a kprobe, tracepoint or perf \
+             event program, as libbpf makes), which could neither observe nor blind anything"
+        }
+        GuardReason::BpfFd => "refused: an fd to one of Sentinel's BPF objects",
+        GuardReason::Umount => {
+            "refused: taking away the bpffs that holds Sentinel's pins (an unmount, a move or a \
+             propagation change of it or a mount it hangs under)"
+        }
+        GuardReason::Cgroup => {
+            "refused: a write in sentineld's cgroup or its slice (cgroup.kill, cgroup.freeze, a \
+             limit, cgroup.procs), cgroup.kill or cgroup.freeze of a parent cgroup, spawning \
+             into it, or moving sentineld to another cgroup"
+        }
+        GuardReason::Mount => {
+            "a mount on Sentinel's files (refused) or over one of their parent directories \
+             (reported)"
+        }
+        GuardReason::Loader => {
+            "refused: a change to what PID 1 reads or runs when it starts again (ld.so.preload, \
+             ld.so.cache, systemd's system.conf and system.conf.d, /run/nextroot, a mount on or \
+             under /usr, the entries lib64, lib, bin, sbin, usr, etc and run of /) or their \
+             directories"
+        }
+        GuardReason::KillSwitch => {
+            "refused: a write to a kernel kill switch (sysrq-trigger, hard/soft_offline_page)"
+        }
+        GuardReason::OomAdj => {
+            "refused: raising sentineld's oom_score_adj (the OOM killer's SIGKILL passes no hook)"
+        }
+        GuardReason::Perf => {
+            "refused: a perf event aimed at sentineld (a sigtrap event's SIGTRAP passes no hook)"
+        }
+        GuardReason::Rlimit => "refused: a change to sentineld's resource limits",
+        GuardReason::PivotRoot => {
+            "refused: pivot_root in PID 1's mount namespace (it would re-root PID 1 and \
+             sentineld onto another /)"
+        }
+        GuardReason::Sched => {
+            "refused: a change to sentineld's scheduling (policy, priority, CPU affinity, nice \
+             value, I/O priority, autogroup nice or timer slack)"
+        }
+        GuardReason::CgroupV1 => {
+            "sentineld was moved to a cgroup v1 hierarchy mounted before the guard was up, whose \
+             writes pass no hook that could refuse it (a v1 freezer there stops it; the \
+             heartbeat lockdown answers that)"
+        }
+        GuardReason::CgroupV1Mount => {
+            "refused: mounting a cgroup v1 hierarchy (its cgroup.procs writes pass no hook: a v1 \
+             freezer would stop sentineld)"
+        }
+    }
+}
+
+impl Daemon {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        rules: RuleSet,
+        config: SentinelConfig,
+        procs: Box<dyn ProcSource>,
+        sink: Box<dyn Sink>,
+        store: Store,
+        policy: Policy,
+        binds: HomeBinds,
+    ) -> Daemon {
+        let brake = StormBrake::new(config.storm_brake);
+        let detectors = Detectors::new(&config.beacon, &config.dns_tunnel);
+        let lockdown_after_ns = sentinel_rules::validate::parse_duration_ms(&config.lockdown_after)
+            .unwrap_or(5_000)
+            .saturating_mul(1_000_000);
+        Daemon {
+            rules,
+            kernel_rules: KernelGenerations::default(),
+            config_latest: config.clone(),
+            config,
+            table: Table::default(),
+            procs,
+            sink,
+            store,
+            policy,
+            binds,
+            quarantines: Registry::default(),
+            brake,
+            detectors,
+            last_drops: 0,
+            last_commit_drops: 0,
+            recent: std::collections::VecDeque::new(),
+            store_failing: None,
+            generation: String::new(),
+            status: None,
+            last_wall_ms: 0,
+            run: None,
+            lockdown_after_ns,
+            snapshot: None,
+            exe_on: std::collections::BTreeMap::new(),
+            refusals: std::collections::HashMap::new(),
+        }
+    }
+
+    /// The kernel now holds `rules`' tables where `at` says (the boot load;
+    /// `load_generation` records every later swap itself).
+    pub fn kernel_loaded(&mut self, at: crate::kernel::ActiveSet) {
+        self.kernel_rules.loaded(at, &self.rules);
+    }
+
+    /// Everything the read methods answer from, read here: tests only. The
+    /// daemon reads the store with its lock released ([`Daemon::read_source`]).
+    #[cfg(test)]
+    pub(crate) fn read_view(&self) -> crate::varlink::ReadView {
+        self.read_source(crate::varlink::StoreRead::Chain).view()
+    }
+
+    /// What a read method needs, under the daemon lock: the Status
+    /// snapshot, the quarantine list and, when it reads the store, the
+    /// store's files as they are now -- read after the lock is released
+    /// (S5 §2.6, review).
+    pub fn read_source(&self, store: crate::varlink::StoreRead) -> crate::varlink::ReadSource {
+        use crate::varlink::StoreRead;
+        crate::varlink::ReadSource {
+            status: self.status.clone(),
+            store: (store != StoreRead::Nothing)
+                .then(|| self.store.snapshot().map_err(|e| e.to_string())),
+            verify: store == StoreRead::Chain,
+            quarantines: self
+                .quarantines
+                .list()
+                .iter()
+                .map(|q| {
+                    serde_json::json!({
+                        "id": q.alert_id,
+                        "cgroup": q.cgroup,
+                        "rootPid": q.root_pid,
+                        "pids": q.pids,
+                        "killed": q.killed,
+                    })
+                })
+                .collect(),
+        }
+    }
+
+    /// Validate and swap a generation's rules (spec §11.3). `config` is the
+    /// rendered `sentinel.toml` text and `commit` the manifest commit, both
+    /// optional. On success the change summary (rule diff, then `[sentinel]`
+    /// config lines marked "(now)" or "(after reboot)", S5 §2.4) is returned, the generation is
+    /// recorded, and a critical alert is raised only if something changed. On
+    /// failure the errors come back, and everything stays as it was: a kernel
+    /// write failure leaves the old rules active in the kernel (S5 §1.6).
+    pub fn load_generation(
+        &mut self,
+        generation: &str,
+        source: &RuleSource,
+        config: Option<&str>,
+        commit: Option<&str>,
+        kernel: std::sync::Arc<std::sync::Mutex<Box<dyn Kernel>>>,
+    ) -> Result<Vec<String>, Vec<String>> {
+        let mut errors = Vec::new();
+        let new_config = match config.map(parse_config).transpose() {
+            Ok(c) => c,
+            Err(mut e) => {
+                errors.append(&mut e);
+                None
+            }
+        };
+        // The rule files themselves: the restart snapshot keeps them (S5 §2.4).
+        let files = match source {
+            RuleSource::Files(files) => Ok(files.clone()),
+            RuleSource::Dir(dir) => match sentinel_rules::read_files(dir) {
+                Ok((files, errs)) if errs.is_empty() => Ok(files),
+                Ok((_, errs)) | Err(errs) => Err(errs),
+            },
+        }
+        .map_err(|errs| errs.iter().map(|e| e.to_string()).collect::<Vec<_>>());
+        let next = match files.and_then(|files| {
+            sentinel_rules::load_files(&files)
+                .map_err(|errs| errs.iter().map(|e| e.to_string()).collect::<Vec<_>>())
+                .and_then(|rules| {
+                    crate::engine::RuleSet::compile(rules)
+                        .map(|n| (files, n))
+                        .map_err(|errs| errs.iter().map(|e| e.to_string()).collect::<Vec<_>>())
+                })
+        }) {
+            Ok(n) => Some(n),
+            Err(mut e) => {
+                errors.append(&mut e);
+                None
+            }
+        };
+        let Some((files, next)) = next.filter(|_| errors.is_empty()) else {
+            return Err(errors);
+        };
+
+        let mut changes =
+            sentinel_rules::diff::diff_rules(&self.rules.rules, &next.rules).summary();
+        if let Some(new) = &new_config {
+            // One wording for this reply and `aios plan` (S5 §2.4).
+            changes.extend(sentinel_rules::diff::config_summary(
+                &self.config_latest,
+                new,
+            ));
+        }
+
+        let at = {
+            let mut k = kernel.lock().map_err(|_| vec!["kernel busy".to_string()])?;
+            // S5 §2.4: what can only make Sentinel stricter is put in force
+            // now, before the rules change; everything else waits for a
+            // reboot. A failure refuses the load with the rules untouched.
+            if let Some(new) = &new_config {
+                let tightened = sentinel_rules::config::tighten(&self.config, new);
+                if let Err(e) = self.apply_config(tightened, k.as_mut()) {
+                    self.live_config_failed(generation, &e);
+                    return Err(vec![format!("live config: {e}")]);
+                }
+            }
+            k.swap_rules(&next.tables)
+                .map_err(|e| vec![e.to_string()])?
+        };
+        self.kernel_rules.loaded(at, &next);
+        self.rules = next;
+        // S5 §3.1: what the new rules' exe_on paths name, said once; S5
+        // §3.3: the binds in place.
+        if let Ok(mut k) = kernel.lock() {
+            self.check_exe_on(k.as_ref());
+            self.refresh_binds(k.as_mut());
+        }
+        if let Some(new) = new_config {
+            self.config_latest = new;
+        }
+        self.generation = generation.to_string();
+        // What is in force now, for a restart in this boot (S5 §2.4 (A)).
+        self.save_snapshot(Some(files), Some(generation));
+
+        if !changes.is_empty() {
+            let commit = commit.filter(|c| !c.is_empty());
+            let now = self.last_wall_ms;
+            let mut a = self.blank_alert("config-changed", "critical", "alerted");
+            a.ts = Self::format_ts(now);
+            a.message = match commit {
+                Some(c) => {
+                    format!("Sentinel configuration changed by {generation} (manifest commit {c})")
+                }
+                None => format!("Sentinel configuration changed by {generation}"),
+            };
+            a.event = serde_json::json!({
+                "on": "config",
+                "generation": generation,
+                "commit": commit,
+                "changes": changes,
+            });
+            self.raise(a);
+        }
+        Ok(changes)
+    }
+
+    /// A DNS-tunnel hit. Host-level, so it names the domain, not a process
+    /// (spec §5.4), and its action can only be alert — freezing a host-level
+    /// detection has no process to freeze.
+    pub fn raise_dns(&mut self, hit: crate::engine::DetectorHit, now_ms: u64) {
+        let mut a = self.blank_alert(hit.rule_id, &hit.severity, "alerted");
+        a.ts = Self::format_ts(now_ms);
+        a.event = hit.event;
+        self.raise(a);
+    }
+
+    /// Rebuild the `Status` snapshot the varlink thread serves (spec §10.1).
+    ///
+    /// Called from the upkeep thread every tick it gets both locks (S5 §2.6).
+    /// Without it the snapshot would keep whatever values it was built
+    /// with at start-up, and `sentinel status` would report a 0 ms heartbeat
+    /// age and no drops however long the daemon had been running.
+    pub fn refresh_status(&mut self, k: &dyn Kernel, dns_monitor: bool, lockdown_after_ns: u64) {
+        let Some(prev) = self.status.clone() else {
+            return;
+        };
+        let beat = k.heartbeat_value().unwrap_or(0);
+        let now_ns = k.monotonic_ns();
+        let counts = k.lockdown_counts().unwrap_or([0; crate::kernel::NHOOKS]);
+        let (kernel_rules, user_rules) = self.rules.counts();
+        self.status = Some(crate::status::Status {
+            heartbeat_age_ms: crate::status::heartbeat_age_ms(now_ns, beat),
+            lockdown_active: crate::status::lockdown_active(now_ns, beat, lockdown_after_ns),
+            lockdown_counts: counts.to_vec(),
+            kernel_rules,
+            user_rules,
+            audit_rules: self
+                .rules
+                .rules
+                .iter()
+                .filter(|r| r.mode.as_deref() == Some("audit"))
+                .count(),
+            generation: self.generation.clone(),
+            drops: k.drops().unwrap_or(0),
+            quarantines: self.quarantines.list().len(),
+            dns_monitor,
+            store_error: self.store_failing.clone(),
+            ..prev
+        });
+    }
+
+    /// The start-up `/proc` scan (spec §4).
+    pub fn seed_table(&mut self) {
+        let src = &*self.procs;
+        self.table.seed(src);
+    }
+
+    /// RFC 3339 UTC with millisecond precision, from a wall-clock millisecond
+    /// count. Written by hand because the dependency set has no date crate.
+    fn format_ts(ms: u64) -> String {
+        let secs = (ms / 1000) as i64;
+        let millis = ms % 1000;
+        // Days since the Unix epoch, converted with the civil-from-days
+        // algorithm (Howard Hinnant's, public domain).
+        let days = secs.div_euclid(86_400);
+        let rem = secs.rem_euclid(86_400);
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097);
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let y = if m <= 2 { y + 1 } else { y };
+        format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+            y,
+            m,
+            d,
+            rem / 3600,
+            (rem % 3600) / 60,
+            rem % 60,
+            millis
+        )
+    }
+
+    /// The process an alert names. An exec's check record (S5 §3.2) judges
+    /// an exec that may never run -- a denied one does not -- so the table
+    /// keeps the caller's image, and the alert names the program the exec
+    /// named, from the kernel's path.
+    fn process_ref(&self, r: &Resolved) -> Option<ProcRef> {
+        let mut p = self.proc_ref(r.pid);
+        if r.kind == EventKind::Exec && !r.commit && !r.exe.is_empty() {
+            if let Some(p) = p.as_mut() {
+                p.exe = r.exe.clone();
+            }
+        }
+        p
+    }
+
+    /// The process reference an alert carries. Reads tombstones too: an alert
+    /// is a record of what was running, and the ancestor chain is worth more
+    /// than the distinction between a live parent and one that just exited.
+    fn proc_ref(&self, pid: u32) -> Option<ProcRef> {
+        self.table.get_any(pid).map(|p| ProcRef {
+            pid: p.pid,
+            exe: p.exe.clone(),
+            argv: p.argv.clone(),
+            uid: p.uid,
+            unit: p.unit.clone(),
+        })
+    }
+
+    /// Store, remember and emit one alert. A store failure is recorded for
+    /// `Status` but never stops the journal or the TTYs (spec §12).
+    pub fn raise(&mut self, mut a: Alert) -> String {
+        // Read the chain head before the append: that is what this record is
+        // sealed onto, so the in-memory copy can mirror the on-disk one
+        // without re-reading the log to find its predecessor.
+        let prev = self.store.head().to_string();
+        let mut recovered = None;
+        match self.store.append(a.clone()) {
+            Ok(hash) => {
+                a.prev_hash = prev;
+                a.hash = hash;
+                recovered = self.store_failing.take();
+            }
+            Err(e) => {
+                self.store_failing = Some(e.to_string());
+            }
+        }
+        if let Some(was) = recovered {
+            // Spec §12 asks for an alert once the store works again.
+            let mut note = self.blank_alert("store-recovered", "critical", "alerted");
+            note.ts = a.ts.clone();
+            note.message = format!("the alert store is writable again (was: {was})");
+            let _ = self.store.append(note);
+        }
+        self.sink.emit(&a);
+        let id = a.id.clone();
+        self.recent.push_back(a);
+        while self.recent.len() > RECENT_CAP {
+            self.recent.pop_front();
+        }
+        id
+    }
+
+    /// Use this run directory for records and the snapshot.
+    pub fn set_run_dir(&mut self, run: crate::rundir::RunDir) {
+        self.run = Some(run);
+    }
+
+    /// `service_freeze_timeout` in force, in ns (validated at load).
+    pub fn service_freeze_timeout_ns(&self) -> u64 {
+        sentinel_rules::validate::parse_duration_ms(&self.config.service_freeze_timeout)
+            .unwrap_or(30_000)
+            .saturating_mul(1_000_000)
+    }
+
+    /// Write a quarantine's record (S5 §2.3). A failure is logged: the
+    /// quarantine itself stands, only a restart would not know it.
+    pub fn record_quarantine(&self, q: &action::Quarantine) {
+        if let Some(run) = &self.run {
+            if let Err(e) = run.save_record(q) {
+                eprintln!("sentineld: cannot record quarantine {}: {e}", q.alert_id);
+            }
+        }
+    }
+
+    /// Drop a released quarantine's record.
+    pub fn forget_quarantine(&self, id: &str) {
+        if let Some(run) = &self.run {
+            if let Err(e) = run.remove_record(id) {
+                eprintln!("sentineld: cannot drop the record of quarantine {id}: {e}");
+            }
+        }
+    }
+
+    /// Register a new quarantine (S5 §2.3): stamp its freeze time, give it a
+    /// deadline when it holds a service's process, and record it.
+    fn add_quarantine(&mut self, mut q: action::Quarantine, k: &dyn Kernel) {
+        q.frozen_at_ns = k.boottime_ns();
+        if !q.killed && q.holds_a_service() {
+            q.deadline_ns = Some(
+                q.frozen_at_ns
+                    .saturating_add(self.service_freeze_timeout_ns()),
+            );
+        }
+        self.record_quarantine(&q);
+        self.quarantines.insert(q);
+    }
+
+    /// Kill every quarantine past its deadline, with an alert each (S5
+    /// §2.3). Called every upkeep tick. The deadline is dropped whatever the
+    /// kill did, so a failed kill is one critical alert, not one per tick.
+    pub fn expire_quarantines(&mut self, k: &mut dyn Kernel) {
+        let now = k.boottime_ns();
+        let due: Vec<String> = self
+            .quarantines
+            .list()
+            .into_iter()
+            .filter(|q| !q.killed && q.deadline_ns.is_some_and(|d| now >= d))
+            .map(|q| q.alert_id.clone())
+            .collect();
+        for id in due {
+            let Some(mut q) = self.quarantines.take(&id) else {
+                continue;
+            };
+            let result = action::kill_quarantine(k, &q);
+            q.deadline_ns = None;
+            q.killed = result.is_ok();
+            let (severity, outcome, message) = match &result {
+                Ok(()) => (
+                    "high",
+                    "killed",
+                    format!(
+                        "quarantine {id} held a service's process past service_freeze_timeout \
+                         ({}): killed",
+                        self.config.service_freeze_timeout
+                    ),
+                ),
+                Err(e) => (
+                    "critical",
+                    "failed",
+                    format!(
+                        "quarantine {id} is past service_freeze_timeout and could not be \
+                         killed: {e}"
+                    ),
+                ),
+            };
+            let mut a = self.blank_alert("quarantine-expired", severity, outcome);
+            a.ts = Self::format_ts(k.wall_ms());
+            a.action = "kill".to_string();
+            a.message = message;
+            a.event = serde_json::json!({
+                "on": "quarantine",
+                "quarantine": id,
+                "cgroup": q.cgroup,
+                "pids": q.pids,
+                "timeout": self.config.service_freeze_timeout,
+            });
+            self.record_quarantine(&q);
+            self.quarantines.insert(q);
+            self.raise(a);
+        }
+    }
+
+    /// Take over the quarantines a previous instance of this boot left (S5
+    /// §2.3): every `aios-sentinel.slice/q-*` cgroup, from its record when
+    /// there is one, deadline included. A cgroup without a record gets a
+    /// deadline of now + `service_freeze_timeout` and a critical alert. Each
+    /// is frozen and mapped again (both idempotent) unless it was killed.
+    /// Records whose cgroup is gone are dropped. Returns how many it adopted.
+    pub fn adopt_quarantines(&mut self, k: &mut dyn Kernel) -> usize {
+        let (mut records, warnings) = match self.run.as_ref() {
+            Some(run) => run.records(),
+            None => return 0,
+        };
+        for w in warnings {
+            eprintln!("sentineld: ignoring quarantine record {w}");
+        }
+        let names = k
+            .cgroup_children(action::QUARANTINE_SLICE)
+            .unwrap_or_default();
+        let now = k.boottime_ns();
+        let timeout = self.service_freeze_timeout_ns();
+        let mut adopted = 0;
+        for name in names {
+            let Some(id) = name.strip_prefix("q-") else {
+                continue;
+            };
+            if self.quarantines.get(id).is_some() {
+                continue;
+            }
+            let cgroup = format!("{}/{name}", action::QUARANTINE_SLICE);
+            let cgroup_id = match k.cgroup_id(&cgroup) {
+                Ok(i) => i,
+                Err(e) => {
+                    eprintln!("sentineld: cannot adopt {cgroup}: {e}");
+                    continue;
+                }
+            };
+            let procs = k.cgroup_procs(&cgroup).ok();
+            let pids = procs.clone().unwrap_or_default();
+            let (mut q, orphan) = match records.remove(id) {
+                Some(q) => (q, false),
+                None => (
+                    action::Quarantine {
+                        alert_id: id.to_string(),
+                        cgroup: cgroup.clone(),
+                        cgroup_id,
+                        pids: pids.clone(),
+                        original: std::collections::HashMap::new(),
+                        root_pid: pids.first().copied().unwrap_or(0),
+                        killed: false,
+                        frozen_at_ns: now,
+                        deadline_ns: Some(now.saturating_add(timeout)),
+                    },
+                    true,
+                ),
+            };
+            // The cgroup is the truth: one made again under the same name
+            // has a new id.
+            q.cgroup = cgroup;
+            q.cgroup_id = cgroup_id;
+            // And so are its processes: a recorded one killed in the freezer
+            // is gone, and its pid may be another process's now (F3).
+            if let Some(p) = procs {
+                q.pids = p;
+            }
+            if !q.killed {
+                if let Err(e) = k.cgroup_freeze(&q.cgroup, true) {
+                    eprintln!("sentineld: adopting quarantine {id}: {e}");
+                }
+                if let Err(e) = k.quarantine_add(q.cgroup_id) {
+                    eprintln!("sentineld: adopting quarantine {id}: {e}");
+                }
+            }
+            eprintln!(
+                "sentineld: adopted quarantine {id} ({} pid(s){})",
+                pids.len(),
+                match q.deadline_ns {
+                    Some(d) if !q.killed =>
+                        format!(", killed in {} s", d.saturating_sub(now) / 1_000_000_000),
+                    _ => String::new(),
+                }
+            );
+            if orphan {
+                let mut a = self.blank_alert("quarantine-orphan", "critical", "frozen");
+                a.ts = Self::format_ts(k.wall_ms());
+                a.message = format!(
+                    "quarantine cgroup {} had no record: adopted; it cannot be released (where \
+                     its processes came from is unknown) and is killed at its deadline, in {}, \
+                     unless an operator kills it first",
+                    q.cgroup, self.config.service_freeze_timeout
+                );
+                a.event = serde_json::json!({
+                    "on": "quarantine",
+                    "quarantine": id,
+                    "cgroup": q.cgroup,
+                    "pids": q.pids,
+                });
+                self.raise(a);
+            }
+            self.record_quarantine(&q);
+            self.quarantines.insert(q);
+            adopted += 1;
+        }
+        for id in records.keys() {
+            self.forget_quarantine(id);
+        }
+        adopted
+    }
+
+    /// Put a tightened configuration in force (S5 §2.4). `next` comes from
+    /// `tighten(&self.config, …)`, so every step makes Sentinel stricter; a
+    /// step that fails leaves the steps before it in force -- they are
+    /// stricter too -- and `self.config` saying exactly that.
+    pub fn apply_config(&mut self, next: SentinelConfig, k: &mut dyn Kernel) -> Result<(), String> {
+        let ms = |s: &str| sentinel_rules::validate::parse_duration_ms(s).unwrap_or(u64::MAX);
+        if ms(&next.lockdown_after) < ms(&self.config.lockdown_after) {
+            let ns = ms(&next.lockdown_after)
+                .saturating_mul(1_000_000)
+                .max(crate::kernel::MIN_LOCKDOWN_AFTER_NS);
+            // Only ever lower what the kernel holds: after a restart that
+            // lost its snapshot it may hold less than `config` says (S5 §2.4,
+            // amendment 4), already at least as strict as this.
+            if ns < self.lockdown_after_ns {
+                k.set_lockdown_after(ns)
+                    .map_err(|e| format!("lockdown_after: {e}"))?;
+                self.lockdown_after_ns = ns;
+            }
+            self.config.lockdown_after = next.lockdown_after.clone();
+        }
+        if next.bpf_loaders != self.config.bpf_loaders {
+            let keep: Vec<std::path::PathBuf> = next
+                .bpf_loaders
+                .iter()
+                .map(std::path::PathBuf::from)
+                .collect();
+            k.revoke_loaders(&keep)
+                .map_err(|e| format!("bpf_loaders: {e}"))?;
+            self.config.bpf_loaders = next.bpf_loaders.clone();
+        }
+        if next.never_act_on != self.config.never_act_on {
+            self.policy = self.policy.with_never_act_on(next.never_act_on.clone());
+            self.config.never_act_on = next.never_act_on.clone();
+        }
+        if ms(&next.service_freeze_timeout) < ms(&self.config.service_freeze_timeout) {
+            self.config.service_freeze_timeout = next.service_freeze_timeout.clone();
+            self.pull_in_deadlines();
+        }
+        Ok(())
+    }
+
+    /// After `service_freeze_timeout` shrank: a deadline later than
+    /// `frozen_at + timeout` comes in to it, and its record follows.
+    fn pull_in_deadlines(&mut self) {
+        let timeout = self.service_freeze_timeout_ns();
+        let ids: Vec<String> = self
+            .quarantines
+            .list()
+            .iter()
+            .map(|q| q.alert_id.clone())
+            .collect();
+        for id in ids {
+            let Some(mut q) = self.quarantines.take(&id) else {
+                continue;
+            };
+            if let Some(d) = q.deadline_ns {
+                let sooner = q.frozen_at_ns.saturating_add(timeout);
+                if sooner < d {
+                    q.deadline_ns = Some(sooner);
+                    self.record_quarantine(&q);
+                }
+            }
+            self.quarantines.insert(q);
+        }
+    }
+
+    /// A stricter setting could not be written to the kernel (S5 §2.4).
+    fn live_config_failed(&mut self, generation: &str, e: &str) {
+        // What was applied before the failure must survive a restart too.
+        self.save_snapshot(None, None);
+        let mut a = self.blank_alert("live-config-failed", "critical", "failed");
+        a.ts = Self::format_ts(self.last_wall_ms);
+        a.message = format!(
+            "{generation}: a stricter [sentinel] setting could not be put in force ({e}); \
+             the load was refused, and what was applied before the failure stays in force"
+        );
+        a.event = serde_json::json!({
+            "on": "config",
+            "generation": generation,
+            "error": e,
+        });
+        self.raise(a);
+    }
+
+    /// Keep what is in force for a restart in this boot (S5 §2.4 (A)): the
+    /// enforced and latest configs, and the rules and generation when they
+    /// changed. A failure is logged; the snapshot on disk stays the last good one.
+    fn save_snapshot(
+        &mut self,
+        rules: Option<std::collections::BTreeMap<String, String>>,
+        generation: Option<&str>,
+    ) {
+        let (Some(run), Some(s)) = (&self.run, &mut self.snapshot) else {
+            return;
+        };
+        if let Some(r) = rules {
+            s.rules = r;
+        }
+        if let Some(g) = generation {
+            s.generation = g.to_string();
+        }
+        s.config = self.config.clone();
+        s.latest = self.config_latest.clone();
+        if let Err(e) = run.save_snapshot(s) {
+            eprintln!("sentineld: cannot keep the restart snapshot: {e}");
+        }
+    }
+
+    /// A restart was told other settings than the boot's first start (S5
+    /// §2.4 (A)): they are ignored until a reboot -- a unit drop-in plus a
+    /// crash cannot lower the protection.
+    pub fn raise_restart_ignored(&mut self, fields: &[&str], now_ms: u64) {
+        let mut a = self.blank_alert("restart-config-ignored", "critical", "alerted");
+        a.ts = Self::format_ts(now_ms);
+        a.message = format!(
+            "this restart was told other settings than the first start of this boot ({}); \
+             it runs from that start's snapshot, and the change takes a reboot",
+            fields.join(", ")
+        );
+        a.event = serde_json::json!({ "on": "start", "ignored": fields });
+        self.raise(a);
+    }
+
+    /// A restart found no usable snapshot (S5 §2.4 (A)): it runs from its
+    /// own settings, CONFIG kept no looser than the pinned kernel side.
+    pub fn raise_snapshot_missing(&mut self, why: &str, now_ms: u64) {
+        let mut a = self.blank_alert("restart-snapshot-missing", "critical", "alerted");
+        a.ts = Self::format_ts(now_ms);
+        a.message = format!(
+            "this restart found no usable snapshot of the boot's first start ({why}): it runs \
+             from its own command line and /etc, with CONFIG no looser than the pinned one"
+        );
+        a.event = serde_json::json!({ "on": "start", "error": why });
+        self.raise(a);
+    }
+
+    /// An alert that is not a rule hit: a lockdown report, a brake, an
+    /// overflow, a configuration change.
+    pub fn blank_alert(&self, rule: &str, severity: &str, outcome: &str) -> Alert {
+        Alert {
+            id: ulid::Ulid::generate().to_string(),
+            ts: String::new(),
+            rule: rule.to_string(),
+            severity: severity.to_string(),
+            action: "alert".to_string(),
+            mode: "enforce".to_string(),
+            outcome: outcome.to_string(),
+            message: String::new(),
+            process: None,
+            ancestors: vec![],
+            event: serde_json::json!({}),
+            context: vec![],
+            prev_hash: String::new(),
+            hash: String::new(),
+        }
+    }
+
+    /// A self-guard event (S5 §1): every refusal, and a mount over a guarded
+    /// directory, is a critical alert naming the actor and its ancestry --
+    /// but a refused feature probe, which could neither observe nor blind
+    /// anything, is a low `bpf-probe-refused` (S5 §4 gauntlet, P3).
+    fn raise_guard(&mut self, r: &Resolved, reason: GuardReason, refused: bool, now_ms: u64) {
+        let outcome = if refused { "denied" } else { "alerted" };
+        let (rule, severity) = match reason {
+            GuardReason::BpfProbe => ("bpf-probe-refused", "low"),
+            _ => ("self-guard", "critical"),
+        };
+        let mut a = self.blank_alert(rule, severity, outcome);
+        a.ts = Self::format_ts(now_ms);
+        a.action = if refused { "deny" } else { "alert" }.to_string();
+        a.message = guard_message(reason).to_string();
+        let mut event = r.detail.clone();
+        event["guard"] = reason.name().into();
+        a.event = event;
+        a.process = self.proc_ref(r.pid);
+        a.ancestors = self.ancestor_refs(r);
+        a.context = self.table.context_for(r.pid, now_ms);
+        self.raise(a);
+    }
+
+    /// Starting with a guard switched off is itself a critical alert (S5
+    /// §1.1): the flags exist for VM tests, and nothing else should pass them.
+    pub fn raise_unguarded(&mut self, no_enforce: bool, no_selfguard: bool, now_ms: u64) {
+        let mut off = Vec::new();
+        if no_enforce {
+            off.push("--no-enforce (kernel deny rules only report)");
+        }
+        if no_selfguard {
+            off.push(
+                "--no-selfguard (nothing refuses signals, ptrace, BPF access or writes aimed at Sentinel)",
+            );
+        }
+        if off.is_empty() {
+            return;
+        }
+        let mut a = self.blank_alert("unguarded-start", "critical", "alerted");
+        a.ts = Self::format_ts(now_ms);
+        a.message = format!("sentineld started with {}", off.join(" and "));
+        a.event = serde_json::json!({
+            "on": "start",
+            "no_enforce": no_enforce,
+            "no_selfguard": no_selfguard,
+        });
+        self.raise(a);
+    }
+
+    /// The previous instance of this boot died without a clean exit (S5 §2.2).
+    pub fn raise_unclean_restart(&mut self, since_beat_ms: u64, now_ms: u64) {
+        let mut a = self.blank_alert("unclean-restart", "critical", "alerted");
+        a.ts = Self::format_ts(now_ms);
+        a.message = format!(
+            "the previous sentineld of this boot stopped without a clean exit; its last \
+             heartbeat was {:.1} s ago",
+            since_beat_ms as f64 / 1000.0
+        );
+        a.event = serde_json::json!({
+            "on": "start",
+            "sinceHeartbeatMs": since_beat_ms,
+        });
+        self.raise(a);
+    }
+
+    /// What the pins' mount watch found (S5 §1.2), raised as `raise_bpffs`
+    /// unless `final_shutdown`: PID 1 runs systemd-shutdown, whose first act
+    /// makes every mount private (`MS_REC|MS_PRIVATE` on `/`) before its
+    /// SIGTERM broadcast. The kernel side lets it; the watch has already
+    /// guarded the mounts as they are, and this raises nothing (S5 §4.5).
+    pub fn on_pin_watch(&mut self, what: &str, now_ms: u64, final_shutdown: bool) {
+        if final_shutdown {
+            eprintln!("sentineld: mount watch, at the final shutdown (no alert): {what}");
+            return;
+        }
+        eprintln!("sentineld: mount watch: {what}");
+        self.raise_bpffs(what, now_ms);
+    }
+
+    /// The pins' mount watch found Sentinel's bpffs taken, or the mounts it
+    /// hangs on changed (S5 §1.2): critical, as every self-guard event.
+    pub fn raise_bpffs(&mut self, what: &str, now_ms: u64) {
+        let mut a = self.blank_alert("bpffs-tamper", "critical", "alerted");
+        a.ts = Self::format_ts(now_ms);
+        a.message = what.to_string();
+        a.event = serde_json::json!({ "on": "mount", "guard": "umount" });
+        self.raise(a);
+    }
+
+    /// Look at what every `exe_on` path of the loaded rules names now (S5
+    /// §3.1). A path that newly names no filesystem root is a critical
+    /// `exe-on-not-root`: the planner leaves it out of the kernel tables,
+    /// so its rules cannot widen to the filesystem it sits on. True when
+    /// anything differs from the last look (a mount-table change swaps the
+    /// rules in again then).
+    pub fn check_exe_on(&mut self, k: &dyn Kernel) -> bool {
+        self.look_at_exe_on(k, ExeOnLook::Load)
+    }
+
+    /// `check_exe_on`, at a load or after a mount-table change (review F5):
+    /// a path that was a filesystem root at the last look and is none after
+    /// a mount change was unmounted -- `tmp.mount` stops before the daemon
+    /// at every shutdown -- which is a low `exe-on-root-gone`; a path
+    /// that is no root at a load, or never was one, is the critical
+    /// `exe-on-not-root`. Either way its rules match nothing there.
+    fn look_at_exe_on(&mut self, k: &dyn Kernel, look: ExeOnLook) -> bool {
+        use crate::plan::ExeOn;
+        let now: std::collections::BTreeMap<String, ExeOn> = self
+            .rules
+            .tables
+            .mounts
+            .iter()
+            .map(|p| (p.clone(), k.resolve_exe_on(p)))
+            .collect();
+        let fresh: Vec<(String, bool, Vec<String>)> = now
+            .iter()
+            .filter(|(p, r)| **r == ExeOn::NotRoot && self.exe_on.get(*p) != Some(&ExeOn::NotRoot))
+            .map(|(p, _)| {
+                let was_root = matches!(self.exe_on.get(p), Some(ExeOn::Fs(_)));
+                (p.clone(), was_root, self.rules_naming(p))
+            })
+            .collect();
+        let now_ms = k.wall_ms();
+        for (path, was_root, rules) in fresh {
+            if was_root && look == ExeOnLook::MountChange {
+                self.raise_exe_on_root_gone(&path, &rules, now_ms);
+            } else {
+                self.raise_exe_on_not_root(&path, &rules, now_ms);
+            }
+        }
+        let changed = now != self.exe_on;
+        self.exe_on = now;
+        changed
+    }
+
+    /// The mount table changed (S5 §3.1): re-resolve every `exe_on` path and
+    /// swap the same rules in again when one names something else -- the
+    /// planner re-resolves on the swap -- and re-check `/usr`. A failed
+    /// swap keeps the old tables and the old view, so the next change tries
+    /// again. Called by the pin watch, which wakes on every change of the
+    /// daemon's mount table and every 5 s.
+    pub fn filesystems_changed(&mut self, k: &mut dyn Kernel) {
+        let before = self.exe_on.clone();
+        if self.look_at_exe_on(&*k, ExeOnLook::MountChange) {
+            match k.swap_rules(&self.rules.tables) {
+                Ok(at) => {
+                    self.kernel_rules.loaded(at, &self.rules);
+                    eprintln!("sentineld: exe_on re-resolved after a mount change");
+                }
+                Err(e) => {
+                    self.exe_on = before;
+                    eprintln!("sentineld: exe_on re-resolve failed, the old tables stay: {e}");
+                }
+            }
+        }
+        match k.refresh_usr() {
+            Ok(Some(why)) => {
+                let now = k.wall_ms();
+                self.raise_usr_identity(&why, now);
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("sentineld: /usr re-resolve failed: {e}"),
+        }
+        // S5 §3.3: a home bind mounted, unmounted or replaced since.
+        self.refresh_binds(k);
+    }
+
+    /// The ids of the loaded rules whose `match` or `except` names `path`
+    /// in `exe_on`.
+    fn rules_naming(&self, path: &str) -> Vec<String> {
+        let names = |v: &Option<sentinel_rules::model::OneOrMany<String>>| {
+            v.as_ref()
+                .is_some_and(|v| v.to_vec().iter().any(|x| x == path))
+        };
+        self.rules
+            .rules
+            .iter()
+            .filter(|r| names(&r.match_.exe_on) || names(&r.except.exe_on))
+            .map(|r| r.id.clone())
+            .collect()
+    }
+
+    /// The critical `exe-on-not-root` (S5 §3.1).
+    pub fn raise_exe_on_not_root(&mut self, path: &str, rules: &[String], now_ms: u64) {
+        let mut a = self.blank_alert("exe-on-not-root", "critical", "alerted");
+        a.ts = Self::format_ts(now_ms);
+        a.message = format!(
+            "exe_on path {path} is not the root of a filesystem (a mount of one, or a btrfs \
+             subvolume): its rules would cover the whole filesystem it is on, so they are left \
+             out of the kernel tables"
+        );
+        a.event = serde_json::json!({ "on": "rules", "exe_on": path, "rules": rules });
+        self.raise(a);
+    }
+
+    /// The low `exe-on-root-gone` (review F5): a path that was a filesystem
+    /// root is none after a mount-table change. Its rules match nothing
+    /// there -- never the filesystem it now sits on -- until it is a root
+    /// again. Low, not medium: every clean shutdown unmounts `/tmp` before
+    /// the daemon stops, and an alert on every reboot is fatigue.
+    pub fn raise_exe_on_root_gone(&mut self, path: &str, rules: &[String], now_ms: u64) {
+        let mut a = self.blank_alert("exe-on-root-gone", "low", "alerted");
+        a.ts = Self::format_ts(now_ms);
+        a.message = format!(
+            "exe_on path {path} is no longer the root of a filesystem (it was unmounted, or its \
+             subvolume removed): its rules match nothing there until it is one again"
+        );
+        a.event = serde_json::json!({ "on": "mount", "exe_on": path, "rules": rules });
+        self.raise(a);
+    }
+
+    /// The critical `usr-identity` (S5 §3.1): the lockdown keeps comparing
+    /// mount ids, which a namespace copy renews.
+    pub fn raise_usr_identity(&mut self, why: &str, now_ms: u64) {
+        let mut a = self.blank_alert("usr-identity", "critical", "alerted");
+        a.ts = Self::format_ts(now_ms);
+        a.message = format!(
+            "the lockdown cannot trust /usr's filesystem identity ({why}); it allows exec only \
+             from /usr's mount, as before S5 §3"
+        );
+        a.event = serde_json::json!({ "on": "start", "why": why });
+        self.raise(a);
+    }
+
+    /// `GUARDED_BPF`-shaped maps that hold objects but that no Sentinel
+    /// program uses were seen at start (S5 §1.2): a decoy that would have
+    /// blocked a start had the daemon trusted a name. Medium: it blocked
+    /// nothing.
+    pub fn raise_decoys(&mut self, ids: &[u32], now_ms: u64) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut a = self.blank_alert("guard-decoy", "medium", "alerted");
+        a.ts = Self::format_ts(now_ms);
+        let list = ids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        a.message = format!(
+            "BPF map(s) {list} look like Sentinel's GUARDED_BPF but no Sentinel program uses \
+             them: a decoy, ignored"
+        );
+        a.event = serde_json::json!({ "on": "start", "map_ids": ids });
+        self.raise(a);
+    }
+
+    /// Report an increase in a ring's dropped-record counter (spec §4, §12;
+    /// S5 §3.2: `COMMITS` has its own).
+    pub fn check_drops(&mut self, k: &mut dyn Kernel) {
+        if let Ok(now) = k.drops() {
+            if now > self.last_drops {
+                let lost = now - self.last_drops;
+                self.last_drops = now;
+                self.raise_overflow("events", "events", lost, now, k.wall_ms());
+            }
+        }
+        if let Ok(now) = k.commit_drops() {
+            if now > self.last_commit_drops {
+                let lost = now - self.last_commit_drops;
+                self.last_commit_drops = now;
+                self.raise_overflow("commits", "exec-commit records", lost, now, k.wall_ms());
+            }
+        }
+    }
+
+    fn raise_overflow(&mut self, ring: &str, what: &str, lost: u64, total: u64, now_ms: u64) {
+        let mut a = self.blank_alert("sensor-overflow", "high", "alerted");
+        a.ts = Self::format_ts(now_ms);
+        a.message = format!("{lost} {what} dropped by a full ring buffer");
+        a.event = serde_json::json!({
+            "on": "sensor",
+            "ring": ring,
+            "dropped": lost,
+            "total": total,
+        });
+        self.raise(a);
+    }
+
+    /// Whether thread `tid`'s refusal on the mount whose root is `root`, at
+    /// `ts_ns`, repeats one reported less than 1 ms before (S5 §3.3).
+    fn repeated_refusal(
+        &mut self,
+        tid: u32,
+        root: sentinel_common::wire::FileId,
+        ts_ns: u64,
+    ) -> bool {
+        const SAME_REFUSAL_NS: u64 = 1_000_000;
+        if self.refusals.len() > 256 {
+            self.refusals
+                .retain(|_, t| ts_ns.saturating_sub(*t) < SAME_REFUSAL_NS);
+        }
+        let prev = self.refusals.insert((tid, root), ts_ns);
+        prev.is_some_and(|t| ts_ns.saturating_sub(t) < SAME_REFUSAL_NS)
+    }
+
+    /// Which home binds are in place, by identity (S5 §3.3): at start, on
+    /// `LoadGeneration` and on every mount-table change.
+    pub fn refresh_binds(&mut self, k: &mut dyn Kernel) {
+        let targets = self.binds.targets();
+        if targets.is_empty() {
+            return;
+        }
+        match k.refresh_home_binds(&targets) {
+            Ok(found) => {
+                if found.len() != self.binds.in_place() {
+                    eprintln!(
+                        "sentineld: {} of {} home binds in place, watched by identity",
+                        found.len(),
+                        targets.len()
+                    );
+                }
+                self.binds.set_ids(found);
+            }
+            Err(e) => eprintln!("sentineld: home binds: {e}"),
+        }
+    }
+
+    fn action_name(a: Action) -> &'static str {
+        match a {
+            Action::Alert => "alert",
+            Action::Deny => "deny",
+            Action::Freeze => "freeze",
+            Action::Kill => "kill",
+        }
+    }
+
+    /// The ancestor chain for an alert, taken from the chain the event
+    /// resolved against so a tombstoned ancestor keeps its place in it.
+    fn ancestor_refs(&self, r: &Resolved) -> Vec<ProcRef> {
+        r.ancestor_pids
+            .iter()
+            .zip(&r.ancestors)
+            .map(|(pid, exe)| {
+                self.proc_ref(*pid).unwrap_or(ProcRef {
+                    pid: *pid,
+                    exe: exe.clone(),
+                    argv: String::new(),
+                    uid: 0,
+                    unit: String::new(),
+                })
+            })
+            .collect()
+    }
+
+    /// Build the alert for one decision on one resolved event.
+    fn alert_for(&self, r: &Resolved, d: &Decision, outcome: Outcome, now_ms: u64) -> Alert {
+        let severity = if outcome == Outcome::Failed {
+            // A failed action is critical regardless of the rule (spec §6).
+            "critical".to_string()
+        } else {
+            d.severity.clone()
+        };
+        Alert {
+            id: ulid::Ulid::generate().to_string(),
+            ts: Self::format_ts(now_ms),
+            rule: d.rule_id.clone(),
+            severity,
+            action: Self::action_name(d.action).to_string(),
+            mode: match d.mode {
+                sentinel_common::event::Mode::Enforce => "enforce",
+                sentinel_common::event::Mode::Audit => "audit",
+            }
+            .to_string(),
+            outcome: outcome.as_str().to_string(),
+            message: String::new(),
+            process: self.process_ref(r),
+            ancestors: self.ancestor_refs(r),
+            event: r.detail.clone(),
+            context: self.table.context_for(r.pid, now_ms),
+            prev_hash: String::new(),
+            hash: String::new(),
+        }
+    }
+
+    /// The whole hot path for one raw event.
+    pub fn on_event(&mut self, ev: &RawEvent, k: &mut dyn Kernel) {
+        let now_ms = k.wall_ms();
+        self.last_wall_ms = now_ms;
+
+        // 1. Table upkeep. An event whose kind does not decode is dropped
+        //    right here: `Resolved::from_raw` would refuse it anyway, and
+        //    nothing below may run on a record we cannot read.
+        let Some(kind) = EventKind::from_u8(ev.hdr.kind) else {
+            return;
+        };
+        // S5 §3.3: one refused write can be refused twice on its way -- an
+        // open's lookup of an uncached name (mnt_want_write), then its file
+        // (vfs_open) -- and both fexits report it: a thread's second record
+        // for the same mount within 1 ms is the same refusal.
+        if kind == EventKind::WriteRefused {
+            // SAFETY: the kernel wrote the open variant for this kind.
+            let root = unsafe { ev.payload.open }.mount_root;
+            if root.is_set() && self.repeated_refusal(ev.hdr.tid, root, ev.hdr.ts_ns) {
+                return;
+            }
+        }
+        // An exec changes the table at its commit (S5 §3.2), never here.
+        if kind == EventKind::Fork {
+            // SAFETY: the kernel wrote the proc_ variant for a fork.
+            let p = unsafe { ev.payload.proc_ };
+            self.table.on_fork_at(ev.hdr.pid, p.child_pid, ev.hdr.ts_ns);
+        }
+
+        // 2. Resolve.
+        let Some(r) = ({
+            let src = &*self.procs;
+            Resolved::from_raw(ev, &self.table, src, &self.binds)
+        }) else {
+            return;
+        };
+
+        // 3. Context ring.
+        self.table.record_context(r.pid, r.detail.clone(), now_ms);
+
+        // 3b. Self-guard (S5 §1). The kernel marks a refusal (and a reported
+        //     mount) with a reason; that is an alert of its own, whatever the
+        //     rules say about the event.
+        if let Some(reason) = GuardReason::from_u8(ev.hdr.guard) {
+            let refused = ev.hdr.kverdict == KVerdict::Denied as u8;
+            self.raise_guard(&r, reason, refused, now_ms);
+        }
+
+        // 4. Detectors.
+        if r.kind == EventKind::Connect {
+            if let Some((dest, port)) = r.net.clone() {
+                if let Some(hit) = self.detectors.on_connect(&r.exe, &dest, port, now_ms) {
+                    self.raise_detector(hit, &r, now_ms, k);
+                }
+            }
+        }
+
+        // 5. Decisions: the kernel's own match first, named by the rules
+        //    that judged it (S5 §1.6), then the user rules.
+        let protected = self.policy.is_protected_event(&r);
+        let mut decisions: Vec<Decision> = self
+            .kernel_rules
+            .decide(&r, protected)
+            .into_iter()
+            .collect();
+        decisions.extend(self.rules.decide(&r, &self.policy, now_ms));
+        self.kernel_rules.drained(r.ts_ns);
+        for d in decisions {
+            self.apply(&r, d, now_ms, k);
+        }
+
+        // 6. An exit is processed last, so the alert above still saw the pid.
+        if kind == EventKind::Exit {
+            self.table.on_exit_at(ev.hdr.pid, ev.hdr.ts_ns);
+        }
+    }
+
+    /// An exec that happened (S5 §3.2): the table learns the image and argv
+    /// from the record, and the user exec rules run on it -- once per exec,
+    /// for a program that has exited by now too. No kernel decision: the
+    /// check record carries those. A commit handled after its pid's exit
+    /// (`table::MAX_RECENT_EXITS`) raises its alerts and leaves no entry.
+    pub fn on_commit(&mut self, c: &sentinel_common::wire::ExecCommit, k: &mut dyn Kernel) {
+        let now_ms = k.wall_ms();
+        self.last_wall_ms = now_ms;
+        // The executable is resolved against what the table holds for the
+        // pid before this exec (`/proc/self/exe` re-runs it).
+        let (exe, resolved, exited) = {
+            let src = &*self.procs;
+            let prev = self.table.get_any(c.hdr.pid).map(|p| p.exe.clone());
+            let (exe, resolved) = crate::resolve::commit_exe(c, src, prev.as_deref());
+            let argv = crate::resolve::commit_argv(c);
+            let exited = self.table.on_commit(
+                c.hdr.pid,
+                c.hdr.ppid,
+                src,
+                (!exe.is_empty()).then_some(exe.as_str()),
+                &argv,
+                c.hdr.ts_ns,
+            );
+            (exe, resolved, exited)
+        };
+        let r = Resolved::from_commit_with(c, &exe, resolved, &self.table);
+        self.table.record_context(r.pid, r.detail.clone(), now_ms);
+        let decisions = self.rules.decide(&r, &self.policy, now_ms);
+        for d in decisions {
+            self.apply(&r, d, now_ms, k);
+        }
+        if exited {
+            self.table.retire(r.pid);
+        }
+    }
+
+    /// One ring record, by the ring it came from.
+    pub fn on_record(&mut self, r: &crate::Record, k: &mut dyn Kernel) {
+        match r {
+            crate::Record::Event(ev) => self.on_event(ev, k),
+            crate::Record::Commit(c) => self.on_commit(c, k),
+        }
+    }
+
+    /// Take the tree, under the brake, naming the quarantine after `id`.
+    fn act(
+        &mut self,
+        id: &str,
+        root_pid: u32,
+        kill: bool,
+        now_ms: u64,
+        k: &mut dyn Kernel,
+    ) -> (Outcome, String, Option<action::Quarantine>) {
+        if self.brake.trip(now_ms) {
+            if self.brake.just_engaged() {
+                let mut a = self.blank_alert("storm-brake", "critical", "alerted");
+                a.ts = Self::format_ts(now_ms);
+                a.message = format!(
+                    "storm brake engaged: more than {} automatic actions in a minute",
+                    self.config.storm_brake
+                );
+                self.raise(a);
+            }
+            return (Outcome::Braked, String::new(), None);
+        }
+        let src = &*self.procs;
+        match action::freeze(k, &self.table, src, id, root_pid, kill) {
+            Ok(q) => (
+                if kill {
+                    Outcome::Killed
+                } else {
+                    Outcome::Frozen
+                },
+                String::new(),
+                Some(q),
+            ),
+            Err(e) => (Outcome::Failed, e.to_string(), None),
+        }
+    }
+
+    /// Run a decision's action, then store and emit its alert.
+    fn apply(&mut self, r: &Resolved, d: Decision, now_ms: u64, k: &mut dyn Kernel) {
+        let mut outcome = d.outcome;
+        let mut message = String::new();
+        let mut quarantine = None;
+        // The alert id names the quarantine cgroup, so it is minted up front.
+        let id = ulid::Ulid::generate().to_string();
+
+        if d.acts() {
+            let (o, m, q) = self.act(&id, r.pid, d.outcome == Outcome::Killed, now_ms, k);
+            outcome = o;
+            message = m;
+            quarantine = q;
+        }
+
+        let mut a = self.alert_for(r, &d, outcome, now_ms);
+        a.message = message;
+        if d.rule_id == PREVIOUS_GENERATION && a.message.is_empty() {
+            // No rule to look up: say which set and position the kernel named.
+            a.message = d.desc.clone();
+        }
+        if quarantine.is_some() {
+            // Keep the alert id and the cgroup name in step.
+            a.id = id;
+        }
+        self.raise(a);
+        if let Some(q) = quarantine {
+            self.add_quarantine(q, k);
+        }
+    }
+
+    /// A detector hit becomes an alert the same way a rule hit does.
+    fn raise_detector(
+        &mut self,
+        hit: crate::engine::DetectorHit,
+        r: &Resolved,
+        now_ms: u64,
+        k: &mut dyn Kernel,
+    ) {
+        let mut outcome = match hit.action {
+            Action::Alert => Outcome::Alerted,
+            Action::Freeze => Outcome::Frozen,
+            Action::Kill => Outcome::Killed,
+            // `config::validate` rejects deny for a detector (§5.4).
+            Action::Deny => Outcome::Alerted,
+        };
+        let mut message = String::new();
+        let mut quarantine = None;
+        let id = ulid::Ulid::generate().to_string();
+
+        if matches!(outcome, Outcome::Frozen | Outcome::Killed) {
+            if self.policy.is_protected_event(r) {
+                outcome = Outcome::Suppressed;
+            } else {
+                let (o, m, q) = self.act(&id, r.pid, outcome == Outcome::Killed, now_ms, k);
+                outcome = o;
+                message = m;
+                quarantine = q;
+            }
+        }
+
+        let mut a = self.blank_alert(hit.rule_id, &hit.severity, outcome.as_str());
+        a.ts = Self::format_ts(now_ms);
+        a.action = Self::action_name(hit.action).to_string();
+        a.message = message;
+        a.event = hit.event;
+        a.process = self.proc_ref(r.pid);
+        a.ancestors = self.ancestor_refs(r);
+        a.context = self.table.context_for(r.pid, now_ms);
+        if quarantine.is_some() {
+            a.id = id;
+        }
+        self.raise(a);
+        if let Some(q) = quarantine {
+            self.add_quarantine(q, k);
+        }
+    }
+}
+
+/// `Daemon::format_ts`, for callers outside the type.
+/// Where `aios apply` writes the booted generation's metadata.
+pub const GENERATION_FILE: &str = "/etc/aios/generation.toml";
+
+/// The generation name out of the text of `generation.toml`, in the form
+/// `aios apply` sends with `LoadGeneration` (`gen-0007`: the `id` field,
+/// zero-padded to four digits like the CLI's `GenId`). Only `id` is read;
+/// the file is the CLI's and the rest of it is none of the daemon's business.
+pub fn parse_generation(text: &str) -> Result<String, String> {
+    #[derive(serde::Deserialize)]
+    struct Meta {
+        id: u32,
+    }
+    let m: Meta = toml::from_str(text).map_err(|e| e.to_string())?;
+    if m.id == 0 || m.id > 9999 {
+        return Err(format!("generation id {} out of range", m.id));
+    }
+    Ok(format!("gen-{:04}", m.id))
+}
+
+pub fn format_ts_pub(ms: u64) -> String {
+    Daemon::format_ts(ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::FakeKernel;
+    use crate::proc::{FakeProc, Proc};
+    use crate::report::FakeSink;
+    use sentinel_common::wire::{EventHeader, EventPayload, ExecPayload, NetPayload};
+
+    const PACK: &str = r#"
+[[rule]]
+id = "ld-preload"
+on = "exec"
+severity = "medium"
+action = "alert"
+match = { env_ld = true }
+
+[[rule]]
+id = "reverse-shell"
+on = "exec"
+severity = "high"
+action = "freeze"
+match = { exe = ["/usr/bin/bash"], stdio_socket = true }
+"#;
+
+    fn p(pid: u32, ppid: u32, exe: &str) -> Proc {
+        Proc {
+            pid,
+            ppid,
+            exe: exe.to_string(),
+            argv: format!("{exe} -i"),
+            uid: 1000,
+            unit: "session-2.scope".to_string(),
+            cgroup_id: 77,
+        }
+    }
+
+    /// A daemon over fakes, with the two-rule pack above.
+    fn daemon(dir: &std::path::Path) -> (Daemon, Box<FakeKernel>) {
+        let pack = dir.join("rules");
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::write(pack.join("p.toml"), PACK).unwrap();
+        let rules = sentinel_rules::load_dir(&pack).unwrap();
+        let rs = crate::engine::RuleSet::compile(rules).unwrap();
+
+        let mut src = FakeProc::default();
+        src.add(p(1, 0, "/usr/lib/systemd/systemd"));
+        src.add(p(200, 1, "/usr/bin/bash"));
+        // 201 is the child some tests fork from 200. It has no /proc entry of
+        // its own on purpose, so the table keeps the image it inherited.
+
+        let mut k = FakeKernel::default();
+        for pid in [1u32, 200, 201] {
+            k.pid_cgroups
+                .insert(pid, "/user.slice/session-2.scope".to_string());
+        }
+
+        let cfg = sentinel_rules::config::SentinelConfig::default();
+        let mut d = Daemon::new(
+            rs,
+            cfg,
+            Box::new(src),
+            Box::new(FakeSink::default()),
+            crate::alert::Store::open(&dir.join("alerts")).unwrap(),
+            crate::engine::Policy::new(7, 9, vec![]),
+            crate::resolve::HomeBinds::default(),
+        );
+        d.seed_table();
+        (d, Box::new(k))
+    }
+
+    fn exec_event(pid: u32) -> RawEvent {
+        let mut h: EventHeader = unsafe { std::mem::zeroed() };
+        h.kind = EventKind::Exec as u8;
+        h.pid = pid;
+        h.ppid = 1;
+        h.uid = 1000;
+        h.matched_rule = -1;
+        RawEvent {
+            hdr: h,
+            payload: EventPayload {
+                exec: ExecPayload {
+                    exe: [0; 256],
+                    argv: [0; 256],
+                    exe_len: 0,
+                    argv_len: 0,
+                    mnt_id: 0,
+                    fs: sentinel_common::wire::FsId::NONE,
+                },
+            },
+        }
+    }
+
+    /// pid's exec commit: bash with LD_PRELOAD from /tmp in its environment
+    /// and stdio on a TCP socket, which the two-rule pack turns into
+    /// ld-preload and reverse-shell.
+    fn commit_event(pid: u32) -> sentinel_common::wire::ExecCommit {
+        crate::resolve::test_commit(pid, "/usr/bin/bash", b"LD_PRELOAD=/tmp/x.so\0", true)
+    }
+
+    fn with_run(d: &mut Daemon, dir: &std::path::Path) {
+        d.set_run_dir(crate::rundir::RunDir::open(&dir.join("run")).unwrap());
+    }
+
+    const SERVICE: &str = "/sys/fs/cgroup/system.slice/foo.service";
+
+    #[test]
+    fn a_frozen_service_gets_a_deadline_and_a_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        with_run(&mut d, tmp.path());
+        k.pid_cgroups.insert(200, SERVICE.to_string());
+        k.advance_ms(1_000);
+        d.on_commit(&commit_event(200), k.as_mut());
+        let q = d.quarantines.list()[0].clone();
+        assert_eq!(q.frozen_at_ns, 1_000_000_000);
+        assert_eq!(
+            q.deadline_ns,
+            Some(31_000_000_000),
+            "1 s + the 30 s default"
+        );
+        let (records, warnings) = d.run.as_ref().unwrap().records();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(records[&q.alert_id], q);
+    }
+
+    #[test]
+    fn a_frozen_session_process_gets_no_deadline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        with_run(&mut d, tmp.path());
+        d.on_commit(&commit_event(200), k.as_mut());
+        let q = d.quarantines.list()[0].clone();
+        assert_eq!(q.deadline_ns, None, "session-2.scope is not a service");
+        assert!(d
+            .run
+            .as_ref()
+            .unwrap()
+            .records()
+            .0
+            .contains_key(&q.alert_id));
+    }
+
+    #[test]
+    fn a_quarantine_past_its_deadline_is_killed_once_with_an_alert() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        with_run(&mut d, tmp.path());
+        k.pid_cgroups.insert(200, SERVICE.to_string());
+        d.on_commit(&commit_event(200), k.as_mut());
+        let id = d.quarantines.list()[0].alert_id.clone();
+        let cgroup = d.quarantines.list()[0].cgroup.clone();
+
+        k.advance_ms(29_999);
+        d.expire_quarantines(k.as_mut());
+        assert!(!k.killed.contains(&cgroup), "not before the deadline");
+
+        k.advance_ms(1);
+        d.expire_quarantines(k.as_mut());
+        assert!(k.killed.contains(&cgroup));
+        let q = d.quarantines.get(&id).unwrap().clone();
+        assert!(q.killed);
+        assert_eq!(q.deadline_ns, None);
+        assert_eq!(
+            d.run.as_ref().unwrap().records().0[&id],
+            q,
+            "the record says killed"
+        );
+        let expired: Vec<Alert> = d
+            .read_view()
+            .alerts
+            .into_iter()
+            .filter(|a| a.rule == "quarantine-expired")
+            .collect();
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].severity, "high");
+        assert_eq!(expired[0].outcome, "killed");
+        assert_eq!(expired[0].event["quarantine"], id.as_str());
+
+        k.advance_ms(10_000);
+        d.expire_quarantines(k.as_mut());
+        let again = d
+            .read_view()
+            .alerts
+            .iter()
+            .filter(|a| a.rule == "quarantine-expired")
+            .count();
+        assert_eq!(again, 1, "an expired quarantine is killed once");
+    }
+
+    #[test]
+    fn a_failed_expiry_kill_is_one_critical_alert() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        k.pid_cgroups.insert(200, SERVICE.to_string());
+        d.on_commit(&commit_event(200), k.as_mut());
+        let id = d.quarantines.list()[0].alert_id.clone();
+        k.fail_all_prefixed = Some("cgroup_kill".to_string());
+        k.advance_ms(30_000);
+        d.expire_quarantines(k.as_mut());
+        d.expire_quarantines(k.as_mut());
+        let failed: Vec<Alert> = d
+            .read_view()
+            .alerts
+            .into_iter()
+            .filter(|a| a.rule == "quarantine-expired")
+            .collect();
+        assert_eq!(failed.len(), 1, "a failed kill is not retried every tick");
+        assert_eq!(failed[0].severity, "critical");
+        assert_eq!(failed[0].outcome, "failed");
+        let q = d.quarantines.get(&id).unwrap();
+        assert!(!q.killed);
+        assert_eq!(q.deadline_ns, None);
+    }
+
+    #[test]
+    fn a_restart_adopts_a_recorded_quarantine_with_its_deadline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d1, mut k) = daemon(tmp.path());
+        with_run(&mut d1, tmp.path());
+        k.pid_cgroups.insert(200, SERVICE.to_string());
+        d1.on_commit(&commit_event(200), k.as_mut());
+        let q = d1.quarantines.list()[0].clone();
+        drop(d1);
+
+        // The next instance: the same kernel and run directory, its own store.
+        let tmp2 = tempfile::tempdir().unwrap();
+        let (mut d2, _unused) = daemon(tmp2.path());
+        with_run(&mut d2, tmp.path());
+        k.cgroup_pids.insert(q.cgroup.clone(), q.pids.clone());
+        k.calls.clear();
+        k.advance_ms(3_000);
+        assert_eq!(d2.adopt_quarantines(k.as_mut()), 1);
+        let got = d2.quarantines.get(&q.alert_id).expect("adopted");
+        assert_eq!(got.pids, q.pids);
+        assert_eq!(
+            got.deadline_ns, q.deadline_ns,
+            "the deadline is kept, not restarted"
+        );
+        assert_eq!(got.original, q.original);
+        assert!(
+            k.calls.contains(&format!("cgroup_freeze {} on", q.cgroup)),
+            "{:?}",
+            k.calls
+        );
+        assert!(
+            k.calls.contains(&format!("quarantine_add {}", q.cgroup_id)),
+            "{:?}",
+            k.calls
+        );
+        assert!(!d2
+            .read_view()
+            .alerts
+            .iter()
+            .any(|a| a.rule == "quarantine-orphan"));
+    }
+
+    #[test]
+    fn adoption_takes_a_records_pids_from_the_cgroup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d1, mut k) = daemon(tmp.path());
+        with_run(&mut d1, tmp.path());
+        k.pid_cgroups.insert(200, SERVICE.to_string());
+        d1.on_commit(&commit_event(200), k.as_mut());
+        let q = d1.quarantines.list()[0].clone();
+        assert!(q.pids.contains(&200));
+        drop(d1);
+        // 200 was killed in the freezer while no daemon ran.
+        k.cgroup_pids.insert(q.cgroup.clone(), Vec::new());
+        let tmp2 = tempfile::tempdir().unwrap();
+        let (mut d2, _unused) = daemon(tmp2.path());
+        with_run(&mut d2, tmp.path());
+        assert_eq!(d2.adopt_quarantines(k.as_mut()), 1);
+        let got = d2.quarantines.get(&q.alert_id).expect("adopted").clone();
+        assert!(got.pids.is_empty(), "{:?}", got.pids);
+        assert_eq!(got.original, q.original, "where they came from is kept");
+        assert_eq!(
+            d2.run.as_ref().unwrap().records().0[&q.alert_id],
+            got,
+            "and the record says so"
+        );
+    }
+
+    #[test]
+    fn a_quarantine_cgroup_without_a_record_is_adopted_with_a_fresh_deadline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        with_run(&mut d, tmp.path());
+        let slice = crate::action::QUARANTINE_SLICE;
+        let cg = format!("{slice}/q-ORPHAN");
+        k.cgroup_create(&cg).unwrap();
+        k.cgroup_pids.insert(cg.clone(), vec![300, 301]);
+        k.cgroup_create(&format!("{slice}/not-a-quarantine"))
+            .unwrap();
+        k.advance_ms(5_000);
+        assert_eq!(d.adopt_quarantines(k.as_mut()), 1);
+        let q = d.quarantines.get("ORPHAN").expect("adopted").clone();
+        assert_eq!(q.pids, vec![300, 301]);
+        assert_eq!(q.root_pid, 300);
+        assert_eq!(q.deadline_ns, Some(35_000_000_000), "now + 30 s");
+        assert!(q.original.is_empty());
+        let alerts = d.read_view().alerts;
+        let a = alerts
+            .iter()
+            .find(|a| a.rule == "quarantine-orphan")
+            .expect("an orphan is news");
+        assert_eq!(a.severity, "critical");
+        assert!(
+            a.message.ends_with(
+                "it cannot be released (where its processes came from is unknown) and is \
+                 killed at its deadline, in 30s, unless an operator kills it first"
+            ),
+            "{}",
+            a.message
+        );
+        assert!(!a.message.contains("unless released"), "{}", a.message);
+        assert_eq!(
+            d.run.as_ref().unwrap().records().0["ORPHAN"],
+            q,
+            "and now it has a record"
+        );
+    }
+
+    #[test]
+    fn a_record_whose_cgroup_is_gone_is_dropped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        with_run(&mut d, tmp.path());
+        k.pid_cgroups.insert(200, SERVICE.to_string());
+        d.on_commit(&commit_event(200), k.as_mut());
+        let q = d.quarantines.list()[0].clone();
+        k.cgroup_remove(&q.cgroup).unwrap();
+        let tmp2 = tempfile::tempdir().unwrap();
+        let (mut d2, _unused) = daemon(tmp2.path());
+        with_run(&mut d2, tmp.path());
+        assert_eq!(d2.adopt_quarantines(k.as_mut()), 0);
+        assert!(d2.run.as_ref().unwrap().records().0.is_empty());
+    }
+
+    #[test]
+    fn an_adopted_killed_quarantine_is_not_frozen_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        with_run(&mut d, tmp.path());
+        k.pid_cgroups.insert(200, SERVICE.to_string());
+        d.on_commit(&commit_event(200), k.as_mut());
+        k.advance_ms(30_000);
+        d.expire_quarantines(k.as_mut());
+        let q = d.quarantines.list()[0].clone();
+        assert!(q.killed);
+        let tmp2 = tempfile::tempdir().unwrap();
+        let (mut d2, _unused) = daemon(tmp2.path());
+        with_run(&mut d2, tmp.path());
+        k.calls.clear();
+        assert_eq!(d2.adopt_quarantines(k.as_mut()), 1);
+        assert!(d2.quarantines.get(&q.alert_id).unwrap().killed);
+        assert!(
+            !k.calls.iter().any(|c| c.starts_with("cgroup_freeze")),
+            "{:?}",
+            k.calls
+        );
+    }
+
+    #[test]
+    fn a_shorter_lockdown_after_is_written_to_the_kernel_at_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        let kernel = kernel_arc();
+        let changes = d
+            .load_generation(
+                "gen-0020",
+                &same_pack(),
+                Some("lockdown_after = \"3s\"\n"),
+                None,
+                kernel.clone(),
+            )
+            .unwrap();
+        assert_eq!(changes, vec!["[sentinel] lockdown_after 5s → 3s (now)"]);
+        assert_eq!(d.config.lockdown_after, "3s");
+        assert_eq!(d.lockdown_after_ns, 3_000_000_000);
+        assert!(kernel
+            .lock()
+            .unwrap()
+            .recorded()
+            .contains(&"set_lockdown_after 3000000000".to_string()));
+    }
+
+    #[test]
+    fn a_longer_lockdown_after_waits_for_a_reboot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        let kernel = kernel_arc();
+        let changes = d
+            .load_generation(
+                "gen-0021",
+                &same_pack(),
+                Some("lockdown_after = \"8s\"\n"),
+                None,
+                kernel.clone(),
+            )
+            .unwrap();
+        assert_eq!(
+            changes,
+            vec!["[sentinel] lockdown_after 5s → 8s (after reboot)"]
+        );
+        assert_eq!(d.config.lockdown_after, "5s");
+        assert_eq!(d.config_latest.lockdown_after, "8s");
+        assert!(!kernel
+            .lock()
+            .unwrap()
+            .recorded()
+            .iter()
+            .any(|c| c.starts_with("set_lockdown_after")));
+    }
+
+    #[test]
+    fn a_deferred_increase_never_loosens_a_later_load() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        d.load_generation(
+            "gen-0022",
+            &same_pack(),
+            Some("lockdown_after = \"8s\"\n"),
+            None,
+            kernel_arc(),
+        )
+        .unwrap();
+        let kernel = kernel_arc();
+        let changes = d
+            .load_generation(
+                "gen-0023",
+                &same_pack(),
+                Some("lockdown_after = \"6s\"\n"),
+                None,
+                kernel.clone(),
+            )
+            .unwrap();
+        // Worded against the latest load (8 s); enforced against what is in
+        // force (5 s), which is already stricter than 6 s.
+        assert_eq!(changes, vec!["[sentinel] lockdown_after 8s → 6s (now)"]);
+        assert_eq!(d.config.lockdown_after, "5s");
+        assert!(!kernel
+            .lock()
+            .unwrap()
+            .recorded()
+            .iter()
+            .any(|c| c.starts_with("set_lockdown_after")));
+    }
+
+    #[test]
+    fn removing_a_never_act_on_entry_unprotects_it_at_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        d.policy = crate::engine::Policy::new(7, 9, d.config.never_act_on.clone());
+        assert!(d.policy.is_protected(500, "dbus-broker.service"));
+        let changes = d
+            .load_generation(
+                "gen-0024",
+                &same_pack(),
+                Some("never_act_on = [\"systemd-*.service\"]\n"),
+                None,
+                kernel_arc(),
+            )
+            .unwrap();
+        assert_eq!(
+            changes,
+            vec!["[sentinel] never_act_on removes \"dbus-broker.service\" (now)"]
+        );
+        assert!(!d.policy.is_protected(500, "dbus-broker.service"));
+        assert!(d.policy.is_protected(500, "systemd-logind.service"));
+        let changes = d
+            .load_generation(
+                "gen-0025",
+                &same_pack(),
+                Some("never_act_on = [\"systemd-*.service\", \"dbus-broker.service\"]\n"),
+                None,
+                kernel_arc(),
+            )
+            .unwrap();
+        assert_eq!(
+            changes,
+            vec!["[sentinel] never_act_on adds \"dbus-broker.service\" (after reboot)"]
+        );
+        assert!(!d.policy.is_protected(500, "dbus-broker.service"));
+    }
+
+    #[test]
+    fn removing_a_bpf_loader_revokes_it_in_the_kernel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        d.config.bpf_loaders = vec!["/usr/bin/a".to_string(), "/usr/bin/b".to_string()];
+        d.config_latest = d.config.clone();
+        let kernel = kernel_arc();
+        let changes = d
+            .load_generation(
+                "gen-0026",
+                &same_pack(),
+                Some("bpf_loaders = [\"/usr/bin/a\"]\n"),
+                None,
+                kernel.clone(),
+            )
+            .unwrap();
+        assert_eq!(
+            changes,
+            vec!["[sentinel] bpf_loaders removes \"/usr/bin/b\" (now)"]
+        );
+        assert!(kernel
+            .lock()
+            .unwrap()
+            .recorded()
+            .contains(&"revoke_loaders /usr/bin/a".to_string()));
+        assert_eq!(d.config.bpf_loaders, vec!["/usr/bin/a".to_string()]);
+
+        let kernel = kernel_arc();
+        let changes = d
+            .load_generation(
+                "gen-0027",
+                &same_pack(),
+                Some("bpf_loaders = [\"/usr/bin/a\", \"/usr/bin/b\"]\n"),
+                None,
+                kernel.clone(),
+            )
+            .unwrap();
+        assert_eq!(
+            changes,
+            vec!["[sentinel] bpf_loaders adds \"/usr/bin/b\" (after reboot)"]
+        );
+        assert!(!kernel
+            .lock()
+            .unwrap()
+            .recorded()
+            .iter()
+            .any(|c| c.starts_with("revoke_loaders")));
+        assert_eq!(d.config.bpf_loaders, vec!["/usr/bin/a".to_string()]);
+    }
+
+    #[test]
+    fn a_shorter_service_freeze_timeout_pulls_existing_deadlines_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        with_run(&mut d, tmp.path());
+        k.pid_cgroups.insert(200, SERVICE.to_string());
+        d.on_commit(&commit_event(200), k.as_mut());
+        let id = d.quarantines.list()[0].alert_id.clone();
+        assert_eq!(
+            d.quarantines.get(&id).unwrap().deadline_ns,
+            Some(30_000_000_000)
+        );
+        let changes = d
+            .load_generation(
+                "gen-0028",
+                &same_pack(),
+                Some("service_freeze_timeout = \"10s\"\n"),
+                None,
+                kernel_arc(),
+            )
+            .unwrap();
+        assert_eq!(
+            changes,
+            vec!["[sentinel] service_freeze_timeout 30s → 10s (now)"]
+        );
+        assert_eq!(
+            d.quarantines.get(&id).unwrap().deadline_ns,
+            Some(10_000_000_000)
+        );
+        assert_eq!(
+            d.run.as_ref().unwrap().records().0[&id].deadline_ns,
+            Some(10_000_000_000),
+            "the record follows"
+        );
+    }
+
+    #[test]
+    fn a_failed_live_write_refuses_the_load_with_the_rules_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        // FakeKernel has private fields: no struct-update literal from here.
+        let mut fake = FakeKernel::default();
+        fake.fail_all_prefixed = Some("set_lockdown_after".to_string());
+        let kernel: std::sync::Arc<std::sync::Mutex<Box<dyn Kernel>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Box::new(fake)));
+        let errs = d
+            .load_generation(
+                "gen-0029",
+                &files("p.toml", NEW_PACK),
+                Some("lockdown_after = \"3s\"\n"),
+                None,
+                kernel.clone(),
+            )
+            .unwrap_err();
+        assert!(
+            errs[0].starts_with("live config: lockdown_after"),
+            "{errs:?}"
+        );
+        assert_eq!(d.config.lockdown_after, "5s");
+        assert_eq!(d.rules.rules.len(), 2, "the rules were not swapped");
+        assert!(!kernel
+            .lock()
+            .unwrap()
+            .recorded()
+            .iter()
+            .any(|c| c.starts_with("swap_rules")));
+        assert_ne!(d.generation, "gen-0029");
+        let alerts = d.read_view().alerts;
+        let a = alerts
+            .iter()
+            .find(|a| a.rule == "live-config-failed")
+            .expect("a failed live write is alerted");
+        assert_eq!(a.severity, "critical");
+    }
+
+    #[test]
+    fn a_live_change_never_raises_what_the_kernel_holds() {
+        // After a restart that lost its snapshot the kernel keeps the pinned
+        // lockdown_after, shorter than the one the restart was told (S5 §2.4,
+        // amendment 4): a later load tightens against the kernel's.
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        d.config.lockdown_after = "30s".into();
+        d.config_latest = d.config.clone();
+        d.lockdown_after_ns = 10_000_000_000;
+        let kernel = kernel_arc();
+        let changes = d
+            .load_generation(
+                "gen-0050",
+                &same_pack(),
+                Some("lockdown_after = \"20s\"\n"),
+                None,
+                kernel.clone(),
+            )
+            .unwrap();
+        assert_eq!(changes, vec!["[sentinel] lockdown_after 30s → 20s (now)"]);
+        assert!(
+            !kernel
+                .lock()
+                .unwrap()
+                .recorded()
+                .iter()
+                .any(|c| c.starts_with("set_lockdown_after")),
+            "20 s would raise the kernel's 10 s"
+        );
+        assert_eq!(d.lockdown_after_ns, 10_000_000_000);
+        let kernel = kernel_arc();
+        d.load_generation(
+            "gen-0051",
+            &same_pack(),
+            Some("lockdown_after = \"5s\"\n"),
+            None,
+            kernel.clone(),
+        )
+        .unwrap();
+        assert!(kernel
+            .lock()
+            .unwrap()
+            .recorded()
+            .contains(&"set_lockdown_after 5000000000".to_string()));
+        assert_eq!(d.lockdown_after_ns, 5_000_000_000);
+    }
+
+    #[test]
+    fn a_load_updates_the_restart_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        with_run(&mut d, tmp.path());
+        d.snapshot = Some(
+            crate::rundir::Snapshot::first(&crate::rundir::test_settings(), "gen-0001").unwrap(),
+        );
+        d.load_generation(
+            "gen-0040",
+            &files("p.toml", NEW_PACK),
+            Some("lockdown_after = \"3s\"\n"),
+            None,
+            kernel_arc(),
+        )
+        .unwrap();
+        d.load_generation(
+            "gen-0041",
+            &files("p.toml", NEW_PACK),
+            Some("lockdown_after = \"8s\"\n"),
+            None,
+            kernel_arc(),
+        )
+        .unwrap();
+        let s = d
+            .run
+            .as_ref()
+            .unwrap()
+            .snapshot()
+            .expect("saved")
+            .expect("valid");
+        assert_eq!(s.generation, "gen-0041");
+        assert_eq!(s.rules["p.toml"], NEW_PACK);
+        assert_eq!(
+            s.config.lockdown_after, "3s",
+            "the tightened config in force"
+        );
+        assert_eq!(s.latest.lockdown_after, "8s");
+        assert_eq!(
+            s.boot,
+            crate::rundir::test_settings(),
+            "the boot settings never change"
+        );
+    }
+
+    #[test]
+    fn a_restart_told_otherwise_and_a_lost_snapshot_are_critical_alerts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        d.raise_restart_ignored(&["--no-selfguard", "sentinel.toml"], 1_000);
+        d.raise_snapshot_missing("no snapshot", 1_000);
+        let alerts = d.read_view().alerts;
+        let a = alerts
+            .iter()
+            .find(|a| a.rule == "restart-config-ignored")
+            .expect("alerted");
+        assert_eq!(a.severity, "critical");
+        assert!(
+            a.message.contains("--no-selfguard, sentinel.toml"),
+            "{}",
+            a.message
+        );
+        assert_eq!(a.event["ignored"][0], "--no-selfguard");
+        let m = alerts
+            .iter()
+            .find(|a| a.rule == "restart-snapshot-missing")
+            .expect("alerted");
+        assert_eq!(m.severity, "critical");
+        assert!(m.message.contains("no snapshot"), "{}", m.message);
+    }
+
+    /// An event the kernel marked as a self-guard event. The zeroed exec
+    /// payload reads as an empty open/signal/bpf payload.
+    fn guard_event(kind: EventKind, pid: u32, reason: GuardReason, refused: bool) -> RawEvent {
+        let mut ev = exec_event(pid);
+        ev.hdr.kind = kind as u8;
+        ev.hdr.guard = reason as u8;
+        ev.hdr.kverdict = if refused { 1 } else { 0 };
+        ev
+    }
+
+    #[test]
+    fn a_guard_refusal_is_a_critical_self_guard_alert_naming_the_actor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        d.on_event(
+            &guard_event(EventKind::Open, 200, GuardReason::File, true),
+            k.as_mut(),
+        );
+        let alerts = d.read_view().alerts;
+        let a = alerts
+            .iter()
+            .find(|a| a.rule == "self-guard")
+            .expect("a self-guard alert");
+        assert_eq!(a.severity, "critical");
+        assert_eq!(a.outcome, "denied");
+        assert_eq!(a.action, "deny");
+        assert_eq!(a.event["guard"], "file");
+        assert_eq!(a.message, guard_message(GuardReason::File));
+        assert_eq!(a.process.as_ref().unwrap().pid, 200);
+    }
+
+    #[test]
+    fn a_reported_mount_is_alerted_not_denied() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        d.on_event(
+            &guard_event(EventKind::Open, 200, GuardReason::Mount, false),
+            k.as_mut(),
+        );
+        let alerts = d.read_view().alerts;
+        let a = alerts.iter().find(|a| a.rule == "self-guard").unwrap();
+        assert_eq!(a.severity, "critical");
+        assert_eq!(a.outcome, "alerted");
+        assert_eq!(a.action, "alert");
+        assert_eq!(a.event["guard"], "mount");
+    }
+
+    #[test]
+    fn an_event_without_a_guard_reason_raises_no_self_guard_alert() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        d.on_commit(&commit_event(200), k.as_mut());
+        assert!(!d.read_view().alerts.iter().any(|a| a.rule == "self-guard"));
+    }
+
+    // Gauntlet run 2: systemd-shutdown makes every mount private
+    // (`MS_REC|MS_PRIVATE` on `/`) before its SIGTERM broadcast. The kernel
+    // lets PID 1 as systemd-shutdown change propagation; the pin watch,
+    // which sees the change while the daemon still runs, raises nothing then.
+    #[test]
+    fn the_pin_watch_raises_nothing_for_the_final_shutdowns_mount_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(dir.path());
+        d.on_pin_watch("the mounts Sentinel's pins hang on changed", 1000, true);
+        assert!(!d
+            .read_view()
+            .alerts
+            .iter()
+            .any(|a| a.rule == "bpffs-tamper"));
+        d.on_pin_watch("the mounts Sentinel's pins hang on changed", 2000, false);
+        let t: Vec<_> = d
+            .read_view()
+            .alerts
+            .into_iter()
+            .filter(|a| a.rule == "bpffs-tamper")
+            .collect();
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].severity, "critical");
+    }
+
+    #[test]
+    fn a_taken_bpffs_is_a_critical_alert_and_a_decoy_a_medium_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(dir.path());
+        d.raise_bpffs("the bpffs was taken", 1000);
+        d.raise_decoys(&[], 1000);
+        d.raise_decoys(&[7, 9], 1000);
+        let all = d.read_view().alerts;
+        let t = all
+            .iter()
+            .find(|a| a.rule == "bpffs-tamper")
+            .expect("a tamper alert");
+        assert_eq!(t.severity, "critical");
+        assert_eq!(t.message, "the bpffs was taken");
+        let decoys: Vec<_> = all.iter().filter(|a| a.rule == "guard-decoy").collect();
+        assert_eq!(decoys.len(), 1, "no alert for no decoy");
+        assert_eq!(decoys[0].severity, "medium");
+        assert!(decoys[0].message.contains("7, 9"), "{}", decoys[0].message);
+    }
+
+    #[test]
+    fn every_guard_reason_has_a_message() {
+        for v in 1..=18u8 {
+            assert!(!guard_message(GuardReason::from_u8(v).unwrap()).is_empty());
+        }
+        assert!(guard_message(GuardReason::CgroupV1Mount).starts_with("refused: "));
+        // A refusal says so; what could not be refused does not.
+        assert!(guard_message(GuardReason::Sched).starts_with("refused: "));
+        assert!(guard_message(GuardReason::Cgroup).starts_with("refused: "));
+        assert!(!guard_message(GuardReason::CgroupV1).starts_with("refused"));
+    }
+
+    #[test]
+    fn a_move_to_a_cgroup_v1_hierarchy_is_alerted_not_denied() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        d.on_event(
+            &guard_event(EventKind::Open, 200, GuardReason::CgroupV1, false),
+            k.as_mut(),
+        );
+        let alerts = d.read_view().alerts;
+        let a = alerts.iter().find(|a| a.rule == "self-guard").unwrap();
+        assert_eq!(a.severity, "critical");
+        assert_eq!(a.outcome, "alerted");
+        assert_eq!(a.event["guard"], "cgroup-v1");
+        assert_eq!(a.message, guard_message(GuardReason::CgroupV1));
+    }
+
+    #[test]
+    fn an_unclean_restart_is_a_critical_alert() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        d.raise_unclean_restart(1_500, 1_000);
+        let alerts = d.read_view().alerts;
+        let a = alerts
+            .iter()
+            .find(|a| a.rule == "unclean-restart")
+            .expect("alerted");
+        assert_eq!(a.severity, "critical");
+        assert!(a.message.contains("1.5 s"), "{}", a.message);
+        assert_eq!(a.event["sinceHeartbeatMs"], 1_500);
+    }
+
+    #[test]
+    fn starting_with_a_guard_off_is_one_critical_alert_naming_the_flags() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        d.raise_unguarded(false, false, 1000);
+        assert!(!d
+            .read_view()
+            .alerts
+            .iter()
+            .any(|a| a.rule == "unguarded-start"));
+        d.raise_unguarded(true, true, 1000);
+        let alerts = d.read_view().alerts;
+        let hits: Vec<_> = alerts
+            .iter()
+            .filter(|a| a.rule == "unguarded-start")
+            .collect();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].severity, "critical");
+        assert!(
+            hits[0].message.contains("--no-enforce"),
+            "{}",
+            hits[0].message
+        );
+        assert!(
+            hits[0].message.contains("--no-selfguard"),
+            "{}",
+            hits[0].message
+        );
+        assert_eq!(hits[0].event["no_selfguard"], true);
+    }
+
+    fn kernel_arc() -> std::sync::Arc<std::sync::Mutex<Box<dyn Kernel>>> {
+        std::sync::Arc::new(std::sync::Mutex::new(Box::new(FakeKernel::default())))
+    }
+
+    const NEW_PACK: &str = r#"
+[[rule]]
+id = "ld-preload"
+on = "exec"
+severity = "medium"
+action = "alert"
+match = { env_ld = true }
+"#;
+
+    fn files(name: &str, text: &str) -> RuleSource {
+        RuleSource::Files([(name.to_string(), text.to_string())].into())
+    }
+
+    #[test]
+    fn a_commit_alert_names_the_program_not_the_callers_image() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path()); // the table holds bash for pid 200
+        let c = crate::resolve::test_commit(200, "/tmp/marker", b"LD_PRELOAD=/tmp/x.so\0", false);
+        d.on_commit(&c, k.as_mut());
+        let alerts = d.read_view().alerts;
+        let a = alerts.iter().find(|a| a.rule == "ld-preload").unwrap();
+        assert_eq!(a.process.as_ref().unwrap().exe, "/tmp/marker");
+    }
+
+    #[test]
+    fn load_generation_from_files_swaps_and_alerts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        assert_eq!(d.rules.rules.len(), 2);
+        let changes = d
+            .load_generation(
+                "gen-0002",
+                &files("p.toml", NEW_PACK),
+                None,
+                None,
+                kernel_arc(),
+            )
+            .unwrap();
+        assert!(!changes.is_empty(), "the removed rule shows in the diff");
+        assert_eq!(d.rules.rules.len(), 1);
+        assert_eq!(d.generation, "gen-0002");
+        let alerts = d.read_view().alerts;
+        assert!(alerts.iter().any(|a| a.rule == "config-changed"));
+    }
+
+    /// swap_atomic's two packs (S5 §1.6): the same denials, at kernel
+    /// positions 0 and 1 in A and 2 and 3 in B, behind two alert rules.
+    const KPACK_A: &str = r#"
+[[rule]]
+id = "deny-shm"
+on = "exec"
+severity = "low"
+action = "deny"
+match = { exe_on = ["/dev/shm"] }
+
+[[rule]]
+id = "deny-net"
+on = "connect"
+severity = "low"
+action = "deny"
+match = { dest = ["10.0.2.99/32"], port = [9] }
+"#;
+
+    const KPACK_B: &str = r#"
+[[rule]]
+id = "shift-mount"
+on = "exec"
+severity = "low"
+action = "alert"
+match = { exe_on = ["/tmp"] }
+
+[[rule]]
+id = "shift-net"
+on = "connect"
+severity = "low"
+action = "alert"
+match = { dest = ["192.0.2.0/24"], port = [1, 2, 3] }
+
+[[rule]]
+id = "deny-shm"
+on = "exec"
+severity = "low"
+action = "deny"
+match = { exe_on = ["/dev/shm"] }
+
+[[rule]]
+id = "deny-net"
+on = "connect"
+severity = "low"
+action = "deny"
+match = { dest = ["10.0.2.99/32"], port = [9] }
+"#;
+
+    /// A daemon booted on KPACK_A, which the kernel holds in set 1 since
+    /// t = 100 ns; and a kernel whose next swap lands in set 0 at t = 5 ms.
+    fn kdaemon(
+        dir: &std::path::Path,
+    ) -> (Daemon, std::sync::Arc<std::sync::Mutex<Box<dyn Kernel>>>) {
+        let (mut d, _) = daemon(dir);
+        d.rules = crate::engine::RuleSet::compile(
+            sentinel_rules::load_files(&[("a.toml".to_string(), KPACK_A.to_string())].into())
+                .unwrap(),
+        )
+        .unwrap();
+        d.kernel_loaded(crate::kernel::ActiveSet {
+            set: 1,
+            since_ns: 100,
+        });
+        let mut k = FakeKernel::default();
+        k.rules_set = 1;
+        k.advance_ms(5);
+        (d, std::sync::Arc::new(std::sync::Mutex::new(Box::new(k))))
+    }
+
+    /// A denied exec of pid 200, judged by `set` at kernel position `pos`.
+    fn kernel_denial(set: u8, pos: i32, ts_ns: u64) -> RawEvent {
+        let mut ev = exec_event(200);
+        ev.hdr.set = set;
+        ev.hdr.matched_rule = pos;
+        ev.hdr.ts_ns = ts_ns;
+        ev.hdr.kverdict = KVerdict::Denied as u8;
+        ev
+    }
+
+    fn rule_alerts(d: &Daemon) -> Vec<(String, String, String)> {
+        d.read_view()
+            .alerts
+            .into_iter()
+            .filter(|a| a.rule != "config-changed")
+            .map(|a| (a.rule, a.severity, a.outcome))
+            .collect()
+    }
+
+    #[test]
+    fn a_denial_judged_by_the_old_set_after_a_swap_names_the_old_rule() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, kernel) = kdaemon(tmp.path());
+        d.load_generation(
+            "gen-b",
+            &files("b.toml", KPACK_B),
+            None,
+            None,
+            kernel.clone(),
+        )
+        .unwrap();
+        // B's kernel positions: the alert rules come first.
+        assert_eq!(d.rules.tables.rules.len(), 4);
+        let mut k = kernel.lock().unwrap();
+        // Judged by A (set 1, position 0: deny-shm) before the swap, drained
+        // after it. B's position 0 is shift-mount: the alert must not say so.
+        d.on_event(&kernel_denial(1, 0, 1_000), k.as_mut());
+        // Judged by B (set 0, position 2: deny-shm).
+        d.on_event(&kernel_denial(0, 2, 6_000_000), k.as_mut());
+        let deny = (
+            "deny-shm".to_string(),
+            "low".to_string(),
+            "denied".to_string(),
+        );
+        assert_eq!(rule_alerts(&d), vec![deny.clone(), deny]);
+    }
+
+    #[test]
+    fn a_denial_whose_position_the_old_set_had_but_the_new_one_lacks_is_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, kernel) = kdaemon(tmp.path());
+        // Boot on B this time: deny-shm at position 2, then swap to A, which
+        // has no position 2.
+        d.rules = crate::engine::RuleSet::compile(
+            sentinel_rules::load_files(&[("b.toml".to_string(), KPACK_B.to_string())].into())
+                .unwrap(),
+        )
+        .unwrap();
+        d.kernel_rules = crate::engine::KernelGenerations::default();
+        d.kernel_loaded(crate::kernel::ActiveSet {
+            set: 1,
+            since_ns: 100,
+        });
+        d.load_generation(
+            "gen-a",
+            &files("a.toml", KPACK_A),
+            None,
+            None,
+            kernel.clone(),
+        )
+        .unwrap();
+        let mut k = kernel.lock().unwrap();
+        d.on_event(&kernel_denial(1, 2, 1_000), k.as_mut());
+        assert_eq!(
+            rule_alerts(&d),
+            vec![(
+                "deny-shm".to_string(),
+                "low".to_string(),
+                "denied".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_denial_from_a_set_with_no_known_rules_is_a_critical_alert() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, kernel) = kdaemon(tmp.path());
+        let mut k = kernel.lock().unwrap();
+        // Set 0 was a previous instance's (a restart): never loaded here.
+        d.on_event(&kernel_denial(0, 0, 1_000), k.as_mut());
+        // Set 1, but a position A never had.
+        d.on_event(&kernel_denial(1, 7, 1_000), k.as_mut());
+        let prev = (
+            crate::engine::PREVIOUS_GENERATION.to_string(),
+            "critical".to_string(),
+            "denied".to_string(),
+        );
+        assert_eq!(rule_alerts(&d), vec![prev.clone(), prev]);
+        let alerts = d.read_view().alerts;
+        assert!(
+            alerts[0].message.contains("set 0, position 0"),
+            "{}",
+            alerts[0].message
+        );
+        assert_eq!(alerts[0].action, "deny");
+    }
+
+    fn config_alerts(d: &Daemon) -> Vec<Alert> {
+        d.read_view()
+            .alerts
+            .into_iter()
+            .filter(|a| a.rule == "config-changed")
+            .collect()
+    }
+
+    /// The pack the daemon booted with, as a source: no rule changes.
+    fn same_pack() -> RuleSource {
+        files("p.toml", PACK)
+    }
+
+    #[test]
+    fn a_load_with_no_change_raises_no_alert_but_records_the_generation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        let changes = d
+            .load_generation("gen-0005", &same_pack(), None, None, kernel_arc())
+            .unwrap();
+        assert!(changes.is_empty(), "{changes:?}");
+        assert!(config_alerts(&d).is_empty());
+        assert_eq!(d.generation, "gen-0005");
+
+        // The same config again is no change either.
+        let cfg = "storm_brake = 5\n";
+        let changes = d
+            .load_generation(
+                "gen-0006",
+                &same_pack(),
+                Some(cfg),
+                Some("abc"),
+                kernel_arc(),
+            )
+            .unwrap();
+        assert!(changes.is_empty(), "{changes:?}");
+        assert!(config_alerts(&d).is_empty());
+        assert_eq!(d.generation, "gen-0006");
+    }
+
+    #[test]
+    fn a_config_only_change_alerts_with_the_config_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        let changes = d
+            .load_generation(
+                "gen-0007",
+                &same_pack(),
+                Some("storm_brake = 9\n"),
+                None,
+                kernel_arc(),
+            )
+            .unwrap();
+        assert_eq!(changes, vec!["[sentinel] storm_brake 5 → 9 (after reboot)"]);
+        let alerts = config_alerts(&d);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].severity, "critical");
+        assert_eq!(
+            alerts[0].message,
+            "Sentinel configuration changed by gen-0007"
+        );
+        assert_eq!(alerts[0].event["changes"][0], changes[0]);
+        // Not applied live: the running config is what the daemon booted with.
+        assert_eq!(d.config.storm_brake, 5);
+        assert_eq!(d.config_latest.storm_brake, 9);
+
+        // Loading the same config again: nothing to report, no second alert.
+        let again = d
+            .load_generation(
+                "gen-0008",
+                &same_pack(),
+                Some("storm_brake = 9\n"),
+                None,
+                kernel_arc(),
+            )
+            .unwrap();
+        assert!(again.is_empty());
+        assert_eq!(config_alerts(&d).len(), 1);
+    }
+
+    #[test]
+    fn disabling_sentinel_shows_as_a_change_that_applies_after_reboot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        let changes = d
+            .load_generation(
+                "gen-0009",
+                &same_pack(),
+                Some("enable = false\n"),
+                None,
+                kernel_arc(),
+            )
+            .unwrap();
+        assert!(
+            changes.contains(&"[sentinel] enable true → false (after reboot)".to_string()),
+            "{changes:?}"
+        );
+        assert_eq!(config_alerts(&d).len(), 1);
+    }
+
+    #[test]
+    fn an_invalid_config_rejects_the_whole_load() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        for bad in ["storm_brake = 0\n", "nonsense = 1\n", "= = ="] {
+            let errs = d
+                .load_generation(
+                    "gen-0010",
+                    &files("p.toml", NEW_PACK),
+                    Some(bad),
+                    None,
+                    kernel_arc(),
+                )
+                .unwrap_err();
+            assert!(
+                errs.iter().all(|e| e.starts_with("sentinel.toml:")),
+                "{errs:?}"
+            );
+            assert_eq!(d.rules.rules.len(), 2, "rules unchanged");
+            assert_ne!(d.generation, "gen-0010");
+            assert_eq!(d.config_latest.storm_brake, 5);
+        }
+        assert!(config_alerts(&d).is_empty());
+    }
+
+    #[test]
+    fn the_manifest_commit_appears_in_the_alert() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        d.load_generation(
+            "gen-0011",
+            &files("p.toml", NEW_PACK),
+            None,
+            Some("deadbeef"),
+            kernel_arc(),
+        )
+        .unwrap();
+        let alerts = config_alerts(&d);
+        assert_eq!(
+            alerts[0].message,
+            "Sentinel configuration changed by gen-0011 (manifest commit deadbeef)"
+        );
+        assert_eq!(alerts[0].event["commit"], "deadbeef");
+    }
+
+    #[test]
+    fn a_failed_kernel_swap_keeps_the_recorded_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        let mut fake = FakeKernel::default();
+        fake.fail_all_prefixed = Some("swap_rules".to_string());
+        let kernel: std::sync::Arc<std::sync::Mutex<Box<dyn Kernel>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Box::new(fake)));
+        let errs = d
+            .load_generation(
+                "gen-0012",
+                &files("p.toml", NEW_PACK),
+                Some("storm_brake = 9\n"),
+                None,
+                kernel,
+            )
+            .unwrap_err();
+        assert!(!errs.is_empty());
+        assert_eq!(d.config_latest.storm_brake, 5);
+        assert_ne!(d.generation, "gen-0012");
+        assert!(config_alerts(&d).is_empty());
+    }
+
+    #[test]
+    fn load_generation_from_invalid_files_keeps_the_old_rules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        let errs = d
+            .load_generation(
+                "gen-0002",
+                &files("p.toml", "= broken"),
+                None,
+                None,
+                kernel_arc(),
+            )
+            .unwrap_err();
+        assert!(errs[0].starts_with("p.toml:"), "{errs:?}");
+        assert_eq!(d.rules.rules.len(), 2);
+        assert_ne!(d.generation, "gen-0002");
+    }
+
+    #[test]
+    fn load_generation_dir_fallback_still_works() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        let other = tmp.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("n.toml"), NEW_PACK).unwrap();
+        d.load_generation(
+            "gen-0003",
+            &RuleSource::Dir(other),
+            None,
+            None,
+            kernel_arc(),
+        )
+        .unwrap();
+        assert_eq!(d.rules.rules.len(), 1);
+        let errs = d
+            .load_generation(
+                "gen-0004",
+                &RuleSource::Dir(tmp.path().join("missing")),
+                None,
+                None,
+                kernel_arc(),
+            )
+            .unwrap_err();
+        assert!(errs[0].contains("cannot read rules directory"));
+    }
+
+    #[test]
+    fn timestamps_are_rfc3339_utc() {
+        // Checked against `date -u -d @1763000571` -> 2025-11-13T02:22:51.
+        assert_eq!(
+            Daemon::format_ts(1_763_000_571_123),
+            "2025-11-13T02:22:51.123Z"
+        );
+        // `date -u -d @1709164800` -> 2024-02-29T00:00:00 (a leap day).
+        assert_eq!(
+            Daemon::format_ts(1_709_164_800_000),
+            "2024-02-29T00:00:00.000Z"
+        );
+        assert_eq!(Daemon::format_ts(0), "1970-01-01T00:00:00.000Z");
+    }
+
+    #[test]
+    fn an_alert_rule_stores_and_emits_one_alert() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(dir.path());
+        d.on_commit(&commit_event(200), k.as_mut());
+
+        let stored = d.store.read_all().unwrap();
+        let ld = stored
+            .iter()
+            .find(|a| a.rule == "ld-preload")
+            .expect("stored");
+        assert_eq!(ld.outcome, "alerted");
+        assert_eq!(ld.severity, "medium");
+        assert_eq!(ld.process.as_ref().unwrap().exe, "/usr/bin/bash");
+        assert_eq!(
+            ld.ancestors.first().map(|a| a.exe.as_str()),
+            Some("/usr/lib/systemd/systemd"),
+            "the chain is carried into the alert"
+        );
+        assert!(!ld.id.is_empty(), "every alert gets an id");
+    }
+
+    #[test]
+    fn a_stored_alert_mirrors_the_chain_it_was_sealed_onto() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(dir.path());
+        d.on_commit(&commit_event(200), k.as_mut());
+        let stored = d.store.read_all().unwrap();
+        assert!(!stored.is_empty());
+        for (i, a) in stored.iter().enumerate() {
+            let kept = d
+                .recent
+                .iter()
+                .find(|x| x.id == a.id)
+                .expect("every stored alert is also in memory");
+            assert_eq!(kept.hash, a.hash, "record {i}");
+            assert_eq!(kept.prev_hash, a.prev_hash, "record {i}");
+        }
+    }
+
+    #[test]
+    fn a_freeze_rule_actually_freezes_and_records_the_quarantine() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(dir.path());
+        d.on_commit(&commit_event(200), k.as_mut());
+
+        let frozen = d
+            .store
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.rule == "reverse-shell")
+            .expect("reverse-shell alert");
+        assert_eq!(frozen.outcome, "frozen");
+        assert_eq!(d.quarantines.list().len(), 1);
+        let q = d
+            .quarantines
+            .get(&frozen.id)
+            .expect("registered by alert id");
+        assert_eq!(q.root_pid, 200);
+        assert!(k.frozen.contains(&q.cgroup));
+        assert!(k.quarantined.contains(&q.cgroup_id));
+    }
+
+    #[test]
+    fn a_failed_action_becomes_a_critical_alert_and_freezes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(dir.path());
+        // The cgroup name carries a generated id, so fail by prefix.
+        k.fail_all_prefixed = Some("cgroup_freeze".to_string());
+
+        d.on_commit(&commit_event(200), k.as_mut());
+
+        let stored = d.store.read_all().unwrap();
+        let failed = stored
+            .iter()
+            .find(|a| a.rule == "reverse-shell")
+            .expect("alert exists");
+        assert_eq!(failed.outcome, "failed");
+        assert!(
+            failed.message.contains("cgroup_freeze"),
+            "the error is named: {}",
+            failed.message
+        );
+        assert_eq!(failed.severity, "critical", "a failed action is critical");
+        assert!(d.quarantines.list().is_empty());
+        assert!(k.frozen.is_empty(), "nothing is left frozen");
+    }
+
+    #[test]
+    fn the_storm_brake_downgrades_later_freezes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(dir.path());
+        d.brake = crate::engine::StormBrake::new(1);
+
+        d.on_commit(&commit_event(200), k.as_mut());
+        d.on_commit(&commit_event(200), k.as_mut());
+
+        let outcomes: Vec<String> = d
+            .store
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.rule == "reverse-shell")
+            .map(|a| a.outcome)
+            .collect();
+        assert_eq!(outcomes, vec!["frozen", "braked"]);
+        assert!(
+            d.store
+                .read_all()
+                .unwrap()
+                .iter()
+                .any(|a| a.rule == "storm-brake" && a.severity == "critical"),
+            "engaging the brake is itself a critical alert"
+        );
+    }
+
+    #[test]
+    fn exit_removes_the_pid_from_the_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(dir.path());
+        let mut h: EventHeader = unsafe { std::mem::zeroed() };
+        h.kind = EventKind::Exit as u8;
+        h.pid = 200;
+        h.matched_rule = -1;
+        let ev = RawEvent {
+            hdr: h,
+            payload: EventPayload {
+                proc_: sentinel_common::wire::ProcPayload {
+                    child_pid: 200,
+                    exit_code: 0,
+                },
+            },
+        };
+        d.on_event(&ev, k.as_mut());
+        assert!(d.table.get(200).is_none());
+    }
+
+    #[test]
+    fn an_exited_ancestor_still_appears_in_the_alert_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(dir.path());
+        // 200 forks 201, then 200 exits: 201 is an orphan whose parent is a
+        // tombstone. Its alert must still name what that parent was.
+        d.table.on_fork(200, 201);
+        d.table.on_exit(200);
+        let mut c = commit_event(201);
+        c.hdr.ppid = 200;
+        d.on_commit(&c, k.as_mut());
+        let a = d
+            .store
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.rule == "reverse-shell")
+            .expect("the orphan still matches");
+        assert_eq!(
+            a.ancestors.first().map(|x| x.exe.as_str()),
+            Some("/usr/bin/bash"),
+            "the dead parent is in the chain: {:?}",
+            a.ancestors
+        );
+    }
+
+    #[test]
+    fn a_connect_feeds_the_beacon_detector() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(dir.path());
+        d.detectors = crate::engine::Detectors::new(
+            &sentinel_rules::config::Beacon {
+                min_connects: 3,
+                max_cov: 0.2,
+                allow: vec![],
+                severity: "high".to_string(),
+                action: "alert".to_string(),
+            },
+            &sentinel_rules::config::DnsTunnel::default(),
+        );
+        for i in 0..4u64 {
+            let mut h: EventHeader = unsafe { std::mem::zeroed() };
+            h.kind = EventKind::Connect as u8;
+            h.pid = 200;
+            h.matched_rule = -1;
+            h.ts_ns = i * 5_000_000_000;
+            let ev = RawEvent {
+                hdr: h,
+                payload: EventPayload {
+                    net: NetPayload {
+                        family: 2,
+                        proto: 6,
+                        addr: [10, 0, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                        port: 443,
+                        _pad: 0,
+                    },
+                },
+            };
+            k.advance_ms(5_000);
+            d.on_event(&ev, k.as_mut());
+        }
+        assert!(
+            d.store
+                .read_all()
+                .unwrap()
+                .iter()
+                .any(|a| a.rule == "beacon"),
+            "a periodic connect raises a beacon alert"
+        );
+    }
+
+    #[test]
+    fn a_ring_drop_raises_one_sensor_overflow_alert() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(dir.path());
+        k.drops_value = 5;
+        d.check_drops(k.as_mut());
+        d.check_drops(k.as_mut());
+        let overflows = d
+            .store
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.rule == "sensor-overflow")
+            .count();
+        assert_eq!(overflows, 1, "only an increase alerts");
+
+        k.drops_value = 9;
+        d.check_drops(k.as_mut());
+        let overflows = d
+            .store
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.rule == "sensor-overflow")
+            .count();
+        assert_eq!(overflows, 2);
+    }
+
+    #[test]
+    fn parse_generation_reads_the_id_in_the_form_apply_sends() {
+        let text = "id = 7\nparent = 6\ncreated = \"2026-11-03T21:14:05Z\"\n\
+                    manifest_commit = \"3f9c2a1\"\n\
+                    kernels = [\"linux-cachyos 7.3.0-4\"]\n\
+                    package_set_sha256 = \"ab\"\n";
+        assert_eq!(parse_generation(text).unwrap(), "gen-0007");
+        assert_eq!(parse_generation("id = 1234\n").unwrap(), "gen-1234");
+    }
+
+    #[test]
+    fn parse_generation_refuses_what_it_cannot_name() {
+        assert!(parse_generation("").is_err());
+        assert!(parse_generation("id = \"7\"\n").is_err());
+        assert!(parse_generation("id = 0\n").is_err());
+        assert!(parse_generation("id = 10000\n").is_err());
+        assert!(parse_generation("= broken").is_err());
+        assert!(parse_generation("parent = 3\n").is_err());
+    }
+
+    #[test]
+    fn an_undecodable_event_is_dropped_without_an_alert() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(dir.path());
+        let mut ev = exec_event(200);
+        ev.hdr.kind = 200;
+        d.on_event(&ev, k.as_mut());
+        assert!(
+            d.store.read_all().unwrap().is_empty(),
+            "an unknown kind must not be dispatched as an exec"
+        );
+    }
+
+    // S5 §2.6 (review): a read method holds the daemon lock only to copy
+    // what it needs; the store is read with the lock released, so a big
+    // store cannot stall the drain, and with it the heartbeat.
+    #[test]
+    fn a_read_method_reads_the_store_with_the_daemon_lock_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(dir.path());
+        d.raise_unguarded(true, false, 1_700_000_000_000);
+        let id = d.store.read_all().unwrap()[0].id.clone();
+        let daemon = std::sync::Arc::new(std::sync::Mutex::new(d));
+        let handover = crate::handover::Handover::default();
+        for (method, params, want) in [
+            (
+                "ListAlerts",
+                serde_json::json!({}),
+                "unguarded-start".to_string(),
+            ),
+            ("GetAlert", serde_json::json!({ "id": id }), id.clone()),
+            (
+                "VerifyChain",
+                serde_json::json!({}),
+                r#""ok":true"#.to_string(),
+            ),
+        ] {
+            let free = std::rc::Rc::new(std::cell::Cell::new(None));
+            {
+                let (free, daemon) = (free.clone(), daemon.clone());
+                crate::alert::READ_HOOK.set(Some(Box::new(move || {
+                    free.set(Some(daemon.try_lock().is_ok()))
+                })));
+            }
+            let out = crate::varlink::read_reply(method, &params, &daemon, &handover);
+            assert_eq!(
+                free.get(),
+                Some(true),
+                "{method}: the store was read under the lock"
+            );
+            let out = String::from_utf8_lossy(&out);
+            assert!(out.contains(&want), "{method}: {out}");
+        }
+    }
+
+    #[test]
+    fn status_and_the_quarantine_list_read_no_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _k) = daemon(dir.path());
+        let daemon = std::sync::Mutex::new(d);
+        let handover = crate::handover::Handover::default();
+        for method in ["Status", "ListQuarantine"] {
+            crate::alert::READ_HOOK.set(Some(Box::new(|| panic!("the store was read"))));
+            crate::varlink::read_reply(method, &serde_json::json!({}), &daemon, &handover);
+            assert!(
+                crate::alert::READ_HOOK.take().is_some(),
+                "{method} read the store"
+            );
+        }
+    }
+
+    const DL_PACK: &str = r#"
+[[rule]]
+id = "dl"
+on = "exec"
+severity = "high"
+action = "deny"
+match = { exe_on = ["/home/x/dl", "/dev/shm"] }
+"#;
+
+    fn dl_daemon(dir: &std::path::Path) -> (Daemon, Box<FakeKernel>) {
+        let (mut d, mut k) = daemon(dir);
+        let rules =
+            sentinel_rules::load_files(&[("dl.toml".to_string(), DL_PACK.to_string())].into())
+                .unwrap();
+        d.rules = crate::engine::RuleSet::compile(rules).unwrap();
+        k.exe_on
+            .insert("/home/x/dl".to_string(), crate::plan::ExeOn::NotRoot);
+        k.exe_on.insert(
+            "/dev/shm".to_string(),
+            crate::plan::ExeOn::Fs(sentinel_common::wire::FsId {
+                kind: sentinel_common::wire::FILE_ID_DEV,
+                dev: 10,
+                id: 10,
+            }),
+        );
+        (d, k)
+    }
+
+    #[test]
+    fn an_exe_on_path_that_is_no_filesystem_root_is_one_critical_alert() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, k) = dl_daemon(tmp.path());
+        assert!(
+            d.check_exe_on(k.as_ref()),
+            "the first look changes everything"
+        );
+        assert!(
+            !d.check_exe_on(k.as_ref()),
+            "the same answer again changes nothing"
+        );
+        let hits: Vec<_> = d
+            .store
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.rule == "exe-on-not-root")
+            .collect();
+        assert_eq!(hits.len(), 1, "reported once");
+        assert_eq!(hits[0].severity, "critical");
+        assert_eq!(hits[0].event["exe_on"], "/home/x/dl");
+        assert_eq!(hits[0].event["rules"], serde_json::json!(["dl"]));
+        assert!(hits[0].message.contains("not the root of a filesystem"));
+    }
+
+    #[test]
+    fn a_path_that_becomes_a_root_and_stops_being_one_is_reported_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = dl_daemon(tmp.path());
+        d.check_exe_on(k.as_ref());
+        k.exe_on.insert(
+            "/home/x/dl".to_string(),
+            crate::plan::ExeOn::Fs(sentinel_common::wire::FsId {
+                kind: sentinel_common::wire::FILE_ID_DEV,
+                dev: 11,
+                id: 11,
+            }),
+        );
+        assert!(d.check_exe_on(k.as_ref()));
+        k.exe_on
+            .insert("/home/x/dl".to_string(), crate::plan::ExeOn::NotRoot);
+        assert!(d.check_exe_on(k.as_ref()));
+        let n = d
+            .store
+            .read_all()
+            .unwrap()
+            .iter()
+            .filter(|a| a.rule == "exe-on-not-root")
+            .count();
+        assert_eq!(n, 2);
+    }
+
+    #[test]
+    fn an_untrusted_usr_is_a_critical_alert() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        d.raise_usr_identity("/usr is not the root of a filesystem", 1);
+        let a = d
+            .store
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.rule == "usr-identity")
+            .unwrap();
+        assert_eq!(a.severity, "critical");
+        assert!(a.message.contains("allows exec only from /usr's mount"));
+        assert_eq!(a.event["why"], "/usr is not the root of a filesystem");
+    }
+
+    #[test]
+    fn a_mount_change_that_moves_an_exe_on_path_swaps_the_rules_in_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = dl_daemon(tmp.path());
+        d.check_exe_on(k.as_ref()); // the start's look
+        let swaps = k.rule_swaps;
+        d.filesystems_changed(k.as_mut());
+        assert_eq!(k.rule_swaps, swaps, "nothing moved: no swap");
+        k.exe_on.insert(
+            "/home/x/dl".to_string(),
+            crate::plan::ExeOn::Fs(sentinel_common::wire::FsId {
+                kind: sentinel_common::wire::FILE_ID_DEV,
+                dev: 12,
+                id: 12,
+            }),
+        );
+        d.filesystems_changed(k.as_mut());
+        assert_eq!(k.rule_swaps, swaps + 1, "the planner re-resolves on a swap");
+    }
+
+    #[test]
+    fn a_failed_re_resolve_is_tried_again_at_the_next_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = dl_daemon(tmp.path());
+        d.check_exe_on(k.as_ref());
+        k.exe_on
+            .insert("/dev/shm".to_string(), crate::plan::ExeOn::Missing);
+        k.fail_all_prefixed = Some("swap_rules".to_string());
+        d.filesystems_changed(k.as_mut());
+        k.fail_all_prefixed = None;
+        let swaps = k.rule_swaps;
+        d.filesystems_changed(k.as_mut());
+        assert_eq!(k.rule_swaps, swaps + 1);
+    }
+
+    #[test]
+    fn a_usr_identity_lost_on_a_mount_change_is_a_critical_alert() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = dl_daemon(tmp.path());
+        k.usr_alert = Some("/usr is not the root of a filesystem".to_string());
+        d.filesystems_changed(k.as_mut());
+        d.filesystems_changed(k.as_mut());
+        let n = d
+            .store
+            .read_all()
+            .unwrap()
+            .iter()
+            .filter(|a| a.rule == "usr-identity")
+            .count();
+        assert_eq!(n, 1, "said once, when it changed");
+    }
+
+    const PW_PACK: &str = r#"
+[[rule]]
+id = "persistence-write"
+on = "write_refused"
+severity = "medium"
+action = "alert"
+match = { managed_home = true }
+"#;
+
+    fn refused(tid: u32, root: sentinel_common::wire::FileId, ts_ns: u64) -> RawEvent {
+        let mut ev = exec_event(200);
+        ev.hdr.kind = EventKind::WriteRefused as u8;
+        ev.hdr.tid = tid;
+        ev.hdr.ts_ns = ts_ns;
+        // SAFETY: plain data; the open variant is written whole here.
+        unsafe {
+            ev.payload.open = std::mem::zeroed();
+            ev.payload.open.mount_root = root;
+        }
+        ev
+    }
+
+    #[test]
+    fn one_refusal_reported_twice_within_a_millisecond_is_one_alert() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        let rules =
+            sentinel_rules::load_files(&[("pw.toml".to_string(), PW_PACK.to_string())].into())
+                .unwrap();
+        d.rules = crate::engine::RuleSet::compile(rules).unwrap();
+        let id = sentinel_common::wire::FileId::dev(0, 40, 7);
+        d.binds = crate::resolve::HomeBinds::parse("/home/u/.bashrc\n");
+        k.home_binds.insert("/home/u/.bashrc".to_string(), id);
+        d.refresh_binds(k.as_mut());
+        d.on_event(&refused(200, id, 1_000_000), k.as_mut());
+        d.on_event(&refused(200, id, 1_400_000), k.as_mut()); // the same refusal
+        d.on_event(&refused(201, id, 1_500_000), k.as_mut()); // another thread
+        d.on_event(&refused(200, id, 9_000_000), k.as_mut()); // a later write
+        let n = d
+            .store
+            .read_all()
+            .unwrap()
+            .iter()
+            .filter(|a| a.rule == "persistence-write")
+            .count();
+        assert_eq!(n, 3);
+    }
+
+    #[test]
+    fn a_short_lived_exec_is_recorded_from_its_commit() {
+        // 300 is gone from /proc when the daemon reads its record: its image
+        // and argv come from the record, its parent from the fork.
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        d.table.on_fork(200, 300);
+        let mut c = crate::resolve::test_commit(300, "/usr/bin/true", b"PATH=/usr/bin\0", false);
+        c.hdr.ppid = 200;
+        let argv = b"/usr/bin/true\0marker\0";
+        c.argv[..argv.len()].copy_from_slice(argv);
+        c.argv_len = argv.len() as u16;
+        d.on_commit(&c, k.as_mut());
+        let p = d.table.get(300).expect("recorded");
+        assert_eq!(p.exe, "/usr/bin/true");
+        assert_eq!(p.argv, "/usr/bin/true marker");
+        assert_eq!(p.ppid, 200);
+    }
+
+    #[test]
+    fn a_commit_handled_after_its_exit_alerts_and_leaves_no_entry() {
+        // A commit can surface after its pid's exit (table::MAX_RECENT_EXITS).
+        // It still alerts, with the chain its fork gave it, and does not
+        // leave the pid in the table.
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        d.table.on_fork(200, 300);
+        d.table.on_exit(300);
+        let mut c = commit_event(300);
+        c.hdr.ppid = 200;
+        d.on_commit(&c, k.as_mut());
+        let a = d
+            .store
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.rule == "ld-preload")
+            .expect("the commit alerts");
+        assert_eq!(a.process.as_ref().unwrap().pid, 300);
+        assert!(d.table.get_any(300).is_none(), "the exited pid is gone");
+    }
+
+    #[test]
+    fn a_kernel_hit_alert_names_the_program_the_exec_named() {
+        // The table keeps the caller's image (the exec may never run); the
+        // alert of the check record names what was executed.
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        let mut ev = exec_event(200);
+        ev.hdr.matched_rule = 0;
+        ev.hdr.kverdict = KVerdict::Denied as u8;
+        let path = b"/dev/shm/x";
+        // SAFETY: exec_event built the exec variant.
+        unsafe {
+            ev.payload.exec.exe[..path.len()].copy_from_slice(path);
+            ev.payload.exec.exe_len = path.len() as u16;
+        }
+        d.on_event(&ev, k.as_mut());
+        let a = d
+            .store
+            .read_all()
+            .unwrap()
+            .pop()
+            .expect("the kernel hit alerts");
+        assert_eq!(a.outcome, "denied");
+        assert_eq!(a.process.as_ref().unwrap().exe, "/dev/shm/x");
+        assert_eq!(d.table.get(200).unwrap().exe, "/usr/bin/bash");
+    }
+
+    #[test]
+    fn a_check_record_changes_no_process_image() {
+        // An exec that fails after the check never commits (S5 §3.2).
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        let mut ev = exec_event(200);
+        let path = b"/tmp/never-ran";
+        // SAFETY: exec_event built the exec variant.
+        unsafe {
+            ev.payload.exec.exe[..path.len()].copy_from_slice(path);
+            ev.payload.exec.exe_len = path.len() as u16;
+        }
+        d.on_event(&ev, k.as_mut());
+        assert_eq!(d.table.get(200).unwrap().exe, "/usr/bin/bash");
+    }
+
+    #[test]
+    fn a_ring_record_is_dispatched_by_its_kind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        d.on_record(&crate::Record::Commit(commit_event(200)), k.as_mut());
+        assert!(d
+            .store
+            .read_all()
+            .unwrap()
+            .iter()
+            .any(|a| a.rule == "ld-preload"));
+    }
+
+    #[test]
+    fn a_truncated_environment_is_recorded_in_the_alert() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        let mut c = commit_event(200);
+        c.env_total = 9000; // more than the window held
+        d.on_commit(&c, k.as_mut());
+        let a = d
+            .store
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.rule == "ld-preload")
+            .unwrap();
+        assert_eq!(a.event["env_truncated"], true);
+        assert_eq!(a.event["env_bytes"], 9000);
+    }
+
+    #[test]
+    fn commits_lost_to_a_full_ring_are_a_sensor_overflow_naming_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        k.commit_drops_value = 12;
+        d.check_drops(k.as_mut());
+        d.check_drops(k.as_mut());
+        let hits: Vec<_> = d
+            .store
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.rule == "sensor-overflow")
+            .collect();
+        assert_eq!(hits.len(), 1, "only an increase alerts");
+        assert_eq!(hits[0].event["ring"], "commits");
+        assert_eq!(hits[0].event["dropped"], 12);
+    }
+
+    fn shm(dev: u32) -> crate::plan::ExeOn {
+        crate::plan::ExeOn::Fs(sentinel_common::wire::FsId {
+            kind: sentinel_common::wire::FILE_ID_DEV,
+            dev,
+            id: dev as u64,
+        })
+    }
+
+    fn count_rule(d: &Daemon, rule: &str) -> Vec<crate::alert::Alert> {
+        d.store
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.rule == rule)
+            .collect()
+    }
+
+    #[test]
+    fn a_root_unmounted_after_the_load_is_a_low_alert_not_a_critical_one() {
+        // Review F5: tmp.mount stops before the daemon at every shutdown.
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = dl_daemon(tmp.path());
+        d.check_exe_on(k.as_ref()); // the start: /home/x/dl is no root
+        assert_eq!(count_rule(&d, "exe-on-not-root").len(), 1);
+        k.exe_on
+            .insert("/dev/shm".to_string(), crate::plan::ExeOn::NotRoot);
+        let swaps = k.rule_swaps;
+        d.filesystems_changed(k.as_mut());
+        assert_eq!(k.rule_swaps, swaps + 1, "the rules are swapped in again");
+        assert_eq!(
+            count_rule(&d, "exe-on-not-root").len(),
+            1,
+            "no second critical"
+        );
+        let gone = count_rule(&d, "exe-on-root-gone");
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].severity, "low");
+        assert_eq!(gone[0].event["exe_on"], "/dev/shm");
+        assert_eq!(gone[0].event["rules"], serde_json::json!(["dl"]));
+        assert!(gone[0]
+            .message
+            .contains("no longer the root of a filesystem"));
+        // Mounted again, and unmounted again: low again, never critical.
+        k.exe_on.insert("/dev/shm".to_string(), shm(10));
+        d.filesystems_changed(k.as_mut());
+        k.exe_on
+            .insert("/dev/shm".to_string(), crate::plan::ExeOn::NotRoot);
+        d.filesystems_changed(k.as_mut());
+        assert_eq!(count_rule(&d, "exe-on-root-gone").len(), 2);
+        assert_eq!(count_rule(&d, "exe-on-not-root").len(), 1);
+    }
+
+    #[test]
+    fn a_path_that_never_was_a_root_is_critical_on_a_mount_change_too() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = dl_daemon(tmp.path());
+        k.exe_on
+            .insert("/dev/shm".to_string(), crate::plan::ExeOn::Missing);
+        d.check_exe_on(k.as_ref());
+        k.exe_on
+            .insert("/dev/shm".to_string(), crate::plan::ExeOn::NotRoot);
+        d.filesystems_changed(k.as_mut());
+        let crit = count_rule(&d, "exe-on-not-root");
+        assert_eq!(crit.len(), 2, "/home/x/dl at the start, /dev/shm now");
+        assert_eq!(crit[1].event["exe_on"], "/dev/shm");
+        assert!(count_rule(&d, "exe-on-root-gone").is_empty());
+    }
+
+    #[test]
+    fn a_refused_feature_probe_is_a_low_alert_not_a_critical_self_guard() {
+        // systemd --user's libbpf probes at every login (S5 §4 gauntlet, P3).
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        d.on_event(
+            &guard_event(EventKind::Bpf, 200, GuardReason::BpfProbe, true),
+            k.as_mut(),
+        );
+        let alerts = d.read_view().alerts;
+        assert!(
+            alerts.iter().all(|a| a.rule != "self-guard"),
+            "no critical self-guard"
+        );
+        let a = alerts
+            .iter()
+            .find(|a| a.rule == "bpf-probe-refused")
+            .expect("a bpf-probe-refused alert");
+        assert_eq!(a.severity, "low");
+        assert_eq!(a.outcome, "denied");
+        assert_eq!(a.event["guard"], "bpf-probe");
+        assert_eq!(a.message, guard_message(GuardReason::BpfProbe));
+        assert_eq!(a.process.as_ref().unwrap().pid, 200);
+    }
+}

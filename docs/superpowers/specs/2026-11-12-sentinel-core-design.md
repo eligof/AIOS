@@ -1,0 +1,594 @@
+# AIOS Sub-project 2a — Sentinel Core Design
+
+Date: 2026-11-12
+Status: Approved section by section during brainstorming (scope, actions, prevention, rule format, tamper resistance, test bar, approach, and design sections 1–4).
+Parent: `2026-11-03-aios-vision.md` (§4 Sentinel preview). Builds on `2026-11-03-base-iso-design.md`.
+
+## 1. Goal
+
+An always-on host defense daemon, `sentineld`, that detects remote access trojans and intrusions on an AIOS host with eBPF, can stop them in the kernel before they act, and protects itself from being killed or blinded.
+
+1. **See:** process execution, network connects and listeners, access to camera, microphone and input devices, ptrace, module and BPF loads, DNS queries.
+2. **Decide:** declarative rules in the manifest, plus built-in detectors for C2 beacons and DNS tunnels.
+3. **Act:** per rule, `alert`, `deny` (BPF-LSM refuses the syscall), `freeze` (quarantine cgroup, network cut) or `kill`.
+4. **Resist tampering:** a root process can't kill, ptrace or blind `sentineld` within a boot. If it stops anyway, the kernel falls back to a narrow lockdown until it returns.
+5. **Report:** a tamper-evident local alert log, the journal, the TTY, and a varlink API for the later Cockpit.
+
+Sentinel data never leaves the machine (vision §2).
+
+**Success criteria (v0.1):**
+
+- `make check` passes without root, now including the `sentinel/` workspace (unit tests, clippy, the kernel crate's build).
+- `make e2e` still passes (a)–(g) of the Base ISO spec with Sentinel enabled, and the Sentinel e2e (§14) passes: every gauntlet technique is detected with the expected rule and outcome, the Sliver implant is caught, every tamper attempt is refused or ends in lockdown, and a benign workload raises no alert of severity `medium` or above.
+
+**Out of scope (later Sentinel specs):**
+
+- **2b `rat-check` sweep:** persistence baseline/diff of `/persist`, `/home` and the manifest, YARA-X, abuse.ch IOC feeds, the cross-view hidden-process check, running processes whose executable was deleted after start.
+- **2c interactive:** app-firewall prompts for new outbound connections and live HUD indicators. Both need the Cockpit (sub-project 3).
+- **2d AI triage:** local-model incident summaries and multi-event correlation (sequences). Lands with the agent runtime (sub-project 4).
+- Screencast detection (needs the compositor), per-process DNS attribution.
+
+## 2. Threat model
+
+- **In scope:** code running on the host as the user or as root, delivered by any means (phishing download, malicious package, exploited service, physical USB): reverse and bind shells, fileless loaders, C2 implants that beacon, keyloggers and input injectors, camera and microphone spying, process injection, BPF rootkits, attempts to stop or blind Sentinel.
+- **Guarantee within one boot:** while Sentinel is enabled in the booted generation, no process, root included, can stop `sentineld`, detach its programs, load its own tracing or LSM BPF programs, or edit its alert log, without either being refused (critical alert) or triggering the lockdown (§8.3).
+- **Across reboots:** root can change the manifest and run `aios apply`, the legitimate path for any system change. Sentinel raises a critical alert whenever a newly built generation changes Sentinel's configuration (§11.3), and the next boot of the old generation still has the old rules.
+- **Not in scope:** a kernel exploit (an attacker in ring 0 wins), firmware and pre-boot attacks (Secure Boot and the TPM cover those, Base ISO §5.1), and hardware keyloggers.
+
+## 3. Architecture
+
+```
+manifest repo (git)                                  generation /etc (read-only snapshot)
+ [sentinel] + sentinel/rules/*.toml ── plan/apply ──▶ /etc/aios/sentinel/{sentinel.toml,rules.d/}
+                                                         │ at boot, or LoadGeneration after apply
+ kernel (pinned in /sys/fs/bpf/aios-sentinel/)           ▼
+ ┌ sentinel-ebpf (Aya) ──────────────────────┐ ringbuf ┌ sentineld (root, Rust) ──────────────┐
+ │ observe: exec/fork/exit, connect, listen, │ ──────▶ │ process table (events + /proc scan)  │
+ │          sensitive opens, ptrace, bpf, …  │         │ rule engine: kernel tables + user    │
+ │ enforce: LSM deny for kernel-side rules   │ ◀────── │ detectors: beacon, DNS tunnel        │
+ │ guard:   LSM self-guard                   │  maps   │ actions: freeze / kill / net cut     │
+ │ heartbeat check ⇒ lockdown                │         │ alert store (hash-chained JSONL)     │
+ └───────────────────────────────────────────┘         │ varlink io.aios.Sentinel             │
+ systemd-resolved Monitor (varlink) ── query names ───▶ └──────────┬───────────────────────────┘
+                                             `sentinel` CLI · journal · TTY broadcast · Cockpit (later)
+```
+
+### 3.1 Code layout (`sentinel/`, its own Cargo workspace)
+
+A separate workspace, because the kernel crate needs a nightly toolchain and the `bpfel-unknown-none` target, which the `aios-cli` workspace must not pick up.
+
+| Crate | Purpose | Depends on |
+|---|---|---|
+| `sentinel-common` | `no_std` event structs, map keys and values, flags shared by kernel and user space | — |
+| `sentinel-ebpf` | The Aya kernel programs (§4, §8). Nightly, `bpf-linker`, CO-RE via BTF, so one object runs on `linux-cachyos` and `linux-cachyos-lts` | `sentinel-common`, `aya-ebpf` |
+| `sentinel-rules` | TOML schema, validation, compilation into kernel tables and user-space matchers. Pure: no I/O, no clock | `sentinel-common` |
+| `sentinel-detect` | Beacon and DNS-tunnel detectors. Pure, time passed in | — |
+| `sentineld` | The daemon: loads and pins programs, reads the ring buffer, keeps the process table, runs rules and detectors, acts, stores alerts, serves varlink. The kernel object is embedded at build time | all of the above, `aya`, `tokio`, a varlink crate (`zlink` or equivalent) |
+| `sentinel` | The CLI, a varlink client; `rules check` validates offline | `sentinel-common`, `sentinel-rules` |
+| `xtask` | Builds the kernel object, then the user-space crates | — |
+
+`aios-cli` path-depends on `sentinel-rules` so `aios plan` validates rules before anything is built (§11.2).
+
+The kernel side is Rust (Aya). If one program can't be expressed in Aya, that program alone may be written in C and loaded with libbpf-rs; the plan must name it and say why.
+
+## 4. Sensors
+
+One BPF ring buffer (8 MiB) carries fixed-size events defined in `sentinel-common`. A per-CPU drop counter counts events the ring buffer refused; `sentineld` reports any increase as a `sensor-overflow` alert (flooding the sensor is a blinding technique).
+
+| Event | Hook | Captured | Filtered in the kernel |
+|---|---|---|---|
+| `exec` | `tp_btf/sched_process_exec`, LSM `bprm_check_security` | pid, ppid, uid/euid, cgroup id, exe path, first 256 bytes of argv, flags: `memfd`, `deleted` (link count 0), `outside_usr` (the file's mount is not the read-only `/usr`), `stdio_socket` (fd 0, 1 or 2 is a socket), `env_ld` (`LD_PRELOAD` or `LD_LIBRARY_PATH` in the first 4 KiB of the new environment) | — |
+| `fork`, `exit` | `tp_btf/sched_process_fork`, `sched_process_exit` | pid, ppid, exit code | — |
+| `connect` | LSM `socket_connect` | pid, family, protocol, destination address and port | AF_UNIX and loopback skipped |
+| `listen` | LSM `socket_listen` | pid, local address and port | AF_UNIX skipped |
+| `open` | LSM `file_open` | pid, path, access mode, device class | Only device classes (camera: V4L2 major 81; mic: ALSA capture PCMs `/dev/snd/pcmC*D*c`; input: evdev major 13; `uinput`; `hidraw`) and Sentinel's own files |
+| `write_refused` | `fexit/do_filp_open` returning `-EROFS` with write intent | pid, path as passed, dirfd; `sentineld` resolves it against the process's cwd or dirfd | Only `-EROFS` with `O_WRONLY`, `O_RDWR`, `O_CREAT` or `O_TRUNC`. A write to a read-only bind (the manifest-managed home targets of Base ISO §4.4) fails in the VFS before any LSM hook runs, so `file_open` never sees it |
+| `memfd` | tracepoint `syscalls/sys_enter_memfd_create` | pid, name, flags | — |
+| `ptrace` | LSM `ptrace_access_check` (also covers `/proc/<pid>/mem` and `process_vm_*`) | tracer, tracee, mode | Self-access skipped |
+| `module` | LSM `kernel_read_file`, `kernel_load_data` | pid, file, type | Module loads only |
+| `bpf` | LSM `bpf`, `bpf_prog_load` | pid, command, program type | — |
+| `signal` | LSM `task_kill` | sender, target, signal | Only signals to `sentineld` |
+| `dns` | systemd-resolved `io.systemd.Resolve.Monitor` (varlink, user space) | query name, type, response code | Host-level: no pid in v0.1 |
+
+At start, `sentineld` builds the process table from `/proc`, then keeps it up to date from `exec`, `fork` and `exit`. Each entry keeps its ancestor chain, unit (from the cgroup) and the last 20 events of its tree for alert context. Raw events live only in memory, in a ring of about five minutes, and are never written to disk.
+
+## 5. Rules
+
+### 5.1 Location and format
+
+Rules are TOML files in the manifest repo, under the directory `[sentinel] rules` names (default `sentinel/rules/`). `aios apply` renders them into the generation as `/etc/aios/sentinel/rules.d/*.toml`, so they are versioned, reviewed through `aios plan`, and rolled back with the generation.
+
+```toml
+[[rule]]
+id       = "exec-memfd"                  # unique, [a-z0-9-]+
+desc     = "Fileless execution from a memfd"
+on       = "exec"                        # exec | connect | listen | open | write_refused | memfd | ptrace | module
+severity = "critical"                    # info | low | medium | high | critical
+action   = "deny"                        # alert | deny | freeze | kill
+mode     = "enforce"                     # enforce | audit (default enforce)
+match    = { exe_memfd = true }
+
+[[rule]]
+id       = "reverse-shell"
+on       = "exec"
+severity = "high"
+action   = "freeze"
+match    = { exe = ["/usr/bin/{bash,sh,zsh,dash}", "/usr/bin/python3*"], stdio_socket = true }
+except   = { ancestors = ["/usr/bin/sshd"] }
+```
+
+- `match`: every listed predicate must hold. A list value matches if any element does.
+- `except`: the rule does not fire if any listed predicate holds.
+- `window = { count = 5, within = "60s", by = "exe" }` (optional): fire only when `count` matching events with the same `by` key (`exe`, `uid`, `unit` or `dest`) occur within `within`. Windows make a rule user-space only (§5.3).
+- `mode = "audit"`: the action is not taken. The alert says what would have happened (`outcome = "would-deny"` and so on). New rules can be trialed this way.
+- Rule files that fail to parse, unknown keys, duplicate ids, predicates that don't apply to the rule's `on`, empty matches, and globs that don't compile are errors.
+
+### 5.2 Predicates
+
+| Predicate | Applies to | Meaning | Kernel-evaluable |
+|---|---|---|---|
+| `exe_memfd`, `exe_deleted`, `exe_outside_usr`, `stdio_socket`, `env_ld` | exec | The flags of §4 | yes |
+| `exe_on` | exec | The executable lives on one of these mount points (matched by mount identity, not path text, so symlinks and renames can't dodge it) | yes |
+| `uid` | all | Real uid, or a list, or `"user"` (≥ 1000) / `"system"` (< 1000) | yes |
+| `dest` | connect | CIDR list | yes |
+| `port` | connect, listen | Port list or ranges | yes |
+| `listen_scope` | listen | `non-loopback` | yes |
+| `device` | open | `camera`, `mic`, `input`, `uinput`, `hidraw` | yes |
+| `ptrace_target` | ptrace | `other-uid`, `non-descendant`, `any` | yes |
+| `exe` | all | Glob on the resolved executable path | no |
+| `argv` | exec | Glob on the joined argv | no |
+| `parent`, `ancestors` | all | Glob on the parent's / any ancestor's executable | no |
+| `unit` | all | Glob on the systemd unit of the process's cgroup | no |
+| `path` | open, write_refused | Glob on the opened path | no |
+
+### 5.3 Kernel rules and user-space rules
+
+`deny` must be decided synchronously inside the LSM hook. So:
+
+- A rule whose `match` and `except` use only kernel-evaluable predicates and has no `window` is a **kernel rule**. `sentinel-rules` compiles it into map entries the hook programs evaluate. A kernel rule may have any action.
+- Every other rule is a **user-space rule**, evaluated by `sentineld` on the event. Its action may be `alert`, `freeze` or `kill`. `action = "deny"` on a user-space rule is a validation error that names the predicate that needs user space.
+
+Kernel rules also emit their event with the verdict, so the alert carries full context from user space.
+
+### 5.4 Built-in detectors
+
+Configured in `[sentinel.beacon]` and `[sentinel.dns_tunnel]` (§11.1). Each has a `severity` and an `action` (`alert`, `freeze` or `kill`; default `alert`).
+
+- **beacon:** per (executable, destination address, port), the intervals between connects over a sliding hour. Fires when there are at least `min_connects` (default 6) and the coefficient of variation of the intervals is at most `max_cov` (default 0.2, so up to about 20 % jitter is still periodic). `allow` lists destinations (CIDRs) and executables that are never reported (NTP, mirror checks, the resolver).
+- **dns_tunnel:** per registered domain (public-suffix aware), from the resolved monitor: labels at least `label_len` long (default 20) with Shannon entropy above `entropy` bits per character (default 3.5), or more than `unique_per_min` distinct subdomains per minute (default 30). Host-level: the alert names the domain, not a process.
+
+### 5.5 Default rule pack
+
+Shipped in the default manifest as `sentinel/rules/default.toml` (copied by the installer like the rest of the defaults).
+
+| id | on | match (except) | action | mode | severity |
+|---|---|---|---|---|---|
+| `exec-memfd` | exec | `exe_memfd` | deny | enforce | critical |
+| `exec-deleted` | exec | `exe_deleted` | deny | enforce | high |
+| `exec-shm` | exec | `exe_on = ["/dev/shm"]` | deny | enforce | high |
+| `exec-tmp` | exec | `exe_on = ["/tmp", "/var/tmp"]` | deny | audit | medium |
+| `reverse-shell` | exec | shells and interpreters with `stdio_socket` (ancestors `sshd`) | freeze | enforce | high |
+| `ld-preload` | exec | `env_ld` | alert | — | medium |
+| `ptrace-other` | ptrace | `ptrace_target = "non-descendant"` (exe: debuggers `/usr/bin/{gdb,lldb,strace}`) | alert | — | high |
+| `camera-open` | open | `device = "camera"` | alert | — | low |
+| `mic-open` | open | `device = "mic"` (exe: `pipewire`, `wireplumber`) | alert | — | low |
+| `input-read` | open | `device = "input"` (exe: `systemd-logind`, the compositor once there is one) | alert | — | high |
+| `uinput-open` | open | `device = "uinput"` | alert | — | high |
+| `module-load` | module | any | alert | — | medium |
+| `user-listener` | listen | `uid = "user"`, `listen_scope = "non-loopback"` | alert | — | medium |
+| `persistence-write` | write_refused | `path` is one of the manifest-managed home targets (Base ISO §4.4; `sentineld` fills the list from the rendered home binds) | alert | — | medium |
+
+`kernel.yama.ptrace_scope = 1` (Base ISO §5.2) already limits ptrace to descendants for non-root; `ptrace-other` catches root and the debugger exceptions.
+
+## 6. Actions
+
+- **deny:** the LSM hook returns `-EPERM`. The event carries the verdict and becomes an alert with `outcome = "denied"`.
+- **freeze:** `sentineld` takes the process and all its descendants from the process table, creates `/sys/fs/cgroup/aios-sentinel.slice/q-<alert-id>/`, writes each pid to its `cgroup.procs`, rescans until no new descendant appears, and sets `cgroup.freeze = 1`. The cgroup id goes into the `quarantine` map: LSM `socket_connect` and `socket_sendmsg` deny for it, and its existing TCP and UDP sockets are destroyed (`bpf_sock_destroy` from a socket iterator). The original cgroup of each process is recorded. A sibling process can't thaw it, unlike `SIGSTOP`.
+- **kill:** the same move, then `cgroup.kill = 1`, which kills the tree atomically even while it forks.
+- **release** (`sentinel quarantine release <id>`, root): unfreeze, remove from the `quarantine` map, move the processes back to their recorded cgroups. **kill** (`sentinel quarantine kill <id>`): `cgroup.kill = 1`.
+- **Never acted on:** PID 1, `sentineld`, `systemd-journald`, kernel threads, and units matching `never_act_on`. A rule that hits one alerts with `outcome = "suppressed"`.
+- **Storm brake:** more than 5 automatic freezes or kills within a minute (configurable) and further hits only alert (`outcome = "braked"`), with a critical alert when the brake engages. A bad rule can't freeze the whole system.
+- A failed action (a write to the cgroup filesystem fails, say) is a critical alert naming the error. The process is then neither frozen nor killed.
+
+## 7. Process table and context
+
+`sentineld` resolves for each event: executable path, argv, uid, unit (parsed from the cgroup path), parent and ancestor chain up to PID 1. User-space rules and detectors see the resolved event. Alerts include the ancestor chain and the last 20 events of the process tree (connects, opens, execs) as context.
+
+## 8. Self-guard and lockdown
+
+### 8.1 Pinning and lifetime
+
+Programs, links and maps are pinned under `/sys/fs/bpf/aios-sentinel/`. A restarted `sentineld` reuses the pins instead of detaching and reattaching, so a restart leaves no gap. bpffs is a tmpfs: every reboot starts with nothing loaded, and nothing is enforced before `sentineld` first starts.
+
+### 8.2 Self-guard (always on while Sentinel is enabled)
+
+| Hook | Refuses |
+|---|---|
+| `task_kill` | Any user-sent signal to `sentineld`'s threads, except from PID 1 and from `sentineld` itself (kernel-generated signals don't pass this hook) |
+| `ptrace_access_check` | `PTRACE_MODE_ATTACH` on `sentineld` from anyone; `PTRACE_MODE_READ` (`/proc/<pid>/exe`, `environ`, `mem` reads) except from PID 1 and `systemd-journald`, which read process metadata for the journal |
+| `bpf`, `bpf_prog_load` | Loading programs of type kprobe, tracepoint, raw tracepoint, tracing (fentry/fexit/iter), LSM, perf event or extension, except by `sentineld`, PID 1 (systemd's `RestrictFileSystems=` is an LSM program) and the executables in `bpf_loaders`. Cgroup and socket-filter programs stay allowed for everyone (systemd's `IPAddressDeny=`, `DevicePolicy=`, socket filters). Also any `BPF_LINK_DETACH`, `BPF_*_GET_FD_BY_ID` or map update aimed at Sentinel's objects from another process |
+| `file_open`, `inode_unlink`, `inode_rename`, `path_truncate` | Writing, renaming, truncating or unlinking anything under `/sys/fs/bpf/aios-sentinel/` or `/var/log/aios/sentinel/`, except by `sentineld` |
+
+Every refusal is a critical alert with the actor's process tree. The unit adds `RefuseManualStop=yes`, `Restart=always`, `RestartSec=1` and `OOMScoreAdjust=-1000` (§11.4).
+
+**Known limit:** PID 1 may still signal `sentineld` (`systemctl kill`). The lockdown covers that case.
+
+### 8.3 Heartbeat lockdown
+
+- `sentineld` writes the monotonic clock (ns, the clock `bpf_ktime_get_ns` reads) into the `heartbeat` map every second.
+- Every enforcement hook first checks `ktime - heartbeat > lockdown_after` (default 5 s, allowed 2–30 s). No BPF timer is involved: the check runs lazily on each hook call.
+- While stale, the lockdown is on:
+  - `socket_connect` is denied for everything but AF_UNIX and loopback;
+  - `bprm_check_security` is denied for executables not on the read-only `/usr`.
+  - `/usr` programs still run, so a TTY login and recovery work. Self-guard and kernel rules stay in force.
+- Lockdown denials are counted per hook in a pinned map. The next `sentineld` reports the gap's length and the counts as a critical alert, then resumes the heartbeat, which ends the lockdown.
+- Before the first heartbeat of a boot there is no lockdown (nothing is loaded). If `sentineld` keeps crashing until systemd's start limit, the lockdown stays on for the rest of that boot. Recovery: reboot, and boot the previous generation if the new one's rules are at fault. The health check (§11.5) already makes that automatic for a generation whose Sentinel never starts.
+
+## 9. Alerts
+
+```json
+{"id":"01JC…","ts":"2026-11-12T16:42:51.123Z","rule":"reverse-shell","severity":"high",
+ "action":"freeze","mode":"enforce","outcome":"frozen",
+ "process":{"pid":4242,"exe":"/usr/bin/bash","argv":"bash -i","uid":1000,"unit":"session-2.scope"},
+ "ancestors":[{"pid":4100,"exe":"/home/user/Downloads/x"},{"pid":1,"exe":"/usr/lib/systemd/systemd"}],
+ "event":{"on":"exec","stdio_socket":true},"context":[…],
+ "prev_hash":"9f2c…","hash":"51ab…"}
+```
+
+- `id` is a ULID. `hash` = SHA-256 over the record without `hash`, in canonical JSON (sorted keys, no whitespace), which includes `prev_hash`. The first record of a fresh store chains from 64 zeros.
+- Store: `/var/log/aios/sentinel/alerts.jsonl` (`/var/log` is persistent, Base ISO §2). It rotates at 64 MiB to `alerts.<n>.jsonl`, and the new file's first record chains from the old file's last hash. `sentinel verify` checks the whole chain. Self-guard keeps other writers out (§8.2).
+- Journal: each alert is also logged (`SYSLOG_IDENTIFIER=sentineld`, `PRIORITY` from severity: critical 2, high 3, medium 4, low 5, info 6, `AIOS_SENTINEL_ALERT=<id>`).
+- `high` and `critical` alerts are also written to every logged-in TTY (wall-style). The Cockpit replaces this later.
+
+## 10. Interfaces
+
+### 10.1 varlink `io.aios.Sentinel`
+
+Socket `/run/aios-sentinel/io.aios.Sentinel`. The peer's credentials (`SO_PEERCRED`) decide access: root and the `wheel` group may read, only root may change anything.
+
+| Method | Access | |
+|---|---|---|
+| `Status` | read | Version, programs attached, heartbeat age, lockdown state and counts, rules loaded (by kind and mode), loaded generation, ring buffer drops, quarantines |
+| `ListAlerts(since?, min_severity?, limit?)`, `GetAlert(id)` | read | |
+| `WatchAlerts` | read | Streams new alerts (`more: true`); the Cockpit's feed |
+| `ListQuarantine` | read | |
+| `Release(id)`, `Kill(id)` | root | §6 |
+| `LoadGeneration(gen, files)` | root | §11.3 |
+| `VerifyChain` | read | §9 |
+
+### 10.2 CLI `sentinel`
+
+`sentinel status` · `sentinel alerts [--since 1h] [--min high] [--json]` · `sentinel show <id>` · `sentinel watch` · `sentinel quarantine list|release <id>|kill <id>` · `sentinel rules list` · `sentinel rules check <dir>` (offline, the same validation as `aios plan`) · `sentinel verify`. Mutating commands need `run0`.
+
+## 11. Base ISO integration
+
+### 11.1 Manifest
+
+```toml
+[sentinel]
+enable         = true
+rules          = "sentinel/rules"      # directory in the manifest repo
+lockdown_after = "5s"
+storm_brake    = 5                      # automatic freezes/kills per minute
+never_act_on   = ["systemd-*.service", "dbus-broker.service"]
+bpf_loaders    = []                     # executables that may load tracing/LSM BPF besides sentineld
+
+[sentinel.beacon]
+min_connects = 6
+max_cov      = 0.2
+allow        = ["9.9.9.9/32", "149.112.112.112/32", "1.1.1.1/32"]
+
+[sentinel.dns_tunnel]
+label_len      = 20
+entropy        = 3.5
+unique_per_min = 30
+```
+
+The section is optional. Without it, Sentinel is enabled with these defaults. `aios-manifest` validates the section; `sentinel-rules` validates the rule files.
+
+### 11.2 `aios plan`
+
+Rule validation errors fail the plan like any manifest error. The diff prints a Sentinel summary: rules added, removed and changed, naming changed fields (`reverse-shell: action freeze → kill`), and any change to the `[sentinel]` section. Disabling Sentinel (`enable = false`) prints a warning, like `lockdown = "none"` does.
+
+### 11.3 `aios apply` and rendering
+
+- The renderer writes `/etc/aios/sentinel/sentinel.toml` (the `[sentinel]` section, resolved with defaults) and copies the rule files to `/etc/aios/sentinel/rules.d/`. Both are managed files of the generation.
+- After a generation is built, `aios apply` calls `LoadGeneration(gen, files)` with those files as read from the new generation. `sentineld` validates them; if valid it swaps the kernel tables and user-space rules atomically, records the generation, and raises a critical alert "Sentinel configuration changed by gen-N (manifest commit X)" with the diff summary. If invalid it keeps the current rules, alerts, and returns the error, which `aios apply` prints as a warning (the generation is still built). If `sentineld` isn't running, `aios apply` warns and the rules take effect at the next boot.
+- `enable = false` and changes to `lockdown_after` take effect only after a reboot into that generation; the apply-time alert still fires.
+
+### 11.4 Package and unit
+
+- `packaging/aios-sentinel/PKGBUILD` builds the workspace (`cargo xtask build --release`) and installs `/usr/bin/sentineld`, `/usr/bin/sentinel` and `/usr/lib/systemd/system/aios-sentinel.service`. Added to the Makefile `PACKAGES` and to the AIOS core package set; the unit joins the services AIOS always enables.
+- Build host needs: the nightly toolchain pinned by `sentinel/rust-toolchain.toml` (with `rust-src`) and `bpf-linker` at a pinned version. `make tools` installs both without root (`rustup toolchain install`, `cargo install --locked`).
+- `aios-sentinel.service`: `Type=notify` (ready once programs are attached and the first heartbeat is written), `DefaultDependencies=no`, `After=local-fs.target`, `Before=sysinit.target network-pre.target`, `Wants=network-pre.target`, `RefuseManualStop=yes`, `Restart=always`, `RestartSec=1`, `OOMScoreAdjust=-1000`, `WantedBy=sysinit.target`. Starting before the network and before any login means a home-directory autostart is watched from its first instruction.
+- `/var/log/aios/sentinel/` is created by `sentineld` (mode 0700). The unit sets no `LogsDirectory=`: that adds `Requires=` on the mount of `/var/log`, whose stop at every shutdown reached the unit (S5 §4.5).
+
+### 11.5 Health check
+
+`aios-health.sh` gains one check: when `/etc/aios/sentinel/sentinel.toml` has `enable = true`, `aios-sentinel.service` must be active and `/run/aios-sentinel/state` must read `ok` (`sentineld` writes `ok` or `degraded` there once it is ready, §12). `aios-health.service` is ordered `After=aios-sentinel.service`. A generation whose Sentinel can't start (bad rules, failed program load) therefore fails its health check, and the existing three-boot fallback (Base ISO §3) returns to the previous generation.
+
+## 12. Error handling
+
+| Failure | Behaviour |
+|---|---|
+| BTF or BPF-LSM missing, or the kernel object fails to load | `sentineld` exits with the verifier or loader error. Nothing is pinned, so there is no lockdown. systemd retries; the health check fails the generation (§11.5) |
+| LSM programs fail to attach, tracing programs work | Degraded observe-only mode: `Status` and the journal say so, a critical alert is raised, no `deny`, no self-guard, no lockdown. The health check counts degraded as failed |
+| Rules invalid at boot (can't pass `aios plan`, but a hand-edited runtime `/etc` could) | Exit with the validation error; same path as a load failure |
+| Rules invalid at `LoadGeneration` | Keep the current rules, alert, return the error (§11.3) |
+| Ring buffer full | Events dropped in the kernel, counted, `sensor-overflow` alert. Kernel rules and self-guard are unaffected (they decide in the hook) |
+| User space falls behind | Oldest context events are dropped first; the kernel is never blocked |
+| Action fails | Critical alert with the error (§6) |
+| Alert store can't be written (disk full) | Alerts still go to the journal and the TTY; `Status` reports the store as failing; critical alert once the store works again |
+| resolved monitor unavailable | DNS detection off, `Status` says so, retried every 30 s |
+
+## 13. Resource budget
+
+Measured on the e2e VM (4 GiB RAM) after the gauntlet: `sentineld` idle CPU below 1 % of one core averaged over 60 s, RSS at most 64 MiB, ring buffer 8 MiB, context ring at most 32 MiB. The e2e asserts the CPU and RSS limits.
+
+## 14. Testing
+
+| Layer | Tooling | What |
+|---|---|---|
+| Rust unit | `cargo test` in `sentinel/` (no root) | `sentinel-rules`: every validation error, kernel/user classification, compilation into map entries, match semantics on synthetic events, `except` and `window`. `sentinel-detect`: beacon on synthetic timelines (periodic, jittered, random, too few), DNS entropy and rate. `sentineld` logic behind a `Kernel` trait (maps, ring buffer, cgroupfs) with a fake, as `aios-exec` does with its `Runner`: process table upkeep, rule dispatch, freeze/kill/release sequences, storm brake, protected processes, `LoadGeneration` swap and rejection, heartbeat writes, alert chain, rotation and `verify` |
+| Kernel build | `cargo xtask build` in `make check` | The kernel object builds; the verifier only runs in the VM |
+| `aios-cli` | existing golden tests | `[sentinel]` validation, rule-file validation through `sentinel-rules`, plan diff summary, rendered `/etc/aios/sentinel/`, the `LoadGeneration` call after apply (fake runner) |
+| Shell | bats | `aios-health.sh` with Sentinel enabled/disabled, active/inactive/degraded |
+| E2E | `tests/e2e/test_sentinel.py`, a suite of its own on a fresh install (`make e2e` after the Base ISO tests, `make e2e-gauntlet` alone) | below |
+
+**E2E gauntlet** (S5 §4). `tests/e2e/test_sentinel.py` is a suite of its own: it installs the newest ISO into a VM of its own (`build/e2e/gauntlet/`, with a virtio keyboard and a QMP socket), attaches a read-only CD-ROM image (xorriso) holding static test helpers built on the host, the simulated beacon and guest drivers, and runs every row in that installation. Each row asserts its alert by rule id and its own pid or token, after a cursor, and its effect; after every row until the SysRq row the daemon it started with must still run, never restarted. User rows run in a scope of the test user's own manager.
+
+| Technique | Expected |
+|---|---|
+| Quiet start: Secure Boot `enabled (user)`, lockdown `[integrity]`; a benign workload (`git clone` of the manifest repo, `journalctl`, `usbguard list-rules`) | no alert of severity `medium` or above in this boot |
+| memfd loader (`memfd_create` + `fexecve`) | `exec-memfd`, denied |
+| Binary copied to `/dev/shm` and run; the same inside `unshare -Urm` | `exec-shm`, denied |
+| Binary run from `/tmp`, from `/var/tmp`, from a btrfs subvolume nested under `/var/tmp` | `exec-tmp`, would-deny, still runs |
+| Unlinked `O_TMPFILE` executed through `/proc/self/fd` | `exec-deleted`, denied |
+| `bash -i` with stdio on a TCP socket to the host (`/dev/tcp`), and a Python pty shell | `reverse-shell`, frozen (no deadline: a scope); `release` and `kill` work |
+| `LD_PRELOAD=…` and `LD_AUDIT=…` (a library outside `/usr`) on `/usr/bin/true` | `ld-preload` |
+| Root ptrace attach to an unrelated process | `ptrace-other` |
+| Open `/dev/input/event*` (QEMU's virtio keyboard), `/dev/uinput` | `input-read`, `uinput-open` |
+| Listener on `0.0.0.0` as the user | `user-listener` |
+| Write through a symlink into `~/.config/autostart/` (a read-only bind) | `persistence-write` |
+| 50 high-entropy subdomain lookups, resolved pointed at a host stub | `dns-tunnel` |
+| Simulated beacon (a static binary from the repository, run from `/tmp`, one connect to the host every 5 s ± 10 %) | `exec-tmp` (would-deny) and the beacon detector; the host accepted ≥ 6 connections |
+| A `PrivateTmp=yes`, `ProtectSystem=strict` service: exec from its `/tmp`, from `/usr` | `exec-tmp` would-deny; nothing |
+| `modprobe` of a `/usr` module as root; a user's socket of an unloaded family | nothing; `module-autoload-user` |
+| A reverse shell as a `system.slice` service | frozen, killed at `service_freeze_timeout` (`quarantine-expired`) |
+| `sentinel load-generation` shortening `service_freeze_timeout`, lengthening `lockdown_after` | `(now)` and `(after reboot)`; `config-changed`; the next frozen service dies at the new timeout |
+| Refusal sweep (23 cases): `kill -9`; `systemctl kill -s KILL`/`TERM`; `systemctl stop` of the unit and its slice; `cgroup.kill`/`cgroup.freeze`/`memory.max` on its cgroup and slice; moving it; `oom_score_adj`; ptrace attach; a BPF fd by id; `BPF_OBJ_GET`; a kprobe load, and libbpf's two-instruction feature probe; bpffs unmount; a write to, a hardlink of, a bind-mount write into, and `chattr +i` on the alert store | each refused: with a critical `self-guard` alert (the ptrace attach `ptrace-other` too), the feature probe with a low `bpf-probe-refused`, the stops by systemd with none; the daemon untouched |
+| Budget, idle, after the beacon stops | CPU < 1 % of one core over 60 s; own memory (`RssAnon + RssShmem`) ≤ 64 MiB (§13, §17.11); `VmRSS` reported |
+| SysRq-i through QMP (`kernel.sysrq=64`), the restart held off 20 s | during the gap a connect to the host and an exec off `/usr` fail with EPERM and `/usr` runs in a namespace copy; systemd restarts the daemon; after the restart `unclean-restart` and `lockdown-gap` with both counts; `sentinel verify` passes |
+| Clean reboot, a probe outliving the daemon to `systemd-shutdown`'s broadcast | at ~1 s an exec off `/usr` and a connect succeed, at ~7 s both fail with EPERM; no exitrd; no stall; the next boot quiet |
+
+Nothing is fetched: the simulated beacon replaces the Sliver implant and its `make tools` download (S5 §0).
+
+## 15. Repository layout additions
+
+```
+AIOS/
+├─ sentinel/                     Cargo workspace (§3.1), rust-toolchain.toml, xtask/
+├─ manifest/sentinel/rules/      default.toml (§5.5)
+├─ packaging/aios-sentinel/      PKGBUILD
+├─ base/aios-health.sh           + Sentinel check (§11.5)
+└─ tests/e2e/                    test_sentinel.py, rows.py, hostnet.py, assets.py, gauntlet/ (src/: static helpers, drivers/: guest drivers)
+```
+
+## 16. Follow-ups (tracked, not blocking v0.1)
+
+1. 2b `rat-check` sweep, 2c firewall prompts and HUD, 2d AI triage and correlation (§1).
+2. Per-process DNS attribution (hook the resolver's peer, or parse DNS in `socket_sendmsg`).
+3. Screencast and screenshot detection once the compositor exists.
+4. Multi-event sequence rules (`exec` then `connect` then `open camera`).
+5. PID 1 signals to `sentineld` (§8.2 known limit): a systemd drop-in can't stop `systemctl kill`; a tighter answer needs knowing in the hook whether the system is shutting down.
+6. Signing `aios-sentinel` together with repo signing (Base ISO follow-up #2): until then a root compromise can plant a modified package in `/persist/aios/repo` for the next apply, which the apply-time alert would show.
+
+## 17. Implementation amendments
+
+Recorded during S1 (plan `docs/superpowers/plans/2026-11-13-sentinel-s1-core-crates.md`). These refine the design where the toolchain or the chosen crates differ from the original text; the guarantees of §1–§2 are unchanged.
+
+1. **CO-RE via C shims (§3.1, §4).** Rust eBPF cannot emit CO-RE relocations today (rustc has no `.BTF.ext` for `preserve_access_index`; rust#158412, aya#349). Kernel-struct field reads that must survive a kernel version change are done in a small C file (`sentinel-ebpf/c/`), compiled with `clang -target bpfel -O2 -g -emit-llvm` and linked by bpf-linker `--btf`; the Aya loader relocates it. Everything else stays Rust (Aya). This is the §3.1 "written in C … name it and say why" allowance. Verified working in a virtme-ng VM during S1 pre-work.
+
+2. **Socket destruction from user space (§6 freeze).** Aya exposes no socket-iterator program type, so the "`bpf_sock_destroy` from a socket iterator" step runs in `sentineld` instead: for each quarantined pid it enumerates sockets via `sock_diag` and destroys them with `SOCK_DESTROY` (`INET_DIAG_DESTROY`, present on the host kernel). The `socket_connect`/`socket_sendmsg` LSM deny for the quarantine cgroup still runs in the kernel, so no new connection is possible during the race.
+
+3. **`aya-build` instead of `cargo xtask build` for the package (§11.4).** The kernel object is built by an `aya-build` build-script step, so a plain `cargo build --release --locked` (what the PKGBUILD runs) produces everything. `xtask` is kept for the S2 VM tests, not the package build.
+
+4. **New predicate `any = true` (§5.2).** A rule that should match every event of its `on` (e.g. `module-load`) sets `any = true`. It is kernel-evaluable and satisfies the "empty match is an error" rule. Applies to all event kinds.
+
+5. **New predicate `managed_home = true` (§5.2, §5.5 `persistence-write`).** The protected home files are known only to `sentineld` (it fills the list from the rendered home binds). `managed_home = true` is a user-space predicate on `write_refused` that holds when the resolved path is one of them.
+
+6. **`exe_on` matches by mount id (§5.2).** Btrfs subvolumes share one `s_dev`, so `exe_on` is matched on the VFS mount's `mnt_id`, not on `s_dev` or path text. `sentineld` resolves each `exe_on` path to its mount at load time and warns when a path is not a mount point (the rule would then never match).
+
+Recorded during S3 (plan `docs/superpowers/plans/2026-11-13-sentinel-s3-daemon.md`).
+
+7. **No tokio, no varlink crate (§3.1).** `sentineld` is synchronous and thread-per-concern, and the varlink transport is implemented directly (`varlink.rs`, over `std::os::unix::net::UnixListener`). Reasons: the §10.1 access rule is per-peer (`SO_PEERCRED`, root versus `wheel`), which a service macro does not express; `WatchAlerts` needs raw `continues: true` framing; everything else the daemon does (cgroupfs writes, `/proc` reads, the alert store) is blocking; and the rest of AIOS (`aios-cli`) is synchronous. The §13 budget (RSS at most 64 MiB) is easier to hold without an async runtime. The wire protocol is unchanged, so `varlinkctl` and any varlink client still work.
+
+8. **`env_ld` and `stdio_socket` are user-space predicates (§5.2, §5.3).** S2 does not fill these two facts in the kernel (§17.7), so a rule matching only on them compiled to a kernel rule that could never fire — `ld-preload` in the default pack (§5.5) is exactly that, and §14 expects it to alert. `classify` now counts both as user-space, so such rules become user rules that `sentineld` evaluates after filling the facts from `/proc`. Consequence, by the existing §5.3 rule: `action = "deny"` together with only these predicates is now a validation error naming the predicate. No default-pack rule uses `deny` with them.
+
+9. **Alert context is a time-bounded global ring (§7).** "The last 20 events of the process tree" is served from one process-wide ring of recent events (5 minutes, capped at 200 000 entries, within the §13 budget), filtered to the tree at alert time, newest 20 kept. A per-tree ring would hold memory for every short-lived process.
+
+10. **TTY broadcast enumerates `/dev/pts/*` and `/dev/tty[1-12]` (§9).** There is no utmp reader in the dependency set; `sentineld` writes high and critical alerts to each of those that opens for writing. Equivalent to `wall` for the VM and the desktop case.
+
+11. **An exited process keeps its place in the ancestry (§7).** The process table keeps an exited pid as a tombstone while anything alive is still below it, rather than dropping it as the kernel's reparenting would. Matching the kernel is what creates a blind spot: fork, let the middle process exit, and the orphan has no `sshd` left in its chain, so `parent` and `ancestors` conditions stop matching and a `freeze` of the original process no longer takes it along. Tombstones are dropped as soon as their last descendant goes, so they are bounded by the live process count.
+
+12. **One lock order: daemon before kernel (§13).** Every thread that needs both the daemon state and the kernel handle takes them in that order. The ring drain and the varlink methods need the daemon first, so the heartbeat thread and the resolved monitor follow suit; taking the kernel first deadlocked the daemon in the VM, after exactly one `Status` call.
+
+13. **The exec path comes from `bprm`, not from `/proc` (§4, §5.2).** The exec hook runs at `bprm_check_security`, before the new image is installed, so `/proc/<pid>/exe` still names the *caller's* image: resolving an exec event's executable in user space matched every `exe` glob against the forking shell, and the `exe`-keyed rules of §5.5 (`reverse-shell` among them) could not fire. Verified in the VM, where every exec event resolved to `/usr/bin/bash`. A CO-RE shim (`shim_exec_path`) now reads `bprm->filename` into `ExecPayload::exe`, and `resolve` prefers it whenever the kernel supplied an absolute path, falling back to the process table for a relative one. This reverses the "S3 resolves exe/argv from /proc" note of §17.7 for `exe` only; argv still comes from `/proc`. The `freeze` VM scenario is keyed on `exe` and is the regression test.
+
+### 17.7 S2 outcomes (eBPF kernel object)
+
+Recorded at the end of S2 (plan `docs/superpowers/plans/2026-11-13-sentinel-s2-ebpf.md`). The kernel ABI S3 inherits is documented in `sentinel/crates/sentinel-ebpf/README.md`.
+
+**Deferred to S3 (`sentineld`):**
+
+- Exec `exe`/`argv` strings are **not** filled in-kernel; S3 resolves them from `/proc/<pid>/exe` and `/proc/<pid>/cmdline`. The kernel-critical facts (memfd, deleted, `exe_on` mount) are complete in the event header.
+- The `env_ld` / `stdio_socket` facts are computed in user space (S3) for the alert/freeze rules that use them.
+- Self-guard's BPF map-detach / `*_GET_FD_BY_ID` clause and the `SOCK_DESTROY` half of freeze (§17.2) are S3. S2 implemented the program-load self-guard (`bpf` LSM, `task_kill`, guarded-inode unlink/rename/truncate) and the QUARANTINE `socket_connect`/`socket_sendmsg` deny.
+
+**Settled implementation choices:**
+
+- `write_refused` uses `#[fexit(function = "path_openat")]` filtering on `-EROFS`. `do_filp_open` is not in this kernel's BTF, so it cannot be used.
+- Chained LSM verdicts (the previous program's return value) must be read as `i64`; a deny is detected by the sign of `-EPERM`.
+- `Lsm::load` takes the **kernel hook name** (e.g. `bprm_check_security`), not the program name.
+- `security_bpf` and `task_kill` are 4-argument hooks: the chained verdict is at `arg(4)`.
+- The kernel rule walk uses `bpf_loop`; an inlined matcher over `MAX_RULES` exceeded the verifier instruction limit.
+- Module loads on this kernel report `READING_MODULE_COMPRESSED = 7` for `.ko.zst`.
+- `exe_on` mount resolution requires an **exact** mount-point match (longest-prefix would map everything to `/`).
+- `UID_LITERALS` unused slots are padded with `u32::MAX` (an unwritten Array slot reads 0, which would match root).
+
+**Cleanups and unexercised paths for S3:**
+
+- An unused `shim_filename` dead-code warning remains in the eBPF build.
+- The `socket_sendmsg` quarantine deny and the "daemon can still write guarded files" path were not exercised in the VM suite (behavior is by construction, mirroring the tested `socket_connect` / self-guard paths).
+
+### 17.8 S3 outcomes (`sentineld` and the CLI)
+
+Recorded at the end of S3.
+
+**Settled implementation choices:**
+
+- The daemon is synchronous and thread-per-concern; the varlink transport is hand-written (amendment 7). Threads: ring drain (blocking `poll` on the ring fd), heartbeat (500 ms, which also refreshes the `Status` snapshot), varlink listener (one thread per client), resolved monitor.
+- Every kernel effect goes through the `Kernel` trait, so dispatch, actions, the alert chain and `LoadGeneration` are unit-tested on the host with `FakeKernel` (160 unit tests).
+- `env_ld` and `stdio_socket` moved to user space (amendment 8); `ld-preload` is a user rule now.
+- An exec event's executable comes from the kernel's read of `bprm->filename` (amendment 13); argv still comes from `/proc`.
+- Alert ids are ULIDs, and a freeze names its cgroup `q-<alert-id>`, so an alert and its quarantine share one identifier.
+- Alert context comes from one time-bounded ring filtered to the tree (amendment 9).
+- `SOCK_DESTROY` is issued over `NETLINK_SOCK_DIAG` after matching `/proc/<pid>/fd` socket inodes against a `sock_diag` dump, with a 500 ms receive timeout: the freeze runs while the event loop holds both locks, so an unanswered dump must not be able to wedge the daemon.
+- A failed action rolls back. A freeze that fails part-way unmaps, unfreezes, puts every moved pid back in its recorded cgroup and removes the quarantine cgroup before reporting, so §6's "neither frozen nor killed" also means "not left in a cgroup nothing has a record of".
+- `hdr.matched_rule` is a position in the kernel's `RULES` map, not an index into the source list; an alert names its rule through `KRule.index`.
+- `sentineld` takes `--no-enforce` and `--no-selfguard`, mirroring `ebpf-loadtest`. Both default to on; the VM gap scenario needs the self-guard opt-out, because with it on nothing may signal the daemon (§8.2).
+
+**Deferred to S4 and S5:**
+
+- The systemd unit, the PKGBUILD, the manifest `[sentinel]` wiring, the plan/apply rendering, the `LoadGeneration` call from `aios apply`, and the health check (all §11) are S4. `sentineld` already implements the daemon half of each: `Type=notify` readiness, `/run/aios-sentinel/state`, and the `LoadGeneration` varlink method.
+- `--home-binds` is a file of manifest-managed home targets; S4 renders it from the home binds so `managed_home` and `persistence-write` work (§5.5, amendment 5). Until then the list is empty and `persistence-write` cannot fire.
+- The resolved DNS monitor is implemented but exercised only by the S5 gauntlet; no VM scenario covers it.
+- §13's CPU and RSS numbers are not measured here; the assertions live in the S5 e2e, as §13 says.
+
+**Known gaps:**
+
+- PID 1 may still signal the daemon (§8.2 known limit, follow-up 5). The lockdown covers that case and the `lockdown_report` scenario proves it.
+- A `memfd` link cannot be pinned (aya gives no `FdLink` for a perf-event `TracePointLink`), so a restart that reuses the pins re-attaches that one program; the other 16 links survive untouched.
+
+### 17.9 S4 design decisions (Base ISO integration)
+
+Settled by brainstorming before S4 was planned. §11 specifies *what* the
+integration does; these record the three choices it leaves open, with the
+reasoning, so the plan does not relitigate them.
+
+1. **`aios-manifest` links `sentinel-rules` directly.** The `[sentinel]`
+   section is modelled by reusing `sentinel_rules::config::SentinelConfig`,
+   and rule files are validated at plan time through
+   `sentinel_rules::{config::validate, load_dir}` — a path dependency across
+   the two workspaces. §11.2 requires rule errors to fail the plan, which
+   rules out leaving rule validation to apply time, and one validator means
+   `aios plan` reports exactly what the daemon would. Verified before
+   choosing: `cargo +stable check -p sentinel-rules` passes, so the crate
+   does not drag `sentinel`'s pinned nightly into `aios-cli`. It does add
+   globset, ipnet and psl to the CLI's dependency set.
+
+2. **One varlink client, in `sentinel/crates/sentinel-client`.** The framing
+   and call logic S3 wrote in the CLI moves into its own crate, used by both
+   the `sentinel` CLI and `aios-exec`. `aios apply` has to distinguish the
+   three §11.3 outcomes — rules rejected, daemon absent, success with a change
+   summary — which a shell-out would have to recover from exit codes or
+   stdout; a typed client returns them directly, and the wire format then has
+   a single implementation that cannot drift between the two callers.
+
+3. **S4 is one stage covering all of §11.** The manifest section, the plan
+   diff, the renderer, the `LoadGeneration` call, the package, the unit and
+   the health check all serve one outcome: a generation carries its Sentinel
+   configuration, and a generation whose Sentinel cannot start fails its
+   health check and rolls back. Splitting them would ship a unit with nothing
+   rendering its config, or rendering with nothing running it.
+
+### 17.10 S4 outcomes (Base ISO integration)
+
+Recorded at the end of S4. Where S4 differs from its plan, the reason is the evidence named here.
+
+**Settled implementation choices:**
+
+- The `[sentinel]` section is `Option<Sentinel>` on `Manifest`, wrapping `sentinel_rules::config::SentinelConfig`, so the section has one definition. Absent means the §11.1 defaults, whose rule directory `sentinel/rules` must exist in the manifest repo. The installer copies the whole default manifest tree, so a new install has it; an older repo gets an error with a hint to copy the default pack from `/usr/share/aios/defaults/manifest/sentinel/rules`.
+- Validation runs in `aios-manifest`'s `Validator`: the section's own problems, then `load_dir`, then `compile_all`, so a rule set that does not fit the kernel tables fails the plan exactly as it would fail the daemon. Errors are positioned at the `[sentinel]` header (line 1 when the section is absent). `rules` must stay inside the repo. `[files]` may not write at or under `/etc/aios/`, which is entirely aios-owned; before this an `[files]` entry could place an unvalidated or symlinked rule file in `rules.d`. The core units (`aios-health.service`, `aios-sentinel.service`) may not be disabled or masked in `[services]`; turning Sentinel off is `[sentinel] enable = false`.
+- The renderer writes three managed files: `/etc/aios/sentinel/sentinel.toml`, serialised from the same type the daemon parses (the renderer's test asserts the round trip; its `rules` value is the repo-relative manifest value, which the daemon ignores because `--rules` names the rendered directory); `/etc/aios/sentinel/rules.d/*.toml`; and `/etc/aios/sentinel/home-binds`, one managed home target per line with directories keeping a trailing `/`. The plan omitted the last one although §17.8 assigned it to S4; without it `persistence-write` could not fire. Because persistence means creating a new file inside a bound directory, `HomeBinds` matches a directory entry by prefix. `MANAGED_FILES` lists all three because the desired map's keys build it.
+- The `aios plan` Sentinel section reuses `sentinel_rules::diff`: rule lines such as `r: action freeze → kill` (a Unicode arrow) and config lines `[sentinel] storm_brake 5 → 9 (after reboot)`, worded exactly as the daemon's alert. The old side is read from the booted generation's `managed-files` list, because the probe has no directory listing. `enable = false` adds a warning.
+- One predicate, `sentinel_rules::is_rule_file_name` (`<stem>.toml`, no `/`, not hidden), decides what a rule file is in the daemon, the plan, the apply capture and the client. `load_dir` loads only regular files of at most 1 MiB, so a symlink to `/dev/zero` cannot stall it.
+- `sentinel-client` is the only implementation of the wire format. It returns error replies rather than interpreting them, so the CLI and `aios apply` word them for their own readers, and it bounds a call with `set_timeout`.
+- **`LoadGeneration` carries the files, not a path** (§10.2's `LoadGeneration(gen, files)`). The plan passed `dir = /etc/aios/sentinel/rules.d`, which names the *booted* generation's rules; and `aios apply` runs in a private mount namespace, so no path into the new generation is visible to `sentineld` at all. `aios apply` captures the rendered rule files and `sentinel.toml` from its desired map at render time and, after the commit point, sends `{gen, files, config, commit}`. All four outcomes — swapped (each change printed), rejected, not running, no answer within 30 s — are warnings on `ApplyOutcome`, never apply failures. The call is skipped during bootstrap, and made even when the new manifest disables Sentinel, so the running daemon records the change; a disabled generation with no daemon running adds no warning. The daemon keeps `dir` as a fallback for the new `sentinel load-generation` command.
+- The daemon diffs the incoming config against the last one it saw and reports the changes, but applies none of them live in this version: they take effect after a reboot into the generation. The critical `config-changed` alert fires only when the rules or the config changed, and names the generation and the manifest commit; before this, every apply raised it.
+- A rule swap replaces every kernel table exactly. S3's loader OR-ed `MOUNTS` slot bits without deleting old ones and left `CIDRS`/`PORTS` tails marked used, which S4 made reachable on every apply: adding one earlier-sorting `exe_on` rule shifted the slots so that `exec-shm`'s deny matched `/tmp`. The planner now computes every map's full contents, checks every capacity before the first write, and the apply sets `RULE_COUNT = 0` first and the new count last; a failed write leaves kernel rules off and says so. The VM scenario `rule_swap_mounts` reproduces the stale-slot deny and fails on the old loader.
+- The unit uses `AssertPathIsMountPoint=/sys/fs/bpf`, not `Requires=sys-fs-bpf.mount`: PID 1 mounts bpffs as an API filesystem and exposes no mount unit for it, so the `Requires=` would have failed every boot. A disabled `sentineld` sends `READY=1` and exits 3, which the unit lists in `SuccessExitStatus=` and `RestartPreventExitStatus=`; under `Type=notify` and `Restart=always` an early exit 0 would have been a restart loop and a failed unit. `ExecStart` passes `--home-binds`. The unit is a core unit, enabled even in a generation that disables Sentinel, because the config is read at boot.
+- `aios-sentinel` is in the Makefile's `PACKAGES` and in `CORE_PACKAGES`. Its PKGBUILD reads the unit from the repository root, because `make repo` copies only the PKGBUILD. `make tools` installs the pinned toolchain with `rustup toolchain install` in `sentinel/`.
+- `aios-health.sh` checks Sentinel after every other check: an enabled generation needs the unit active and the state `ok`; `degraded` fails; a disabled or pre-Sentinel generation is not checked.
+- `make check` runs the aios-cli tests with `--all-features`; a plain `cargo test --workspace` misses the `aios` CLI's integration tests.
+
+**Found by the first end-to-end run on an installed system, and fixed:**
+
+- The first e2e boot ran `sentineld` active and `ok` under Secure Boot and `lockdown=integrity`, and its first reboot hung. `stdio_socket` counted any socket, and every systemd service's stdout is an AF_UNIX stream to journald, so `reverse-shell` froze `mkinitcpio-generate-shutdown-ramfs.service` — a shutdown oneshot that systemd waits on with no timeout. `stdio_socket` now means an INET or INET6 TCP/UDP socket in the process's network namespace; a shell relayed over a local AF_UNIX socket is out of scope.
+- The ptrace observer emitted on every `ptrace_access_check`, including the `PTRACE_MODE_READ` checks procfs makes, so `sentineld`'s own `/proc` reads (and any root `ps`/`htop`) raised about 600 `ptrace-other` alerts per boot. Rules now see only `PTRACE_MODE_ATTACH`; the self-guard is unchanged.
+- Exec rules matched the path as spelled (`bprm->filename`), so `/bin/bash` evaded a rule on `/usr/bin/bash` (`/bin` is a symlink on Arch). The resolver canonicalises absolute exec paths; memfd and deleted images keep the raw string.
+- `managed_home` matched the raw open path, so a relative or non-canonical spelling missed. The path is now joined to the actor's cwd and normalised.
+- `Status` reports the booted generation, read from `/etc/aios/generation.toml`, instead of an empty one until the first apply.
+- The file self-guard (§8.2) keyed `GUARDED_INODES` by bare inode number and checked the victim's inode, so it guarded only the two directory inodes themselves while refusing writes, renames and unlinks of *any* file, on any filesystem, that shared one of their inode numbers. On the installed system `/var/log/aios/sentinel` was inode 267 on the `@log` subvolume; the 250th file created in `/tmp` got inode 267 and could be neither written nor removed, and `aios apply` failed when mkinitcpio's work directory hit it. AIOS's subvolumes each restart inode numbers, so `(st_dev, ino)` would still collide. The guard is now keyed by `(mnt_id, ino)` of each guarded directory (`GUARDED_DIRS`, seeded with `statx(STATX_MNT_ID)` and cleared on every start) and checked against the target's parent, and up to eight ancestors on the same mount, in the path hooks — `path_unlink`, `path_rmdir`, `path_rename`, `path_truncate`, `path_link`, `path_mkdir`, `path_mknod`, `path_symlink` — and in write-mode `file_open`. It now refuses "anything under" the directories, as §8.2 states, which supersedes the `inode_unlink`/`inode_rename` hooks listed there. The VM scenario `guard_collision` forces the cross-mount inode collision and fails on the old code.
+
+**S5 inherits:**
+
+- The package `aios-sentinel`, the unit `aios-sentinel.service`, and `/run/aios-sentinel/state`, which `aios-health.sh` reads. A `degraded` generation fails its health check and falls back after three boots; bats covers that check, while the e2e fallback test still uses `aios.test.fail_health`.
+- The resolved DNS monitor has no VM or e2e coverage; S5 exercises it first. §13's CPU and RSS budgets are unmeasured.
+- The e2e suite (`make e2e`, nine ordered tests) now covers Sentinel on an installed system under Secure Boot and `lockdown=integrity`: the unit active and `ok` on gen-1, the three rendered files and their `managed-files` entries, a `persistence-write` alert from a real refused write into `~/.config/autostart/`, a broken rule failing `aios plan` with the validator's message, a changed rule summarised in the plan, and `aios apply` swapping the rules on the running daemon with no warning and the generation recorded. All nine pass, alongside the reboot, rollback, three-boot fallback and second-apply tests. The VM suite has 30 scenarios.
+
+**Known gaps:**
+
+- `argv` and `env_ld` are read from `/proc` while the exec hook is still in flight, so they can be the caller's or empty; detecting the plain `LD_PRELOAD=x cmd` form is racy. The fix needs a later exec hook or a retry in the daemon.
+- A freeze of a unit's main process that systemd waits on — a oneshot's `ExecStart`, which has no start timeout — stalls boot or shutdown. The false positive that triggered it is fixed; a true positive in such a unit would still stall.
+- The lockdown starts 5 s after the daemon's orderly stop at shutdown. On slow hardware the exec of `/run/initramfs/shutdown` (tmpfs, not `/usr`) could be denied and the exitrd lost. Not observed: the e2e VM entered the exitrd about one second after the stop.
+- Config changes are reported at apply time but take effect only at the next boot.
+- The kernel table swap is not atomic: kernel rules are off while the tables are written (fail-open, as a deny is when the daemon is absent).
+- `exe_on = ["/var/tmp"]` cannot match on AIOS, where `/var/tmp` is not its own mount; the daemon says so at startup.
+- Every boot raises medium `module-load` alerts for the modules udev and `systemd-modules-load` load; S5 tunes the default pack.
+- aya-build's inner cargo build is not `--frozen`, so on a clean build host `-Z build-std` may fetch; and the embedded eBPF object keeps build paths, because the path remaps do not reach that build.
+- Home-bind matching is lexical: a path reached through a symlink, or seen from another mount namespace, is not resolved.
+- The file self-guard is keyed by mount: a bind mount of a guarded directory, a new mount namespace or a detached mount clone gets a new `mnt_id` and writes through it are not refused. All need `CAP_SYS_ADMIN`; refusing `mount`, `move_mount` and `open_tree` on the guarded directories would close it.
+
+### 17.11 S5 outcomes (hardening and the end-to-end gauntlet)
+
+Recorded at the end of S5 (spec `2026-12-02-sentinel-s5-design.md`; plans
+`docs/superpowers/plans/2026-12-02-sentinel-s5-1-self-protection.md`,
+`2026-12-03-sentinel-s5-2-daemon-lifecycle.md`, `2026-12-04-sentinel-s5-3-detection-accuracy.md`,
+`2026-12-04-sentinel-s5-4-e2e-gauntlet.md`). Each section records its own notes and limits
+(S5 §1.8, §2.8, §3.9, §4.5); this is what S5 changed here.
+
+- §8.2's self-guard keys every exemption on an exec-time trust mark, guards Sentinel's BPF
+  objects, bpffs, its cgroup and its slice, and keys files by filesystem identity (`FileId`,
+  a hash — inode storage could not be walked in `file_open` on 7.3), so hardlinks,
+  bind mounts and mount namespaces cannot dodge it; the kill switches and the kill routes
+  past task_kill are refused (S5 §1). §8.3's lockdown exempts PID 1 as systemd-shutdown; a
+  manual stop of the unit and, since S5 §4.0, of its slice is refused (a stop another
+  unit's start pulls in is not: S5 §4.5), SIGTERM is obeyed only from systemd-shutdown,
+  quarantines survive restarts and a service's is killed at a deadline, a restart runs from
+  its boot's snapshot, and live config only tightens (S5 §2). `exe_on` and the lockdown
+  match filesystems, exec rules run on one exec-commit record, refused writes match the
+  refusing mount, `/var/tmp` is a subvolume of its own, and `/usr` module loads are silent
+  (S5 §3).
+- The gauntlet on the installed system found five bugs the VM suite could not, fixed in
+  S5 §4 (S5 §4.5): the cgroup guard refused `systemd-executor`'s attach to the unit's
+  cgroup, so systemd could not restart a dead daemon and a crash held the lockdown until a
+  reboot (the attach is now let through from a direct child of PID 1 running
+  `systemd-executor` while no daemon beats); a refused write-open is seen at `vfs_open`, not
+  `mnt_get_write_access`, so a read of a home bind, which asks for atime write access, raises
+  nothing; a refused BPF
+  load that can only be a feature probe is the low `bpf-probe-refused`, not a critical
+  `self-guard`; the unit's `LogsDirectory=` gave it `Requires=` on the mount of `/var/log`,
+  so every shutdown stopped it and the guard refused the manager's signals (the daemon makes
+  its log directory now, and the unit requires no other unit); and systemd-shutdown's
+  private remount of every mount raised a critical `bpffs-tamper` (the pin watch raises
+  nothing while PID 1 runs systemd-shutdown).
+- §13's RSS budget is the daemon's own memory, `RssAnon + RssShmem`, at most 64 MiB;
+  `VmRSS`, whose `RssFile` holds the `EVENTS` and `COMMITS` ring mappings, is reported, not
+  limited. The CPU budget is unchanged.
+- §14's gauntlet is a suite of its own on a fresh install, not in the Base ISO suite's VM; the
+  simulated beacon replaces the Sliver implant and nothing is fetched; the release daemon's
+  one real kill is SysRq-i, which the gauntlet uses on purpose (S5 §0, §4).
+- The default manifest masks mkinitcpio's exitrd generator (S5 §4.5).
+- The gauntlet's runs on the installed system, under Secure Boot and `lockdown=integrity`,
+  and §13's budget as measured there, are recorded in S5 §4.5.

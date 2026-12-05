@@ -1,0 +1,568 @@
+//! Reading /proc, behind a trait (spec §7, §17.7).
+
+use std::collections::HashMap;
+
+/// One process as the daemon knows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Proc {
+    pub pid: u32,
+    pub ppid: u32,
+    pub exe: String,
+    pub argv: String,
+    pub uid: u32,
+    pub unit: String,
+    pub cgroup_id: u64,
+}
+
+/// Everything the daemon reads out of `/proc`.
+pub trait ProcSource: Send {
+    /// A full snapshot of one process, or `None` if it is already gone.
+    fn read(&self, pid: u32) -> Option<Proc>;
+    /// Every pid currently alive (the start-up scan).
+    fn pids(&self) -> Vec<u32>;
+    /// The canonical form of an absolute path (symlinks and `..` resolved),
+    /// or `None` if it cannot be resolved (gone, unreadable). Exec rules
+    /// match on this, so `/bin/sh` and `/usr/bin/../bin/bash` cannot dodge a
+    /// rule written for `/usr/bin/bash`.
+    fn canonical_path(&self, _path: &str) -> Option<String> {
+        None
+    }
+    /// The path `/proc/<pid>/exe` shows: the kernel's own name for the image
+    /// a live process runs (review F3); `None` once it is gone.
+    fn exe_link(&self, _pid: u32) -> Option<String> {
+        None
+    }
+    /// Whether `path`, followed here, is the file `id` names: the same
+    /// `FileId`, or on overlayfs the same inode -- `statx` reports another
+    /// device there than the kernel's (S5 §1 spike row f).
+    fn is_file(&self, _path: &str, _id: &sentinel_common::wire::FileId) -> bool {
+        false
+    }
+    /// Whether `path`, followed here, is on the filesystem `fs` -- on
+    /// overlayfs any file of one, as `statx` reports another device there.
+    /// For a check record, which carries the image's filesystem only.
+    fn is_on(&self, _path: &str, _fs: &sentinel_common::wire::FsId) -> bool {
+        false
+    }
+}
+
+/// The cgroup v2 (unified-hierarchy) line out of the full contents of
+/// `/proc/<pid>/cgroup` -- the one line starting `0::`. This project is
+/// cgroup-v2-only by design (`sentinel-ebpf`'s `guard.rs` keys off
+/// `bpf_get_current_cgroup_id()`'s v2 id). On a hybrid host that still has
+/// legacy v1 controllers mounted, earlier lines look like
+/// `7:memory:/user.slice`: no `::` in them at all. Blindly taking the
+/// first line (rather than picking out the `0::` one) would hand a v1
+/// line to `rsplit("::")`, which returns the whole line unchanged -- a
+/// bogus path that silently resolves to nothing. Returns `""` when there
+/// is no `0::` line (not a cgroup v2 host, or the file was empty):
+/// callers must treat that as "unknown", not fall back to the root path.
+pub fn cgroup_v2_line(contents: &str) -> &str {
+    contents
+        .lines()
+        .find(|l| l.starts_with("0::"))
+        .unwrap_or("")
+}
+
+/// The systemd unit is the last unit-like component of the cgroup v2 path,
+/// read out of the full contents of `/proc/<pid>/cgroup`.
+pub fn unit_from_cgroup(contents: &str) -> String {
+    let path = cgroup_v2_line(contents).strip_prefix("0::").unwrap_or("");
+    path.rsplit('/')
+        .find(|c| {
+            c.ends_with(".service")
+                || c.ends_with(".scope")
+                || c.ends_with(".slice")
+                || c.ends_with(".socket")
+                || c.ends_with(".mount")
+        })
+        .unwrap_or("")
+        .to_string()
+}
+
+/// `/proc/<pid>/cmdline` is NUL-separated; join with spaces.
+///
+/// Known lossy edge case, left as-is: a NUL or empty `argv[0]` (a known
+/// process-identity-spoofing trick) collapses indistinguishably into
+/// whatever argv would look like without it, since empty elements are
+/// filtered out below. Acceptable here because `argv` is a display and
+/// glob-match string, not an identity field -- `Proc.exe` carries that.
+pub fn argv_from_cmdline(raw: &[u8]) -> String {
+    String::from_utf8_lossy(raw)
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The libraries an environment asks the dynamic loader to load into the
+/// process (S5 §3.2): every entry of `LD_PRELOAD=` (separated by spaces or
+/// colons) and of `LD_AUDIT=` (colons), in order. The variable is matched
+/// at the start of a NUL-separated entry only. Every occurrence of a
+/// variable counts (review F2): ld.so takes the last `LD_PRELOAD` and every
+/// `LD_AUDIT`, so reading them all never misses what it loads, and a
+/// duplicate is suspicious in itself.
+pub fn ld_libraries(env: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    for e in env.split(|b| *b == 0) {
+        let (val, seps): (&[u8], &[u8]) = if let Some(v) = e.strip_prefix(b"LD_PRELOAD=") {
+            (v, b" :")
+        } else if let Some(v) = e.strip_prefix(b"LD_AUDIT=") {
+            (v, b":")
+        } else {
+            continue;
+        };
+        out.extend(
+            val.split(|b| seps.contains(b))
+                .filter(|l| !l.is_empty())
+                .map(|l| String::from_utf8_lossy(l).into_owned()),
+        );
+    }
+    out
+}
+
+/// The directories of every `LD_LIBRARY_PATH` in the environment, in order
+/// (review F2: ld.so searches the last one, the first was read); an empty
+/// entry is the current directory.
+pub fn ld_search_dirs(env: &[u8]) -> Vec<String> {
+    env.split(|b| *b == 0)
+        .filter_map(|e| e.strip_prefix(b"LD_LIBRARY_PATH="))
+        .flat_map(|v| v.split(|b| *b == b':' || *b == b';'))
+        .map(|d| String::from_utf8_lossy(d).into_owned())
+        .collect()
+}
+
+/// Is `p` an absolute path under `/usr/` once `.` and `..` are resolved
+/// lexically (the generation's read-only `/usr`: nothing can be planted
+/// there)? `$ORIGIN` never is: it expands to the program's directory, any
+/// number of components (`/` included), so a `..` after it cannot be
+/// counted. `$LIB` and `$PLATFORM` are one component each.
+fn under_usr(p: &str) -> bool {
+    if !p.starts_with('/') || p.contains("$ORIGIN") || p.contains("${ORIGIN}") {
+        return false;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for c in p.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            c => parts.push(c),
+        }
+    }
+    parts.len() >= 2 && parts[0] == "usr"
+}
+
+/// Does an environment make the dynamic loader load a library from outside
+/// `/usr` (S5 §3.2, `env_ld`)? A name with a `/` does unless it is under
+/// `/usr/` (a relative or `$ORIGIN` name does); a bare name is searched
+/// for, so it does when a directory of any `LD_LIBRARY_PATH` lies outside
+/// `/usr`.
+/// `LD_LIBRARY_PATH` alone loads nothing. fakeroot, gamemode and MangoHud
+/// preload from `/usr`: quiet. The input is any NUL-separated environment
+/// block: the exec-commit record's 4 KiB window (S5 §3.2).
+pub fn ld_outside_usr(env: &[u8]) -> bool {
+    let libs = ld_libraries(env);
+    if libs.is_empty() {
+        return false;
+    }
+    let search_outside = ld_search_dirs(env)
+        .iter()
+        .any(|d| !under_usr(&format!("{d}/x")));
+    libs.iter().any(|l| {
+        if l.contains('/') {
+            !under_usr(l)
+        } else {
+            search_outside
+        }
+    })
+}
+
+/// The real `/proc`.
+#[derive(Default)]
+pub struct RealProc;
+
+impl RealProc {
+    fn read_bytes(pid: u32, what: &str) -> Option<Vec<u8>> {
+        std::fs::read(format!("/proc/{pid}/{what}")).ok()
+    }
+}
+
+impl ProcSource for RealProc {
+    fn read(&self, pid: u32) -> Option<Proc> {
+        use std::os::unix::fs::MetadataExt;
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        let mut ppid = 0u32;
+        let mut uid = 0u32;
+        for line in status.lines() {
+            if let Some(v) = line.strip_prefix("PPid:") {
+                ppid = v.trim().parse().unwrap_or(0);
+            } else if let Some(v) = line.strip_prefix("Uid:") {
+                // "Uid:\treal\teffective\tsaved\tfs"
+                uid = v
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+            }
+        }
+        let cgroup_file =
+            std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
+        let unit = unit_from_cgroup(&cgroup_file);
+        // The cgroup id is the inode of the cgroup directory, which is what
+        // bpf_get_current_cgroup_id() returns on the kernel side -- but
+        // only for the cgroup v2 (unified-hierarchy) line. `cgroup_v2_line`
+        // is what finds that line rather than just taking the first one.
+        let v2_line = cgroup_v2_line(&cgroup_file);
+        let cgroup_id = if v2_line.is_empty() {
+            // Not a cgroup v2 host (or /proc/<pid>/cgroup was unreadable):
+            // there is no unified-hierarchy path to resolve, and the eBPF
+            // side only ever reports a v2 id, so there is nothing to
+            // compare against. This 0 is a deliberate "unknown", not an
+            // accidental fallback from a bad path string.
+            0
+        } else {
+            let rel = v2_line.strip_prefix("0::").unwrap_or("/");
+            std::fs::metadata(format!("/sys/fs/cgroup{rel}"))
+                .map(|m| m.ino())
+                .unwrap_or(0)
+        };
+        Some(Proc {
+            pid,
+            ppid,
+            exe: std::fs::read_link(format!("/proc/{pid}/exe"))
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            argv: argv_from_cmdline(&Self::read_bytes(pid, "cmdline").unwrap_or_default()),
+            uid,
+            unit,
+            cgroup_id,
+        })
+    }
+
+    fn pids(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        if let Ok(rd) = std::fs::read_dir("/proc") {
+            for ent in rd.flatten() {
+                if let Ok(pid) = ent.file_name().to_string_lossy().parse::<u32>() {
+                    out.push(pid);
+                }
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    fn canonical_path(&self, path: &str) -> Option<String> {
+        std::fs::canonicalize(path)
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned())
+    }
+
+    fn exe_link(&self, pid: u32) -> Option<String> {
+        std::fs::read_link(format!("/proc/{pid}/exe"))
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned())
+    }
+
+    fn is_file(&self, path: &str, id: &sentinel_common::wire::FileId) -> bool {
+        let p = std::path::Path::new(path);
+        match sentinel_sys::fileid::of_path(p) {
+            Ok(f) if f == *id => true,
+            Ok(f) => {
+                f.ino == id.ino
+                    && id.kind == sentinel_common::wire::FILE_ID_DEV
+                    && sentinel_sys::fileid::on_overlayfs(p).unwrap_or(false)
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn is_on(&self, path: &str, fs: &sentinel_common::wire::FsId) -> bool {
+        let p = std::path::Path::new(path);
+        match sentinel_sys::fileid::of_path(p) {
+            Ok(f) if f.fs() == *fs => true,
+            Ok(_) => {
+                fs.kind == sentinel_common::wire::FILE_ID_DEV
+                    && sentinel_sys::fileid::on_overlayfs(p).unwrap_or(false)
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+/// A `ProcSource` built from literals, for tests.
+#[derive(Default)]
+pub struct FakeProc {
+    pub procs: HashMap<u32, Proc>,
+    /// Spelling -> canonical path, for `canonical_path`.
+    pub canonical: HashMap<String, String>,
+    /// pid -> what `/proc/<pid>/exe` shows, for `exe_link`.
+    pub exes: HashMap<u32, String>,
+    /// path -> the file it names, for `is_file`.
+    pub files: HashMap<String, sentinel_common::wire::FileId>,
+}
+
+impl FakeProc {
+    pub fn add(&mut self, p: Proc) {
+        self.procs.insert(p.pid, p);
+    }
+}
+
+impl ProcSource for FakeProc {
+    fn read(&self, pid: u32) -> Option<Proc> {
+        self.procs.get(&pid).cloned()
+    }
+    fn pids(&self) -> Vec<u32> {
+        let mut v: Vec<u32> = self.procs.keys().copied().collect();
+        v.sort_unstable();
+        v
+    }
+    fn canonical_path(&self, path: &str) -> Option<String> {
+        self.canonical.get(path).cloned()
+    }
+    fn exe_link(&self, pid: u32) -> Option<String> {
+        self.exes.get(&pid).cloned()
+    }
+    fn is_file(&self, path: &str, id: &sentinel_common::wire::FileId) -> bool {
+        self.files.get(path) == Some(id)
+    }
+    fn is_on(&self, path: &str, fs: &sentinel_common::wire::FsId) -> bool {
+        self.files.get(path).map(|f| f.fs()) == Some(*fs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unit_is_the_last_unit_like_component() {
+        assert_eq!(
+            unit_from_cgroup("0::/user.slice/user-1000.slice/session-2.scope"),
+            "session-2.scope"
+        );
+        assert_eq!(
+            unit_from_cgroup("0::/system.slice/sshd.service"),
+            "sshd.service"
+        );
+        assert_eq!(
+            unit_from_cgroup("0::/system.slice/system-getty.slice/getty@tty1.service"),
+            "getty@tty1.service"
+        );
+        assert_eq!(unit_from_cgroup("0::/"), "");
+        assert_eq!(unit_from_cgroup(""), "");
+    }
+
+    #[test]
+    fn argv_joins_nul_separated_cmdline() {
+        assert_eq!(argv_from_cmdline(b"bash\0-i\0"), "bash -i");
+        assert_eq!(argv_from_cmdline(b"/usr/bin/true\0"), "/usr/bin/true");
+        assert_eq!(argv_from_cmdline(b""), "");
+    }
+
+    #[test]
+    fn a_preload_or_audit_library_outside_usr_is_env_ld() {
+        assert!(ld_outside_usr(b"PATH=/usr/bin\0LD_PRELOAD=/tmp/x.so\0"));
+        assert!(ld_outside_usr(b"LD_AUDIT=/home/u/a.so\0"));
+        assert!(
+            ld_outside_usr(b"LD_PRELOAD=/usr/lib/a.so /tmp/b.so\0"),
+            "the second"
+        );
+        assert!(
+            ld_outside_usr(b"LD_PRELOAD=/usr/lib/a.so:./b.so\0"),
+            "relative"
+        );
+        assert!(ld_outside_usr(b"LD_PRELOAD=$ORIGIN/x.so\0"));
+        assert!(
+            ld_outside_usr(b"LD_PRELOAD=/usr/../tmp/x.so\0"),
+            "resolved lexically"
+        );
+        assert!(
+            ld_outside_usr(b"LD_LIBRARY_PATH=/tmp/l\0LD_PRELOAD=libx.so\0"),
+            "a bare name searched for outside /usr"
+        );
+    }
+
+    #[test]
+    fn what_fakeroot_gamemode_and_mangohud_set_is_quiet() {
+        assert!(!ld_outside_usr(
+            b"LD_LIBRARY_PATH=/usr/lib/libfakeroot:/usr/lib64/libfakeroot\0LD_PRELOAD=libfakeroot.so\0"
+        ));
+        assert!(!ld_outside_usr(b"LD_PRELOAD=libgamemodeauto.so.0\0"));
+        assert!(!ld_outside_usr(
+            b"LD_PRELOAD=/usr/$LIB/mangohud/libMangoHud_shim.so\0"
+        ));
+        assert!(
+            !ld_outside_usr(b"LD_LIBRARY_PATH=/tmp\0"),
+            "a search path alone loads nothing"
+        );
+        assert!(!ld_outside_usr(b"PATH=/usr/bin\0HOME=/root\0"));
+        // The variable name, at the start of an entry, never inside a value.
+        assert!(!ld_outside_usr(b"NOTE=see LD_PRELOAD=/tmp/x docs\0"));
+        assert!(!ld_outside_usr(b"MY_LD_PRELOAD=/tmp/x.so\0"));
+    }
+
+    #[test]
+    fn the_libraries_are_split_as_the_loader_splits_them() {
+        assert_eq!(
+            ld_libraries(b"LD_PRELOAD=a.so b.so:c.so\0LD_AUDIT=d.so:e.so\0X=1\0"),
+            vec!["a.so", "b.so", "c.so", "d.so", "e.so"]
+        );
+        assert!(ld_libraries(b"LD_PRELOAD=\0").is_empty());
+    }
+
+    // Review F2: ld.so takes the LAST LD_LIBRARY_PATH and LD_PRELOAD (and
+    // every LD_AUDIT); the first was read. Every occurrence counts now.
+    #[test]
+    fn a_duplicate_search_path_counts_whichever_comes_last() {
+        assert!(
+            ld_outside_usr(
+                b"LD_LIBRARY_PATH=/usr/lib\0LD_LIBRARY_PATH=/run/s3p/lib\0LD_PRELOAD=libs3probe.so\0"
+            ),
+            "the review's repro: ld.so searches the last one"
+        );
+        assert!(
+            ld_outside_usr(
+                b"LD_LIBRARY_PATH=/run/s3p/lib\0LD_LIBRARY_PATH=/usr/lib\0LD_PRELOAD=libs3probe.so\0"
+            ),
+            "the other order: a duplicate counts whichever way round"
+        );
+        assert!(!ld_outside_usr(
+            b"LD_LIBRARY_PATH=/usr/lib\0LD_LIBRARY_PATH=/usr/lib64\0LD_PRELOAD=libx.so\0"
+        ));
+        assert_eq!(
+            ld_search_dirs(b"LD_LIBRARY_PATH=/a:/b\0X=1\0LD_LIBRARY_PATH=/c;/d\0"),
+            vec!["/a", "/b", "/c", "/d"]
+        );
+        assert!(ld_search_dirs(b"PATH=/usr/bin\0").is_empty());
+    }
+
+    #[test]
+    fn a_duplicate_preload_or_audit_counts_every_occurrence() {
+        for env in [
+            &b"LD_PRELOAD=/usr/lib/a.so\0LD_PRELOAD=/tmp/b.so\0"[..],
+            b"LD_PRELOAD=/tmp/b.so\0LD_PRELOAD=/usr/lib/a.so\0",
+            b"LD_AUDIT=/usr/lib/a.so\0LD_AUDIT=/tmp/b.so\0",
+            b"LD_AUDIT=/tmp/b.so\0LD_AUDIT=/usr/lib/a.so\0",
+        ] {
+            assert!(ld_outside_usr(env), "{}", String::from_utf8_lossy(env));
+        }
+        assert!(!ld_outside_usr(
+            b"LD_PRELOAD=/usr/lib/a.so\0LD_PRELOAD=/usr/lib/b.so\0"
+        ));
+    }
+
+    #[test]
+    fn dots_are_resolved_before_a_path_is_judged() {
+        for (env, outside) in [
+            (&b"LD_PRELOAD=/usr/../tmp/x.so\0"[..], true),
+            (b"LD_PRELOAD=/usr/lib/../../tmp/x.so\0", true),
+            (b"LD_PRELOAD=/usr/lib/../../usr/lib/x.so\0", false),
+            (b"LD_PRELOAD=//usr/./lib//x.so\0", false),
+            (b"LD_PRELOAD=/../usr/lib/x.so\0", false),
+            (b"LD_PRELOAD=/usr\0", true),
+            (
+                b"LD_LIBRARY_PATH=/usr/lib/../../tmp\0LD_PRELOAD=libx.so\0",
+                true,
+            ),
+            (
+                b"LD_LIBRARY_PATH=/usr/lib/./x/..\0LD_PRELOAD=libx.so\0",
+                false,
+            ),
+        ] {
+            assert_eq!(
+                ld_outside_usr(env),
+                outside,
+                "{}",
+                String::from_utf8_lossy(env)
+            );
+        }
+    }
+
+    #[test]
+    fn an_origin_token_is_never_under_usr() {
+        // $ORIGIN expands to the program's directory -- any number of
+        // components, "/" included -- so `..` after it cannot be counted.
+        for env in [
+            &b"LD_PRELOAD=/usr/lib/$ORIGIN/../../tmp/x.so\0"[..],
+            b"LD_PRELOAD=/usr/lib/${ORIGIN}/x.so\0",
+            b"LD_LIBRARY_PATH=/usr/$ORIGIN\0LD_PRELOAD=libx.so\0",
+        ] {
+            assert!(ld_outside_usr(env), "{}", String::from_utf8_lossy(env));
+        }
+        // $LIB and $PLATFORM are one component each: MangoHud stays quiet.
+        assert!(!ld_outside_usr(b"LD_PRELOAD=/usr/${LIB}/mangohud/x.so\0"));
+        assert!(!ld_outside_usr(b"LD_PRELOAD=/usr/lib/$PLATFORM/x.so\0"));
+    }
+
+    #[test]
+    fn fake_proc_answers_every_field() {
+        let mut p = FakeProc::default();
+        p.add(Proc {
+            pid: 4242,
+            ppid: 4100,
+            exe: "/usr/bin/bash".to_string(),
+            argv: "bash -i".to_string(),
+            uid: 1000,
+            unit: "session-2.scope".to_string(),
+            cgroup_id: 77,
+        });
+        assert_eq!(p.read(4242).unwrap().exe, "/usr/bin/bash");
+        assert!(p.read(9999).is_none());
+        assert_eq!(p.pids(), vec![4242]);
+    }
+
+    #[test]
+    fn real_proc_reads_this_process() {
+        let me = std::process::id();
+        let p = RealProc.read(me).expect("own /proc entry");
+        assert_eq!(p.pid, me);
+        assert!(!p.exe.is_empty(), "exe should resolve for the test binary");
+        assert!(RealProc.pids().contains(&me));
+    }
+
+    // Review finding 2: a hybrid host's legacy v1 cgroup lines
+    // (`N:controller:path`) have no "::" at all. Taking the first line
+    // blindly would feed one of those to the v2 path logic; selecting the
+    // "0::" line explicitly must skip them and find the unified line
+    // wherever it sits.
+    #[test]
+    fn cgroup_v2_line_skips_legacy_v1_lines() {
+        let body = "12:pids:/user.slice\n\
+                     7:memory:/user.slice/user-1000.slice\n\
+                     0::/user.slice/user-1000.slice/session-2.scope\n";
+        assert_eq!(
+            cgroup_v2_line(body),
+            "0::/user.slice/user-1000.slice/session-2.scope"
+        );
+        assert_eq!(unit_from_cgroup(body), "session-2.scope");
+    }
+
+    #[test]
+    fn cgroup_v2_line_is_empty_when_there_is_no_unified_hierarchy_line() {
+        assert_eq!(
+            cgroup_v2_line("12:pids:/user.slice\n7:memory:/user.slice\n"),
+            ""
+        );
+        assert_eq!(unit_from_cgroup("12:pids:/user.slice\n"), "");
+    }
+
+    #[test]
+    fn real_proc_canonicalizes_symlinked_and_dotdot_spellings() {
+        let dir = std::env::temp_dir().join(format!("sentineld-canon-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("usr/bin")).unwrap();
+        std::fs::write(dir.join("usr/bin/bash"), b"").unwrap();
+        std::os::unix::fs::symlink("bash", dir.join("usr/bin/sh")).unwrap();
+        std::os::unix::fs::symlink("usr/bin", dir.join("bin")).unwrap();
+        let real = std::fs::canonicalize(&dir).unwrap();
+        let want = real.join("usr/bin/bash").to_string_lossy().into_owned();
+        for spelling in ["bin/sh", "bin/bash", "usr/bin/../bin/bash", "usr/bin/sh"] {
+            let got = RealProc.canonical_path(&dir.join(spelling).to_string_lossy());
+            assert_eq!(got.as_deref(), Some(want.as_str()), "{spelling}");
+        }
+        assert_eq!(RealProc.canonical_path("/nonexistent/sentineld/x"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

@@ -6,7 +6,11 @@ use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
 
-/// Temp layout: repo/{files/nftables.conf, home/eli/zshrc, home/eli/autostart/},
+/// One rule that passes `sentinel-rules` validation.
+const GOOD_RULE: &str = "[[rule]]\nid = \"x\"\non = \"exec\"\nseverity = \"low\"\n\
+                         action = \"alert\"\nmatch = { exe_memfd = true }\n";
+
+/// Temp layout: repo/sentinel/rules/pack.toml (the default rule directory), repo/{files/nftables.conf, home/eli/zshrc, home/eli/autostart/},
 /// secrets/passwd/eli, zoneinfo/Asia/Jerusalem.
 fn env() -> (TempDir, ValidationEnv) {
     let tmp = TempDir::new().unwrap();
@@ -16,6 +20,8 @@ fn env() -> (TempDir, ValidationEnv) {
     fs::write(repo.join("files/nftables.conf"), "flush ruleset\n").unwrap();
     fs::create_dir_all(repo.join("home/eli/autostart")).unwrap();
     fs::write(repo.join("home/eli/zshrc"), "# zshrc\n").unwrap();
+    fs::create_dir_all(repo.join("sentinel/rules")).unwrap();
+    fs::write(repo.join("sentinel/rules/pack.toml"), GOOD_RULE).unwrap();
     fs::create_dir_all(root.join("secrets/passwd")).unwrap();
     fs::write(root.join("secrets/passwd/eli"), "$y$j9T$hash\n").unwrap();
     fs::create_dir_all(root.join("zoneinfo/Asia")).unwrap();
@@ -780,4 +786,174 @@ fn file_owner_and_group_validated() {
         let raw = VALID.replace("mode = \"0600\" }", &format!("group = {bad:?} }}"));
         assert_error(&raw, &format!("invalid group {bad:?}"));
     }
+}
+
+/// `VALID` with a `[sentinel]` section appended.
+fn with_sentinel(section: &str) -> String {
+    format!("{VALID}\n{section}")
+}
+
+#[test]
+fn a_bad_sentinel_field_is_a_manifest_error() {
+    let raw = with_sentinel("[sentinel]\nlockdown_after = \"5 fortnights\"\n");
+    let (_tmp, env) = env();
+    let m = parse(&raw).expect("parses");
+    let errs = validate(&m, &raw, &env);
+    let hit = errs
+        .iter()
+        .find(|e| e.message.contains("lockdown_after"))
+        .unwrap_or_else(|| panic!("no sentinel error in {errs:?}"));
+    assert!(hit.line > 1, "the error points at the section: {hit:?}");
+}
+
+#[test]
+fn a_rule_file_that_does_not_validate_is_a_manifest_error() {
+    let raw = with_sentinel("[sentinel]\n");
+    let (_tmp, env) = env();
+    fs::write(
+        env.repo_root.join("sentinel/rules/pack.toml"),
+        GOOD_RULE.replace("exe_memfd", "nope"),
+    )
+    .unwrap();
+    let m = parse(&raw).expect("parses");
+    let errs = validate(&m, &raw, &env);
+    assert!(
+        errs.iter().any(|e| e.message.contains("nope")),
+        "the validator's own message reaches the plan: {errs:?}"
+    );
+}
+
+#[test]
+fn a_manifest_without_a_sentinel_section_validates_its_default_rules() {
+    // Absent section means enabled with defaults (spec 11.1), so the default
+    // rules directory must exist in the repo.
+    let (_tmp, env) = env();
+    fs::remove_dir_all(env.repo_root.join("sentinel")).unwrap();
+    let m = parse(VALID).expect("parses");
+    let errs = validate(&m, VALID, &env);
+    assert!(
+        errs.iter().any(|e| e.message.contains("sentinel/rules")),
+        "a missing default rule directory is reported: {errs:?}"
+    );
+}
+
+#[test]
+fn a_valid_section_and_rule_set_adds_no_errors() {
+    let raw = with_sentinel("[sentinel]\nstorm_brake = 3\n");
+    assert_eq!(errors(&raw), Vec::<String>::new());
+}
+
+#[test]
+fn files_may_not_write_under_etc_aios() {
+    for key in [
+        "/etc/aios/sentinel/rules.d/extra.toml",
+        "/etc/aios/generation.toml",
+        "/etc/aios",
+    ] {
+        let raw = format!("{VALID}\n[files.\"{key}\"]\nsymlink = \"/dev/null\"\n");
+        let errs = errors(&raw);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains(key) && e.contains("managed by aios")),
+            "{key}: {errs:#?}"
+        );
+    }
+    // A sibling that merely shares the prefix is fine.
+    let raw = format!("{VALID}\n[files.\"/etc/aiosx.conf\"]\nsymlink = \"/dev/null\"\n");
+    assert_eq!(errors(&raw), Vec::<String>::new());
+}
+
+#[test]
+fn files_error_for_etc_aios_points_sentinel_users_at_the_section() {
+    let raw = format!("{VALID}\n[files.\"/etc/aios/sentinel/x.toml\"]\nsymlink = \"/dev/null\"\n");
+    assert_error(&raw, "[sentinel]");
+}
+
+#[test]
+fn sentinel_rules_must_stay_inside_the_repo() {
+    for bad in ["../../../../etc", "/etc", ""] {
+        let raw = with_sentinel(&format!("[sentinel]\nrules = {bad:?}\n"));
+        let errs = errors(&raw);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("[sentinel]") && e.contains("rules") && e.contains("inside")),
+            "{bad:?}: {errs:#?}"
+        );
+    }
+}
+
+#[test]
+fn sentinel_rules_symlink_escaping_the_repo_is_rejected() {
+    let raw = with_sentinel("[sentinel]\nrules = \"outside\"\n");
+    let (tmp, env) = env();
+    let target = tmp.path().join("elsewhere");
+    fs::create_dir_all(&target).unwrap();
+    std::os::unix::fs::symlink(&target, env.repo_root.join("outside")).unwrap();
+    let m = parse(&raw).unwrap();
+    let errs: Vec<String> = validate(&m, &raw, &env)
+        .into_iter()
+        .map(|e| e.to_string())
+        .collect();
+    assert!(errs.iter().any(|e| e.contains("inside")), "{errs:#?}");
+}
+
+#[test]
+fn core_units_cannot_be_disabled_or_masked() {
+    for (list, unit) in [
+        ("disable", "aios-sentinel"),
+        ("disable", "aios-sentinel.service"),
+        ("mask", "aios-sentinel.service"),
+        ("mask", "aios-health"),
+        ("disable", "aios-health.service"),
+    ] {
+        let raw = VALID.replace(
+            "enable = [\"NetworkManager\"]",
+            &format!("enable = [\"NetworkManager\"]\n{list} = [\"{unit}\"]"),
+        );
+        assert_error(&raw, &format!("{unit:?}"));
+        assert_error(&raw, "core unit");
+    }
+}
+
+#[test]
+fn disabling_the_sentinel_unit_points_at_the_sentinel_section() {
+    let raw = VALID.replace(
+        "enable = [\"NetworkManager\"]",
+        "enable = [\"NetworkManager\"]\nmask = [\"aios-sentinel\"]",
+    );
+    assert_error(&raw, "[sentinel] enable = false");
+}
+
+#[test]
+fn enabling_a_core_unit_is_harmless() {
+    let raw = VALID.replace(
+        "enable = [\"NetworkManager\"]",
+        "enable = [\"NetworkManager\", \"aios-sentinel.service\"]",
+    );
+    assert_eq!(errors(&raw), Vec::<String>::new());
+}
+
+#[test]
+fn a_repo_without_the_rule_directory_gets_the_upgrade_hint() {
+    let (_tmp, env) = env();
+    fs::remove_dir_all(env.repo_root.join("sentinel")).unwrap();
+    let m = parse(VALID).unwrap();
+    let errs = validate(&m, VALID, &env);
+    assert!(
+        errs.iter().any(|e| e.message.contains(
+            "copy the default rule pack from /usr/share/aios/defaults/manifest/sentinel/rules"
+        )),
+        "{errs:#?}"
+    );
+}
+
+#[test]
+fn a_custom_missing_rule_directory_gets_no_upgrade_hint() {
+    let raw = with_sentinel("[sentinel]\nrules = \"my/rules\"\n");
+    let errs = errors(&raw);
+    assert!(errs.iter().any(|e| e.contains("my/rules")), "{errs:#?}");
+    assert!(
+        !errs.iter().any(|e| e.contains("defaults/manifest")),
+        "{errs:#?}"
+    );
 }

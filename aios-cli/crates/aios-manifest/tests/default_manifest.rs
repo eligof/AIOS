@@ -39,7 +39,7 @@ fn copy_tree(src: &Path, dst: &Path) {
     }
 }
 
-/// Tempdir laid out like a fresh install: repo/{files, home/tester}, secrets/passwd/tester,
+/// Tempdir laid out like a fresh install: repo/{files, home/tester, sentinel}, secrets/passwd/tester,
 /// zoneinfo/UTC.
 fn installed_env() -> (TempDir, ValidationEnv) {
     let src = default_manifest_dir();
@@ -48,6 +48,8 @@ fn installed_env() -> (TempDir, ValidationEnv) {
     let repo = root.join("repo");
     copy_tree(&src.join("files"), &repo.join("files"));
     copy_tree(&src.join("home/@USERNAME@"), &repo.join("home/tester"));
+    // The shipped rule pack, so the default manifest is checked against it.
+    copy_tree(&src.join("sentinel"), &repo.join("sentinel"));
     fs::create_dir_all(root.join("secrets/passwd")).unwrap();
     fs::write(root.join("secrets/passwd/tester"), "$y$j9T$hash\n").unwrap();
     fs::create_dir_all(root.join("zoneinfo")).unwrap();
@@ -111,6 +113,7 @@ fn default_package_set_has_cachyos_keyring_and_aios_base() {
         "cachyos-keyring",
         "aios-base",
         "aios-cli",
+        "aios-sentinel",
         "linux-cachyos",
         "linux-cachyos-lts",
     ] {
@@ -219,4 +222,37 @@ fn aios_local_is_the_last_pacman_repo() {
 fn nftables_accepts_mld_listener_query() {
     let conf = default_file("nftables.conf");
     assert!(conf.contains("mld-listener-query"), "{conf}");
+}
+
+#[test]
+fn default_manifest_masks_soft_reboot() {
+    // S5 §2.2: a soft reboot would start the next generation's sentineld
+    // over pins that do not trust it, and never run systemd-shutdown, the
+    // only process the kernel lets stop the old one.
+    let m = parse_ok(&substitute(&template(), ""));
+    assert!(
+        m.services
+            .mask
+            .iter()
+            .any(|u| u == "systemd-soft-reboot.service"),
+        "{:?}",
+        m.services.mask
+    );
+}
+
+#[test]
+fn default_manifest_masks_the_exitrd_generator() {
+    // S5 §4 (open question 12a): mkinitcpio builds /run/initramfs/shutdown at every
+    // reboot, and in it PID 1 runs a copy of systemd-shutdown that neither the
+    // self-guard nor the lockdown exempts. Without it systemd-shutdown finishes the
+    // shutdown itself (S5 §2.8).
+    let m = parse_ok(&substitute(&template(), ""));
+    assert!(
+        m.services
+            .mask
+            .iter()
+            .any(|u| u == "mkinitcpio-generate-shutdown-ramfs.service"),
+        "{:?}",
+        m.services.mask
+    );
 }

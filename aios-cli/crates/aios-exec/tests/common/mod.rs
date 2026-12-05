@@ -7,8 +7,11 @@ use aios_exec::{apply, ApplyCtx, ApplyOutcome, FakeRunner, Layout, MachineFacts,
 use aios_gen::GenId;
 use aios_manifest::{parse, Manifest};
 use std::fs;
+use std::io::{Read, Write as _};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::net::UnixListener;
 use std::path::Path;
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 
@@ -76,6 +79,9 @@ pub const BOOTED: GenId = GenId(7);
 pub const KERNELS: &str = "linux-cachyos 7.3.0-4\nlinux-cachyos-lts 6.18.55-2\n";
 /// What `pacman -Qq` prints in the candidate (deliberately unsorted).
 pub const ALL_PACKAGES: &str = "zsh\nbase\nlinux-cachyos\n";
+
+/// What sentineld answers to a `LoadGeneration` it accepts.
+pub const SENTINEL_OK: &str = r#"{"parameters":{"ok":true,"changes":["+ exec-shm"]}}"#;
 
 /// 2026-11-03T21:14:05Z.
 pub fn now() -> SystemTime {
@@ -173,6 +179,12 @@ impl Fixture {
             0o644,
         );
         write(&l.config.join("home/eli/zshrc"), "# zshrc\n", 0o644);
+        write(
+            &l.config.join("sentinel/rules/default.toml"),
+            "[[rule]]\nid = \"x\"\non = \"exec\"\nseverity = \"low\"\n\
+             action = \"alert\"\nmatch = { exe_memfd = true }\n",
+            0o644,
+        );
         write(&l.config.join("home/eli/authorized_keys"), "", 0o644);
         write(
             &l.config.join("home/eli/autostart/hello.desktop"),
@@ -247,6 +259,33 @@ impl Fixture {
             layout,
             dir,
         }
+    }
+
+    /// A fake sentineld on `layout.sentinel_socket`, bound before this returns. It
+    /// accepts one connection, reads one frame, writes `<run>/sentinel.called` and then
+    /// answers `reply`. The request arrives on the channel.
+    pub fn sentinel_daemon(&self, reply: &'static str) -> Receiver<serde_json::Value> {
+        let listener = UnixListener::bind(&self.layout.sentinel_socket).unwrap();
+        let marker = self.dir.path().join("sentinel.called");
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = Vec::new();
+            let mut b = [0u8; 1024];
+            while !req.ends_with(&[0]) {
+                let n = s.read(&mut b).unwrap();
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&b[..n]);
+            }
+            req.pop();
+            fs::write(&marker, "").unwrap();
+            tx.send(serde_json::from_slice(&req).unwrap()).unwrap();
+            s.write_all(reply.as_bytes()).unwrap();
+            s.write_all(&[0]).unwrap();
+        });
+        rx
     }
 
     /// Replace the manifest (written to the repo too).

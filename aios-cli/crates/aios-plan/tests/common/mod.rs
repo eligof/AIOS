@@ -61,6 +61,10 @@ pub const BASE_GSHADOW: &str = "root:::root\nwheel:!*::\nnobody:!*::\n";
 pub const TODAY: u64 = 20760;
 pub const ELI_HASH: &str = "$y$j9T$salt$hash";
 
+/// The one rule file every fixture repo ships under `sentinel/rules/`.
+pub const RULE: &str = "[[rule]]\nid = \"x\"\non = \"exec\"\nseverity = \"low\"\n\
+                        action = \"alert\"\nmatch = { exe_memfd = true }\n";
+
 /// A manifest repo in a tempdir plus everything else `Inputs` borrows.
 pub struct Fixture {
     pub repo: TempDir,
@@ -85,7 +89,7 @@ pub fn fixture() -> Fixture {
     fixture_with(MANIFEST)
 }
 
-/// Repo layout: files/nftables.conf, home/eli/zshrc, home/eli/bin/{hello, lib/util.sh}.
+/// Repo layout: sentinel/rules/default.toml, files/nftables.conf, home/eli/zshrc, home/eli/bin/{hello, lib/util.sh}.
 pub fn fixture_with(raw: &str) -> Fixture {
     let repo = TempDir::new().unwrap();
     write(repo.path(), "files/nftables.conf", "flush ruleset\n", 0o644);
@@ -102,6 +106,7 @@ pub fn fixture_with(raw: &str) -> Fixture {
         "util() { :; }\n",
         0o700,
     );
+    write(repo.path(), "sentinel/rules/default.toml", RULE, 0o644);
     Fixture {
         repo,
         manifest: parse(raw).expect("fixture manifest parses"),

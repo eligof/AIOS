@@ -1,0 +1,15 @@
+[package]
+name = "sentinel-sys"
+description = "Raw bpf(2), statx and *at plumbing shared by sentineld and ebpf-loadtest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sentinel-common.workspace = true
+libc.workspace = true
+aya.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

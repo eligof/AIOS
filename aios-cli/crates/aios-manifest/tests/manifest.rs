@@ -66,6 +66,7 @@ fn package_set_is_core_plus_kernels_plus_install_sorted_dedup() {
         "base",
         "aios-cli",
         "aios-base",
+        "aios-sentinel",
         "linux-cachyos",
         "linux-cachyos-lts",
         "zsh",
@@ -84,7 +85,7 @@ fn package_set_is_core_plus_kernels_plus_install_sorted_dedup() {
 #[test]
 fn core_set_has_dosfstools_for_the_esp_fsck() {
     assert!(CORE_PACKAGES.contains(&"dosfstools"), "{CORE_PACKAGES:?}");
-    assert_eq!(CORE_PACKAGES.len(), 16);
+    assert_eq!(CORE_PACKAGES.len(), 17);
     let set = parse(VALID).unwrap().package_set();
     assert!(set.contains(&"dosfstools".to_string()), "{set:?}");
 }

@@ -66,6 +66,8 @@ impl Machine {
             dir: TempDir::new().unwrap(),
         };
         m.write("config/manifest.toml", MANIFEST, 0o644);
+        // Sentinel is on by default, and the manifest then needs its rule directory.
+        fs::create_dir_all(m.path("config/sentinel/rules")).unwrap();
         m.write("config/files/nftables.conf", "flush ruleset\n", 0o644);
         m.write("config/home/eli/zshrc", "# zshrc\n", 0o644);
         m.write("secrets/passwd/eli", "$y$j9T$salt$hash\n", 0o600);
@@ -149,6 +151,7 @@ impl Machine {
             ("AIOS_LIVE_ETC", "live-etc"),
             ("AIOS_EFIVARS", "efivars"),
             ("AIOS_LOCK", "aios.lock"),
+            ("AIOS_SENTINEL_SOCKET", "sentinel.sock"),
         ] {
             cmd.env(var, self.path(rel));
         }
@@ -267,6 +270,7 @@ impl Machine {
     fn bootstrap_target(&self, custom: &str) -> PathBuf {
         let config = "target/@persist/aios/config";
         self.write(&format!("{config}/manifest.toml"), MANIFEST, 0o644);
+        fs::create_dir_all(self.path(&format!("{config}/sentinel/rules"))).unwrap();
         self.write(&format!("{config}/custom.toml"), custom, 0o644);
         self.write(
             &format!("{config}/files/nftables.conf"),
@@ -571,6 +575,15 @@ fn apply_prints_package_file_notices_before_the_summary_and_still_says_reboot() 
         &fake.replacen("{\"respond\": [", &listing, 1),
         0o644,
     );
+    // A daemon that accepts the rules, so the only output is the notice.
+    let listener = std::os::unix::net::UnixListener::bind(m.path("sentinel.sock")).unwrap();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let (mut s, _) = listener.accept().unwrap();
+        let mut b = [0u8; 4096];
+        let _ = s.read(&mut b);
+        let _ = s.write_all(b"{\"parameters\":{\"ok\":true}}\0");
+    });
     let out = m.aios(&["apply", "--yes"]);
     let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
     assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");

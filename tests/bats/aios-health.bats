@@ -9,6 +9,10 @@ setup() {
     export FAKE_MOUNTS="$BATS_TEST_TMPDIR/mounts"
     export AIOS_CMDLINE_FILE="$BATS_TEST_TMPDIR/cmdline"
     export AIOS_GEN_FILE="$BATS_TEST_TMPDIR/generation.toml"
+    # No Sentinel config unless a test writes one: the host's own must never leak in.
+    export AIOS_SENTINEL_CONF="$BATS_TEST_TMPDIR/sentinel.toml"
+    export AIOS_SENTINEL_STATE="$BATS_TEST_TMPDIR/sentinel-state"
+    export AIOS_SYSTEMCTL="$BATS_TEST_TMPDIR/systemctl"
 
     mkdir -p "$FAKE_MOUNTS/var"
     mnt /usr "ro,$BTRFS_OPTS,subvolid=261,subvol=/@usr-gen-0007"
@@ -47,6 +51,16 @@ manifest_commit = "3f9c2a1"
 kernels = ["linux-cachyos 7.3.0-4"]
 package_set_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
 TOML
+}
+
+# sentinel ENABLE STATE ACTIVE_EXIT: write the config, the daemon's state file (STATE "-" =
+# none) and a fake systemctl that records its arguments and exits ACTIVE_EXIT.
+sentinel() {
+    printf 'enable = %s\n' "$1" >"$AIOS_SENTINEL_CONF"
+    if [ "$2" != - ]; then printf '%s' "$2" >"$AIOS_SENTINEL_STATE"; fi
+    printf '#!/bin/sh\necho "$*" >"%s/systemctl.args"\nexit %s\n' "$BATS_TEST_TMPDIR" "$3" \
+        >"$AIOS_SYSTEMCTL"
+    chmod +x "$AIOS_SYSTEMCTL"
 }
 
 @test "healthy generation passes" {
@@ -210,4 +224,74 @@ TOML
 
     [ "$status" -eq 1 ]
     [ "$output" = "aios-health: no id in $AIOS_GEN_FILE" ]
+}
+
+@test "sentinel: an enabled daemon that is active and ok passes" {
+    sentinel true ok 0
+
+    run "$SCRIPT"
+
+    [ "$status" -eq 0 ]
+    [ "$output" = "aios-health: generation 0007 is healthy" ]
+}
+
+@test "sentinel: the check asks systemctl whether aios-sentinel.service is active" {
+    sentinel true ok 0
+
+    run "$SCRIPT"
+
+    [ "$status" -eq 0 ]
+    [ "$(cat "$BATS_TEST_TMPDIR/systemctl.args")" = "is-active --quiet aios-sentinel.service" ]
+}
+
+@test "sentinel: a degraded daemon fails the check" {
+    sentinel true degraded 0
+
+    run "$SCRIPT"
+
+    [ "$status" -eq 1 ]
+    [ "$output" = "aios-health: sentineld reports degraded" ]
+}
+
+@test "sentinel: an inactive unit fails even when the state file says ok" {
+    sentinel true ok 3
+
+    run "$SCRIPT"
+
+    [ "$status" -eq 1 ]
+    [ "$output" = "aios-health: aios-sentinel.service is not active" ]
+}
+
+@test "sentinel: a missing state file fails when Sentinel is enabled" {
+    sentinel true - 0
+
+    run "$SCRIPT"
+
+    [ "$status" -eq 1 ]
+    [ "$output" = "aios-health: $AIOS_SENTINEL_STATE is missing" ]
+}
+
+@test "sentinel: disabled needs neither an active unit nor a state file" {
+    sentinel false - 3
+
+    run "$SCRIPT"
+
+    [ "$status" -eq 0 ]
+    [ ! -e "$BATS_TEST_TMPDIR/systemctl.args" ]
+}
+
+@test "sentinel: no config file at all passes (a generation built before Sentinel)" {
+    run "$SCRIPT"
+
+    [ "$status" -eq 0 ]
+}
+
+@test "sentinel: a mount problem is reported before a Sentinel one" {
+    sentinel true degraded 3
+    unmnt /home
+
+    run "$SCRIPT"
+
+    [ "$status" -eq 1 ]
+    [ "$output" = "aios-health: /home is not mounted" ]
 }

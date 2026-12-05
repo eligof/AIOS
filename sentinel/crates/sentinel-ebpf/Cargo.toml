@@ -1,0 +1,25 @@
+[package]
+name = "sentinel-ebpf"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+aya-ebpf = "0.3"
+aya-log-ebpf = "0.1"
+sentinel-common = { path = "../sentinel-common", default-features = false }
+
+[[bin]]
+name = "sentinel-ebpf"
+path = "src/main.rs"
+
+[profile.dev]
+panic = "abort"
+# S5 §3.6: aya-build sets CARGO_ENCODED_RUSTFLAGS for this crate's build,
+# which overrides RUSTFLAGS, so --remap-path-prefix cannot reach it; the
+# release profile's trim-paths can (stable since cargo 1.101: no
+# cargo-features line). It remaps the sysroot sources -Z build-std
+# compiles, the registry and the package roots.
+[profile.release]
+panic = "abort"
+trim-paths = "all"

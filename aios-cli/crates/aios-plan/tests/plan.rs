@@ -1,10 +1,12 @@
 mod common;
 
 use aios_plan::{
-    build_plan, ChangeKind, EtcChange, EtcEntry, Plan, PlanError, ProbeError, UnitChange,
-    UnitState, MANAGED_FILES, PKGDIRS_CONF,
+    build_plan, sentinel_config_summary, sentinel_summary, sentinel_warnings, ChangeKind,
+    EtcChange, EtcEntry, Plan, PlanError, ProbeError, UnitChange, UnitState, MANAGED_FILES,
+    PKGDIRS_CONF,
 };
-use common::{fixture, fixture_with, text_file, FakeProbe, MANIFEST};
+use common::{fixture, fixture_with, text_file, write, FakeProbe, MANIFEST};
+use sentinel_rules::model::Rule;
 use std::collections::BTreeMap;
 
 fn change(path: &str, kind: ChangeKind) -> EtcChange {
@@ -28,7 +30,7 @@ fn probe_with_only_root_adds_everything_else() {
     let plan = build_plan(&fx.inputs(), &FakeProbe::root_only()).unwrap();
     assert_eq!(plan.packages_add, fx.manifest.package_set());
     assert!(plan.packages_remove.is_empty());
-    assert_eq!(plan.etc_changes.len(), 19);
+    assert_eq!(plan.etc_changes.len(), 22);
     for c in &plan.etc_changes {
         let want = if c.path == "/etc/passwd" {
             ChangeKind::Modify
@@ -249,6 +251,7 @@ fn display_lists_every_section_in_order() {
         ],
         unit_changes: vec![unit("sshd.service", UnitState::Enabled, UnitState::Masked)],
         warnings: vec!["something to know".to_string()],
+        sentinel_changes: Vec::new(),
     };
     assert_eq!(
         plan.to_string(),
@@ -327,4 +330,221 @@ fn managed_files_with_a_path_outside_etc_is_an_io_error() {
         }
         other => panic!("expected PlanError::Io, got {other:?}"),
     }
+}
+
+fn rule(id: &str, action: &str) -> Rule {
+    let raw = format!(
+        "[[rule]]\nid = \"{id}\"\non = \"exec\"\nseverity = \"low\"\n\
+         action = \"{action}\"\nmatch = {{ exe_memfd = true }}\n"
+    );
+    sentinel_rules::model::parse(&raw)
+        .expect("parses")
+        .rules
+        .remove(0)
+}
+
+#[test]
+fn the_summary_names_added_removed_and_changed_rules() {
+    let old = vec![rule("gone", "alert"), rule("changed", "freeze")];
+    let new = vec![rule("changed", "kill"), rule("added", "alert")];
+    let lines = sentinel_summary(&old, &new);
+    assert!(lines.iter().any(|l| l == "+ added"), "{lines:?}");
+    assert!(lines.iter().any(|l| l == "- gone"), "{lines:?}");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("changed") && l.contains("freeze") && l.contains("kill")),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn an_unchanged_rule_set_summarises_to_nothing() {
+    let same = vec![rule("x", "alert")];
+    assert!(sentinel_summary(&same, &same).is_empty());
+}
+
+#[test]
+fn a_changed_section_field_is_reported() {
+    let old = sentinel_rules::config::SentinelConfig::default();
+    let new = sentinel_rules::config::SentinelConfig {
+        storm_brake: 9,
+        ..Default::default()
+    };
+    let lines = sentinel_config_summary(&old, &new);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("storm_brake"), "{lines:?}");
+    // Exactly the daemon's wording (spec 11.3): its diff line, then the reboot note.
+    assert!(
+        lines[0].starts_with("[sentinel] ") && lines[0].ends_with(" (after reboot)"),
+        "{lines:?}"
+    );
+    assert!(
+        lines[0].contains('5') && lines[0].contains('9'),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn disabling_sentinel_is_a_warning() {
+    let off = sentinel_rules::config::SentinelConfig {
+        enable: false,
+        ..Default::default()
+    };
+    let w = sentinel_warnings(&off);
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(
+        w[0].contains("Sentinel") && w[0].contains("reboot"),
+        "{w:?}"
+    );
+    assert!(sentinel_warnings(&Default::default()).is_empty());
+}
+
+#[test]
+fn the_summary_prints_under_its_own_heading() {
+    let p = Plan {
+        sentinel_changes: vec!["+ added".to_string(), "x: action alert → kill".to_string()],
+        ..Default::default()
+    };
+    let text = p.to_string();
+    assert!(text.contains("Sentinel:"), "{text}");
+    assert!(text.contains("+ added"), "{text}");
+    assert!(text.contains("x: action alert → kill"), "{text}");
+}
+
+const RULES_D_DEFAULT: &str = "/etc/aios/sentinel/rules.d/default.toml";
+
+/// A booted generation synced to the fixture, then with its Sentinel rule file replaced.
+fn booted_with_rule(fx: &common::Fixture, id: &str, action: &str) -> FakeProbe {
+    let mut probe = FakeProbe::synced(fx);
+    let raw = format!(
+        "[[rule]]\nid = \"{id}\"\non = \"exec\"\nseverity = \"low\"\n\
+         action = \"{action}\"\nmatch = {{ exe_memfd = true }}\n"
+    );
+    probe
+        .etc
+        .insert(RULES_D_DEFAULT.to_string(), text_file(&raw, 0o644));
+    probe
+}
+
+fn fixture_with_rule(id: &str, action: &str) -> common::Fixture {
+    let fx = fixture();
+    let raw = format!(
+        "[[rule]]\nid = \"{id}\"\non = \"exec\"\nseverity = \"low\"\n\
+         action = \"{action}\"\nmatch = {{ exe_memfd = true }}\n"
+    );
+    write(fx.repo.path(), "sentinel/rules/default.toml", &raw, 0o644);
+    fx
+}
+
+#[test]
+fn a_changed_rule_action_shows_in_the_plan() {
+    let fx = fixture_with_rule("r", "kill");
+    let probe = booted_with_rule(&fx, "r", "freeze");
+    let plan = build_plan(&fx.inputs(), &probe).unwrap();
+    assert!(
+        plan.sentinel_changes
+            .iter()
+            .any(|l| l.contains("r: action freeze → kill")),
+        "{:?}",
+        plan.sentinel_changes
+    );
+    let text = plan.to_string();
+    assert!(text.contains("Sentinel:"), "{text}");
+}
+
+#[test]
+fn first_apply_lists_rules_as_additions_and_no_config_lines() {
+    let fx = fixture();
+    let plan = build_plan(&fx.inputs(), &FakeProbe::base()).unwrap();
+    assert_eq!(plan.sentinel_changes, ["+ x"]);
+}
+
+#[test]
+fn a_changed_sentinel_section_shows_in_the_plan() {
+    let old = fixture();
+    let probe = FakeProbe::synced(&old);
+    let fx = fixture_with(&format!("{MANIFEST}\n[sentinel]\nstorm_brake = 9\n"));
+    let plan = build_plan(&fx.inputs(), &probe).unwrap();
+    assert_eq!(
+        plan.sentinel_changes,
+        ["[sentinel] storm_brake 5 → 9 (after reboot)"]
+    );
+}
+
+#[test]
+fn a_disabled_sentinel_warns_in_the_plan() {
+    let fx = fixture_with(&format!("{MANIFEST}\n[sentinel]\nenable = false\n"));
+    let plan = build_plan(&fx.inputs(), &FakeProbe::synced(&fixture())).unwrap();
+    assert!(
+        plan.warnings
+            .iter()
+            .any(|w| w.contains("Sentinel is disabled")),
+        "{:?}",
+        plan.warnings
+    );
+    assert!(
+        build_plan(&fixture().inputs(), &FakeProbe::synced(&fixture()))
+            .unwrap()
+            .warnings
+            .is_empty()
+    );
+}
+
+#[test]
+fn an_unparseable_booted_rule_file_does_not_fail_planning() {
+    let fx = fixture();
+    let mut probe = FakeProbe::synced(&fx);
+    probe
+        .etc
+        .insert(RULES_D_DEFAULT.to_string(), text_file("not [ toml", 0o644));
+    let plan = build_plan(&fx.inputs(), &probe).expect("tolerant of old files");
+    assert!(
+        plan.sentinel_changes.iter().any(|l| l == "+ x"),
+        "{:?}",
+        plan.sentinel_changes
+    );
+}
+
+#[test]
+fn a_hidden_toml_file_in_rules_d_is_not_a_rule_file() {
+    // The daemon's loader skips `.hidden.toml`, so the summary must not report it.
+    let fx = fixture();
+    let plan = build_plan(&fx.inputs(), &FakeProbe::base()).unwrap();
+    assert_eq!(plan.sentinel_changes, ["+ x"]);
+    let mut probe = FakeProbe::synced(&fx);
+    probe.etc.insert(
+        "/etc/aios/sentinel/rules.d/.old.toml".to_string(),
+        text_file(
+            "[[rule]]\nid = \"ghost\"\non = \"exec\"\nseverity = \"low\"\n\
+             action = \"alert\"\nmatch = { exe_memfd = true }\n",
+            0o644,
+        ),
+    );
+    let plan = build_plan(&fx.inputs(), &probe).unwrap();
+    assert!(
+        !plan.sentinel_changes.iter().any(|l| l.contains("ghost")),
+        "{:?}",
+        plan.sentinel_changes
+    );
+}
+
+#[test]
+fn a_tightening_change_is_worded_now_and_a_loosening_one_after_reboot() {
+    let old = sentinel_rules::config::SentinelConfig {
+        lockdown_after: "10s".into(),
+        ..Default::default()
+    };
+    let tighter = sentinel_rules::config::SentinelConfig {
+        lockdown_after: "5s".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        sentinel_config_summary(&old, &tighter),
+        ["[sentinel] lockdown_after 10s → 5s (now)"]
+    );
+    assert_eq!(
+        sentinel_config_summary(&tighter, &old),
+        ["[sentinel] lockdown_after 5s → 10s (after reboot)"]
+    );
 }

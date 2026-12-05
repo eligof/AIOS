@@ -1,0 +1,84 @@
+# aios-sentinel: the Sentinel daemon and its CLI (spec §6-§10, §11.4). Built from this
+# repository's sentinel workspace by `make repo`.
+
+pkgname=aios-sentinel
+pkgver=0.1.0.r54.g99f3fda
+pkgrel=1
+pkgdesc="AIOS Sentinel: eBPF runtime security daemon and its CLI"
+arch=(x86_64)
+license=(GPL-3.0-or-later)
+depends=(systemd)
+# rustup, not cargo: the workspace pins a nightly (sentinel/rust-toolchain.toml) and
+# sentineld's build script compiles the kernel object with it, through bpf-linker. Neither
+# is a package here: `make tools` installs the pinned nightly (with rust-src) and
+# bpf-linker for the build user.
+# file: check() asks it whether sentineld is statically linked.
+makedepends=(rustup clang llvm libbpf file)
+# !lto and !debug: see aios-cli.
+options=(!lto !debug)
+
+# make repo builds in a copy under build/pkgbuild/ and passes the repository in AIOS_SRC_ROOT;
+# run in place, packaging/<pkg> is two levels below it. Only the PKGBUILD is copied, so
+# files next to it are read from the repository, not from $startdir.
+_root="${AIOS_SRC_ROOT:-$(realpath "$startdir/../..")}"
+
+# The version tracks the repo, so every rebuild is an upgrade for pacman. The static
+# pkgver above is only the makepkg fallback.
+pkgver() {
+  printf '0.1.0.r%s.g%s' \
+    "$(git -C "$_root" rev-list --count HEAD)" \
+    "$(git -C "$_root" rev-parse --short HEAD)"
+}
+
+prepare() {
+  [[ -d $_root/sentinel ]] || { error "run from packaging/<pkg> inside the AIOS repo"; return 1; }
+  # Fetch crates now so build() can run offline (--frozen).
+  cd "$_root/sentinel"
+  cargo fetch --locked
+  # sentinel-ebpf is outside the workspace, with a lock and a .cargo/config.toml
+  # of its own (target bpfel-unknown-none, build-std = ["core"]). cargo reads
+  # that config from the directory it runs in, not from --manifest-path, so the
+  # fetch runs there: that is what brings in core's own dependencies for
+  # -Z build-std. The inner build sentineld's build script runs is offline
+  # (CARGO_NET_OFFLINE=true, S5 §3.6).
+  cd "$_root/sentinel/crates/sentinel-ebpf"
+  cargo fetch --locked
+}
+
+build() {
+  cd "$_root/sentinel"
+  # Same replacement as aios-cli (generic x86_64, no build paths in the binary).
+  # +crt-static (S5 §1.1): nothing can preload code into sentineld. With
+  # --target, RUSTFLAGS reach only the target's artifacts; without it they
+  # also reach build scripts and proc macros, which cannot be built static.
+  # The inner eBPF build is not affected: aya-build sets its own
+  # CARGO_ENCODED_RUSTFLAGS.
+  export RUSTFLAGS="-C target-cpu=x86-64 -C opt-level=3 -C target-feature=+crt-static \
+--remap-path-prefix=$HOME=/home/builder \
+--remap-path-prefix=$_root=/build/aios"
+  export CFLAGS="${CFLAGS//-march=native/-march=x86-64}"
+  export CXXFLAGS="${CXXFLAGS//-march=native/-march=x86-64}"
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo build --release --frozen --target x86_64-unknown-linux-gnu -p sentineld -p sentinel
+}
+
+check() {
+  # S5 §1.1: LD_PRELOAD, /etc/ld.so.preload and a swapped program interpreter
+  # must not be able to load code into the trusted daemon.
+  local bin="$srcdir/target/x86_64-unknown-linux-gnu/release/sentineld"
+  # "static-pie linked" (Rust's default) or "statically linked".
+  file -b "$bin" | grep -Eq 'static(-pie|ally)? linked' || {
+    error "sentineld is not statically linked: $(file -b "$bin")"
+    return 1
+  }
+}
+
+package() {
+  local out="$srcdir/target/x86_64-unknown-linux-gnu/release"
+  install -Dm755 "$out/sentineld" "$pkgdir/usr/bin/sentineld"
+  install -Dm755 "$out/sentinel" "$pkgdir/usr/bin/sentinel"
+  install -Dm644 "$_root/packaging/aios-sentinel/aios-sentinel.service" \
+    "$pkgdir/usr/lib/systemd/system/aios-sentinel.service"
+  install -Dm644 "$_root/packaging/aios-sentinel/aios_sentinel.slice" \
+    "$pkgdir/usr/lib/systemd/system/aios_sentinel.slice"
+}

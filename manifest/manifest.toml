@@ -34,7 +34,14 @@ enable = [
   "usbguard", "fwupd-refresh.timer", "apparmor",
 ]
 disable = []
-mask    = []
+# A soft reboot keeps the kernel and Sentinel's pins but starts the next
+# generation's sentineld, which they do not trust, and never runs
+# systemd-shutdown, the only process the kernel lets stop the old one
+# (S5 §2.2). A generation needs a full reboot anyway: each has its own UKI.
+# mkinitcpio builds an exitrd at every reboot (/run/initramfs/shutdown); in it PID 1 runs a
+# copy of systemd-shutdown that Sentinel's self-guard and lockdown do not exempt. Without
+# it systemd-shutdown remounts the root read-only and finishes itself (S5 §2.8, §4.5).
+mask    = ["systemd-soft-reboot.service", "mkinitcpio-generate-shutdown-ramfs.service"]
 
 [files]
 # Only paths under /etc. mode defaults to "0644", owner/group to "root".

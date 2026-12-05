@@ -36,6 +36,9 @@ pub struct Layout {
     pub lock: PathBuf,
     /// Unlocked LUKS device holding btrfs. `AIOS_DEVICE`, default `/dev/mapper/aios`.
     pub device: PathBuf,
+    /// The sentineld varlink socket. `AIOS_SENTINEL_SOCKET`, default
+    /// `/run/aios-sentinel/io.aios.Sentinel`.
+    pub sentinel_socket: PathBuf,
 }
 
 impl Layout {
@@ -57,10 +60,12 @@ impl Layout {
             efivars: path("AIOS_EFIVARS", "/sys/firmware/efi/efivars"),
             lock: path("AIOS_LOCK", "/run/aios.lock"),
             device: path("AIOS_DEVICE", "/dev/mapper/aios"),
+            sentinel_socket: path("AIOS_SENTINEL_SOCKET", sentinel_client::SOCKET_PATH),
         }
     }
 
-    /// Every path below `root` (named like its field), except `device`.
+    /// Every path below `root` (named like its field), except `device`. The sentinel socket
+    /// is `sentinel.sock`, so no test reaches a real daemon.
     pub fn under(root: &Path) -> Layout {
         Layout {
             top: root.join("top"),
@@ -76,6 +81,7 @@ impl Layout {
             efivars: root.join("efivars"),
             lock: root.join("aios.lock"),
             device: PathBuf::from("/dev/mapper/aios"),
+            sentinel_socket: root.join("sentinel.sock"),
         }
     }
 

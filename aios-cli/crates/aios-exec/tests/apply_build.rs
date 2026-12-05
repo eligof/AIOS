@@ -232,6 +232,7 @@ fn package_tree(fx: &mut Fixture) {
 fn package_paths_outside_the_generation_are_recreated_or_reported() {
     let mut fx = Fixture::booted();
     package_tree(&mut fx);
+    let _daemon = fx.sentinel_daemon(common::SENTINEL_OK);
     let outcome = fx.run().unwrap();
     let cand = &fx.layout.cand;
     let owner = |dir: &str| {
@@ -500,7 +501,7 @@ fn services_follow_the_manifest_plus_core_units() {
         span(&fx, "systemctl", "systemctl --root={cand} mask"),
         fx.expand(
             "
-            systemctl --root={cand} enable -- NetworkManager.service aios-health.service fwupd-refresh.timer
+            systemctl --root={cand} enable -- NetworkManager.service aios-health.service aios-sentinel.service fwupd-refresh.timer
             systemctl --root={cand} disable -- bluetooth.service
             systemctl --root={cand} mask -- sshd.socket
             "
@@ -526,7 +527,7 @@ fn masked_units_are_unmasked_and_missing_units_are_not_disabled() {
         fx.expand(
             "
             systemctl --root={cand} unmask -- NetworkManager.service
-            systemctl --root={cand} enable -- NetworkManager.service aios-health.service fwupd-refresh.timer
+            systemctl --root={cand} enable -- NetworkManager.service aios-health.service aios-sentinel.service fwupd-refresh.timer
             systemctl --root={cand} mask -- sshd.socket
             "
         )

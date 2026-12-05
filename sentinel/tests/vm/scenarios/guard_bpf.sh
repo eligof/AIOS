@@ -11,7 +11,7 @@ CC=$(command -v cc || command -v clang)
 "$CC" -o /tmp/bpf_probe tests/vm/payloads/bpf_probe.c
 ./target/debug/ebpf-loadtest load --enforce --selfguard >/tmp/ev.jsonl 2>/tmp/ev.err &
 LOADER=$!
-sleep 1
+wait_attached /tmp/ev.err
 rc=0
 timeout 10 /tmp/kprobe_load >/tmp/kp.out || rc=$?
 cat /tmp/kp.out

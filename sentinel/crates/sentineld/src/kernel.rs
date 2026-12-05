@@ -18,6 +18,18 @@ impl std::fmt::Display for KernelError {
 
 impl std::error::Error for KernelError {}
 
+/// Where a rule swap left the kernel rules (S5 §1.6): the set the hooks now
+/// read, and a `CLOCK_MONOTONIC` time between the swap's first grace-period
+/// wait and its flip. Every hook that judged an event by an older generation
+/// in `set` stamped it (`EventHeader.ts_ns`) before `since_ns`; every hook on
+/// this generation stamps it after. So an event's set and time name the
+/// generation that judged it, even one drained after later swaps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActiveSet {
+    pub set: u8,
+    pub since_ns: u64,
+}
+
 /// Maps, cgroupfs, socket destruction and the clock — every effect the daemon
 /// has on the kernel.
 pub trait Kernel: Send {
@@ -31,10 +43,12 @@ pub trait Kernel: Send {
     fn drops(&self) -> Result<u64, KernelError>;
     fn lockdown_counts(&self) -> Result<[u64; NHOOKS], KernelError>;
 
-    /// Replace `RULES`, `RULE_COUNT` and the lookup tables (spec §11.3). Write
-    /// the new rules first and `RULE_COUNT` last, so a hook never walks a
-    /// half-written set.
-    fn swap_rules(&mut self, tables: &Tables) -> Result<(), KernelError>;
+    /// Replace the kernel rule tables (spec §11.3, S5 §1.6): write the set
+    /// the hooks do not read, flip `ACTIVE_SET`, wait out an RCU grace
+    /// period. Kernel rules are never off during a swap, and a failed write
+    /// leaves the old set active. Returns where the new rules are, which the
+    /// daemon needs to name the rule of a kernel hit.
+    fn swap_rules(&mut self, tables: &Tables) -> Result<ActiveSet, KernelError>;
 
     fn quarantine_add(&mut self, cgroup_id: u64) -> Result<(), KernelError>;
     fn quarantine_remove(&mut self, cgroup_id: u64) -> Result<(), KernelError>;
@@ -52,6 +66,13 @@ pub trait Kernel: Send {
     /// Destroy the TCP and UDP sockets of these pids (spec §17.2). Returns how
     /// many were destroyed.
     fn destroy_sockets(&mut self, pids: &[u32]) -> Result<usize, KernelError>;
+
+    /// Check that Sentinel's pins are still in place, after the mount table
+    /// changed (S5 §1.2); pin again what was taken. `Some(what happened)`
+    /// when something was, for a critical alert.
+    fn check_pins(&mut self) -> Result<Option<String>, KernelError> {
+        Ok(None)
+    }
 }
 
 /// A `Kernel` that records calls instead of making them.
@@ -75,6 +96,8 @@ pub struct FakeKernel {
     pub lockdown: [u64; NHOOKS],
     pub destroyed: Vec<u32>,
     pub rule_swaps: usize,
+    /// The set the last swap made active; the next swap uses the other.
+    pub rules_set: u8,
     now_ms: u64,
     next_cgroup_id: u64,
 }
@@ -120,9 +143,14 @@ impl Kernel for FakeKernel {
     fn lockdown_counts(&self) -> Result<[u64; NHOOKS], KernelError> {
         Ok(self.lockdown)
     }
-    fn swap_rules(&mut self, tables: &Tables) -> Result<(), KernelError> {
+    fn swap_rules(&mut self, tables: &Tables) -> Result<ActiveSet, KernelError> {
         self.rule_swaps += 1;
-        self.record(format!("swap_rules {}", tables.rules.len()))
+        self.record(format!("swap_rules {}", tables.rules.len()))?;
+        self.rules_set = 1 - (self.rules_set & 1);
+        Ok(ActiveSet {
+            set: self.rules_set,
+            since_ns: self.monotonic_ns(),
+        })
     }
     fn quarantine_add(&mut self, cgroup_id: u64) -> Result<(), KernelError> {
         self.record(format!("quarantine_add {cgroup_id}"))?;

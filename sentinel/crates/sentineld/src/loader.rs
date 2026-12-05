@@ -3,16 +3,17 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::kernel::{Kernel, KernelError, NHOOKS};
+use crate::kernel::{ActiveSet, Kernel, KernelError, NHOOKS};
 use crate::plan::{apply_tables, TableSink};
-use sentinel_common::rule::KRule;
+use sentinel_common::rule::{cidr_slot, mount_key, port_slot, rule_slot, uid_slot, KRule};
 use sentinel_common::wire::{CidrEntry, PortRange};
+use sentinel_sys::marks::FileIdKey;
 
 /// Where programs, links and maps are pinned (spec §8.1).
 pub const PIN_ROOT: &str = "/sys/fs/bpf/aios-sentinel";
 
-/// Every map the daemon binds, from the S2 ABI.
-pub const MAP_NAMES: [&str; 13] = [
+/// Every map the daemon binds, from the S2 ABI and S5 §1.
+pub const MAP_NAMES: [&str; 25] = [
     "EVENTS",
     "DROPS",
     "HEARTBEAT",
@@ -24,14 +25,32 @@ pub const MAP_NAMES: [&str; 13] = [
     "PORTS",
     "UID_LITERALS",
     "QUARANTINE",
-    "GUARDED_DIRS",
+    "GUARD_IDS",
     "CONFIG",
+    "TRUST",
+    "SENTINEL_EXE",
+    "GUARDED_BPF",
+    "GUARDED_MNTPTS",
+    "SHUTDOWN_EXE",
+    "GUARDED_SYSFILES",
+    "BPF_LOADERS",
+    "DENY_KFUNCS",
+    "ACTIVE_SET",
+    "RCU_BARRIER",
+    "RCU_INNER",
+    "CGROUP_MOVE",
 ];
 
 /// LSM programs as `(program name, kernel hook name)`. `Lsm::load` takes the
-/// **hook** name (§17.7). `bpf` is last on purpose: attaching it earlier would
-/// make the loader observe its own setup `bpf()` calls.
-pub const LSM_PROGRAMS: [(&str, &str); 18] = [
+/// **hook** name (§17.7). The trust programs come first: a thread spawned
+/// before `task_alloc` is attached would not be the daemon (S5 §1.1). `bpf`
+/// is last on purpose: attaching it earlier would make the loader observe
+/// its own setup `bpf()` calls; the BPF-object and bpffs guards come just
+/// before it (S5 §1.2), and the check of what a `bpf_loaders` executable
+/// loads (S5 §1.3).
+pub const LSM_PROGRAMS: [(&str, &str); 39] = [
+    ("exec_commit", "bprm_committed_creds"),
+    ("task_alloc", "task_alloc"),
     ("exec", "bprm_check_security"),
     ("connect", "socket_connect"),
     ("sendmsg", "socket_sendmsg"),
@@ -41,19 +60,63 @@ pub const LSM_PROGRAMS: [(&str, &str); 18] = [
     ("module_read", "kernel_read_file"),
     ("module_data", "kernel_load_data"),
     ("signal", "task_kill"),
+    ("guard_sigio", "file_send_sigiotask"),
+    ("guard_rlimit", "task_setrlimit"),
+    ("guard_sched", "task_setscheduler"),
+    ("guard_nice", "task_setnice"),
+    ("guard_ioprio", "task_setioprio"),
+    ("guard_perf", "perf_event_alloc"),
     ("guard_unlink", "path_unlink"),
     ("guard_rmdir", "path_rmdir"),
     ("guard_rename", "path_rename"),
     ("guard_truncate", "path_truncate"),
+    ("guard_setattr", "inode_setattr"),
+    ("guard_fileattr", "inode_file_setattr"),
+    ("guard_setxattr", "inode_setxattr"),
+    ("guard_removexattr", "inode_removexattr"),
     ("guard_link", "path_link"),
     ("guard_mkdir", "path_mkdir"),
     ("guard_mknod", "path_mknod"),
     ("guard_symlink", "path_symlink"),
+    ("guard_bpf_map", "bpf_map"),
+    ("guard_bpf_prog", "bpf_prog"),
+    ("guard_umount", "sb_umount"),
+    ("guard_move_mount", "move_mount"),
+    ("guard_sb_mount", "sb_mount"),
+    ("guard_prog_load", "bpf_prog_load"),
+    ("guard_pivotroot", "sb_pivotroot"),
+    ("guard_cgroup_move", "inode_permission"),
+    ("guard_cgroup_v1", "sb_set_mnt_opts"),
     ("bpf", "bpf"),
 ];
 
-/// The non-LSM programs: two BTF tracepoints, one fexit, one tracepoint.
-pub const OTHER_PROGRAMS: [&str; 4] = ["fork", "exit", "write_refused", "memfd"];
+/// The non-LSM programs: two BTF tracepoints, the fentry/fexit programs of
+/// `TRACING_PROGRAMS`, one tracepoint.
+pub const OTHER_PROGRAMS: [&str; 9] = [
+    "fork",
+    "exit",
+    "write_refused",
+    "cgroup_move_start",
+    "cgroup_move_procs",
+    "cgroup_move_threads",
+    "cgroup_move_v1_procs",
+    "cgroup_move_v1_tasks",
+    "memfd",
+];
+
+/// The fentry/fexit programs as `(program name, kernel function, fexit?)`.
+/// `cgroup_move_start` learns which task a write to `cgroup.procs` or
+/// `cgroup.threads` moves, for `guard_cgroup_move` to refuse a move of the
+/// daemon; the four on the write ops themselves end the move -- on 7.3
+/// `cgroup_procs_write_finish` is inlined into cgroup2's (S5 §1.5).
+pub const TRACING_PROGRAMS: [(&str, &str, bool); 6] = [
+    ("write_refused", "path_openat", true),
+    ("cgroup_move_start", "cgroup_procs_write_start", true),
+    ("cgroup_move_procs", "cgroup_procs_write", true),
+    ("cgroup_move_threads", "cgroup_threads_write", true),
+    ("cgroup_move_v1_procs", "cgroup1_procs_write", true),
+    ("cgroup_move_v1_tasks", "cgroup1_tasks_write", true),
+];
 
 /// The programs whose links can be pinned, and so survive a restart.
 ///
@@ -61,7 +124,9 @@ pub const OTHER_PROGRAMS: [&str; 4] = ["fork", "exit", "write_refused", "memfd"]
 /// gives no `FdLink` for a `TracePointLink`, so there is nothing to pin. A
 /// restart that reuses the pins therefore re-attaches that one program —
 /// cheap, and the alternative is losing memfd events after every restart.
-pub const PINNED_LINKS: [&str; 21] = [
+pub const PINNED_LINKS: [&str; 47] = [
+    "exec_commit",
+    "task_alloc",
     "exec",
     "connect",
     "sendmsg",
@@ -71,18 +136,42 @@ pub const PINNED_LINKS: [&str; 21] = [
     "module_read",
     "module_data",
     "signal",
+    "guard_sigio",
+    "guard_rlimit",
+    "guard_sched",
+    "guard_nice",
+    "guard_ioprio",
+    "guard_perf",
     "guard_unlink",
     "guard_rmdir",
     "guard_rename",
     "guard_truncate",
+    "guard_setattr",
+    "guard_fileattr",
+    "guard_setxattr",
+    "guard_removexattr",
     "guard_link",
     "guard_mkdir",
     "guard_mknod",
     "guard_symlink",
+    "guard_bpf_map",
+    "guard_bpf_prog",
+    "guard_umount",
+    "guard_move_mount",
+    "guard_sb_mount",
+    "guard_prog_load",
+    "guard_pivotroot",
+    "guard_cgroup_move",
+    "guard_cgroup_v1",
     "bpf",
     "fork",
     "exit",
     "write_refused",
+    "cgroup_move_start",
+    "cgroup_move_procs",
+    "cgroup_move_threads",
+    "cgroup_move_v1_procs",
+    "cgroup_move_v1_tasks",
 ];
 
 pub fn map_pin_path(name: &str) -> PathBuf {
@@ -102,18 +191,49 @@ pub fn pins_complete(root: &Path) -> bool {
             .all(|p| root.join("links").join(p).exists())
 }
 
-/// The cgroup v2 path out of a `/proc/<pid>/cgroup` body.
+/// The cgroup v2 path out of a `/proc/<pid>/cgroup` body: its `0::` line
+/// (a cgroup v1 hierarchy, when one is mounted, is listed before it).
 pub fn cgroup_rel(body: &str) -> String {
     body.lines()
-        .next()
-        .and_then(|l| l.rsplit("::").next())
+        .find_map(|l| l.strip_prefix("0::"))
         .filter(|s| !s.is_empty())
         .unwrap_or("/")
         .to_string()
 }
 
+/// The daemon's own cgroup v2 path, from its `/proc/self/cgroup` body;
+/// `None` in the root cgroup, which the cgroup guard does not mark (S5
+/// §1.5): it has no `cgroup.kill` or `cgroup.freeze`, and every service
+/// writes its other files.
+pub fn own_cgroup_of(body: &str) -> Option<String> {
+    let rel = cgroup_rel(body);
+    (rel != "/").then_some(rel)
+}
+
+/// The daemon's own cgroup (`own_cgroup_of`), read now: a restart may run
+/// in a new cgroup of the same unit.
+fn own_cgroup() -> Option<String> {
+    own_cgroup_of(&std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default())
+}
+
+/// The cgroup2 mount the cgroup guard marks under (S5 §1.5).
+const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+
 fn ke<T>(msg: impl Into<String>) -> Result<T, KernelError> {
     Err(KernelError(msg.into()))
+}
+
+/// An error and its causes on one line: aya's `SyscallError` keeps the errno
+/// ("Operation not permitted") in its source, which `Display` alone drops.
+fn chain(e: &dyn std::error::Error) -> String {
+    let mut s = e.to_string();
+    let mut cur = e.source();
+    while let Some(c) = cur {
+        s.push_str(": ");
+        s.push_str(&c.to_string());
+        cur = c.source();
+    }
+    s
 }
 
 /// Local newtypes, because `aya::Pod` is a foreign trait and the wire types
@@ -123,12 +243,6 @@ fn ke<T>(msg: impl Into<String>) -> Result<T, KernelError> {
 struct PodConfig(sentinel_common::wire::KConfig);
 // SAFETY: KConfig is repr(C), Copy, fully initialised plain data.
 unsafe impl aya::Pod for PodConfig {}
-
-#[derive(Clone, Copy)]
-#[repr(transparent)]
-struct PodGuardKey(sentinel_common::wire::GuardKey);
-// SAFETY: GuardKey is repr(C), Copy, and has no padding (`_pad` is explicit).
-unsafe impl aya::Pod for PodGuardKey {}
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
@@ -148,6 +262,77 @@ struct PodPort(sentinel_common::wire::PortRange);
 // SAFETY: PortRange is repr(C), Copy, with an explicit padding field.
 unsafe impl aya::Pod for PodPort {}
 
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+struct PodFileId(sentinel_common::wire::FileId);
+// SAFETY: FileId is repr(C), Copy, with an explicit pad that is always 0.
+unsafe impl aya::Pod for PodFileId {}
+
+/// Mark this process as the daemon in `TRUST`, through a pidfd-keyed update
+/// (S5 §1.1). Only the main thread is marked, so this runs while it is the
+/// only thread; every thread spawned later inherits the mark at `task_alloc`.
+fn mark_self(trust: &aya::maps::MapData) -> Result<(), KernelError> {
+    use std::os::fd::AsFd;
+    sentinel_sys::bpfsys::task_storage_set(
+        trust.fd().as_fd(),
+        std::process::id(),
+        sentinel_common::wire::MARK_DAEMON,
+    )
+    .map_err(|e| KernelError(format!("cannot mark sentineld trusted: {e}")))
+}
+
+/// Whether a restart on the pins has to mark itself (S5 §1.1). `exec_commit`
+/// marks the recorded executable at exec, and withholds the mark from an
+/// exec someone else can drive: traced, sharing its fs_struct, or under
+/// seccomp. Marking itself then would hand that someone a trusted process,
+/// so an unmarked restart is refused — except from overlayfs, where the
+/// kernel's identity of the file never matches (spike row f) and the self-mark
+/// is the only way to be trusted (a dev and VM limit; production `/usr` is
+/// btrfs).
+fn restart_needs_self_mark(marked_at_exec: bool, on_overlayfs: bool) -> Result<bool, KernelError> {
+    if marked_at_exec {
+        return Ok(false);
+    }
+    if on_overlayfs {
+        return Ok(true);
+    }
+    ke(
+        "this sentineld was not marked at exec: it is traced, shares its fs_struct, or runs \
+        under seccomp, and a process someone else can drive does not take the kernel side",
+    )
+}
+
+/// The start-up warning for an executable on overlayfs (S5 §1 spike row f).
+pub fn trust_warning(on_overlayfs: bool) -> Option<String> {
+    on_overlayfs.then(|| {
+        "sentineld runs from overlayfs: the kernel's identity of a file there is not the one \
+         statx reports, so no exec of it earns the trust mark; a restart is trusted only once \
+         it marks itself, and a traced or seccomp-confined restart is not refused"
+            .to_string()
+    })
+}
+
+/// Only one sentineld drives the kernel side (S5 §1.1): an exclusive `flock`
+/// on the pin directory, taken before this instance writes any shared map and
+/// held for its lifetime. The kernel drops it when the process dies, so a
+/// restart after a crash takes it again; a second instance of the trusted
+/// binary fails here instead of rewriting `CONFIG` under the running one.
+/// The fd is `O_CLOEXEC` (std's default).
+fn instance_lock(root: &Path) -> Result<std::os::fd::OwnedFd, KernelError> {
+    use std::os::fd::AsRawFd;
+    let dir = std::fs::File::open(root)
+        .map_err(|e| KernelError(format!("open {}: {e}", root.display())))?;
+    // SAFETY: flock on a valid fd we own.
+    if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return ke(format!(
+            "another sentineld already holds the kernel side (flock on {}): {}",
+            root.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(std::os::fd::OwnedFd::from(dir))
+}
+
 /// Whether the LSM half attached (spec §12).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -163,27 +348,87 @@ pub struct RealKernel {
     /// Taken out of `bpf` so the drain thread can own it.
     pub ring: Option<aya::maps::RingBuf<aya::maps::MapData>>,
     /// True when this instance re-used a previous instance's pins and so did
-    /// not attach anything itself (spec §8.1: a restart leaves no gap). Every
-    /// map access then has to go through the pins, because the freshly loaded
-    /// object's own maps are not the ones the attached programs read.
+    /// not attach anything itself (spec §8.1: a restart leaves no gap). Its
+    /// object is loaded onto the pinned maps (S5 §1.2), so `bpf` holds the
+    /// live maps either way.
     pub reused_pins: bool,
+    /// Where `load` put the boot rules (S5 §1.6), for the daemon to name
+    /// the rule of a kernel hit by.
+    pub rules_at: ActiveSet,
+    /// Set when this executable cannot earn its exec-time trust mark
+    /// (overlayfs); shown at start and in Status.
+    pub trust_warning: Option<String>,
+    /// `GUARDED_BPF`-shaped maps that hold objects but that no loaded LSM
+    /// program uses, seen at start: decoys left to block a start (S5 §1.2).
+    pub decoys: Vec<u32>,
+    /// The `FileId` of systemd-shutdown, when it was found: PID 1 running it
+    /// may signal the daemon (S5 §1.2).
+    pub shutdown_exe: Option<sentinel_common::wire::FileId>,
+    /// The single-instance lock on the pin directory, held for the
+    /// daemon's lifetime (taken again when the pins move to a new bpffs).
+    _instance_lock: std::os::fd::OwnedFd,
+    /// Every link, by program, held for the daemon's lifetime: if a pin is
+    /// removed or bpffs goes away, the programs stay attached while the
+    /// daemon runs, and can be pinned again (S5 §1.2).
+    links: Vec<(&'static str, aya::programs::links::FdLink)>,
+    /// A second handle on EVENTS, whose first the drain thread owns: what a
+    /// re-pin pins.
+    events: aya::maps::MapData,
+    /// An fd per inode the file guard marks (S5 §1.4): a `FileId` names the
+    /// inode only while it lives, and these keep every marked one alive.
+    held: sentinel_sys::marks::HeldMarks,
+    /// The directories whose own mounts are guarded (`own_mounts`).
+    system_dirs: Vec<PathBuf>,
+    /// The mounts the pins hang on, as last guarded: the bpffs mount first.
+    mounts: Vec<sentinel_sys::mounts::MountFacts>,
 }
 
 impl RealKernel {
     /// Load, configure, attach and pin. `enforce` and `selfguard` set the
-    /// `CONFIG` flags; `guarded` seeds `GUARDED_DIRS` (spec §8.2).
+    /// `CONFIG` flags; `guarded` are the directories the file guard marks
+    /// (spec §8.2, S5 §1.4); `loaders` fills `BPF_LOADERS` (S5 §1.3).
     pub fn load(
         lockdown_after_ns: u64,
         enforce: bool,
         selfguard: bool,
         tables: &sentinel_rules::compile::Tables,
         guarded: &[PathBuf],
+        loaders: &[PathBuf],
+        system: &SystemPaths<'_>,
     ) -> Result<RealKernel, KernelError> {
-        use aya::programs::{BtfTracePoint, FExit, Lsm};
+        let (shutdown_exe, etc_dir, run_dir, root_dir) = (
+            system.shutdown_exe,
+            system.etc_dir,
+            system.run_dir,
+            system.root_dir,
+        );
+        // The bpffs guard keeps the mounts the pins hang on in the system's
+        // mount table; in a private mount namespace it would keep a copy,
+        // or a fresh bpffs that holds none of them (S5 §1.2).
+        let mnt_ns_inum = sentinel_sys::mounts::system_mount_ns().map_err(|e| {
+            KernelError(format!(
+                "sentineld runs only in PID 1's mount and pid namespaces: {e}"
+            ))
+        })?;
 
+        // The identity the kernel side trusts (S5 §1.1): this executable's
+        // filesystem FileId, the same in every mount namespace.
+        let exe = sentinel_sys::fileid::of_path(Path::new("/proc/self/exe"))
+            .map_err(|e| KernelError(format!("cannot identify /proc/self/exe: {e}")))?;
+        let on_overlayfs = sentinel_sys::fileid::on_overlayfs(Path::new("/proc/self/exe"))
+            .map_err(|e| KernelError(format!("cannot statfs /proc/self/exe: {e}")))?;
+
+        // systemd-shutdown: PID 1 running it ends every process, the daemon
+        // included; PID 1 as the manager may not signal the daemon (S5 §1.2).
+        // Absent (no systemd), PID 1 never may.
+        let shutdown = match sentinel_sys::fileid::of_path(shutdown_exe) {
+            Ok(id) => Some(id),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return ke(format!("cannot identify {}: {e}", shutdown_exe.display())),
+        };
         let cfg = sentinel_common::wire::KConfig {
             lockdown_after_ns,
-            sentineld_tgid: std::process::id(),
+            daemon_tgid: std::process::id(),
             flags: (if enforce {
                 sentinel_common::wire::CFG_ENFORCE
             } else {
@@ -194,19 +439,7 @@ impl RealKernel {
                 0
             }),
             usr_mnt_id: usr_mnt_id()?,
-            _pad: 0,
-        };
-
-        let reuse = pins_complete(Path::new(PIN_ROOT));
-
-        let data = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/sentinel-ebpf"));
-        let mut bpf = match aya::Ebpf::load(data) {
-            Ok(b) => b,
-            Err(e) => return ke(format!("cannot load the eBPF object: {e}")),
-        };
-        let btf = match aya::Btf::from_sys_fs() {
-            Ok(b) => b,
-            Err(e) => return ke(format!("BTF is unavailable: {e}")),
+            mnt_ns_inum,
         };
 
         for sub in ["maps", "links"] {
@@ -223,42 +456,239 @@ impl RealKernel {
             }
         }
 
+        // The guarded files (S5 §1.4): this executable, systemd-shutdown,
+        // the ELF interpreter and PID 1's code.
+        let files = guarded_files(
+            Path::new("/proc/self/exe"),
+            shutdown_exe,
+            Path::new(ELF_INTERP),
+            Path::new(INIT_PROC),
+        );
+        for l in &files.log {
+            eprintln!("sentineld: {l}");
+        }
+
+        let data = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/sentinel-ebpf"));
+        let start = Start {
+            cfg,
+            shutdown: shutdown.unwrap_or(sentinel_common::wire::FileId::NONE),
+            sysfiles: guarded_sysfiles(root_dir, etc_dir, run_dir)?,
+            system_dirs: vec![
+                PathBuf::from(USR_DIR),
+                etc_dir.to_path_buf(),
+                run_dir.to_path_buf(),
+            ],
+            exe,
+            on_overlayfs,
+            tables,
+            guarded,
+            files: files.files,
+            loaders,
+        };
         // A complete pin set means the previous instance is still attached.
         // Re-open its maps rather than attaching again, so a restart leaves no
-        // window in which nothing is observing (spec §8.1). Only `memfd` is
-        // attached here, because a perf-event link cannot be pinned.
-        if reuse {
-            let ring = aya::maps::RingBuf::try_from(pinned_map("EVENTS")?)
-                .map_err(|e| KernelError(format!("pinned EVENTS: {e}")))?;
-            let mut k = RealKernel {
-                bpf,
-                mode: Mode::Full,
-                attached: PINNED_LINKS.iter().map(|p| (*p).to_string()).collect(),
-                ring: Some(ring),
-                reused_pins: true,
-            };
-            k.config(cfg)?;
-            k.swap_rules(tables)?;
-            k.seed_guarded(guarded)?;
-            k.attach_memfd()?;
-            return Ok(k);
+        // window in which nothing is observing (spec §8.1).
+        if pins_complete(Path::new(PIN_ROOT)) {
+            Self::restart(data, start)
+        } else {
+            Self::first_start(data, start)
+        }
+    }
+
+    /// The restart: drive the pinned kernel side. Only `memfd` is attached
+    /// here, because a perf-event link cannot be pinned.
+    fn restart(data: &[u8], st: Start<'_>) -> Result<RealKernel, KernelError> {
+        eprintln!("sentineld: reusing the pinned kernel side under {PIN_ROOT}");
+        // The pins must be the live kernel side, not a forged set (S5 §1.2).
+        // The first BPF_OBJ_GET: an untrusted process is refused it here.
+        let pinned_guard = aya::maps::MapInfo::from_pin(map_pin_path("GUARDED_BPF"))
+            .map_err(|e| KernelError(format!("pinned GUARDED_BPF: {}", chain(&e))))?
+            .id();
+        // A pin there that is no link (a forgery) anchors nothing.
+        let anchor = aya::programs::links::PinnedLink::from_pin(link_pin_path(ANCHOR_LINK))
+            .map(aya::programs::links::FdLink::from)
+            .and_then(|l| l.info())
+            .ok()
+            .map(|i| i.program_id());
+        let sides = settle_kernel_sides(Some(Pinned {
+            guard: pinned_guard,
+            anchor_prog: anchor,
+        }))?;
+        // Only the executable the first start recorded is trusted; a
+        // different binary is locked out of the pins, so say why plainly.
+        let pinned_exe = pinned_array::<PodFileId>("SENTINEL_EXE")?
+            .get(&0, 0)
+            .map_err(|e| KernelError(format!("pinned SENTINEL_EXE: {e}")))?
+            .0;
+        if pinned_exe != st.exe {
+            return ke(format!(
+                "this sentineld ({:?}) is not the executable the pinned kernel side trusts \
+                 ({pinned_exe:?}); a new sentineld takes effect after a reboot",
+                st.exe
+            ));
+        }
+        // Before anything else touches a shared map, this process's own
+        // mark included: a second instance stops here.
+        let lock = instance_lock(Path::new(PIN_ROOT))?;
+        // Exec commit marked this process, unless the exec was one
+        // someone else can drive (or overlayfs hides its identity).
+        let trust = aya::maps::MapData::from_pin(map_pin_path("TRUST"))
+            .map_err(|e| KernelError(format!("pinned TRUST: {}", chain(&e))))?;
+        let marked_at_exec = {
+            use std::os::fd::AsFd;
+            sentinel_sys::bpfsys::task_storage_get(trust.fd().as_fd(), std::process::id())
+                .map_err(|e| KernelError(format!("pinned TRUST: {e}")))?
+                .is_some_and(|m| m & sentinel_common::wire::MARK_DAEMON != 0)
+        };
+        if restart_needs_self_mark(marked_at_exec, st.on_overlayfs)? {
+            mark_self(&trust)?;
+        }
+        // The object is loaded onto the pinned maps: the memfd program this
+        // restart attaches writes to the live EVENTS and reads the live
+        // rules, and no unpinned copy of a map exists (S5 §1.2).
+        let paths: Vec<(&str, PathBuf)> = MAP_NAMES.iter().map(|n| (*n, map_pin_path(n))).collect();
+        let mut loader = aya::EbpfLoader::new();
+        loader.allow_unsupported_maps();
+        for (name, path) in &paths {
+            loader.map_pin_path(name, path.as_path());
+        }
+        let mut bpf = loader.load(data).map_err(|e| {
+            KernelError(format!(
+                "cannot load the eBPF object onto the pins: {}",
+                chain(&e)
+            ))
+        })?;
+        let mut links = Vec::with_capacity(PINNED_LINKS.len());
+        for name in PINNED_LINKS {
+            let l = aya::programs::links::PinnedLink::from_pin(link_pin_path(name))
+                .map_err(|e| KernelError(format!("pinned link {name}: {}", chain(&e))))?;
+            links.push((name, aya::programs::links::FdLink::from(l)));
+        }
+        let (ring, events) = take_events(&mut bpf)?;
+        let mut k = RealKernel {
+            bpf,
+            mode: Mode::Full,
+            attached: PINNED_LINKS.iter().map(|p| (*p).to_string()).collect(),
+            ring: Some(ring),
+            reused_pins: true,
+            // Set by the swap below, before anything reads it.
+            rules_at: ActiveSet {
+                set: 0,
+                since_ns: 0,
+            },
+            shutdown_exe: st.shutdown.is_set().then_some(st.shutdown),
+            trust_warning: trust_warning(st.on_overlayfs),
+            decoys: sides.decoys,
+            _instance_lock: lock,
+            links,
+            events,
+            held: sentinel_sys::marks::HeldMarks::default(),
+            system_dirs: st.system_dirs.clone(),
+            mounts: Vec::new(),
+        };
+        k.config(st.cfg)?;
+        set_array(&mut k.bpf, "SHUTDOWN_EXE", 0, PodFileId(st.shutdown))?;
+        reseed_sysfiles(&mut k.bpf, &st.sysfiles)?;
+        k.rules_at = k.swap_rules(st.tables)?;
+        // The file guard, read afresh: OR-ed into what the previous
+        // instance marked, which stays (S5 §1.4). The cgroup guard marks
+        // this instance's cgroup -- a restart may run in a new one -- and
+        // takes the previous one's marks off (S5 §1.5).
+        {
+            let mut ids = hash_map::<FileIdKey, u32>(&mut k.bpf, "GUARD_IDS")?;
+            mark_guarded(&mut ids, st.guarded, st.files, &mut k.held)?;
+            mark_cgroup(&mut ids, own_cgroup().as_deref(), &mut k.held);
+        }
+        reseed_loaders(&mut k.bpf, st.loaders)?;
+        let btf = aya::Btf::from_sys_fs()
+            .map_err(|e| eprintln!("sentineld: warning: cannot read the kernel's BTF: {e}"))
+            .ok();
+        reseed_deny_kfuncs(&mut k.bpf, btf.as_ref())?;
+        k.attach_memfd()?;
+        k.guard_own_objects()?;
+        Ok(k)
+    }
+
+    /// The first start: load, configure and attach; guard every object the
+    /// moment it exists, and pin only once the guard is up (S5 §1.2).
+    fn first_start(data: &[u8], st: Start<'_>) -> Result<RealKernel, KernelError> {
+        use aya::programs::{BtfTracePoint, FEntry, FExit, Lsm};
+
+        // A trusted exec whose bpffs does not hold the live pins must not
+        // load a second kernel side next to the live one (S5 §1.2).
+        let sides = settle_kernel_sides(None)?;
+        let btf = match aya::Btf::from_sys_fs() {
+            Ok(b) => b,
+            Err(e) => return ke(format!("BTF is unavailable: {e}")),
+        };
+
+        // 0. Trust (S5 §1.1): take the single-instance lock, record this
+        //    executable, and mark this process -- still single-threaded -- so
+        //    the guards attached below treat it, and every thread it spawns,
+        //    as the daemon. A partial pin set is what a first start that died
+        //    left; it is replaced.
+        let lock = instance_lock(Path::new(PIN_ROOT))?;
+        clear_pins(Path::new(PIN_ROOT))?;
+        // aya 0.16 refuses a task-storage map (TRUST) unless asked to keep
+        // it as `Map::Unsupported` (S5 §1 spike, toolchain finding 1).
+        let mut bpf = match aya::EbpfLoader::new().allow_unsupported_maps().load(data) {
+            Ok(b) => b,
+            Err(e) => return ke(format!("cannot load the eBPF object: {e}")),
+        };
+        set_array(&mut bpf, "SENTINEL_EXE", 0, PodFileId(st.exe))?;
+        match bpf.map("TRUST") {
+            Some(aya::maps::Map::Unsupported(m)) => mark_self(m)?,
+            _ => return ke("TRUST is missing or not a task-storage map"),
         }
 
         // 1. CONFIG, before attaching anything.
-        set_array(&mut bpf, "CONFIG", 0, PodConfig(cfg))?;
+        set_array(&mut bpf, "CONFIG", 0, PodConfig(st.cfg))?;
+        set_array(&mut bpf, "SHUTDOWN_EXE", 0, PodFileId(st.shutdown))?;
+        reseed_sysfiles(&mut bpf, &st.sysfiles)?;
 
-        // 2. Rules and lookup tables.
-        write_tables(&mut bpf, tables)?;
+        // 2. Rules and lookup tables: ACTIVE_SET is 0 in a fresh object, so
+        //    they land in set 1, which the flip makes live -- before anything
+        //    is attached, so the swap's waits find no hook to wait for.
+        let rules_at = write_tables(&mut bpf, st.tables)?;
 
-        // 3. Guarded directories (the alert store and the pin directory).
-        seed_guarded_dirs(&mut bpf, guarded)?;
+        // 3. The file guard (S5 §1.4), before anything is attached: the
+        //    alert store and the pin directory, and the guarded files; and
+        //    the cgroup guard, the daemon's cgroup (S5 §1.5).
+        let mut held = sentinel_sys::marks::HeldMarks::default();
+        {
+            let mut ids = hash_map::<FileIdKey, u32>(&mut bpf, "GUARD_IDS")?;
+            mark_guarded(&mut ids, st.guarded, st.files, &mut held)?;
+            mark_cgroup(&mut ids, own_cgroup().as_deref(), &mut held);
+        }
 
-        // 4. Pin every map, before EVENTS is taken for the drain thread: a
-        //    `RingBuf` has no pin of its own, only the `Map` it came from.
-        pin_maps(&bpf)?;
+        // 3b. bpf_loaders (S5 §1.3), before exec_commit attaches, and the
+        //     kfuncs no program may call (plan amendment 15).
+        reseed_loaders(&mut bpf, st.loaders)?;
+        reseed_deny_kfuncs(&mut bpf, Some(&btf))?;
+
+        // 4. GUARDED_BPF: this object's maps (by its own ids, not by what a
+        //    stale pin names) and the mounts the pins will hang on, before
+        //    the guard's hook attaches -- so the guard is complete the
+        //    moment it is live. Programs and links follow as they attach.
+        let mut maps = Vec::with_capacity(MAP_NAMES.len());
+        for name in MAP_NAMES {
+            maps.push(map_id(&bpf, name)?);
+        }
+        let mounts = guarded_chain()?;
+        let own = own_mounts(&st.system_dirs)?;
+        guard_insert(
+            &mut bpf,
+            &guard_keys(&maps, &[], &[], &with_own(&mounts, &own))?,
+        )?;
+        let mut mountpoints = guarded_mountpoints(&mounts)?;
+        for pair in &own {
+            mountpoints.extend(mountpoints_of(pair)?);
+        }
+        reseed_mountpoints(&mut bpf, &mountpoints)?;
 
         // 5. Attach. The tracing programs first: if LSM fails we still observe.
         let mut attached = Vec::new();
+        let mut links: Vec<(&'static str, aya::programs::links::FdLink)> = Vec::new();
         for (name, tp) in [
             ("fork", "sched_process_fork"),
             ("exit", "sched_process_exit"),
@@ -276,38 +706,42 @@ impl RealKernel {
             let link = prog
                 .take_link(id)
                 .map_err(|e| KernelError(format!("{name}: {e}")))?;
-            pin_link(link.into(), name)?;
+            let link = aya::programs::links::FdLink::from(link);
+            guard_link(&mut bpf, &link)?;
+            links.push((name, link));
             attached.push(name.to_string());
         }
-        {
-            let prog: &mut FExit = match bpf
-                .program_mut("write_refused")
-                .and_then(|p| p.try_into().ok())
-            {
-                Some(p) => p,
-                None => return ke("program write_refused missing"),
+        for (name, func, exit) in TRACING_PROGRAMS {
+            let err = |e: &dyn std::fmt::Display| KernelError(format!("{name} ({func}): {e}"));
+            let link: aya::programs::links::FdLink = if exit {
+                let prog: &mut FExit = match bpf.program_mut(name).and_then(|p| p.try_into().ok()) {
+                    Some(p) => p,
+                    None => return ke(format!("program {name} missing")),
+                };
+                prog.load(func, &btf).map_err(|e| err(&e))?;
+                let id = prog.attach().map_err(|e| err(&e))?;
+                prog.take_link(id).map_err(|e| err(&e))?.into()
+            } else {
+                let prog: &mut FEntry = match bpf.program_mut(name).and_then(|p| p.try_into().ok())
+                {
+                    Some(p) => p,
+                    None => return ke(format!("program {name} missing")),
+                };
+                prog.load(func, &btf).map_err(|e| err(&e))?;
+                let id = prog.attach().map_err(|e| err(&e))?;
+                prog.take_link(id).map_err(|e| err(&e))?.into()
             };
-            prog.load("path_openat", &btf)
-                .map_err(|e| KernelError(format!("write_refused: {e}")))?;
-            let id = prog
-                .attach()
-                .map_err(|e| KernelError(format!("write_refused: {e}")))?;
-            let link = prog
-                .take_link(id)
-                .map_err(|e| KernelError(format!("write_refused: {e}")))?;
-            pin_link(link.into(), "write_refused")?;
-            attached.push("write_refused".to_string());
+            guard_link(&mut bpf, &link)?;
+            links.push((name, link));
+            attached.push(name.to_string());
         }
         attach_memfd_on(&mut bpf)?;
+        guard_memfd(&mut bpf)?;
         attached.push("memfd".to_string());
 
         // The ring is taken before the bpf self-guard attaches, exactly as the
         // reference loader does.
-        let ring = aya::maps::RingBuf::try_from(
-            bpf.take_map("EVENTS")
-                .ok_or_else(|| KernelError("EVENTS missing".to_string()))?,
-        )
-        .map_err(|e| KernelError(format!("EVENTS: {e}")))?;
+        let (ring, events) = take_events(&mut bpf)?;
 
         let mut mode = Mode::Full;
         for (name, hook) in LSM_PROGRAMS {
@@ -327,7 +761,9 @@ impl RealKernel {
                     let link = prog
                         .take_link(id)
                         .map_err(|e| KernelError(format!("{name}: {e}")))?;
-                    pin_link(link.into(), name)?;
+                    let link = aya::programs::links::FdLink::from(link);
+                    guard_link(&mut bpf, &link)?;
+                    links.push((name, link));
                     attached.push(name.to_string());
                 }
                 Err(e) => {
@@ -339,13 +775,31 @@ impl RealKernel {
             }
         }
 
-        Ok(RealKernel {
+        // 6. Pin, now that the guard is up: from the moment a pin exists,
+        //    BPF_OBJ_GET of it is refused to everyone but PID 1 and the daemon.
+        let mut k = RealKernel {
             bpf,
             mode,
             attached,
             ring: Some(ring),
             reused_pins: false,
-        })
+            rules_at,
+            shutdown_exe: st.shutdown.is_set().then_some(st.shutdown),
+            trust_warning: trust_warning(st.on_overlayfs),
+            decoys: sides.decoys,
+            _instance_lock: lock,
+            links,
+            events,
+            held,
+            system_dirs: st.system_dirs.clone(),
+            mounts,
+        };
+        k.pin_all()?;
+        // The pins exist only now: mark each, so a mount on one is refused
+        // as a mount on any guarded inode is (S5 §1.4).
+        k.mark_pins()?;
+        k.guard_own_objects()?;
+        Ok(k)
     }
 
     /// Attach `memfd`, the one program whose link cannot be pinned.
@@ -353,32 +807,513 @@ impl RealKernel {
         attach_memfd_on(&mut self.bpf)
     }
 
-    /// Write `CONFIG`, the one map that must reflect *this* process: its tgid
-    /// is what the self-guard compares against.
+    /// Write `CONFIG`: a restart may run with other flags than the instance
+    /// whose pins it reuses.
     fn config(&mut self, cfg: sentinel_common::wire::KConfig) -> Result<(), KernelError> {
-        if self.reused_pins {
-            let mut m = pinned_array::<PodConfig>("CONFIG")?;
-            return m
-                .set(0, &PodConfig(cfg), 0)
-                .map_err(|e| KernelError(format!("pinned CONFIG: {e}")));
-        }
         set_array(&mut self.bpf, "CONFIG", 0, PodConfig(cfg))
     }
 
-    fn seed_guarded(&mut self, guarded: &[PathBuf]) -> Result<(), KernelError> {
-        if !self.reused_pins {
-            return seed_guarded_dirs(&mut self.bpf, guarded);
-        }
-        // The pinned map outlives the previous daemon: drop its entries so
-        // a directory that moved or was recreated does not stay guarded.
-        let mut m = pinned_hash::<PodGuardKey, u8>("GUARDED_DIRS")?;
-        reseed_guarded(&mut m, guarded)
+    /// Mark the pin directory and every pin in it: a first start pins
+    /// only after marking, and a re-pin makes them anew on a fresh bpffs.
+    fn mark_pins(&mut self) -> Result<(), KernelError> {
+        let mut ids = hash_map::<FileIdKey, u32>(&mut self.bpf, "GUARD_IDS")?;
+        mark_guarded(
+            &mut ids,
+            &[PathBuf::from(PIN_ROOT)],
+            Vec::new(),
+            &mut self.held,
+        )
+    }
+
+    /// A marker for the alert store (S5 §1.4), on its own handle to this
+    /// instance's `GUARD_IDS`: every file the store creates is marked.
+    pub fn store_marker(&self) -> Result<Box<dyn crate::alert::FileMarker>, KernelError> {
+        use std::os::fd::AsFd;
+        let data = match self.bpf.map("GUARD_IDS") {
+            Some(aya::maps::Map::HashMap(d)) => d,
+            _ => return ke("GUARD_IDS is missing or not a hash map"),
+        };
+        let dup = data
+            .fd()
+            .as_fd()
+            .try_clone_to_owned()
+            .map_err(|e| KernelError(format!("GUARD_IDS: {e}")))?;
+        let data = aya::maps::MapData::from_fd(dup)
+            .map_err(|e| KernelError(format!("GUARD_IDS: {}", chain(&e))))?;
+        let ids = aya::maps::HashMap::try_from(aya::maps::Map::HashMap(data))
+            .map_err(|e| KernelError(format!("GUARD_IDS: {e}")))?;
+        Ok(Box::new(StoreMarker {
+            ids,
+            held: sentinel_sys::marks::HeldMarks::default(),
+        }))
     }
 
     /// Take the ring buffer for the drain thread.
     pub fn take_ring(&mut self) -> Option<aya::maps::RingBuf<aya::maps::MapData>> {
         self.ring.take()
     }
+
+    /// Pin every map and link under `PIN_ROOT`; an existing pin is left in
+    /// place.
+    fn pin_all(&self) -> Result<(), KernelError> {
+        pin_maps(&self.bpf)?;
+        let events = map_pin_path("EVENTS");
+        if !events.exists() {
+            self.events
+                .pin(&events)
+                .map_err(|e| KernelError(format!("cannot pin map EVENTS: {}", chain(&e))))?;
+        }
+        for (name, link) in &self.links {
+            let path = link_pin_path(name);
+            if path.exists() {
+                continue;
+            }
+            let id = link
+                .info()
+                .map_err(|e| KernelError(format!("link {name}: {}", chain(&e))))?
+                .id();
+            let fd = sentinel_sys::bpfsys::link_fd_by_id(id)
+                .map_err(|e| KernelError(format!("link {name}: {e}")))?;
+            use std::os::fd::AsFd;
+            sentinel_sys::bpfsys::obj_pin(fd.as_fd(), &path)
+                .map_err(|e| KernelError(format!("cannot pin link {name}: {e}")))?;
+        }
+        Ok(())
+    }
+
+    /// Fill `GUARDED_BPF` with this instance's maps, the links it holds and
+    /// their programs, the memfd program, and the mounts its pins hang on
+    /// (S5 §1.2) -- by the ids of what this process holds, not of what a pin
+    /// names. What a previous instance left is dropped, after the new set is
+    /// in. The ids are printed, so an operator (and the VM scenarios) can
+    /// see what is guarded.
+    fn guard_own_objects(&mut self) -> Result<(), KernelError> {
+        let mut maps = Vec::with_capacity(MAP_NAMES.len());
+        for name in MAP_NAMES {
+            maps.push(if name == "EVENTS" {
+                self.events
+                    .info()
+                    .map_err(|e| KernelError(format!("map EVENTS: {}", chain(&e))))?
+                    .id()
+            } else {
+                map_id(&self.bpf, name)?
+            });
+        }
+        let (mut progs, mut links) = (Vec::new(), Vec::new());
+        for (name, l) in &self.links {
+            let info = l
+                .info()
+                .map_err(|e| KernelError(format!("link {name}: {}", chain(&e))))?;
+            links.push(info.id());
+            progs.push(info.program_id());
+        }
+        // memfd attaches through a perf event: no FdLink, but a program.
+        if let Some(Ok(info)) = self.bpf.program("memfd").map(|p| p.info()) {
+            progs.push(info.id());
+        }
+        let mounts = guarded_chain()?;
+        let own = own_mounts(&self.system_dirs)?;
+        let mut mountpoints = guarded_mountpoints(&mounts)?;
+        for pair in &own {
+            mountpoints.extend(mountpoints_of(pair)?);
+        }
+        let keys = guard_keys(&maps, &progs, &links, &with_own(&mounts, &own))?;
+        reseed_bpf(
+            &mut hash_map::<u64, u8>(&mut self.bpf, "GUARDED_BPF")?,
+            &keys,
+        )?;
+        reseed_mountpoints(&mut self.bpf, &mountpoints)?;
+        let list = |v: &[u32]| v.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+        eprintln!(
+            "sentineld: guarding BPF objects: maps {} programs {} links {} mounts {} \
+             mountpoints {}",
+            list(&maps),
+            list(&progs),
+            list(&links),
+            describe_mounts(&mounts),
+            mountpoints
+                .iter()
+                .map(|m| format!("{}:{}:{}", m.dev, m.id, m.ino))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        self.mounts = mounts;
+        Ok(())
+    }
+
+    /// The pins' mount watch (S5 §1.2), run whenever the daemon's mount
+    /// table changes: the pins must still be this kernel side's, on the
+    /// mount guarded at start, and the mounts they hang on as guarded.
+    /// `mount_setattr(2)` reaches no LSM hook on 7.3, and the guard cannot
+    /// see every unmount that propagates; what slips past it is caught
+    /// here. Pins taken away are made again from the fds this process
+    /// holds, on a fresh bpffs when the one on /sys/fs/bpf is not usable;
+    /// mounts whose propagation changed are guarded as they are now.
+    /// `Some(what happened)` for a critical alert.
+    fn watch_pins(&mut self) -> Result<Option<String>, KernelError> {
+        let own = map_id(&self.bpf, "GUARDED_BPF")?;
+        let bpffs = self.mounts.first().map(|m| m.id).unwrap_or(0);
+        let at = sentinel_sys::mounts::mount_id_of(Path::new(PIN_ROOT)).ok();
+        // The pins' bpffs is still in this namespace, but a mount over the
+        // pin directory hides it: take that mount away.
+        if at != Some(bpffs) && sentinel_sys::mounts::statmount(bpffs).is_ok() {
+            let n =
+                uncover(Path::new("/sys/fs/bpf"), bpffs)? + uncover(Path::new(PIN_ROOT), bpffs)?;
+            return Ok(Some(format!(
+                "{n} mount(s) over Sentinel's pin directory hid the pins of mount {bpffs}; \
+                 they are unmounted"
+            )));
+        }
+        let pinned = at == Some(bpffs)
+            && aya::maps::MapInfo::from_pin(map_pin_path("GUARDED_BPF"))
+                .map(|i| i.id())
+                .ok()
+                == Some(own)
+            && pins_complete(Path::new(PIN_ROOT));
+        if !pinned {
+            return self.repin().map(Some);
+        }
+        let now = guarded_chain()?;
+        if now == self.mounts {
+            return Ok(None);
+        }
+        let was = describe_mounts(&self.mounts);
+        self.guard_own_objects()?;
+        Ok(Some(format!(
+            "the mounts Sentinel's pins hang on changed ({was} -> {}) through a call no LSM \
+             hook sees (mount_setattr); they are guarded as they are now",
+            describe_mounts(&self.mounts)
+        )))
+    }
+
+    /// Pin every map and link again, from the fds this process holds, after
+    /// the bpffs holding them was taken from the daemon's mount namespace.
+    fn repin(&mut self) -> Result<String, KernelError> {
+        let was = self.mounts.first().map(|m| m.id).unwrap_or(0);
+        // Always a fresh bpffs of this process's own: one found on
+        // /sys/fs/bpf, if any, was not made for the pins.
+        mount_bpffs(Path::new("/sys/fs/bpf"))?;
+        for sub in ["maps", "links"] {
+            std::fs::create_dir_all(Path::new(PIN_ROOT).join(sub))
+                .map_err(|e| KernelError(format!("cannot create {PIN_ROOT}/{sub}: {e}")))?;
+        }
+        self._instance_lock = instance_lock(Path::new(PIN_ROOT))?;
+        self.pin_all()?;
+        self.mark_pins()?;
+        self.guard_own_objects()?;
+        Ok(format!(
+            "the bpffs holding Sentinel's pins (mount {was}) was taken from the daemon's mount \
+             namespace; every map and link is pinned again on mount {}",
+            self.mounts.first().map(|m| m.id).unwrap_or(0)
+        ))
+    }
+}
+
+/// Lazily unmount what is mounted over `path` until the mount with unique
+/// id `want` is what `path` resolves on again; how many went.
+fn uncover(path: &Path, want: u64) -> Result<usize, KernelError> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| KernelError(format!("{}: path contains NUL", path.display())))?;
+    for n in 0..16 {
+        match sentinel_sys::mounts::mount_id_of(path) {
+            Ok(id) if id == want => return Ok(n),
+            // Not on the pins' bpffs (the bpffs's own root covered, or a
+            // path that does not exist there): nothing of the pins to uncover.
+            Err(_) if n == 0 => return Ok(0),
+            _ => {}
+        }
+        // SAFETY: a NUL-terminated path that outlives the call.
+        if unsafe { libc::umount2(c.as_ptr(), libc::MNT_DETACH) } != 0 {
+            return ke(format!(
+                "cannot unmount what covers {}: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    ke(format!("more than 16 mounts cover {}", path.display()))
+}
+
+/// Whether PID 1 now runs `shutdown`, the executable recorded at start: its
+/// SIGTERM is the end of a shutdown, which the daemon obeys (S5 §1.2).
+pub fn pid1_is_shutdown(shutdown: Option<sentinel_common::wire::FileId>) -> bool {
+    shutdown_matches(
+        sentinel_sys::fileid::of_path(Path::new("/proc/1/exe")).ok(),
+        shutdown,
+    )
+}
+
+/// PID 1's executable is the recorded systemd-shutdown (both known).
+pub fn shutdown_matches(
+    pid1: Option<sentinel_common::wire::FileId>,
+    shutdown: Option<sentinel_common::wire::FileId>,
+) -> bool {
+    matches!((pid1, shutdown), (Some(a), Some(b)) if a.is_set() && a == b)
+}
+
+/// The kernel interfaces that kill processes outside task_kill (S5 §1.2):
+/// SysRq's every-process signals and the memory-failure page offliners.
+pub const KILL_SWITCHES: [&str; 3] = [
+    "/proc/sysrq-trigger",
+    "/sys/devices/system/memory/hard_offline_page",
+    "/sys/devices/system/memory/soft_offline_page",
+];
+
+/// `/usr`: what PID 1 runs when it starts again -- systemd, its libraries,
+/// systemd-shutdown -- lives here, so nothing is mounted on or under it
+/// where PID 1 would see it (S5 §1.2).
+pub const USR_DIR: &str = "/usr";
+
+/// The loader files of PID 1 (S5 §1.2): a dynamic systemd, started again,
+/// loads what `ld.so.preload` names, and where `ld.so.cache` says its
+/// libraries are.
+pub const LOADER_FILES: [&str; 2] = ["ld.so.preload", "ld.so.cache"];
+
+/// `GUARDED_SYSFILES` entries (S5 §1.2), each `FileId` with its `SYSFILE_*`
+/// bits: every kill switch present; `/usr`; `root_dir`, whose entries PID
+/// 1's next exec goes through (guarded by name); `etc_dir` and `run_dir`; the loader
+/// files in `etc_dir`; `systemd` in each, its `system.conf`, its
+/// `system.conf.d` and every entry there -- a drop-in can set
+/// `ManagerEnvironment=LD_PRELOAD=`, which systemd puts in its own
+/// environment and carries into its next start. What does not exist yet is
+/// guarded by its name in the directory that would hold it.
+fn guarded_sysfiles(
+    root_dir: &Path,
+    etc_dir: &Path,
+    run_dir: &Path,
+) -> Result<Vec<(sentinel_common::wire::FileId, u32)>, KernelError> {
+    use sentinel_common::wire::{
+        FileId, MAX_GUARDED_SYSFILES, SYSFILE_CONFD, SYSFILE_ETC, SYSFILE_KEEP,
+        SYSFILE_KILL_SWITCH, SYSFILE_LOADER, SYSFILE_ROOT, SYSFILE_RUN, SYSFILE_SYSTEMD,
+        SYSFILE_USR,
+    };
+    let id = |p: &Path| match sentinel_sys::fileid::of_path(p) {
+        Ok(id) => Ok(Some(id)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => ke(format!("cannot identify {}: {e}", p.display())),
+    };
+    let mut out: Vec<(FileId, u32)> = Vec::new();
+    let mut add = |f: FileId, b: u32| match out.iter_mut().find(|(g, _)| *g == f) {
+        Some((_, bits)) => *bits |= b,
+        None => out.push((f, b)),
+    };
+    for k in KILL_SWITCHES {
+        if let Some(f) = id(Path::new(k))? {
+            add(f, SYSFILE_KILL_SWITCH);
+        }
+    }
+    match id(Path::new(USR_DIR))? {
+        Some(f) => add(f, SYSFILE_USR),
+        None => return ke(format!("{USR_DIR} is missing")),
+    }
+    match id(root_dir)? {
+        Some(f) => add(f, SYSFILE_ROOT),
+        None => return ke(format!("{} is missing", root_dir.display())),
+    }
+    for (dir, own) in [(etc_dir, SYSFILE_ETC), (run_dir, SYSFILE_RUN)] {
+        match id(dir)? {
+            Some(f) => add(f, own | SYSFILE_KEEP),
+            None => return ke(format!("{} is missing", dir.display())),
+        }
+        let systemd = dir.join("systemd");
+        let Some(f) = id(&systemd)? else { continue };
+        add(f, SYSFILE_SYSTEMD | SYSFILE_KEEP);
+        if let Some(f) = id(&systemd.join("system.conf"))? {
+            add(f, SYSFILE_LOADER);
+        }
+        let confd = systemd.join("system.conf.d");
+        let Some(f) = id(&confd)? else { continue };
+        add(f, SYSFILE_CONFD | SYSFILE_KEEP);
+        let entries = std::fs::read_dir(&confd)
+            .map_err(|e| KernelError(format!("{}: {e}", confd.display())))?;
+        for e in entries.flatten() {
+            if let Some(f) = id(&e.path())? {
+                add(f, SYSFILE_LOADER);
+            }
+        }
+    }
+    for name in LOADER_FILES {
+        if let Some(f) = id(&etc_dir.join(name))? {
+            add(f, SYSFILE_LOADER);
+        }
+    }
+    if out.len() > MAX_GUARDED_SYSFILES {
+        return ke(format!(
+            "{} files to guard exceed GUARDED_SYSFILES's {MAX_GUARDED_SYSFILES}",
+            out.len()
+        ));
+    }
+    Ok(out)
+}
+
+/// Make the contents of `GUARDED_SYSFILES` exactly `entries`, new first.
+fn reseed_sysfiles(
+    bpf: &mut aya::Ebpf,
+    entries: &[(sentinel_common::wire::FileId, u32)],
+) -> Result<(), KernelError> {
+    let mut m = hash_map::<PodFileId, u32>(bpf, "GUARDED_SYSFILES")?;
+    for (id, bits) in entries {
+        m.insert(&PodFileId(*id), bits, 0)
+            .map_err(|e| KernelError(format!("GUARDED_SYSFILES: {}", chain(&e))))?;
+    }
+    let stale: Vec<PodFileId> = m
+        .keys()
+        .filter_map(Result::ok)
+        .filter(|k| !entries.iter().any(|(id, _)| *id == k.0))
+        .collect();
+    for k in stale {
+        m.remove(&k)
+            .map_err(|e| KernelError(format!("GUARDED_SYSFILES: clear: {}", chain(&e))))?;
+    }
+    Ok(())
+}
+
+/// Where PID 1's files are (S5 §1.2): the defaults, or the VM scenarios'
+/// stand-ins.
+pub struct SystemPaths<'a> {
+    /// systemd-shutdown: PID 1 running it may signal the daemon.
+    pub shutdown_exe: &'a Path,
+    /// The directory of `ld.so.preload`, `ld.so.cache` and `systemd/`.
+    pub etc_dir: &'a Path,
+    /// The directory of `systemd/system.conf.d`.
+    pub run_dir: &'a Path,
+    /// The directory of `lib64`, `lib`, `bin`, `sbin`, `usr`, `etc`, `run`.
+    pub root_dir: &'a Path,
+}
+
+/// What both start paths need.
+struct Start<'a> {
+    cfg: sentinel_common::wire::KConfig,
+    shutdown: sentinel_common::wire::FileId,
+    sysfiles: Vec<(sentinel_common::wire::FileId, u32)>,
+    exe: sentinel_common::wire::FileId,
+    on_overlayfs: bool,
+    tables: &'a sentinel_rules::compile::Tables,
+    guarded: &'a [PathBuf],
+    files: Vec<GuardedFile>,
+    loaders: &'a [PathBuf],
+    system_dirs: Vec<PathBuf>,
+}
+
+/// The pinned link a restart anchors the kernel side on: an LSM program of
+/// it uses the pinned `GUARDED_BPF`, which no forgery can arrange while the
+/// guard refuses untrusted LSM loads (S5 §1.2).
+const ANCHOR_LINK: &str = "guard_umount";
+
+/// Mount a fresh bpffs on `path`.
+fn mount_bpffs(path: &Path) -> Result<(), KernelError> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| KernelError(format!("{}: path contains NUL", path.display())))?;
+    // SAFETY: every pointer is a NUL-terminated string that outlives the call.
+    let rc = unsafe {
+        libc::mount(
+            c"bpf".as_ptr(),
+            c.as_ptr(),
+            c"bpf".as_ptr(),
+            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC | libc::MS_RELATIME,
+            c"mode=700".as_ptr().cast(),
+        )
+    };
+    if rc != 0 {
+        return ke(format!(
+            "cannot mount a bpffs on {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+/// Remove every pin under `root`'s `maps/` and `links/`: a first start
+/// replaces what an earlier, unfinished one left.
+fn clear_pins(root: &Path) -> Result<(), KernelError> {
+    for sub in ["maps", "links"] {
+        let dir = root.join(sub);
+        let entries =
+            std::fs::read_dir(&dir).map_err(|e| KernelError(format!("{}: {e}", dir.display())))?;
+        for e in entries.flatten() {
+            std::fs::remove_file(e.path())
+                .map_err(|err| KernelError(format!("stale pin {}: {err}", e.path().display())))?;
+        }
+    }
+    Ok(())
+}
+
+/// The ring for the drain thread, and a second handle on EVENTS to pin.
+fn take_events(
+    bpf: &mut aya::Ebpf,
+) -> Result<(aya::maps::RingBuf<aya::maps::MapData>, aya::maps::MapData), KernelError> {
+    use std::os::fd::AsFd;
+    let map = bpf
+        .take_map("EVENTS")
+        .ok_or_else(|| KernelError("EVENTS missing".to_string()))?;
+    let dup = match &map {
+        aya::maps::Map::RingBuf(d) => d
+            .fd()
+            .as_fd()
+            .try_clone_to_owned()
+            .map_err(|e| KernelError(format!("EVENTS: {e}")))?,
+        _ => return ke("EVENTS is not a ring buffer"),
+    };
+    let events = aya::maps::MapData::from_fd(dup)
+        .map_err(|e| KernelError(format!("EVENTS: {}", chain(&e))))?;
+    let ring =
+        aya::maps::RingBuf::try_from(map).map_err(|e| KernelError(format!("EVENTS: {e}")))?;
+    Ok((ring, events))
+}
+
+/// The kernel id of the map `name` of the loaded object.
+fn map_id(bpf: &aya::Ebpf, name: &str) -> Result<u32, KernelError> {
+    use aya::maps::Map;
+    let data = match bpf.map(name) {
+        Some(
+            Map::Array(d)
+            | Map::ArrayOfMaps(d)
+            | Map::HashMap(d)
+            | Map::PerCpuArray(d)
+            | Map::RingBuf(d)
+            | Map::Unsupported(d),
+        ) => d,
+        Some(_) => return ke(format!("{name}: an unexpected map type")),
+        None => return ke(format!("{name} missing")),
+    };
+    data.info()
+        .map(|i| i.id())
+        .map_err(|e| KernelError(format!("map {name}: {}", chain(&e))))
+}
+
+/// Add `keys` to `GUARDED_BPF`.
+fn guard_insert(bpf: &mut aya::Ebpf, keys: &[u64]) -> Result<(), KernelError> {
+    let mut m = hash_map::<u64, u8>(bpf, "GUARDED_BPF")?;
+    for k in keys {
+        m.insert(k, &1u8, 0)
+            .map_err(|e| KernelError(format!("GUARDED_BPF: {}", chain(&e))))?;
+    }
+    Ok(())
+}
+
+/// Guard a link and its program the moment it is attached.
+fn guard_link(bpf: &mut aya::Ebpf, link: &aya::programs::links::FdLink) -> Result<(), KernelError> {
+    let info = link
+        .info()
+        .map_err(|e| KernelError(format!("link info: {}", chain(&e))))?;
+    guard_insert(
+        bpf,
+        &guard_keys(&[], &[info.program_id()], &[info.id()], &[])?,
+    )
+}
+
+/// Guard the memfd program, whose perf-event link has no id of its own.
+fn guard_memfd(bpf: &mut aya::Ebpf) -> Result<(), KernelError> {
+    let id = bpf
+        .program("memfd")
+        .ok_or_else(|| KernelError("program memfd missing".to_string()))?
+        .info()
+        .map_err(|e| KernelError(format!("memfd: {}", chain(&e))))?
+        .id();
+    guard_insert(bpf, &guard_keys(&[], &[id], &[], &[])?)
 }
 
 /// Pin every map so the kernel side outlives this process (spec §8.1).
@@ -413,17 +1348,6 @@ fn attach_memfd_on(bpf: &mut aya::Ebpf) -> Result<(), KernelError> {
         .map_err(|e| KernelError(format!("memfd: {e}")))
 }
 
-/// Pin one link, leaving an existing pin in place.
-fn pin_link(link: aya::programs::links::FdLink, name: &str) -> Result<(), KernelError> {
-    let path = link_pin_path(name);
-    if path.exists() {
-        return Ok(());
-    }
-    link.pin(&path)
-        .map(|_| ())
-        .map_err(|e| KernelError(format!("cannot pin link {name}: {e}")))
-}
-
 fn array<'a, T: aya::Pod>(
     bpf: &'a mut aya::Ebpf,
     name: &'static str,
@@ -438,8 +1362,9 @@ fn array<'a, T: aya::Pod>(
 /// route from a `MapData` obtained with `from_pin` to a typed handle.
 fn pinned_map(name: &str) -> Result<aya::maps::Map, KernelError> {
     let data = aya::maps::MapData::from_pin(map_pin_path(name))
-        .map_err(|e| KernelError(format!("pinned {name}: {e}")))?;
-    aya::maps::Map::from_map_data(data).map_err(|e| KernelError(format!("pinned {name}: {e}")))
+        .map_err(|e| KernelError(format!("pinned {name}: {}", chain(&e))))?;
+    aya::maps::Map::from_map_data(data)
+        .map_err(|e| KernelError(format!("pinned {name}: {}", chain(&e))))
 }
 
 /// An array map re-opened from its pin, for the restart path.
@@ -447,14 +1372,6 @@ fn pinned_array<T: aya::Pod>(
     name: &'static str,
 ) -> Result<aya::maps::Array<aya::maps::MapData, T>, KernelError> {
     aya::maps::Array::try_from(pinned_map(name)?)
-        .map_err(|e| KernelError(format!("pinned {name}: {e}")))
-}
-
-/// A hash map re-opened from its pin, for the restart path.
-fn pinned_hash<K: aya::Pod, V: aya::Pod>(
-    name: &'static str,
-) -> Result<aya::maps::HashMap<aya::maps::MapData, K, V>, KernelError> {
-    aya::maps::HashMap::try_from(pinned_map(name)?)
         .map_err(|e| KernelError(format!("pinned {name}: {e}")))
 }
 
@@ -479,72 +1396,754 @@ fn set_array<T: aya::Pod>(
         .map_err(|e| KernelError(format!("{name}[{index}]: {e}")))
 }
 
-fn seed_guarded_dirs(bpf: &mut aya::Ebpf, guarded: &[PathBuf]) -> Result<(), KernelError> {
-    let mut m = hash_map::<PodGuardKey, u8>(bpf, "GUARDED_DIRS")?;
-    reseed_guarded(&mut m, guarded)
+/// PID 1's ELF interpreter: a dynamic systemd's next exec goes through it
+/// (S5 §1.2), so it is a guarded file whether or not PID 1 maps it now.
+pub const ELF_INTERP: &str = "/lib64/ld-linux-x86-64.so.2";
+
+/// Where PID 1's mappings are read.
+pub const INIT_PROC: &str = "/proc/1";
+
+/// `kind:dev:id:ino` -- a `FileId` as the logs show it, every field.
+pub fn show_file_id(id: &sentinel_common::wire::FileId) -> String {
+    format!("{}:{}:{}:{}", id.kind, id.dev, id.id, id.ino)
 }
 
-/// `GuardKey` of a directory as `statx` reports it: the id of the mount that
-/// holds it (the `mnt_id` of `/proc/self/mountinfo`, which is also what the
-/// kernel programs read) and its inode number on that mount.
-pub fn guard_key_of(path: &Path) -> Result<sentinel_common::wire::GuardKey, KernelError> {
-    use std::os::unix::ffi::OsStrExt;
-    let c = std::ffi::CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| KernelError(format!("{}: path contains NUL", path.display())))?;
-    // SAFETY: statx writes into `sx`, which is a plain zeroed C struct.
-    let mut sx: libc::statx = unsafe { std::mem::zeroed() };
-    let rc = unsafe {
-        libc::statx(
-            libc::AT_FDCWD,
-            c.as_ptr(),
-            0,
-            libc::STATX_INO | libc::STATX_MNT_ID,
-            &mut sx,
-        )
-    };
-    if rc != 0 {
-        return ke(format!(
-            "statx {}: {}",
-            path.display(),
-            std::io::Error::last_os_error()
-        ));
+/// A file the file guard marks `GM_GUARD` by its own identity (S5 §1.4).
+#[derive(Debug)]
+pub struct GuardedFile {
+    pub path: PathBuf,
+    pub id: sentinel_common::wire::FileId,
+    pub fd: std::os::fd::OwnedFd,
+}
+
+/// The guarded files, how many of them PID 1 maps, and what to log.
+#[derive(Debug, Default)]
+pub struct GuardedFiles {
+    pub files: Vec<GuardedFile>,
+    /// How many distinct regular files PID 1 maps.
+    pub pid1: usize,
+    /// One line each, `warning:` first for what could not be read.
+    pub log: Vec<String>,
+}
+
+impl GuardedFiles {
+    fn push(&mut self, path: PathBuf, id: sentinel_common::wire::FileId, fd: std::os::fd::OwnedFd) {
+        if !self.files.iter().any(|f| f.id == id) {
+            self.files.push(GuardedFile { path, id, fd });
+        }
     }
-    sentinel_common::wire::GuardKey::from_statx(sx.stx_mask, sx.stx_mnt_id, sx.stx_ino).ok_or_else(
-        || {
-            KernelError(format!(
-                "statx {}: no mount id (kernel too old?)",
-                path.display()
-            ))
-        },
-    )
 }
 
-/// Replace the contents of `GUARDED_DIRS` with the keys of `guarded`. Each
-/// directory is created if missing: an unguarded alert store on the first boot
-/// (the store opens it only after the kernel side is loaded) is exactly the gap
-/// the self-guard exists to close.
-fn reseed_guarded<T: std::borrow::BorrowMut<aya::maps::MapData>>(
-    m: &mut aya::maps::HashMap<T, PodGuardKey, u8>,
-    guarded: &[PathBuf],
+/// The files the file guard marks as guarded files (S5 §1.4), each once:
+/// sentineld's own executable (plan amendment 9), systemd-shutdown, the ELF
+/// interpreter -- each resolved -- and every regular file PID 1 maps (read
+/// from `init`, its /proc directory): its binary and libraries. With `/usr`
+/// remounted read-write or its btrfs read-only property flipped, none of
+/// them can be rewritten in place, removed, renamed over, linked, truncated
+/// or chmod'ed. A file that is not there is skipped; PID 1's mappings that
+/// cannot be read are a warning, not an error.
+pub fn guarded_files(exe: &Path, shutdown: &Path, interp: &Path, init: &Path) -> GuardedFiles {
+    use std::os::fd::AsFd;
+    let mut g = GuardedFiles::default();
+    for p in [exe, shutdown, interp] {
+        let identify = sentinel_sys::fileid::open_path(p)
+            .and_then(|fd| Ok((sentinel_sys::fileid::of_fd(fd.as_fd())?, fd)));
+        match identify {
+            Ok((id, fd)) => {
+                let shown = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+                g.log.push(format!(
+                    "file guard: {} is a guarded file ({})",
+                    shown.display(),
+                    show_file_id(&id)
+                ));
+                g.push(shown, id, fd);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => g.log.push(format!(
+                "warning: file guard: cannot identify {}: {e}",
+                p.display()
+            )),
+        }
+    }
+    match sentinel_sys::marks::mapped_files(init) {
+        Ok(files) if files.is_empty() => g.log.push(format!(
+            "warning: file guard: no file PID 1 maps could be read from {}",
+            init.display()
+        )),
+        Ok(files) => {
+            let n = files.len();
+            let ids: Vec<String> = files.iter().map(|(_, id, _)| show_file_id(id)).collect();
+            g.log.push(format!(
+                "file guard: {n} {} PID 1 maps {} guarded: {}",
+                if n == 1 { "file" } else { "files" },
+                if n == 1 { "is" } else { "are" },
+                ids.join(",")
+            ));
+            g.pid1 = n;
+            for (path, id, fd) in files {
+                g.push(path, id, fd);
+            }
+        }
+        Err(e) => g.log.push(format!(
+            "warning: file guard: cannot read the files PID 1 maps from {}: {e}",
+            init.display()
+        )),
+    }
+    g
+}
+
+/// The file guard (S5 §1.4): mark the guarded directories, everything up to
+/// two levels below them and their ancestors, and the guarded files, each
+/// OR-ed into what it carries -- a restart takes no mark off a file a
+/// previous instance marked -- and hold an fd to each. A target that cannot
+/// be marked is a warning.
+fn mark_guarded(
+    sink: &mut dyn sentinel_sys::marks::MarkSink,
+    dirs: &[PathBuf],
+    files: Vec<GuardedFile>,
+    held: &mut sentinel_sys::marks::HeldMarks,
 ) -> Result<(), KernelError> {
-    let stale: Vec<PodGuardKey> = m.keys().filter_map(Result::ok).collect();
+    let targets = sentinel_sys::marks::guard_targets(dirs)
+        .map_err(|e| KernelError(format!("file guard: {e}")))?;
+    for w in sentinel_sys::marks::apply(sink, &targets, held) {
+        eprintln!("sentineld: warning: file guard: {w}");
+    }
+    for f in files {
+        let shown = f.path.display().to_string();
+        let r = sentinel_sys::marks::mark_held(
+            sink,
+            f.path,
+            f.fd,
+            sentinel_common::wire::GM_GUARD,
+            held,
+        );
+        if let Err(e) = r {
+            eprintln!("sentineld: warning: file guard: cannot mark {shown}: {e}");
+        }
+    }
+    eprintln!("sentineld: file guard holds {} marked inodes", held.len());
+    Ok(())
+}
+
+/// The cgroup guard (S5 §1.5): mark the daemon's cgroup `rel` and every
+/// file in it, its parents and their `cgroup.kill` and `cgroup.freeze`,
+/// holding an fd to each, then take the guard's bits off every other inode
+/// that carries them -- what a previous instance's cgroup left, gone with
+/// it. `None` (the root cgroup) marks nothing. A cgroup whose files cannot
+/// be listed, or a mark that cannot be made or taken off, is a warning:
+/// the directory's mark still covers every name under it.
+fn mark_cgroup(
+    ids: &mut aya::maps::HashMap<&mut aya::maps::MapData, FileIdKey, u32>,
+    rel: Option<&str>,
+    held: &mut sentinel_sys::marks::HeldMarks,
+) {
+    use sentinel_sys::marks::{apply, cgroup_files, cgroup_targets, stale_cgroup_marks};
+    let dirs = rel.map_or_else(Vec::new, |r| cgroup_targets(Path::new(CGROUP_ROOT), r));
+    let files = cgroup_files(&dirs).unwrap_or_else(|e| {
+        eprintln!("sentineld: warning: cgroup guard: cannot list sentineld's cgroup: {e}");
+        Vec::new()
+    });
+    let targets: Vec<(PathBuf, u32)> = dirs.iter().chain(files.iter()).cloned().collect();
+    for w in apply(ids, &targets, held) {
+        eprintln!("sentineld: warning: cgroup guard: {w}");
+    }
+    let keep: Vec<sentinel_common::wire::FileId> = targets
+        .iter()
+        .filter_map(|(p, _)| sentinel_sys::fileid::of_path(p).ok())
+        .collect();
+    let entries: Vec<(sentinel_common::wire::FileId, u32)> = ids
+        .iter()
+        .filter_map(Result::ok)
+        .map(|(k, v)| (k.0, v))
+        .collect();
+    for (id, m) in stale_cgroup_marks(&entries, &keep) {
+        let r = if m == 0 {
+            ids.remove(&FileIdKey(id))
+        } else {
+            ids.insert(&FileIdKey(id), &m, 0)
+        };
+        if let Err(e) = r {
+            eprintln!(
+                "sentineld: warning: cgroup guard: cannot unmark {}: {e}",
+                show_file_id(&id)
+            );
+        }
+    }
+    match (rel, dirs.first()) {
+        (Some(r), Some((own, _))) => {
+            let n = files
+                .iter()
+                .filter(|(p, _)| p.parent() == Some(own.as_path()))
+                .count();
+            // The daemon's own slice, guarded whole (S5 §1.5).
+            let whole = match dirs.get(1) {
+                Some((p, b)) if b & sentinel_common::wire::GM_CG_SELF != 0 => {
+                    format!(", {} guarded whole", p.display())
+                }
+                _ => String::new(),
+            };
+            eprintln!(
+                "sentineld: cgroup guard: {r} ({n} files) and {} parents{whole}",
+                dirs.len() - 1
+            );
+        }
+        (Some(r), None) => {
+            eprintln!("sentineld: warning: cgroup guard: {r} is not under {CGROUP_ROOT}; nothing is marked")
+        }
+        (None, _) => eprintln!(
+            "sentineld: cgroup guard: sentineld runs in the root cgroup; nothing is marked"
+        ),
+    }
+}
+
+/// The alert store's marker (S5 §1.4): marks a file the store creates
+/// `GM_GUARD` in `GUARD_IDS`, and holds an fd to it.
+pub struct StoreMarker {
+    ids: aya::maps::HashMap<aya::maps::MapData, FileIdKey, u32>,
+    held: sentinel_sys::marks::HeldMarks,
+}
+
+impl std::fmt::Debug for StoreMarker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreMarker")
+            .field("held", &self.held.len())
+            .finish()
+    }
+}
+
+impl crate::alert::FileMarker for StoreMarker {
+    fn mark(&mut self, f: &std::fs::File) -> Result<(), String> {
+        let fd = f.try_clone().map_err(|e| e.to_string())?.into();
+        sentinel_sys::marks::mark_held(
+            &mut self.ids,
+            PathBuf::new(),
+            fd,
+            sentinel_common::wire::GM_GUARD,
+            &mut self.held,
+        )
+        .map_err(|e| e.to_string())
+    }
+}
+
+/// Make `BPF_LOADERS` the `FileId`s of `[sentinel] bpf_loaders` (S5 §1.3).
+/// A path that cannot be identified -- not there (yet) -- is skipped with a
+/// warning, and so is a file on overlayfs, whose identity no exec matches
+/// (S5 §1 spike row f). What the config no longer lists goes first, so a
+/// restart drops it and the map never holds more than the list; an entry
+/// both lists hold stays in throughout.
+fn reseed_loaders(bpf: &mut aya::Ebpf, loaders: &[PathBuf]) -> Result<(), KernelError> {
+    let mut ids = Vec::with_capacity(loaders.len());
+    for p in loaders {
+        match sentinel_sys::fileid::of_path(p) {
+            Ok(id) => {
+                if sentinel_sys::fileid::on_overlayfs(p).unwrap_or(false) {
+                    eprintln!(
+                        "sentineld: warning: bpf loader {} is on overlayfs: no exec of it earns \
+                         the loader mark",
+                        p.display()
+                    );
+                }
+                eprintln!("sentineld: bpf loader {} ({id:?})", p.display());
+                ids.push(id);
+            }
+            Err(e) => eprintln!("sentineld: bpf loader {} skipped: {e}", p.display()),
+        }
+    }
+    let mut m = hash_map::<PodFileId, u8>(bpf, "BPF_LOADERS")?;
+    let stale: Vec<PodFileId> = m
+        .keys()
+        .filter_map(Result::ok)
+        .filter(|k| !ids.contains(&k.0))
+        .collect();
     for k in stale {
         m.remove(&k)
-            .map_err(|e| KernelError(format!("GUARDED_DIRS: clear: {e}")))?;
+            .map_err(|e| KernelError(format!("BPF_LOADERS: clear: {}", chain(&e))))?;
     }
-    for p in guarded {
-        if let Err(e) = std::fs::create_dir_all(p) {
-            eprintln!("sentineld: cannot create guarded dir {}: {e}", p.display());
-            continue;
-        }
-        match guard_key_of(p) {
-            Ok(k) => m
-                .insert(&PodGuardKey(k), &1u8, 0)
-                .map_err(|e| KernelError(format!("GUARDED_DIRS: {}: {e}", p.display())))?,
-            Err(e) => eprintln!("sentineld: not guarding {}: {e}", p.display()),
-        }
+    for id in ids {
+        m.insert(&PodFileId(id), &1u8, 0)
+            .map_err(|e| KernelError(format!("BPF_LOADERS: {}", chain(&e))))?;
     }
     Ok(())
+}
+
+/// The vmlinux BTF id of the function `name`, if the kernel has one.
+fn btf_func_id(btf: &aya::Btf, name: &str) -> Option<u32> {
+    btf.id_by_type_name_kind(name, aya_obj::btf::BtfKind::Func)
+        .ok()
+}
+
+/// The vmlinux BTF id of the struct `name`, if the kernel has one.
+fn btf_struct_id(btf: &aya::Btf, name: &str) -> Option<u32> {
+    btf.id_by_type_name_kind(name, aya_obj::btf::BtfKind::Struct)
+        .ok()
+}
+
+/// `DENY_KFUNC_NAMES` resolved through `lookup` (plan amendment 15): the
+/// `(name, BTF id)` of each the kernel has, and the names it lacks.
+fn deny_kfunc_ids(
+    lookup: impl Fn(&str) -> Option<u32>,
+) -> (Vec<(&'static str, u32)>, Vec<&'static str>) {
+    resolve_names(&sentinel_common::wire::DENY_KFUNC_NAMES, lookup)
+}
+
+/// `DENY_STRUCT_OPS_NAMES` resolved through `lookup` (amendment 15b).
+fn deny_struct_ops_ids(
+    lookup: impl Fn(&str) -> Option<u32>,
+) -> (Vec<(&'static str, u32)>, Vec<&'static str>) {
+    resolve_names(&sentinel_common::wire::DENY_STRUCT_OPS_NAMES, lookup)
+}
+
+fn resolve_names(
+    names: &[&'static str],
+    lookup: impl Fn(&str) -> Option<u32>,
+) -> (Vec<(&'static str, u32)>, Vec<&'static str>) {
+    let (mut found, mut missing) = (Vec::new(), Vec::new());
+    for &name in names {
+        match lookup(name) {
+            Some(id) => found.push((name, id)),
+            None => missing.push(name),
+        }
+    }
+    (found, missing)
+}
+
+/// Make `DENY_KFUNCS` the BTF ids of `DENY_KFUNC_NAMES` (functions) and
+/// `DENY_STRUCT_OPS_NAMES` (structs, amendment 15b) in `btf`, the
+/// kernel's, and mark the set resolved (plan amendment 15). A name the
+/// kernel lacks is skipped: nothing can use it. Without the kernel's BTF
+/// the set is left unresolved -- the marker goes first -- and the guard
+/// refuses every kfunc call to all but the daemon and PID 1, and every
+/// struct_ops load to all but the daemon.
+fn reseed_deny_kfuncs(bpf: &mut aya::Ebpf, btf: Option<&aya::Btf>) -> Result<(), KernelError> {
+    use sentinel_common::wire::DENY_KFUNCS_RESOLVED as RESOLVED;
+    let ids: Option<Vec<u32>> = btf.map(|btf| {
+        let (found, missing) = deny_kfunc_ids(|n| btf_func_id(btf, n));
+        for (name, id) in &found {
+            eprintln!("sentineld: kfunc {name} refused to every program (btf id {id})");
+        }
+        for name in &missing {
+            eprintln!("sentineld: kfunc {name} is not in the kernel's BTF: nothing to refuse");
+        }
+        // No sched_ext scheduler while the guard is on: one can starve the
+        // daemon under the watchdog, and AIOS ships none.
+        let (ops, ops_missing) = deny_struct_ops_ids(|n| btf_struct_id(btf, n));
+        for (name, id) in &ops {
+            eprintln!(
+                "sentineld: struct_ops {name} refused to every program (btf id {id}): no \
+                 sched_ext scheduler while the guard is on"
+            );
+        }
+        for name in &ops_missing {
+            eprintln!("sentineld: struct_ops {name} is not in the kernel's BTF: nothing to refuse");
+        }
+        found.into_iter().chain(ops).map(|(_, id)| id).collect()
+    });
+    let mut m = hash_map::<u32, u8>(bpf, "DENY_KFUNCS")?;
+    let keys: Vec<u32> = m.keys().filter_map(Result::ok).collect();
+    if ids.is_none() {
+        eprintln!(
+            "sentineld: warning: the kfunc deny set is unknown: every kfunc call is refused \
+             but the daemon's and PID 1's, and every struct_ops load but the daemon's"
+        );
+        if keys.contains(&RESOLVED) {
+            m.remove(&RESOLVED)
+                .map_err(|e| KernelError(format!("DENY_KFUNCS: clear: {}", chain(&e))))?;
+        }
+    }
+    let keep = ids.clone().unwrap_or_default();
+    for k in keys {
+        if k != RESOLVED && !keep.contains(&k) {
+            m.remove(&k)
+                .map_err(|e| KernelError(format!("DENY_KFUNCS: clear: {}", chain(&e))))?;
+        }
+    }
+    for id in keep {
+        m.insert(&id, &1u8, 0)
+            .map_err(|e| KernelError(format!("DENY_KFUNCS: {}", chain(&e))))?;
+    }
+    if ids.is_some() {
+        m.insert(&RESOLVED, &1u8, 0)
+            .map_err(|e| KernelError(format!("DENY_KFUNCS: {}", chain(&e))))?;
+    }
+    Ok(())
+}
+
+/// `GUARDED_BPF` keys for Sentinel's maps, programs and links and the mounts
+/// its pins hang on (S5 §1.2), sorted and without duplicates; an error when
+/// they would not fit. `mounts` is the pins' bpffs mount and every mount
+/// above it, bpffs first, each by its unique id.
+pub fn guard_keys(
+    maps: &[u32],
+    progs: &[u32],
+    links: &[u32],
+    mounts: &[sentinel_sys::mounts::MountFacts],
+) -> Result<Vec<u64>, KernelError> {
+    use sentinel_common::wire::{
+        bpf_guard_key, BPF_KIND_LINK, BPF_KIND_MAP, BPF_KIND_MOUNT, BPF_KIND_PROG, MAX_GUARDED_BPF,
+    };
+    let mut keys: Vec<u64> = maps
+        .iter()
+        .map(|&i| bpf_guard_key(BPF_KIND_MAP, i as u64))
+        .chain(
+            progs
+                .iter()
+                .map(|&i| bpf_guard_key(BPF_KIND_PROG, i as u64)),
+        )
+        .chain(
+            links
+                .iter()
+                .map(|&i| bpf_guard_key(BPF_KIND_LINK, i as u64)),
+        )
+        .chain(mounts.iter().map(|m| bpf_guard_key(BPF_KIND_MOUNT, m.id)))
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    if keys.len() > MAX_GUARDED_BPF {
+        return ke(format!(
+            "{} BPF objects to guard exceed GUARDED_BPF's {MAX_GUARDED_BPF}",
+            keys.len()
+        ));
+    }
+    Ok(keys)
+}
+
+/// The keys of `existing` that `keys` (sorted) no longer holds.
+fn stale_keys(existing: &[u64], keys: &[u64]) -> Vec<u64> {
+    existing
+        .iter()
+        .copied()
+        .filter(|k| keys.binary_search(k).is_err())
+        .collect()
+}
+
+/// Make the contents of `GUARDED_BPF` exactly `keys`: the new keys go in
+/// first and the stale ones come out after, so an object both sets guard is
+/// never unguarded in between.
+fn reseed_bpf<T: std::borrow::BorrowMut<aya::maps::MapData>>(
+    m: &mut aya::maps::HashMap<T, u64, u8>,
+    keys: &[u64],
+) -> Result<(), KernelError> {
+    for k in keys {
+        m.insert(k, &1u8, 0)
+            .map_err(|e| KernelError(format!("GUARDED_BPF: {}", chain(&e))))?;
+    }
+    let existing: Vec<u64> = m.keys().filter_map(Result::ok).collect();
+    for k in stale_keys(&existing, keys) {
+        m.remove(&k)
+            .map_err(|e| KernelError(format!("GUARDED_BPF: clear: {}", chain(&e))))?;
+    }
+    Ok(())
+}
+
+/// The mounts whose unmount or move would take the pins with them (S5
+/// §1.2): the bpffs mount `PIN_ROOT` is on and every mount above it, in
+/// this process's mount namespace -- PID 1's.
+fn guarded_chain() -> Result<Vec<sentinel_sys::mounts::MountFacts>, KernelError> {
+    let id = sentinel_sys::mounts::mount_id_of(Path::new(PIN_ROOT))
+        .map_err(|e| KernelError(format!("statx {PIN_ROOT}: {e}")))?;
+    sentinel_sys::mounts::chain(id).map_err(|e| KernelError(format!("statmount {id}: {e}")))
+}
+
+/// The inodes the guarded mounts are mounted on (S5 §1.2): for each mount
+/// of `chain` whose parent this process sees in its mount table, the
+/// directory under it -- the bpffs's in sysfs, sysfs's in the root
+/// filesystem. The kernel refuses an unmount that would take a copy of one
+/// of them from a shared parent, whatever the copy's ids.
+fn guarded_mountpoints(
+    chain: &[sentinel_sys::mounts::MountFacts],
+) -> Result<Vec<sentinel_common::wire::FileId>, KernelError> {
+    let out = mountpoints_of(chain)?;
+    if out.is_empty() {
+        return ke("no mountpoint of the mounts the pins hang on is visible");
+    }
+    Ok(out)
+}
+
+/// Of the directories PID 1's next start reads or runs from (S5 §1.2) --
+/// `/usr` (on AIOS the generation's read-only snapshot), `/etc` (the live
+/// `@etc-live` subvolume) and `/run` -- those that are mounts of their own,
+/// each with the mount it hangs on. Unmounted, each would bare the
+/// directory beneath for anyone to fill: with PID 1's next binary, an
+/// `ld.so.preload`, a `system.conf.d` drop-in or a `nextroot`. So each is
+/// guarded like the mounts the pins hang on: by unique id, and its
+/// mountpoint against a peer's unmount; systemd-shutdown as PID 1 may
+/// still unmount it. A directory of its parent's mount adds none.
+fn own_mounts(dirs: &[PathBuf]) -> Result<Vec<[sentinel_sys::mounts::MountFacts; 2]>, KernelError> {
+    let id = |p: &Path| {
+        sentinel_sys::mounts::mount_id_of(p)
+            .map_err(|e| KernelError(format!("statx {}: {e}", p.display())))
+    };
+    let stat = |m: u64| {
+        sentinel_sys::mounts::statmount(m).map_err(|e| KernelError(format!("statmount {m}: {e}")))
+    };
+    let mut out: Vec<[sentinel_sys::mounts::MountFacts; 2]> = Vec::new();
+    for dir in dirs {
+        let (m, parent) = (id(dir)?, id(dir.parent().unwrap_or(dir))?);
+        if !separate_mount(m, parent) || out.iter().any(|[o, _]| o.id == m) {
+            continue;
+        }
+        let facts = stat(m)?;
+        out.push([facts, stat(facts.parent)?]);
+    }
+    Ok(out)
+}
+
+/// A directory is a mount of its own: the mount it resolves on is not its
+/// parent directory's.
+pub fn separate_mount(dir: u64, parent: u64) -> bool {
+    dir != parent
+}
+
+/// `chain` and the system directories' own mounts, for `GUARDED_BPF`.
+fn with_own(
+    chain: &[sentinel_sys::mounts::MountFacts],
+    own: &[[sentinel_sys::mounts::MountFacts; 2]],
+) -> Vec<sentinel_sys::mounts::MountFacts> {
+    chain
+        .iter()
+        .copied()
+        .chain(own.iter().map(|[m, _]| *m))
+        .collect()
+}
+
+/// The inodes the mounts of `chain` are mounted on, each over the next
+/// (see `guarded_mountpoints`); those whose parent this process does not
+/// see are left out.
+fn mountpoints_of(
+    chain: &[sentinel_sys::mounts::MountFacts],
+) -> Result<Vec<sentinel_common::wire::FileId>, KernelError> {
+    let info = std::fs::read_to_string("/proc/self/mountinfo")
+        .map_err(|e| KernelError(format!("mountinfo: {e}")))?;
+    let points = mount_points(&info);
+    let mut out = Vec::new();
+    for w in chain.windows(2) {
+        let (child, parent) = (&w[0], &w[1]);
+        let (Some(cp), Some(pp)) = (points.get(&child.old_id), points.get(&parent.old_id)) else {
+            continue;
+        };
+        let Some(rel) = relative_to(cp, pp) else {
+            return ke(format!("mount point {cp} is not under {pp}"));
+        };
+        let id = sentinel_sys::mounts::mountpoint_id(Path::new(pp), parent.id, Path::new(&rel))
+            .map_err(|e| KernelError(format!("the mountpoint of {cp}: {e}")))?;
+        out.push(id);
+    }
+    Ok(out)
+}
+
+/// `rel` such that `parent/rel` is `child`, for absolute mount points.
+pub fn relative_to(child: &str, parent: &str) -> Option<String> {
+    if parent == "/" {
+        return child.strip_prefix('/').map(str::to_string);
+    }
+    let rest = child.strip_prefix(parent)?;
+    if rest.is_empty() {
+        return Some(String::new());
+    }
+    rest.strip_prefix('/').map(str::to_string)
+}
+
+/// Undo mountinfo's octal escapes (`\040` for a space, ...).
+fn unescape_mountinfo(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let octal = b
+            .get(i + 1..i + 4)
+            .filter(|d| d.iter().all(|c| (b'0'..=b'7').contains(c)));
+        match (b[i], octal) {
+            (b'\\', Some(d)) => {
+                out.push((d[0] - b'0') * 64 + (d[1] - b'0') * 8 + (d[2] - b'0'));
+                i += 4;
+            }
+            (c, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Mount point of every mount in a mountinfo body, by its (old) id.
+pub fn mount_points(mountinfo: &str) -> std::collections::HashMap<u32, String> {
+    mountinfo
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split(' ').collect();
+            Some((f.first()?.parse().ok()?, unescape_mountinfo(f.get(4)?)))
+        })
+        .collect()
+}
+
+/// Make the contents of `GUARDED_MNTPTS` exactly `ids`, new ones first.
+fn reseed_mountpoints(
+    bpf: &mut aya::Ebpf,
+    ids: &[sentinel_common::wire::FileId],
+) -> Result<(), KernelError> {
+    let mut m = hash_map::<PodFileId, u8>(bpf, "GUARDED_MNTPTS")?;
+    for id in ids {
+        m.insert(&PodFileId(*id), &1u8, 0)
+            .map_err(|e| KernelError(format!("GUARDED_MNTPTS: {}", chain(&e))))?;
+    }
+    let stale: Vec<PodFileId> = m
+        .keys()
+        .filter_map(Result::ok)
+        .filter(|k| !ids.contains(&k.0))
+        .collect();
+    for k in stale {
+        m.remove(&k)
+            .map_err(|e| KernelError(format!("GUARDED_MNTPTS: clear: {}", chain(&e))))?;
+    }
+    Ok(())
+}
+
+/// `id(group)` for each mount, for the log.
+fn describe_mounts(mounts: &[sentinel_sys::mounts::MountFacts]) -> String {
+    mounts
+        .iter()
+        .map(|m| format!("{}({})", m.id, m.peer_group))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// A restart's view of its pins: the pinned `GUARDED_BPF`, and the program
+/// of the pinned anchor link.
+#[derive(Debug, Clone, Copy)]
+pub struct Pinned {
+    pub guard: u32,
+    pub anchor_prog: Option<u32>,
+}
+
+/// The `GUARDED_BPF`-shaped maps on the host, split by whether a loaded LSM
+/// program uses them (S5 §1.2). Only a live kernel side has those: while
+/// the guard is up, no untrusted process loads an LSM program. A shaped map
+/// that none uses is a decoy -- any root process can make one, so it never
+/// blocks a start, but one that holds objects is worth an alert.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Sides {
+    pub live: Vec<u32>,
+    pub decoys: Vec<u32>,
+}
+
+/// Split `guard_maps` (`(id, holds objects)` of every `GUARDED_BPF`-shaped
+/// map) by `lsm_maps`, the maps loaded LSM programs use.
+pub fn split_guard_maps(
+    guard_maps: &[(u32, bool)],
+    lsm_maps: &std::collections::HashSet<u32>,
+) -> Sides {
+    let mut s = Sides::default();
+    for &(id, full) in guard_maps {
+        if lsm_maps.contains(&id) {
+            s.live.push(id);
+        } else if full {
+            s.decoys.push(id);
+        }
+    }
+    s
+}
+
+/// Whether this start may go on (S5 §1.2), given the live kernel sides and,
+/// on a restart, its pins: the pinned `GUARDED_BPF` and whether the pinned
+/// anchor link's LSM program uses it (`anchored`). A first start needs none
+/// live: the trusted binary exec'd over a fresh bpffs would otherwise load a
+/// second kernel side next to the live one. A restart needs its pins to be
+/// the live side: a forged pin set would otherwise feed a trusted process
+/// its maps.
+pub fn check_kernel_sides(live: &[u32], pinned: Option<(u32, bool)>) -> Result<(), KernelError> {
+    let list = |v: &[u32]| v.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
+    match pinned {
+        None if live.is_empty() => Ok(()),
+        None => ke(format!(
+            "a Sentinel kernel side is already loaded (GUARDED_BPF map {}), and {PIN_ROOT} \
+             does not hold its pins (a bpffs mounted over the live one, or the pins were \
+             removed): refusing to load a second one",
+            list(live)
+        )),
+        Some((p, true)) if live.iter().all(|&l| l == p) => Ok(()),
+        Some((p, anchored)) => {
+            let others: Vec<u32> = live.iter().copied().filter(|&l| l != p).collect();
+            let why = if anchored {
+                format!("another is live: GUARDED_BPF map {}", list(&others))
+            } else {
+                format!("the program of its {ANCHOR_LINK} link does not use it")
+            };
+            ke(format!(
+                "the pin set under {PIN_ROOT} (GUARDED_BPF map {p}) is not the live kernel \
+                 side ({why}): refusing to drive it"
+            ))
+        }
+    }
+}
+
+/// The maps each loaded LSM program uses, by program id.
+type LsmMaps = std::collections::HashMap<u32, Vec<u32>>;
+
+/// Every `GUARDED_BPF`-shaped map on the host, with whether it holds
+/// objects, and the maps and programs of every loaded LSM program. An
+/// object this process may not open (the guard refuses an untrusted
+/// caller) is skipped; such a process cannot load or drive a kernel side
+/// anyway.
+fn scan_kernel_sides() -> (Vec<(u32, bool)>, LsmMaps) {
+    use sentinel_common::wire::MAX_GUARDED_BPF;
+    const BPF_PROG_TYPE_LSM: u32 = 29;
+    let mut lsm = std::collections::HashMap::new();
+    for p in aya::programs::loaded_programs().flatten() {
+        // Only Sentinel's anchor program: another LSM program (systemd's
+        // restrict-fs, loaded at every boot) can have a decoy bound to it
+        // with BPF_PROG_BIND_MAP; binding to Sentinel's own needs an fd the
+        // guard refuses, and while it is up no untrusted LSM program loads.
+        if p.program_type() as u32 == BPF_PROG_TYPE_LSM && p.name_as_str() == Some(ANCHOR_LINK) {
+            if let Ok(Some(ids)) = p.map_ids() {
+                lsm.insert(p.id(), ids);
+            }
+        }
+    }
+    let mut guard_maps = Vec::new();
+    for info in aya::maps::loaded_maps().flatten() {
+        if info.name_as_str() != Some("GUARDED_BPF")
+            || !matches!(info.map_type(), Ok(aya::maps::MapType::Hash))
+            || info.key_size() != 8
+            || info.value_size() != 1
+            || info.max_entries() as usize != MAX_GUARDED_BPF
+        {
+            continue;
+        }
+        let full = aya::maps::MapData::from_id(info.id())
+            .ok()
+            .and_then(|d| aya::maps::Map::from_map_data(d).ok())
+            .and_then(|m| aya::maps::HashMap::<_, u64, u8>::try_from(m).ok())
+            .is_some_and(|m| m.keys().any(|k| k.is_ok()));
+        guard_maps.push((info.id(), full));
+    }
+    (guard_maps, lsm)
+}
+
+/// `check_kernel_sides` against the host, for up to two seconds: a kernel
+/// side whose daemon died and whose pins are gone is freed only after an RCU
+/// grace period and a workqueue pass. The sides last seen, for the decoys.
+fn settle_kernel_sides(pinned: Option<Pinned>) -> Result<Sides, KernelError> {
+    const TRIES: u32 = 20;
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let (guard_maps, lsm) = scan_kernel_sides();
+        let used: std::collections::HashSet<u32> = lsm.values().flatten().copied().collect();
+        let sides = split_guard_maps(&guard_maps, &used);
+        let pinned = pinned.map(|p| {
+            let anchored = p
+                .anchor_prog
+                .and_then(|id| lsm.get(&id))
+                .is_some_and(|maps| maps.contains(&p.guard));
+            (p.guard, anchored)
+        });
+        match check_kernel_sides(&sides.live, pinned) {
+            Ok(()) => return Ok(sides),
+            Err(e) if attempt >= TRIES => return Err(e),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
+        }
+    }
 }
 
 /// mnt_id of the mount holding `/usr/bin` (longest matching mount point).
@@ -573,7 +2172,8 @@ fn usr_mnt_id() -> Result<u32, KernelError> {
         .ok_or_else(|| KernelError("no mount found for /usr".to_string()))
 }
 
-/// The swap's map writes against the loaded object.
+/// The swap's map writes against the loaded object -- on a restart, the
+/// object loaded onto the pins, so these are the live maps either way.
 struct BpfSink<'a>(&'a mut aya::Ebpf);
 
 fn map_err(name: &str, i: impl std::fmt::Display, e: impl std::fmt::Display) -> KernelError {
@@ -581,100 +2181,77 @@ fn map_err(name: &str, i: impl std::fmt::Display, e: impl std::fmt::Display) -> 
 }
 
 impl TableSink for BpfSink<'_> {
-    fn set_rule_count(&mut self, n: u32) -> Result<(), KernelError> {
-        set_array(self.0, "RULE_COUNT", 0, n)
+    fn monotonic_ns(&mut self) -> u64 {
+        monotonic_ns_now()
     }
-    fn set_rule(&mut self, i: u32, r: &KRule) -> Result<(), KernelError> {
-        set_array(self.0, "RULES", i, PodRule(*r))
+    fn active_set(&mut self) -> Result<u32, KernelError> {
+        array::<u32>(self.0, "ACTIVE_SET")?
+            .get(&0, 0)
+            .map_err(|e| map_err("ACTIVE_SET", 0, e))
     }
-    fn mount_keys(&mut self) -> Result<Vec<u64>, KernelError> {
-        let m = hash_map::<u64, u32>(self.0, "MOUNTS")?;
-        Ok(m.keys().filter_map(Result::ok).collect())
+    fn set_active(&mut self, set: u32) -> Result<(), KernelError> {
+        set_array(self.0, "ACTIVE_SET", 0, set)
     }
-    fn mount_set(&mut self, id: u64, bits: u32) -> Result<(), KernelError> {
+    fn rcu_barrier(&mut self) -> Result<(), KernelError> {
+        rcu_barrier(self.0)
+    }
+    fn set_rule_count(&mut self, set: u32, n: u32) -> Result<(), KernelError> {
+        set_array(self.0, "RULE_COUNT", set, n)
+    }
+    fn set_rule(&mut self, set: u32, i: u32, r: &KRule) -> Result<(), KernelError> {
+        set_array(self.0, "RULES", rule_slot(set, i), PodRule(*r))
+    }
+    fn mount_ids(&mut self, set: u32) -> Result<Vec<u64>, KernelError> {
+        // Every key is read, or none is used: a stale one left behind would
+        // keep its slot bits in the new set.
+        let keys = hash_map::<u64, u32>(self.0, "MOUNTS")?
+            .keys()
+            .collect::<Result<Vec<u64>, _>>()
+            .map_err(|e| KernelError(format!("MOUNTS: {}", chain(&e))))?;
+        Ok(keys
+            .into_iter()
+            .filter(|k| k >> 32 == u64::from(set))
+            .map(|k| k & 0xffff_ffff)
+            .collect())
+    }
+    fn mount_set(&mut self, set: u32, id: u64, bits: u32) -> Result<(), KernelError> {
         let mut m = hash_map::<u64, u32>(self.0, "MOUNTS")?;
-        m.insert(&id, &bits, 0)
-            .map_err(|e| map_err("MOUNTS", id, e))
+        m.insert(&mount_key(set, id), &bits, 0)
+            .map_err(|e| map_err("MOUNTS", mount_key(set, id), e))
     }
-    fn mount_del(&mut self, id: u64) -> Result<(), KernelError> {
+    fn mount_del(&mut self, set: u32, id: u64) -> Result<(), KernelError> {
         let mut m = hash_map::<u64, u32>(self.0, "MOUNTS")?;
-        m.remove(&id).map_err(|e| map_err("MOUNTS", id, e))
+        m.remove(&mount_key(set, id))
+            .map_err(|e| map_err("MOUNTS", mount_key(set, id), e))
     }
-    fn set_cidr(&mut self, i: u32, e: &CidrEntry) -> Result<(), KernelError> {
-        set_array(self.0, "CIDRS", i, PodCidr(*e))
+    fn set_cidr(&mut self, set: u32, i: u32, e: &CidrEntry) -> Result<(), KernelError> {
+        set_array(self.0, "CIDRS", cidr_slot(set, i), PodCidr(*e))
     }
-    fn set_port(&mut self, i: u32, p: &PortRange) -> Result<(), KernelError> {
-        set_array(self.0, "PORTS", i, PodPort(*p))
+    fn set_port(&mut self, set: u32, i: u32, p: &PortRange) -> Result<(), KernelError> {
+        set_array(self.0, "PORTS", port_slot(set, i), PodPort(*p))
     }
-    fn set_uid(&mut self, i: u32, v: u32) -> Result<(), KernelError> {
-        set_array(self.0, "UID_LITERALS", i, v)
-    }
-}
-
-/// The same writes against the pinned maps, for a restart that reused the
-/// pins: the loaded object's own maps are not the ones the attached programs
-/// read. Every map is opened up front, so a missing pin fails before any write.
-struct PinnedSink {
-    count: aya::maps::Array<aya::maps::MapData, u32>,
-    rules: aya::maps::Array<aya::maps::MapData, PodRule>,
-    mounts: aya::maps::HashMap<aya::maps::MapData, u64, u32>,
-    cidrs: aya::maps::Array<aya::maps::MapData, PodCidr>,
-    ports: aya::maps::Array<aya::maps::MapData, PodPort>,
-    uids: aya::maps::Array<aya::maps::MapData, u32>,
-}
-
-impl PinnedSink {
-    fn open() -> Result<PinnedSink, KernelError> {
-        Ok(PinnedSink {
-            count: pinned_array("RULE_COUNT")?,
-            rules: pinned_array("RULES")?,
-            mounts: pinned_hash("MOUNTS")?,
-            cidrs: pinned_array("CIDRS")?,
-            ports: pinned_array("PORTS")?,
-            uids: pinned_array("UID_LITERALS")?,
-        })
+    fn set_uid(&mut self, set: u32, i: u32, v: u32) -> Result<(), KernelError> {
+        set_array(self.0, "UID_LITERALS", uid_slot(set, i), v)
     }
 }
 
-impl TableSink for PinnedSink {
-    fn set_rule_count(&mut self, n: u32) -> Result<(), KernelError> {
-        self.count
-            .set(0, &n, 0)
-            .map_err(|e| map_err("RULE_COUNT", 0, e))
+/// The fd of the map `name` of the loaded object.
+fn map_fd<'a>(bpf: &'a aya::Ebpf, name: &str) -> Result<std::os::fd::BorrowedFd<'a>, KernelError> {
+    use aya::maps::Map;
+    use std::os::fd::AsFd;
+    match bpf.map(name) {
+        Some(Map::Array(d) | Map::ArrayOfMaps(d)) => Ok(d.fd().as_fd()),
+        Some(_) => ke(format!("{name}: an unexpected map type")),
+        None => ke(format!("{name} missing")),
     }
-    fn set_rule(&mut self, i: u32, r: &KRule) -> Result<(), KernelError> {
-        self.rules
-            .set(i, &PodRule(*r), 0)
-            .map_err(|e| map_err("RULES", i, e))
-    }
-    fn mount_keys(&mut self) -> Result<Vec<u64>, KernelError> {
-        Ok(self.mounts.keys().filter_map(Result::ok).collect())
-    }
-    fn mount_set(&mut self, id: u64, bits: u32) -> Result<(), KernelError> {
-        self.mounts
-            .insert(&id, &bits, 0)
-            .map_err(|e| map_err("MOUNTS", id, e))
-    }
-    fn mount_del(&mut self, id: u64) -> Result<(), KernelError> {
-        self.mounts
-            .remove(&id)
-            .map_err(|e| map_err("MOUNTS", id, e))
-    }
-    fn set_cidr(&mut self, i: u32, e: &CidrEntry) -> Result<(), KernelError> {
-        self.cidrs
-            .set(i, &PodCidr(*e), 0)
-            .map_err(|e| map_err("CIDRS", i, e))
-    }
-    fn set_port(&mut self, i: u32, p: &PortRange) -> Result<(), KernelError> {
-        self.ports
-            .set(i, &PodPort(*p), 0)
-            .map_err(|e| map_err("PORTS", i, e))
-    }
-    fn set_uid(&mut self, i: u32, v: u32) -> Result<(), KernelError> {
-        self.uids
-            .set(i, &v, 0)
-            .map_err(|e| map_err("UID_LITERALS", i, e))
-    }
+}
+
+/// Wait out an RCU grace period through the object's own `RCU_BARRIER`
+/// (S5 §1.6): pinned, guarded and reopened like every other map.
+fn rcu_barrier(bpf: &aya::Ebpf) -> Result<(), KernelError> {
+    sentinel_sys::bpfsys::RcuBarrier::check(map_fd(bpf, "RCU_BARRIER")?, map_fd(bpf, "RCU_INNER")?)
+        .and_then(|b| b.wait())
+        .map_err(|e| KernelError(format!("RCU_BARRIER: {e}")))
 }
 
 /// `mount_id_for`, warning about an `exe_on` path that is not a mount point.
@@ -689,12 +2266,8 @@ fn resolve_mount(path: &str) -> Option<u64> {
 fn write_tables(
     bpf: &mut aya::Ebpf,
     t: &sentinel_rules::compile::Tables,
-) -> Result<(), KernelError> {
+) -> Result<ActiveSet, KernelError> {
     apply_tables(&mut BpfSink(bpf), t, resolve_mount)
-}
-
-fn write_tables_pinned(t: &sentinel_rules::compile::Tables) -> Result<(), KernelError> {
-    apply_tables(&mut PinnedSink::open()?, t, resolve_mount)
 }
 
 /// mnt_id of the mount whose mount point is exactly `path` (`exe_on` needs an
@@ -739,22 +2312,10 @@ impl Kernel for RealKernel {
     }
 
     fn heartbeat(&mut self, ns: u64) -> Result<(), KernelError> {
-        if self.reused_pins {
-            let mut a = pinned_array::<u64>("HEARTBEAT")?;
-            return a
-                .set(0, &ns, 0)
-                .map_err(|e| KernelError(format!("pinned HEARTBEAT: {e}")));
-        }
         set_array(&mut self.bpf, "HEARTBEAT", 0, ns)
     }
 
     fn heartbeat_value(&self) -> Result<u64, KernelError> {
-        if self.reused_pins {
-            let a = pinned_array::<u64>("HEARTBEAT")?;
-            return a
-                .get(&0, 0)
-                .map_err(|e| KernelError(format!("pinned HEARTBEAT: {e}")));
-        }
         let m = self
             .bpf
             .map("HEARTBEAT")
@@ -766,33 +2327,20 @@ impl Kernel for RealKernel {
     }
 
     fn drops(&self) -> Result<u64, KernelError> {
-        let per_cpu = if self.reused_pins {
-            let a = aya::maps::PerCpuArray::<_, u64>::try_from(pinned_map("DROPS")?)
-                .map_err(|e| KernelError(format!("pinned DROPS: {e}")))?;
-            a.get(&0, 0)
-                .map_err(|e| KernelError(format!("DROPS: {e}")))?
-        } else {
-            let m = self
-                .bpf
-                .map("DROPS")
-                .ok_or_else(|| KernelError("DROPS missing".to_string()))?;
-            let a = aya::maps::PerCpuArray::<_, u64>::try_from(m)
-                .map_err(|e| KernelError(format!("DROPS: {e}")))?;
-            a.get(&0, 0)
-                .map_err(|e| KernelError(format!("DROPS: {e}")))?
-        };
+        let m = self
+            .bpf
+            .map("DROPS")
+            .ok_or_else(|| KernelError("DROPS missing".to_string()))?;
+        let a = aya::maps::PerCpuArray::<_, u64>::try_from(m)
+            .map_err(|e| KernelError(format!("DROPS: {e}")))?;
+        let per_cpu = a
+            .get(&0, 0)
+            .map_err(|e| KernelError(format!("DROPS: {e}")))?;
         Ok(per_cpu.iter().sum())
     }
 
     fn lockdown_counts(&self) -> Result<[u64; NHOOKS], KernelError> {
         let mut out = [0u64; NHOOKS];
-        if self.reused_pins {
-            let a = pinned_array::<u64>("LOCKDOWN_COUNTS")?;
-            for (i, slot) in out.iter_mut().enumerate() {
-                *slot = a.get(&(i as u32), 0).unwrap_or(0);
-            }
-            return Ok(out);
-        }
         let m = self
             .bpf
             .map("LOCKDOWN_COUNTS")
@@ -805,32 +2353,20 @@ impl Kernel for RealKernel {
         Ok(out)
     }
 
-    fn swap_rules(&mut self, tables: &sentinel_rules::compile::Tables) -> Result<(), KernelError> {
-        if self.reused_pins {
-            return write_tables_pinned(tables);
-        }
+    fn swap_rules(
+        &mut self,
+        tables: &sentinel_rules::compile::Tables,
+    ) -> Result<ActiveSet, KernelError> {
         write_tables(&mut self.bpf, tables)
     }
 
     fn quarantine_add(&mut self, cgroup_id: u64) -> Result<(), KernelError> {
-        if self.reused_pins {
-            let mut m = pinned_hash::<u64, u8>("QUARANTINE")?;
-            return m
-                .insert(&cgroup_id, &1u8, 0)
-                .map_err(|e| KernelError(format!("QUARANTINE insert: {e}")));
-        }
         let mut m = hash_map::<u64, u8>(&mut self.bpf, "QUARANTINE")?;
         m.insert(&cgroup_id, &1u8, 0)
             .map_err(|e| KernelError(format!("QUARANTINE insert: {e}")))
     }
 
     fn quarantine_remove(&mut self, cgroup_id: u64) -> Result<(), KernelError> {
-        if self.reused_pins {
-            let mut m = pinned_hash::<u64, u8>("QUARANTINE")?;
-            return m
-                .remove(&cgroup_id)
-                .map_err(|e| KernelError(format!("QUARANTINE remove: {e}")));
-        }
         let mut m = hash_map::<u64, u8>(&mut self.bpf, "QUARANTINE")?;
         m.remove(&cgroup_id)
             .map_err(|e| KernelError(format!("QUARANTINE remove: {e}")))
@@ -874,6 +2410,10 @@ impl Kernel for RealKernel {
     fn destroy_sockets(&mut self, pids: &[u32]) -> Result<usize, KernelError> {
         crate::sockdestroy::destroy_for_pids(pids)
     }
+
+    fn check_pins(&mut self) -> Result<Option<String>, KernelError> {
+        self.watch_pins()
+    }
 }
 
 #[cfg(test)]
@@ -915,32 +2455,118 @@ mod tests {
     }
 
     #[test]
-    fn guard_key_uses_the_statx_inode_and_a_mount_id() {
-        use std::os::unix::fs::MetadataExt;
-        let dir = tempfile::tempdir().unwrap();
-        let k = guard_key_of(dir.path()).unwrap();
-        assert_eq!(k.ino, std::fs::metadata(dir.path()).unwrap().ino());
-        assert_eq!(k._pad, 0);
-        // The mount id is the one /proc/self/mountinfo lists for the mount
-        // that holds the directory: a different mount, a different key.
-        let proc = guard_key_of(Path::new("/proc")).unwrap();
-        let root = guard_key_of(Path::new("/")).unwrap();
-        assert_ne!(proc.mnt_id, root.mnt_id);
-        let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
-        assert!(info
-            .lines()
-            .any(|l| l.split_whitespace().next() == Some(&proc.mnt_id.to_string())));
+    fn the_file_guard_is_keyed_by_file_id_and_the_mount_and_setattr_guards_are_attached() {
+        let by_prog: std::collections::HashMap<&str, &str> = LSM_PROGRAMS.iter().copied().collect();
+        assert_eq!(by_prog["guard_sb_mount"], "sb_mount");
+        assert_eq!(by_prog["guard_move_mount"], "move_mount");
+        assert_eq!(by_prog["guard_setattr"], "inode_setattr");
+        assert_eq!(by_prog["guard_fileattr"], "inode_file_setattr");
+        assert_eq!(by_prog["guard_setxattr"], "inode_setxattr");
+        assert_eq!(by_prog["guard_removexattr"], "inode_removexattr");
+        for p in [
+            "guard_setattr",
+            "guard_fileattr",
+            "guard_setxattr",
+            "guard_removexattr",
+        ] {
+            assert!(PINNED_LINKS.contains(&p), "{p} is pinned");
+        }
+        assert!(MAP_NAMES.contains(&"GUARD_IDS"));
+        assert!(!MAP_NAMES.contains(&"GUARDED_DIRS"));
     }
 
     #[test]
-    fn guard_key_of_a_missing_path_is_an_error() {
-        assert!(guard_key_of(Path::new("/nonexistent/sentinel-guard")).is_err());
+    fn a_file_id_is_shown_with_all_four_fields() {
+        use sentinel_common::wire::FileId;
+        assert_eq!(show_file_id(&FileId::btrfs(0, 45, 256, 9)), "1:45:256:9");
+        assert_eq!(
+            show_file_id(&FileId::dev(0, 26, 77)),
+            "2:26:26:77",
+            "kind, dev, id, ino"
+        );
+    }
+
+    #[test]
+    fn the_guarded_files_are_the_daemon_shutdown_the_interpreter_and_what_pid_1_maps() {
+        let d = tempfile::tempdir().unwrap();
+        let shutdown = d.path().join("systemd-shutdown");
+        std::fs::write(&shutdown, b"").unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let interp = d.path().join("ld.so");
+        std::fs::write(&interp, b"").unwrap();
+        // This test process stands in for PID 1: it maps its own executable.
+        let g = guarded_files(&exe, &shutdown, &interp, Path::new("/proc/self"));
+        let of = |p: &Path| sentinel_sys::fileid::of_path(p).unwrap();
+        let ids: Vec<_> = g.files.iter().map(|f| f.id).collect();
+        for p in [&exe, &shutdown, &interp] {
+            assert!(ids.contains(&of(p)), "{} is guarded", p.display());
+            let line = format!(
+                "{} is a guarded file ({})",
+                p.display(),
+                show_file_id(&of(p))
+            );
+            assert!(
+                g.log.iter().any(|l| l.contains(&line)),
+                "{line}: {:?}",
+                g.log
+            );
+        }
+        let mut uniq = ids.clone();
+        uniq.sort_by_key(|i| (i.kind, i.dev, i.id, i.ino));
+        uniq.dedup();
+        assert_eq!(
+            uniq.len(),
+            ids.len(),
+            "each file once, though PID 1 maps the executable too"
+        );
+        assert!(g.pid1 >= 1, "the stand-in maps at least its executable");
+        let n = g.pid1;
+        let summary = format!(
+            "{n} {} PID 1 maps {} guarded",
+            if n == 1 { "file" } else { "files" },
+            if n == 1 { "is" } else { "are" }
+        );
+        let line = g
+            .log
+            .iter()
+            .find(|l| l.contains(&summary))
+            .expect("a count of PID 1's files");
+        assert!(line.contains(&show_file_id(&of(&exe))), "{line}");
+        for f in &g.files {
+            assert_eq!(
+                sentinel_sys::fileid::of_fd(std::os::fd::AsFd::as_fd(&f.fd)).unwrap(),
+                f.id
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_shutdown_or_an_unreadable_pid_1_is_a_warning() {
+        let exe = std::env::current_exe().unwrap();
+        let nowhere = Path::new("/nonexistent/sentinel-guarded");
+        let g = guarded_files(
+            &exe,
+            nowhere,
+            nowhere,
+            Path::new("/proc/nonexistent-sentinel"),
+        );
+        assert_eq!(g.files.len(), 1, "only the executable");
+        assert_eq!(g.pid1, 0);
+        assert!(
+            g.log
+                .iter()
+                .any(|l| l.starts_with("warning:") && l.contains("PID 1")),
+            "{:?}",
+            g.log
+        );
     }
 
     #[test]
     fn every_lsm_program_names_its_kernel_hook() {
         // The hook name, not the program name, is what Lsm::load takes (§17.7).
         let by_prog: std::collections::HashMap<&str, &str> = LSM_PROGRAMS.iter().copied().collect();
+        assert_eq!(by_prog["exec_commit"], "bprm_committed_creds");
+        assert_eq!(by_prog["task_alloc"], "task_alloc");
         assert_eq!(by_prog["exec"], "bprm_check_security");
         assert_eq!(by_prog["connect"], "socket_connect");
         assert_eq!(by_prog["signal"], "task_kill");
@@ -948,7 +2574,364 @@ mod tests {
         assert_eq!(by_prog["guard_unlink"], "path_unlink");
         assert_eq!(by_prog["guard_rename"], "path_rename");
         assert_eq!(by_prog["bpf"], "bpf");
-        assert_eq!(LSM_PROGRAMS.len(), 18);
+        assert_eq!(by_prog["guard_sigio"], "file_send_sigiotask");
+        assert_eq!(by_prog["guard_rlimit"], "task_setrlimit");
+        assert_eq!(by_prog["guard_pivotroot"], "sb_pivotroot");
+        assert_eq!(LSM_PROGRAMS.len(), 39);
+        assert_eq!(by_prog["guard_perf"], "perf_event_alloc");
+    }
+
+    #[test]
+    fn the_trust_programs_attach_before_anything_else() {
+        // A thread spawned before task_alloc is attached is not the daemon.
+        assert_eq!(LSM_PROGRAMS[0], ("exec_commit", "bprm_committed_creds"));
+        assert_eq!(LSM_PROGRAMS[1], ("task_alloc", "task_alloc"));
+    }
+
+    #[test]
+    fn the_trust_maps_and_links_are_pinned() {
+        assert!(MAP_NAMES.contains(&"TRUST"));
+        assert!(MAP_NAMES.contains(&"SENTINEL_EXE"));
+        assert!(PINNED_LINKS.contains(&"exec_commit"));
+        assert!(PINNED_LINKS.contains(&"task_alloc"));
+        assert!(PINNED_LINKS.contains(&"guard_sigio"));
+        assert!(PINNED_LINKS.contains(&"guard_rlimit"));
+        assert_eq!(MAP_NAMES.len(), 25);
+        assert!(MAP_NAMES.contains(&"ACTIVE_SET"));
+        assert!(PINNED_LINKS.contains(&"guard_pivotroot"));
+        assert_eq!(PINNED_LINKS.len(), 47);
+    }
+
+    #[test]
+    fn the_swap_barrier_is_pinned_like_every_map() {
+        // In the object, not made at run time: pinned, guarded and reopened
+        // by a restart with the rest (S5 §1.6).
+        assert!(MAP_NAMES.contains(&"RCU_BARRIER"));
+        assert!(MAP_NAMES.contains(&"RCU_INNER"));
+    }
+
+    #[test]
+    fn the_loader_list_is_a_pinned_map() {
+        assert!(MAP_NAMES.contains(&"BPF_LOADERS"));
+    }
+
+    #[test]
+    fn the_kfunc_deny_set_is_a_pinned_map() {
+        assert!(MAP_NAMES.contains(&"DENY_KFUNCS"));
+    }
+
+    #[test]
+    fn a_denied_kfunc_the_kernel_lacks_is_skipped() {
+        let (found, missing) = deny_kfunc_ids(|n| (n == "bpf_send_signal_task").then_some(80767));
+        assert_eq!(found, vec![("bpf_send_signal_task", 80767)]);
+        assert_eq!(
+            missing.len(),
+            sentinel_common::wire::DENY_KFUNC_NAMES.len() - 1
+        );
+        assert!(!missing.contains(&"bpf_send_signal_task"));
+    }
+
+    #[test]
+    fn a_denied_struct_ops_type_the_kernel_lacks_is_skipped() {
+        let (found, missing) = deny_struct_ops_ids(|n| (n == "sched_ext_ops").then_some(125828));
+        assert_eq!(found, vec![("sched_ext_ops", 125828)]);
+        assert_eq!(missing, vec!["sched_ext_ops_cid"]);
+    }
+
+    #[test]
+    fn the_running_kernel_names_struct_sched_ext_ops() {
+        // Skip where the BTF is unreadable or the kernel has no sched_ext.
+        let Ok(btf) = aya::Btf::from_sys_fs() else {
+            return;
+        };
+        let Some(id) = btf_struct_id(&btf, "sched_ext_ops") else {
+            return;
+        };
+        assert_ne!(id, sentinel_common::wire::DENY_KFUNCS_RESOLVED);
+        // By kind: no function bears the struct's name.
+        assert_eq!(btf_func_id(&btf, "sched_ext_ops"), None);
+        assert_eq!(btf_struct_id(&btf, "bpf_send_signal_task"), None);
+    }
+
+    #[test]
+    fn the_running_kernel_names_bpf_send_signal_task() {
+        // The host runs the kernel the VM boots; skip where its BTF is
+        // unreadable. The VM scenario checks the id against bpftool's.
+        let Ok(btf) = aya::Btf::from_sys_fs() else {
+            return;
+        };
+        let (found, _) = deny_kfunc_ids(|n| btf_func_id(&btf, n));
+        let id = found
+            .iter()
+            .find(|(n, _)| *n == "bpf_send_signal_task")
+            .map(|(_, id)| *id)
+            .expect("bpf_send_signal_task is a function in the running kernel's BTF");
+        assert_ne!(id, sentinel_common::wire::DENY_KFUNCS_RESOLVED);
+        assert_eq!(btf_func_id(&btf, "no_such_kfunc_in_any_kernel"), None);
+    }
+
+    #[test]
+    fn the_loader_program_check_is_pinned_before_the_bpf_hook() {
+        // S5 §1.3, plan amendment 15: a loader's program is checked in
+        // bpf_prog_load, after its instructions are in and before the
+        // verifier rewrites them.
+        let by_prog: std::collections::HashMap<&str, &str> = LSM_PROGRAMS.iter().copied().collect();
+        assert_eq!(by_prog["guard_prog_load"], "bpf_prog_load");
+        assert!(PINNED_LINKS.contains(&"guard_prog_load"));
+    }
+
+    #[test]
+    fn the_bpf_object_guards_are_attached_before_the_bpf_hook() {
+        let by_prog: std::collections::HashMap<&str, &str> = LSM_PROGRAMS.iter().copied().collect();
+        assert_eq!(by_prog["guard_bpf_map"], "bpf_map");
+        assert_eq!(by_prog["guard_bpf_prog"], "bpf_prog");
+        assert_eq!(by_prog["guard_umount"], "sb_umount");
+        assert_eq!(by_prog["guard_move_mount"], "move_mount");
+        assert_eq!(by_prog["guard_sb_mount"], "sb_mount");
+        assert!(MAP_NAMES.contains(&"GUARDED_BPF"));
+        for p in [
+            "guard_bpf_map",
+            "guard_bpf_prog",
+            "guard_umount",
+            "guard_move_mount",
+            "guard_sb_mount",
+            ANCHOR_LINK,
+        ] {
+            assert!(PINNED_LINKS.contains(&p), "{p} is pinned");
+        }
+    }
+
+    fn mount(id: u64, parent: u64, peer_group: u64, dev: u32) -> sentinel_sys::mounts::MountFacts {
+        sentinel_sys::mounts::MountFacts {
+            id,
+            parent,
+            peer_group,
+            dev,
+            fs_magic: 0,
+            old_id: 0,
+        }
+    }
+
+    #[test]
+    fn guarded_bpf_keys_cover_every_object_once() {
+        let k = guard_keys(&[3, 4], &[10, 10], &[3], &[mount(3, 3, 0, 1)]).unwrap();
+        // prog 10 once; map 3, link 3 and mount 3 are different objects.
+        assert_eq!(k.len(), 5);
+        assert!(k.windows(2).all(|w| w[0] < w[1]), "sorted, no duplicates");
+    }
+
+    #[test]
+    fn more_objects_than_guarded_bpf_holds_is_an_error() {
+        let maps: Vec<u32> = (0..300).collect();
+        assert!(guard_keys(&maps, &[], &[], &[]).is_err());
+    }
+
+    #[test]
+    fn a_reseed_drops_only_what_is_no_longer_guarded() {
+        // New keys go in before stale ones come out: an object guarded by
+        // both the old and the new set is never unguarded in between.
+        assert_eq!(stale_keys(&[1, 2, 3], &[2, 3, 4]), vec![1]);
+        assert!(stale_keys(&[], &[1]).is_empty());
+        assert_eq!(stale_keys(&[5], &[]), vec![5]);
+    }
+
+    #[test]
+    fn the_guarded_mounts_are_keyed_by_their_unique_ids_only() {
+        use sentinel_common::wire::{bpf_guard_key, BPF_KIND_MOUNT};
+        // bpffs (group 9) on /sys (group 3) on / (group 1) on rootfs.
+        let chain = [
+            mount(1 << 31 | 76, 1 << 31 | 29, 9, 63),
+            mount(1 << 31 | 29, 1 << 31 | 28, 3, 27),
+            mount(1 << 31 | 28, 1 << 31 | 1, 1, 26),
+            mount(1 << 31 | 1, 1 << 31 | 1, 0, 2),
+        ];
+        let k = guard_keys(&[], &[], &[], &chain).unwrap();
+        assert_eq!(k.len(), 4, "no peer-group or device keys");
+        for m in &chain {
+            assert!(k.contains(&bpf_guard_key(BPF_KIND_MOUNT, m.id)));
+        }
+    }
+
+    #[test]
+    fn a_mountpoint_is_named_relative_to_its_parent() {
+        assert_eq!(relative_to("/sys", "/").as_deref(), Some("sys"));
+        assert_eq!(
+            relative_to("/sys/fs/bpf", "/sys").as_deref(),
+            Some("fs/bpf")
+        );
+        assert_eq!(relative_to("/sys", "/sys").as_deref(), Some(""));
+        assert_eq!(relative_to("/sysfoo/x", "/sys"), None);
+        assert_eq!(relative_to("/tmp/x", "/sys"), None);
+    }
+
+    #[test]
+    fn mountinfo_mount_points_are_unescaped() {
+        let info = "47 45 0:27 / /sys rw - sysfs sysfs rw\n\
+                    52 47 0:34 / /sys/fs/bpf rw - bpf bpf rw\n\
+                    60 45 0:40 / /mnt/a\\040b rw - tmpfs t rw\n";
+        let p = mount_points(info);
+        assert_eq!(p[&47], "/sys");
+        assert_eq!(p[&52], "/sys/fs/bpf");
+        assert_eq!(p[&60], "/mnt/a b");
+        assert_eq!(unescape_mountinfo("a\\134b\\0"), "a\\b\\0");
+    }
+
+    #[test]
+    fn the_sysfiles_are_the_kill_switches_and_what_pid_1_reads_when_started_again() {
+        use sentinel_common::wire::{
+            SYSFILE_CONFD, SYSFILE_ETC, SYSFILE_KEEP, SYSFILE_LOADER, SYSFILE_ROOT, SYSFILE_RUN,
+            SYSFILE_SYSTEMD,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let (etc, run) = (root.path().join("etc"), root.path().join("run"));
+        std::fs::create_dir_all(etc.join("systemd/system.conf.d")).unwrap();
+        std::fs::create_dir_all(run.join("systemd")).unwrap();
+        std::fs::write(etc.join("ld.so.cache"), b"x").unwrap();
+        std::fs::write(etc.join("systemd/system.conf"), b"[Manager]").unwrap();
+        std::fs::write(etc.join("systemd/system.conf.d/10-a.conf"), b"[Manager]").unwrap();
+        let s = guarded_sysfiles(root.path(), &etc, &run).unwrap();
+        let of = |p: &Path| sentinel_sys::fileid::of_path(p).unwrap();
+        let has = |p: &Path, b: u32| s.contains(&(of(p), b));
+        assert!(has(root.path(), SYSFILE_ROOT));
+        assert!(has(&etc, SYSFILE_ETC | SYSFILE_KEEP));
+        assert!(has(&run, SYSFILE_RUN | SYSFILE_KEEP));
+        assert!(has(&etc.join("systemd"), SYSFILE_SYSTEMD | SYSFILE_KEEP));
+        assert!(has(&run.join("systemd"), SYSFILE_SYSTEMD | SYSFILE_KEEP));
+        assert!(has(
+            &etc.join("systemd/system.conf.d"),
+            SYSFILE_CONFD | SYSFILE_KEEP
+        ));
+        assert!(has(&etc.join("ld.so.cache"), SYSFILE_LOADER));
+        assert!(has(&etc.join("systemd/system.conf"), SYSFILE_LOADER));
+        assert!(has(
+            &etc.join("systemd/system.conf.d/10-a.conf"),
+            SYSFILE_LOADER
+        ));
+        // No ld.so.preload and no run/systemd/system.conf.d yet: guarded by
+        // name, under their directories.
+        let switches = KILL_SWITCHES
+            .iter()
+            .filter(|k| Path::new(k).exists())
+            .count();
+        let usr = of(Path::new(USR_DIR));
+        assert!(s.contains(&(usr, sentinel_common::wire::SYSFILE_USR)));
+        assert_eq!(s.len(), 10 + switches);
+        let nowhere = |n: &str| PathBuf::from(format!("/nonexistent/sentinel-{n}"));
+        assert!(guarded_sysfiles(&nowhere("root"), &etc, &run).is_err());
+        assert!(guarded_sysfiles(root.path(), &nowhere("etc"), &run).is_err());
+        assert!(guarded_sysfiles(root.path(), &etc, &nowhere("run")).is_err());
+    }
+
+    #[test]
+    fn a_system_directory_is_guarded_as_a_mount_only_when_it_is_one() {
+        assert!(separate_mount(1 << 31 | 40, 1 << 31 | 28));
+        assert!(!separate_mount(1 << 31 | 28, 1 << 31 | 28));
+        // Here, as everywhere: each one's own mount and its parent, or
+        // nothing; a directory of its parent's mount (a fresh tempdir) adds
+        // none, and a mount listed twice is guarded once.
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = [
+            PathBuf::from(USR_DIR),
+            PathBuf::from("/etc"),
+            PathBuf::from("/run"),
+            PathBuf::from("/run"),
+            tmp.path().to_path_buf(),
+        ];
+        let own = own_mounts(&dirs).unwrap();
+        assert!(own.len() <= 3);
+        for [m, parent] in &own {
+            assert_eq!(m.parent, parent.id);
+        }
+        let ids: std::collections::HashSet<u64> = own.iter().map(|[m, _]| m.id).collect();
+        assert_eq!(ids.len(), own.len());
+    }
+
+    #[test]
+    fn only_systemd_shutdown_as_pid_1_may_end_the_daemon() {
+        use sentinel_common::wire::FileId;
+        let shutdown = FileId::btrfs(0, 40, 256, 900);
+        let systemd = FileId::btrfs(0, 40, 256, 901);
+        assert!(shutdown_matches(Some(shutdown), Some(shutdown)));
+        assert!(!shutdown_matches(Some(systemd), Some(shutdown)));
+        // No systemd-shutdown on this system: nothing matches.
+        assert!(!shutdown_matches(Some(systemd), None));
+        assert!(!shutdown_matches(None, Some(shutdown)));
+        assert!(!shutdown_matches(Some(FileId::NONE), Some(FileId::NONE)));
+        // This test is not PID 1.
+        assert!(!pid1_is_shutdown(None));
+    }
+
+    #[test]
+    fn a_shaped_map_no_lsm_program_uses_is_a_decoy_and_never_live() {
+        let used: std::collections::HashSet<u32> = [7, 40].into_iter().collect();
+        let s = split_guard_maps(&[(7, true), (8, true), (9, false)], &used);
+        assert_eq!(s.live, vec![7]);
+        // An empty, unused one is no threat worth an alert.
+        assert_eq!(s.decoys, vec![8]);
+    }
+
+    #[test]
+    fn a_first_start_is_refused_while_a_kernel_side_is_live() {
+        assert!(check_kernel_sides(&[], None).is_ok());
+        let err = check_kernel_sides(&[7], None).unwrap_err();
+        assert!(err.0.contains("is already loaded"), "{}", err.0);
+    }
+
+    #[test]
+    fn a_restart_drives_only_the_live_kernel_side() {
+        assert!(check_kernel_sides(&[7], Some((7, true))).is_ok());
+        // Forged pins: no Sentinel LSM program uses the pinned GUARDED_BPF.
+        let err = check_kernel_sides(&[7], Some((9, false))).unwrap_err();
+        assert!(err.0.contains("is not the live kernel side"), "{}", err.0);
+        assert!(err.0.contains("does not use it"), "{}", err.0);
+        // The pinned side, and a second one live next to it.
+        let err = check_kernel_sides(&[7, 9], Some((9, true))).unwrap_err();
+        assert!(err.0.contains("another is live"), "{}", err.0);
+    }
+
+    #[test]
+    fn an_error_names_its_causes() {
+        let e = std::io::Error::other("outer");
+        assert_eq!(chain(&e), "outer");
+        let aya_like = aya::maps::MapError::SyscallError(aya::sys::SyscallError {
+            call: "BPF_OBJ_GET",
+            io_error: std::io::Error::from_raw_os_error(libc::EPERM),
+        });
+        let s = chain(&aya_like);
+        assert!(s.contains("Operation not permitted"), "{s}");
+    }
+
+    #[test]
+    fn a_restart_is_trusted_only_by_its_exec_mark() {
+        // Marked at exec: nothing to add.
+        assert!(!restart_needs_self_mark(true, false).unwrap());
+        assert!(!restart_needs_self_mark(true, true).unwrap());
+        // Unmarked on overlayfs: the documented limit, it marks itself.
+        assert!(restart_needs_self_mark(false, true).unwrap());
+        // Unmarked anywhere else: the exec was traced, shared its fs_struct
+        // or ran under seccomp, and marking itself would undo the refusal.
+        let err = restart_needs_self_mark(false, false).unwrap_err();
+        assert!(err.0.contains("not marked at exec"), "{}", err.0);
+    }
+
+    #[test]
+    fn only_an_overlayfs_executable_gets_a_trust_warning() {
+        assert!(trust_warning(false).is_none());
+        let w = trust_warning(true).unwrap();
+        assert!(w.contains("overlayfs"), "{w}");
+    }
+
+    #[test]
+    fn a_second_instance_cannot_take_the_kernel_side() {
+        let d = tempfile::tempdir().unwrap();
+        let first = instance_lock(d.path()).unwrap();
+        let err = instance_lock(d.path()).unwrap_err();
+        assert!(err.0.contains("another sentineld"), "{}", err.0);
+        drop(first);
+        assert!(
+            instance_lock(d.path()).is_ok(),
+            "the lock goes with its holder"
+        );
     }
 
     #[test]
@@ -968,5 +2951,81 @@ mod tests {
         );
         assert_eq!(cgroup_rel("0::/\n"), "/");
         assert_eq!(cgroup_rel(""), "/");
+        // A cgroup v1 hierarchy is listed first; the v2 line is the one.
+        assert_eq!(
+            cgroup_rel("1:freezer:/x\n0::/a.slice/b.service\n"),
+            "/a.slice/b.service"
+        );
+        assert_eq!(cgroup_rel("1:freezer:/x\n"), "/");
+    }
+
+    #[test]
+    fn the_cgroup_guard_marks_the_daemon_s_own_cgroup_unless_it_is_the_root() {
+        assert_eq!(
+            own_cgroup_of("0::/aios_sentinel.slice/aios-sentinel.service\n"),
+            Some("/aios_sentinel.slice/aios-sentinel.service".to_string())
+        );
+        assert_eq!(own_cgroup_of("0::/\n"), None);
+        assert_eq!(own_cgroup_of(""), None);
+    }
+
+    #[test]
+    fn the_cgroup_and_scheduling_guards_are_attached_and_pinned() {
+        let by_prog: std::collections::HashMap<&str, &str> = LSM_PROGRAMS.iter().copied().collect();
+        // Plan amendment 12: the daemon's scheduling, as its rlimits.
+        assert_eq!(by_prog["guard_sched"], "task_setscheduler");
+        assert_eq!(by_prog["guard_nice"], "task_setnice");
+        assert_eq!(by_prog["guard_ioprio"], "task_setioprio");
+        // S5 §1.5: the permission check of a migration and of
+        // clone3(CLONE_INTO_CGROUP).
+        assert_eq!(by_prog["guard_cgroup_move"], "inode_permission");
+        // Every superblock a mount gets, by mount(2) or fsconfig(2).
+        assert_eq!(by_prog["guard_cgroup_v1"], "sb_set_mnt_opts");
+        assert!(PINNED_LINKS.contains(&"guard_cgroup_v1"));
+        // The task a cgroup.procs write names, from the kernel's own parse.
+        let tracing: std::collections::HashMap<&str, (&str, bool)> = TRACING_PROGRAMS
+            .iter()
+            .map(|(p, f, exit)| (*p, (*f, *exit)))
+            .collect();
+        assert_eq!(
+            tracing["cgroup_move_start"],
+            ("cgroup_procs_write_start", true)
+        );
+        assert_eq!(tracing["cgroup_move_procs"], ("cgroup_procs_write", true));
+        assert_eq!(
+            tracing["cgroup_move_threads"],
+            ("cgroup_threads_write", true)
+        );
+        assert_eq!(
+            tracing["cgroup_move_v1_procs"],
+            ("cgroup1_procs_write", true)
+        );
+        assert_eq!(
+            tracing["cgroup_move_v1_tasks"],
+            ("cgroup1_tasks_write", true)
+        );
+        // Not cgroup_procs_write_finish: inlined into cgroup2's write on 7.3.
+        assert!(!tracing
+            .values()
+            .any(|(f, _)| *f == "cgroup_procs_write_finish"));
+        assert_eq!(tracing["write_refused"], ("path_openat", true));
+        for p in [
+            "guard_sched",
+            "guard_nice",
+            "guard_ioprio",
+            "guard_cgroup_move",
+        ] {
+            assert!(PINNED_LINKS.contains(&p), "{p}");
+        }
+        for (p, _, _) in TRACING_PROGRAMS {
+            assert!(PINNED_LINKS.contains(&p), "{p}");
+            assert!(OTHER_PROGRAMS.contains(&p), "{p}");
+        }
+        assert!(MAP_NAMES.contains(&"CGROUP_MOVE"));
+        assert_eq!(
+            PINNED_LINKS.len(),
+            LSM_PROGRAMS.len() + OTHER_PROGRAMS.len() - 1,
+            "every program's link but memfd's"
+        );
     }
 }

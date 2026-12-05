@@ -11,7 +11,7 @@ CC=$(command -v cc || command -v clang)
 "$CC" -o /tmp/ptrace_probe tests/vm/payloads/ptrace_probe.c
 ./target/debug/ebpf-loadtest load --enforce --selfguard >/tmp/ev.jsonl 2>/tmp/ev.err &
 LPID=$!
-sleep 1
+wait_attached /tmp/ev.err
 rc=0
 timeout 10 /tmp/ptrace_probe pid "$LPID" || rc=$?
 echo "attach rc=$rc"

@@ -24,10 +24,6 @@ static __always_inline int mount_id_of(const struct vfsmount *vfsmnt, unsigned i
     return e;
 }
 
-int shim_mount_id(const void *vfsmnt, unsigned int *mnt_id) {
-    return mount_id_of(vfsmnt, mnt_id);
-}
-
 /* bprm->file: nlink (deleted), dentry name (memfd:), f_path.mnt mount id */
 int shim_exec_info(const void *bprm, struct sentinel_exec_info *o) {
     const struct linux_binprm *b = bprm;
@@ -72,6 +68,13 @@ int shim_task_tgid(const void *task, unsigned int *out) {
     int e = BPF_CORE_READ_INTO(&v, t, tgid);
     *out = (unsigned int)v;
     return e;
+}
+
+/* The cgroup v2 id of an arbitrary task_struct* (plan amendment 13): a
+ * guard report about a task other than the current one. */
+int shim_task_cgroup_id(const void *task, unsigned long long *out) {
+    const struct task_struct *t = task;
+    return BPF_CORE_READ_INTO(out, t, cgroups, dfl_cgrp, kn, id);
 }
 
 int shim_task_exit_code(const void *task, int *out) {
@@ -245,4 +248,622 @@ int shim_nd_filename(const void *nd, unsigned char *out, int cap) {
 int shim_open_flag(const void *op, int *out) {
     const struct open_flags *o = op;
     return BPF_CORE_READ_INTO(out, o, open_flag);
+}
+
+/* ---- filesystem identity (S5 §1.1) ---- */
+
+/* The FileId of an inode: the device its inode numbers belong to (on btrfs
+ * the subvolume's anonymous device, BTRFS_I(inode)->root->anon_dev, which is
+ * what statx reports as stx_dev; elsewhere the superblock's s_dev), the
+ * btrfs subvolume id (elsewhere s_dev again), and the inode number. Unlike a
+ * mount id it is the same in every mount namespace and through every bind
+ * mount; unlike a subvolume id it differs between two btrfs filesystems. */
+static __always_inline int file_id_of(const struct inode *inode, struct sentinel_file_id *o)
+{
+	const struct super_block *sb = 0;
+	unsigned long magic = 0;
+	int e = 0;
+
+	o->kind = 0;
+	o->dev = 0;
+	o->id = 0;
+	o->ino = 0;
+	if (!inode)
+		return -1;
+	e |= BPF_CORE_READ_INTO(&sb, inode, i_sb);
+	if (e || !sb)
+		return -1;
+	e |= BPF_CORE_READ_INTO(&magic, sb, s_magic);
+	e |= BPF_CORE_READ_INTO(&o->ino, inode, i_ino);
+	if (magic == SENTINEL_BTRFS_SUPER_MAGIC) {
+		unsigned long off = bpf_core_field_offset(((struct btrfs_inode *)0)->vfs_inode);
+		const struct btrfs_inode *bi = (const void *)((const char *)inode - off);
+		const struct btrfs_root *root = 0;
+
+		e |= BPF_CORE_READ_INTO(&root, bi, root);
+		if (e || !root)
+			return -1;
+		e |= BPF_CORE_READ_INTO(&o->id, root, root_key.objectid);
+		e |= BPF_CORE_READ_INTO(&o->dev, root, anon_dev);
+		o->kind = SENTINEL_FILE_ID_BTRFS;
+	} else {
+		unsigned int dev = 0;
+
+		e |= BPF_CORE_READ_INTO(&dev, sb, s_dev);
+		o->dev = dev;
+		o->id = dev;
+		o->kind = SENTINEL_FILE_ID_DEV;
+	}
+	return e;
+}
+
+/* ---- the file guard (S5 §1.4) ---- */
+
+/* sentinel_common::wire::GM_* and MAX_GUARD_IDS. */
+#define SENTINEL_GM_GUARD 1u
+#define SENTINEL_GM_ANCESTOR 2u
+#define SENTINEL_GM_CG_SELF 4u
+#define SENTINEL_GM_CG_ANCESTOR 8u
+#define SENTINEL_GM_CG_CTL 16u
+#define SENTINEL_MAX_GUARD_IDS 1024
+/* How many dentries a walk looks at: the target and seven ancestors. */
+#define SENTINEL_GUARD_WALK 8
+
+/* Guard marks by the inode's FileId, which the daemon writes for the inodes
+ * it holds open (S5 §1.4). Keyed by filesystem identity rather than held in
+ * inode storage: the 7.3 verifier refuses bpf_inode_storage_get on the
+ * dentries a walk reaches (S5 §1 spike row c), while a FileId takes only
+ * scalar CO-RE reads. `const`, so bpf-linker puts it in the one `.maps`
+ * section aya reads, and exported by build.rs, so its relocations name it
+ * (spike toolchain finding 2). */
+const struct {
+	__uint(type, 1); /* BPF_MAP_TYPE_HASH */
+	__uint(max_entries, SENTINEL_MAX_GUARD_IDS);
+	__type(key, struct sentinel_file_id);
+	__type(value, __u32);
+} GUARD_IDS SEC(".maps");
+
+static __always_inline __u32 marks_of(const struct inode *inode)
+{
+	struct sentinel_file_id id;
+	__u32 *m;
+
+	if (!inode || file_id_of(inode, &id))
+		return 0;
+	m = bpf_map_lookup_elem((void *)&GUARD_IDS, &id);
+	return m ? *m : 0;
+}
+
+/* OR of the marks on `d` and up to seven ancestors on its filesystem. A
+ * negative dentry (a name being created) has no inode: its parent is
+ * checked. A dentry is the same object through every bind mount and mount
+ * namespace, and an inode's FileId is the same through every hardlink.
+ * `parent`, when not NULL, gets the marks of the parent alone. */
+static __always_inline __u32 walk_marks(const struct dentry *d, __u32 *parent)
+{
+	__u32 acc = 0;
+
+	for (int i = 0; i < SENTINEL_GUARD_WALK; i++) {
+		const struct inode *inode = 0;
+		const struct dentry *p = 0;
+		__u32 m = 0;
+
+		if (!d)
+			break;
+		if (!BPF_CORE_READ_INTO(&inode, d, d_inode))
+			m = marks_of(inode);
+		acc |= m;
+		if (parent && i == 1)
+			*parent = m;
+		if (BPF_CORE_READ_INTO(&p, d, d_parent) || p == d)
+			break;
+		d = p;
+	}
+	return acc;
+}
+
+/* The marks on a struct dentry* and its ancestors. */
+int shim_dentry_marks(const void *dentry)
+{
+	return walk_marks(dentry, 0);
+}
+
+/* ---- the daemon's cgroup (S5 §1.5) ---- */
+
+/* Is the dentry's name cgroup.kill or cgroup.freeze? 1 also when the name
+ * cannot be read: asked only in a parent of the daemon's cgroup, it fails
+ * closed. */
+static __always_inline int cg_kill_or_freeze(const struct dentry *d)
+{
+	const unsigned char *name = 0;
+	char n[16] = {};
+
+	if (BPF_CORE_READ_INTO(&name, d, d_name.name) || !name)
+		return 1;
+	if (bpf_probe_read_kernel_str(n, sizeof(n), name) < 0)
+		return 1;
+	if (!(n[0] == 'c' && n[1] == 'g' && n[2] == 'r' && n[3] == 'o' && n[4] == 'u' &&
+	      n[5] == 'p' && n[6] == '.'))
+		return 0;
+	if (n[7] == 'k' && n[8] == 'i' && n[9] == 'l' && n[10] == 'l' && n[11] == 0)
+		return 1;
+	return n[7] == 'f' && n[8] == 'r' && n[9] == 'e' && n[10] == 'e' && n[11] == 'z' &&
+	       n[12] == 'e' && n[13] == 0;
+}
+
+/* The marks a write-open of a struct dentry* meets: the walk's (S5 §1.4),
+ * with GM_CG_SELF | GM_CG_CTL added for cgroup.kill or cgroup.freeze
+ * directly in a directory marked GM_CG_ANCESTOR or GM_CG_SELF -- either
+ * would take the daemon down with every other cgroup below that parent (S5
+ * §1.5). Those files carry the bits by their own identity too; the name
+ * also covers one that appeared since. One walk, one lookup per level, as
+ * for every other write-open; the name is read only in such a parent. */
+int shim_open_marks(const void *dentry)
+{
+	__u32 parent = 0;
+	__u32 m = walk_marks(dentry, &parent);
+
+	if ((parent & (SENTINEL_GM_CG_ANCESTOR | SENTINEL_GM_CG_SELF)) && cg_kill_or_freeze(dentry))
+		m |= SENTINEL_GM_CG_SELF | SENTINEL_GM_CG_CTL;
+	return m;
+}
+
+/* s_magic of a struct super_block*: which filesystem a mount gets. */
+int shim_sb_magic(const void *sb, unsigned long long *magic)
+{
+	const struct super_block *b = sb;
+	unsigned long m = 0;
+
+	if (!b || BPF_CORE_READ_INTO(&m, b, s_magic))
+		return -1;
+	*magic = m;
+	return 0;
+}
+
+/* 1 when a struct inode* is a regular file carrying GM_CG_SELF itself: one
+ * of the daemon's cgroup's files -- its cgroup.procs, as the permission
+ * check of clone3(CLONE_INTO_CGROUP) names it, with no path -- else 0.
+ * Directories are left alone: creating and removing names in them is not
+ * a write the cgroup guard refuses. */
+int shim_inode_cg_self(const void *inode)
+{
+	const struct inode *i = inode;
+	unsigned short mode = 0;
+
+	if (!i || BPF_CORE_READ_INTO(&mode, i, i_mode))
+		return 0;
+	if ((mode & 0170000) != 0100000)
+		return 0;
+	return (marks_of(i) & SENTINEL_GM_CG_SELF) != 0;
+}
+
+/* The same from a struct path*'s dentry. */
+int shim_path_marks(const void *path)
+{
+	const struct path *p = path;
+	const struct dentry *d = 0;
+
+	if (BPF_CORE_READ_INTO(&d, p, dentry))
+		return 0;
+	return walk_marks(d, 0);
+}
+
+/* The marks on a struct path*'s own inode only (a mount point's GM_GUARD,
+ * which refuses the mount, or GM_ANCESTOR, which reports it); negative
+ * when the inode or its identity cannot be read: the caller fails closed. */
+int shim_path_own_marks(const void *path)
+{
+	const struct path *p = path;
+	const struct dentry *d = 0;
+	const struct inode *inode = 0;
+	struct sentinel_file_id id;
+	__u32 *m;
+
+	if (BPF_CORE_READ_INTO(&d, p, dentry) || !d)
+		return -1;
+	if (BPF_CORE_READ_INTO(&inode, d, d_inode) || !inode)
+		return -1;
+	if (file_id_of(inode, &id))
+		return -1;
+	m = bpf_map_lookup_elem((void *)&GUARD_IDS, &id);
+	return m ? (int)*m : 0;
+}
+
+/* For S5 §3 (exe_on, the lockdown /usr check) as much as for §1. */
+int shim_inode_file_id(const void *inode, struct sentinel_file_id *o)
+{
+	return file_id_of(inode, o);
+}
+
+int shim_file_id(const void *file, struct sentinel_file_id *o)
+{
+	const struct file *f = file;
+	const struct inode *inode = 0;
+
+	if (BPF_CORE_READ_INTO(&inode, f, f_inode))
+		return -1;
+	return file_id_of(inode, o);
+}
+
+/* The image an exec installs: bprm->file. */
+int shim_exec_file_id(const void *bprm, struct sentinel_file_id *o)
+{
+	const struct linux_binprm *b = bprm;
+	const struct file *f = 0;
+
+	if (BPF_CORE_READ_INTO(&f, b, file) || !f)
+		return -1;
+	return shim_file_id(f, o);
+}
+
+/* Nonzero when the exec now committing must not earn a trust mark (S5 §1.1):
+ * it is traced (LSM_UNSAFE_PTRACE: the tracer drives the new image), it
+ * shares its fs_struct with a task outside it (LSM_UNSAFE_SHARE), or it runs
+ * under seccomp, whose filter or user-notification supervisor can fake the
+ * answers to its system calls. Fails closed: a field that cannot be read
+ * withholds the mark. */
+int shim_exec_untrusted(const void *bprm)
+{
+	const struct linux_binprm *b = bprm;
+	const struct task_struct *t = (const void *)bpf_get_current_task();
+	int unsafe = 0, mode = 0;
+
+	if (BPF_CORE_READ_INTO(&unsafe, b, unsafe))
+		return 1;
+	if (unsafe & (SENTINEL_LSM_UNSAFE_SHARE | SENTINEL_LSM_UNSAFE_PTRACE))
+		return 1;
+	if (BPF_CORE_READ_INTO(&mode, t, seccomp.mode))
+		return 1;
+	return mode != 0;
+}
+
+/* ---- BPF object identities (S5 §1.2) ---- */
+
+int shim_bpf_map_id(const void *map, unsigned int *id)
+{
+	const struct bpf_map *m = map;
+
+	return BPF_CORE_READ_INTO(id, m, id);
+}
+
+int shim_bpf_prog_id(const void *prog, unsigned int *id)
+{
+	const struct bpf_prog *p = prog;
+
+	return BPF_CORE_READ_INTO(id, p, aux, id);
+}
+
+/* ---- what a bpf_loaders executable loads (S5 §1.3) ---- */
+
+/* BPF_PROG_LOAD attr->attach_btf_id (kernel copy): a struct_ops program's
+ * struct type (amendment 15b). */
+int shim_bpf_attach_btf_id(const void *attr, unsigned int *out)
+{
+	const union bpf_attr *a = attr;
+
+	return BPF_CORE_READ_INTO(out, a, attach_btf_id);
+}
+
+/* prog->aux->kprobe_write_ctx: 1 when the verifier let the program write its
+ * context, 0 when not; negative when this kernel has no such field or it
+ * cannot be read (amendment 15b). */
+int shim_prog_writes_ctx(const void *prog)
+{
+	const struct bpf_prog *p = prog;
+	_Bool w = 0;
+
+	if (!bpf_core_field_exists(((struct bpf_prog_aux *)0)->kprobe_write_ctx))
+		return -1;
+	if (BPF_CORE_READ_INTO(&w, p, aux, kprobe_write_ctx))
+		return -1;
+	return w ? 1 : 0;
+}
+
+/* prog->len: how many instructions a program being loaded has. */
+int shim_prog_len(const void *prog, unsigned int *len)
+{
+	const struct bpf_prog *p = prog;
+
+	return BPF_CORE_READ_INTO(len, p, len);
+}
+
+/* Instruction i of a program being loaded, as the 8 bytes of its struct
+ * bpf_insn: the kernel's own copy (prog->insnsi), which bpf_prog_load()
+ * fills before security_bpf_prog_load() and the verifier rewrites only
+ * after it -- no user memory, so nothing to race. */
+int shim_prog_insn(const void *prog, unsigned int i, __u64 *raw)
+{
+	unsigned long off = bpf_core_field_offset(((struct bpf_prog *)0)->insnsi);
+
+	*raw = 0;
+	return bpf_probe_read_kernel(raw, sizeof(*raw),
+				     (const char *)prog + off + (unsigned long)i * sizeof(*raw));
+}
+
+/* ---- the mounts Sentinel's pins hang on (S5 §1.2) ---- */
+
+static __always_inline const struct mount *real_mount_of(const void *vfsmnt)
+{
+	unsigned long off = bpf_core_field_offset(((struct mount *)0)->mnt);
+
+	return (const struct mount *)((const char *)vfsmnt - off);
+}
+
+/* mount.mnt_id_unique of the mount behind a struct vfsmount*. */
+int shim_mount_unique_id(const void *vfsmnt, unsigned long long *id)
+{
+	return BPF_CORE_READ_INTO(id, real_mount_of(vfsmnt), mnt_id_unique);
+}
+
+/* Start a walk over the subtree of the mount behind a struct vfsmount*. */
+void shim_mount_walk_start(const void *vfsmnt, struct sentinel_mount_walk *w)
+{
+	w->cur = (__u64)real_mount_of(vfsmnt);
+	w->root = w->cur;
+	w->parent_shared = 0;
+	w->_pad = 0;
+}
+
+/* Examine w->cur -- the FileId of the inode it is mounted on, and whether its
+ * parent is shared (a namespace root and a detached mount are their own
+ * parent) -- then move w->cur to the next mount of the subtree in preorder,
+ * 0 at the end (the kernel's next_mnt()). Negative when something cannot be
+ * read, or the subtree is deeper than the walk climbs. */
+int shim_mount_walk_step(struct sentinel_mount_walk *w)
+{
+	unsigned long mounts_off = bpf_core_field_offset(((struct mount *)0)->mnt_mounts);
+	unsigned long child_off = bpf_core_field_offset(((struct mount *)0)->mnt_child);
+	const struct mount *m = (const void *)w->cur;
+	const struct mount *p = 0;
+	const struct dentry *mp = 0;
+	const struct inode *inode = 0;
+	const char *next = 0;
+	int group = 0;
+
+	if (!m)
+		return -1;
+	if (BPF_CORE_READ_INTO(&p, m, mnt_parent) || !p)
+		return -1;
+	if (BPF_CORE_READ_INTO(&mp, m, mnt_mountpoint) || !mp)
+		return -1;
+	if (BPF_CORE_READ_INTO(&inode, mp, d_inode) || !inode)
+		return -1;
+	if (file_id_of(inode, &w->mp))
+		return -1;
+	if (BPF_CORE_READ_INTO(&group, p, mnt_group_id))
+		return -1;
+	w->parent_shared = p != m && group != 0;
+
+	/* First child, if any. */
+	if (BPF_CORE_READ_INTO(&next, m, mnt_mounts.next))
+		return -1;
+	if (next != (const char *)m + mounts_off) {
+		w->cur = (__u64)(next - child_off);
+		return 0;
+	}
+	/* Else the next sibling of the nearest ancestor, within the root. */
+	for (int i = 0; i < 32; i++) {
+		const struct mount *up = 0;
+
+		if ((__u64)m == w->root) {
+			w->cur = 0;
+			return 0;
+		}
+		if (BPF_CORE_READ_INTO(&next, m, mnt_child.next))
+			return -1;
+		if (BPF_CORE_READ_INTO(&up, m, mnt_parent) || !up)
+			return -1;
+		if (next != (const char *)up + mounts_off) {
+			w->cur = (__u64)(next - child_off);
+			return 0;
+		}
+		m = up;
+	}
+	return -1;
+}
+
+/* The vfsmount of a struct path*, and whether the path is that mount's root
+ * (the mount itself, as a propagation change or move_mount's target names
+ * it): 1 yes, 0 no, negative when unreadable. */
+int shim_path_mount_root(const void *path, const void **mnt)
+{
+	const struct path *p = path;
+	const struct vfsmount *v = 0;
+	const struct dentry *d = 0, *root = 0;
+
+	if (BPF_CORE_READ_INTO(&v, p, mnt) || BPF_CORE_READ_INTO(&d, p, dentry) || !v)
+		return -1;
+	if (BPF_CORE_READ_INTO(&root, v, mnt_root))
+		return -1;
+	*mnt = v;
+	return root == d;
+}
+
+/* nsfs inode number of a task's mount namespace. */
+int shim_current_mnt_ns_inum(const void *task, unsigned int *inum)
+{
+	const struct task_struct *t = task;
+
+	return BPF_CORE_READ_INTO(inum, t, nsproxy, mnt_ns, ns.inum);
+}
+
+/* ---- what kills the daemon without task_kill (S5 §1.2) ---- */
+
+/* FileId of the current task's executable (mm->exe_file). */
+int shim_current_exe_file_id(struct sentinel_file_id *o)
+{
+	const struct task_struct *t = (const void *)bpf_get_current_task();
+	const struct file *f = 0;
+
+	if (BPF_CORE_READ_INTO(&f, t, mm, exe_file) || !f)
+		return -1;
+	return shim_file_id(f, o);
+}
+
+/* tgid of the task a pid names (pid->tasks[PIDTYPE_PID]); 0 when it has none. */
+static __always_inline int pid_task_tgid(const struct pid *pid, unsigned int *tgid)
+{
+	unsigned long off = bpf_core_field_offset(((struct task_struct *)0)->pid_links);
+	const struct hlist_node *first = 0;
+	const struct task_struct *t;
+	int tg = 0;
+
+	if (BPF_CORE_READ_INTO(&first, pid, tasks[0].first))
+		return -1;
+	if (!first) {
+		*tgid = 0;
+		return 0;
+	}
+	t = (const void *)((const char *)first - off);
+	if (BPF_CORE_READ_INTO(&tg, t, tgid))
+		return -1;
+	*tgid = (unsigned int)tg;
+	return 0;
+}
+
+/* The class of a /proc/<pid>/ file whose write changes that task, not its
+ * writer (S5 §1.2, §1.5): 1 oom_score_adj or oom_adj (the OOM killer's
+ * choice), 2 autogroup or timerslack_ns (its scheduling: the kernel checks
+ * the writer's nice and CAP_SYS_NICE, never the target's guard); 0 none. */
+static __always_inline int proc_task_knob_class(const char *n)
+{
+	if (n[0] == 'o' && n[1] == 'o' && n[2] == 'm' && n[3] == '_' &&
+	    ((n[4] == 'a' && n[5] == 'd' && n[6] == 'j' && n[7] == 0) ||
+	     (n[4] == 's' && n[5] == 'c' && n[6] == 'o' && n[7] == 'r' && n[8] == 'e' &&
+	      n[9] == '_' && n[10] == 'a' && n[11] == 'd' && n[12] == 'j' && n[13] == 0)))
+		return 1;
+	if (n[0] == 'a' && n[1] == 'u' && n[2] == 't' && n[3] == 'o' && n[4] == 'g' &&
+	    n[5] == 'r' && n[6] == 'o' && n[7] == 'u' && n[8] == 'p' && n[9] == 0)
+		return 2;
+	if (n[0] == 't' && n[1] == 'i' && n[2] == 'm' && n[3] == 'e' && n[4] == 'r' &&
+	    n[5] == 's' && n[6] == 'l' && n[7] == 'a' && n[8] == 'c' && n[9] == 'k' &&
+	    n[10] == '_' && n[11] == 'n' && n[12] == 's' && n[13] == 0)
+		return 2;
+	return 0;
+}
+
+/* For a write-open of one of those /proc/<pid>/ files: its class (above),
+ * with the tgid of the task it belongs to; 0 for every other file; the
+ * class negated when such a file's task cannot be read. */
+int shim_proc_task_knob(const void *file, unsigned int *tgid)
+{
+	const struct file *f = file;
+	const struct inode *inode = 0;
+	const struct super_block *sb = 0;
+	const struct dentry *d = 0;
+	const unsigned char *name = 0;
+	const struct proc_inode *pi;
+	const struct pid *pid = 0;
+	unsigned long magic = 0;
+	unsigned long off = bpf_core_field_offset(((struct proc_inode *)0)->vfs_inode);
+	char n[16] = {};
+	int class;
+
+	if (BPF_CORE_READ_INTO(&inode, f, f_inode) || !inode)
+		return 0;
+	if (BPF_CORE_READ_INTO(&sb, inode, i_sb) || !sb)
+		return 0;
+	if (BPF_CORE_READ_INTO(&magic, sb, s_magic) || magic != SENTINEL_PROC_SUPER_MAGIC)
+		return 0;
+	if (BPF_CORE_READ_INTO(&d, f, f_path.dentry) || !d)
+		return 0;
+	if (BPF_CORE_READ_INTO(&name, d, d_name.name) || !name)
+		return 0;
+	if (bpf_probe_read_kernel_str(n, sizeof(n), name) < 0)
+		return 0;
+	class = proc_task_knob_class(n);
+	if (!class)
+		return 0;
+	pi = (const void *)((const char *)inode - off);
+	if (BPF_CORE_READ_INTO(&pid, pi, pid) || !pid)
+		return -class;
+	if (pid_task_tgid(pid, tgid))
+		return -class;
+	return class;
+}
+
+/* A perf event's target task (event->hw.target): 1 with its tgid, 0 for an
+ * event with no target task, negative when unreadable. */
+int shim_perf_target_tgid(const void *event, unsigned int *tgid)
+{
+	const struct perf_event *e = event;
+	const struct task_struct *t = 0;
+	int tg = 0;
+
+	if (BPF_CORE_READ_INTO(&t, e, hw.target))
+		return -1;
+	if (!t)
+		return 0;
+	if (BPF_CORE_READ_INTO(&tg, t, tgid))
+		return -1;
+	*tgid = (unsigned int)tg;
+	return 1;
+}
+
+/* ---- PID 1's loader files and the kernel's kill switches (S5 §1.2) ---- */
+
+/* FileId of a dentry's inode. */
+int shim_dentry_file_id(const void *dentry, struct sentinel_file_id *o)
+{
+	const struct dentry *d = dentry;
+	const struct inode *inode = 0;
+
+	if (BPF_CORE_READ_INTO(&inode, d, d_inode) || !inode)
+		return -1;
+	return file_id_of(inode, o);
+}
+
+/* The guarded name classes of a dentry's name (S5 §1.2): 1 ld.so.preload or
+ * ld.so.cache, 2 system.conf or system.conf.d, 4 systemd, 8 nextroot, 16
+ * lib64, lib, bin, sbin, usr, etc or run, 0 none; negative when
+ * unreadable. */
+int shim_dentry_name_class(const void *dentry)
+{
+	const struct dentry *d = dentry;
+	const unsigned char *name = 0;
+	char n[16] = {};
+
+	if (BPF_CORE_READ_INTO(&name, d, d_name.name) || !name)
+		return -1;
+	if (bpf_probe_read_kernel_str(n, sizeof(n), name) < 0)
+		return -1;
+	if (n[0] == 'l' && n[1] == 'd' && n[2] == '.' && n[3] == 's' && n[4] == 'o' && n[5] == '.') {
+		if (n[6] == 'p' && n[7] == 'r' && n[8] == 'e' && n[9] == 'l' && n[10] == 'o' &&
+		    n[11] == 'a' && n[12] == 'd' && n[13] == 0)
+			return 1;
+		if (n[6] == 'c' && n[7] == 'a' && n[8] == 'c' && n[9] == 'h' && n[10] == 'e' &&
+		    n[11] == 0)
+			return 1;
+		return 0;
+	}
+	if (n[0] == 'n' && n[1] == 'e' && n[2] == 'x' && n[3] == 't' && n[4] == 'r' && n[5] == 'o' &&
+	    n[6] == 'o' && n[7] == 't' && n[8] == 0)
+		return 8;
+	if ((n[0] == 'l' && n[1] == 'i' && n[2] == 'b' &&
+	     (n[3] == 0 || (n[3] == '6' && n[4] == '4' && n[5] == 0))) ||
+	    (n[0] == 'b' && n[1] == 'i' && n[2] == 'n' && n[3] == 0) ||
+	    (n[0] == 's' && n[1] == 'b' && n[2] == 'i' && n[3] == 'n' && n[4] == 0) ||
+	    (n[0] == 'u' && n[1] == 's' && n[2] == 'r' && n[3] == 0) ||
+	    (n[0] == 'e' && n[1] == 't' && n[2] == 'c' && n[3] == 0) ||
+	    (n[0] == 'r' && n[1] == 'u' && n[2] == 'n' && n[3] == 0))
+		return 16;
+	if (!(n[0] == 's' && n[1] == 'y' && n[2] == 's' && n[3] == 't' && n[4] == 'e' && n[5] == 'm'))
+		return 0;
+	if (n[6] == 'd' && n[7] == 0)
+		return 4;
+	if (n[6] == '.' && n[7] == 'c' && n[8] == 'o' && n[9] == 'n' && n[10] == 'f' &&
+	    (n[11] == 0 || (n[11] == '.' && n[12] == 'd' && n[13] == 0)))
+		return 2;
+	return 0;
+}
+
+/* mount.mnt_group_id of the mount behind a struct vfsmount*: 0 = not shared. */
+int shim_mount_group(const void *vfsmnt, unsigned int *group)
+{
+	int g = 0;
+
+	if (BPF_CORE_READ_INTO(&g, real_mount_of(vfsmnt), mnt_group_id))
+		return -1;
+	*group = (unsigned int)g;
+	return 0;
 }

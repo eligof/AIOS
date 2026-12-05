@@ -38,7 +38,7 @@ cp /bin/sleep /tmp/marker
     --state /tmp/fz/state \
     >/tmp/fz/out 2>/tmp/fz/err &
 DAEMON=$!
-sleep 3
+wait_ready /tmp/fz/err
 grep -qF "sentineld: ready" /tmp/fz/err || { echo "ASSERT FAIL: not ready"; cat /tmp/fz/err; exit 1; }
 
 /tmp/marker 60 &

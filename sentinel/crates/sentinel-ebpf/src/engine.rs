@@ -1,8 +1,9 @@
-use crate::maps::{CONFIG, HEARTBEAT, LOCKDOWN_COUNTS, RULES, RULE_COUNT};
+use crate::maps::{ACTIVE_SET, CONFIG, HEARTBEAT, LOCKDOWN_COUNTS, RULES, RULE_COUNT};
+use aya_ebpf::helpers::{bpf_ktime_get_ns, bpf_loop};
 use sentinel_common::event::{Action, Mode};
 use sentinel_common::facts::Facts;
-use sentinel_common::rule::{eval as rule_match, MAX_RULES};
-use aya_ebpf::helpers::{bpf_ktime_get_ns, bpf_loop};
+use sentinel_common::rule::{eval as rule_match, rule_slot, MAX_RULES};
+use sentinel_common::wire::RawEvent;
 
 /// §8.3: lockdown is on when the heartbeat is stale by more than
 /// `lockdown_after_ns`. Before the first heartbeat (0) there is no lockdown.
@@ -31,6 +32,13 @@ pub fn count_lockdown(hook: u32) {
     }
 }
 
+/// The rule-table set the hooks read now (S5 §1.6). Read once per event, in
+/// `fill_header`; the facts and the walk then use the header's copy, so one
+/// event never mixes two sets.
+pub fn active_set() -> u32 {
+    ACTIVE_SET.get(0).copied().unwrap_or(0) & 1
+}
+
 pub struct Verdict {
     pub matched: i32,
     pub deny: bool,
@@ -39,6 +47,8 @@ pub struct Verdict {
 
 struct WalkCtx {
     kind: u8,
+    /// The set this walk reads, fixed for the whole event.
+    set: u32,
     facts: Facts,
     v: Verdict,
 }
@@ -48,7 +58,7 @@ struct WalkCtx {
 /// walk far inside the instruction budget.
 unsafe extern "C" fn walk_one(i: u64, ctx: *mut core::ffi::c_void) -> i64 {
     let c = &mut *(ctx as *mut WalkCtx);
-    if let Some(r) = RULES.get(i as u32) {
+    if let Some(r) = RULES.get(rule_slot(c.set, i as u32)) {
         if r.on == c.kind && rule_match(r, &c.facts) {
             if c.v.matched < 0 {
                 c.v.matched = i as i32;
@@ -68,11 +78,12 @@ unsafe extern "C" fn walk_one(i: u64, ctx: *mut core::ffi::c_void) -> i64 {
     0
 }
 
-/// Walk the compiled kernel rules whose `on` equals `kind`; the first
+/// Walk `set`'s compiled kernel rules whose `on` equals `kind`; the first
 /// Deny+Enforce match wins the deny and names the rule, else the first match
-/// names it. Bounded by MAX_RULES (and `bpf_loop`'s own cap).
-pub fn evaluate(kind: u8, facts: &Facts) -> Verdict {
-    let count = RULE_COUNT.get(0).copied().unwrap_or(0);
+/// names it. Bounded by MAX_RULES (and `bpf_loop`'s own cap). `matched` is a
+/// position within the set, which is what user space indexes its own copy by.
+pub fn evaluate(kind: u8, facts: &Facts, set: u32) -> Verdict {
+    let count = RULE_COUNT.get(set).copied().unwrap_or(0);
     let n = if count > MAX_RULES as u32 {
         MAX_RULES as u32
     } else {
@@ -80,6 +91,7 @@ pub fn evaluate(kind: u8, facts: &Facts) -> Verdict {
     };
     let mut c = WalkCtx {
         kind,
+        set,
         facts: *facts,
         v: Verdict {
             matched: -1,
@@ -96,6 +108,14 @@ pub fn evaluate(kind: u8, facts: &Facts) -> Verdict {
         );
     }
     c.v
+}
+
+/// Evaluate an event being built against the set its header names.
+///
+/// # Safety
+/// `p` points at a reserved event whose header `fill_header` has filled.
+pub unsafe fn evaluate_event(p: *const RawEvent) -> Verdict {
+    evaluate((*p).hdr.kind, &Facts((*p).hdr.facts), (*p).hdr.set as u32)
 }
 
 /// Record the verdict on the event; return Some(-EPERM) when the kernel must

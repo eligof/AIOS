@@ -11,7 +11,7 @@ CC=$(command -v cc || command -v clang)
 "$CC" -o /tmp/memfd_run tests/vm/payloads/memfd_run.c
 ./target/debug/ebpf-loadtest load >/tmp/ev.jsonl 2>/tmp/ev.err &
 LOADER=$!
-sleep 1
+wait_attached /tmp/ev.err
 /tmp/memfd_run || true
 /bin/true
 sleep 1

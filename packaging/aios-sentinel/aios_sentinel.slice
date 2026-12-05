@@ -1,0 +1,18 @@
+# AIOS Sentinel's own slice (S5 §1.2). The daemon refuses every signal but
+# those of PID 1 running systemd-shutdown, so the manager must never try to
+# stop it: system.slice is stopped at shutdown (its default Conflicts= and
+# Before= on shutdown.target), which would stop every unit in it and wait out
+# the stop timeout on a daemon that does not die. This slice has none of
+# that; systemd-shutdown's final SIGTERM ends the daemon (it exits 0 on it).
+#
+# No dash in its name (S5 §1.5): systemd reads every dash of a slice name as
+# a level of the tree, so "aios-sentinel-daemon.slice" sat in implicit
+# aios.slice and aios-sentinel.slice, with default dependencies (stopped at
+# shutdown) and limits of their own. This one sits directly under -.slice,
+# which is never stopped, and holds only the daemon: the cgroup guard refuses
+# every write in it but PID 1's (sentinel_common::wire::DAEMON_SLICE).
+
+[Unit]
+Description=AIOS: Sentinel's slice, kept until the final shutdown
+DefaultDependencies=no
+IgnoreOnIsolate=yes

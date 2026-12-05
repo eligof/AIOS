@@ -11,7 +11,7 @@ mknod /tmp/cam c 81 0
 mknod /tmp/inp c 13 64
 ./target/debug/ebpf-loadtest load >/tmp/ev.jsonl 2>/tmp/ev.err &
 LOADER=$!
-sleep 1
+wait_attached /tmp/ev.err
 echo step-cam; timeout 5 cat /tmp/cam 2>/dev/null || true
 echo step-inp; timeout 5 cat /tmp/inp 2>/dev/null || true
 cat /etc/hostname >/dev/null

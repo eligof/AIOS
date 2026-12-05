@@ -11,27 +11,83 @@ typedef __u16 __be16; typedef __u32 __be32; typedef __u64 __be64;
 typedef __u16 __le16; typedef __u32 __le32; typedef __u64 __le64;
 typedef __u16 __sum16; typedef __u32 __wsum;
 #pragma clang attribute push (__attribute__((preserve_access_index)), apply_to = record)
+struct hlist_node { struct hlist_node *next, **pprev; };
+struct hlist_head { struct hlist_node *first; };
+/* seccomp.mode: 0 = SECCOMP_MODE_DISABLED. */
+struct seccomp { int mode; };
+/* S5 §1.2: the current task's mount namespace (nsfs inode number). */
+struct ns_common { unsigned int inum; };
+struct mnt_namespace { struct ns_common ns; };
+struct nsproxy { struct mnt_namespace *mnt_ns; };
+struct file;
+/* S5 §1.2: the executable of PID 1 (systemd-shutdown at the very end). */
+struct mm_struct { struct file *exe_file; };
+/* A task's cgroup v2 id (what bpf_get_current_cgroup_id returns for the
+ * current one): task->cgroups->dfl_cgrp->kn->id. For a guard report that
+ * names a task other than the current one (plan amendment 13). */
+struct kernfs_node { __u64 id; };
+struct cgroup { struct kernfs_node *kn; };
+struct css_set { struct cgroup *dfl_cgrp; };
 struct task_struct {
     int pid; int tgid;
     int exit_code;
     struct task_struct *real_parent;
     const struct cred *cred;
+    struct seccomp seccomp;
+    struct nsproxy *nsproxy;
+    struct mm_struct *mm;
+    struct hlist_node pid_links[4];
+    struct css_set *cgroups;
 };
 /* kuid_t/kgid_t are struct { uid_t val; } in-kernel; the shim reads ->val */
 typedef struct { __u32 val; } kuid_t;
 struct cred { kuid_t uid; kuid_t euid; };
 /* exec-file info. mount.mnt_id confirmed in host BTF. */
 struct qstr { const unsigned char *name; };
+struct list_head { struct list_head *next, *prev; };
 struct inode;
 struct dentry { struct qstr d_name; struct inode *d_inode; struct dentry *d_parent; };
-struct inode { unsigned short i_mode; unsigned int i_nlink; unsigned int i_rdev; unsigned long i_ino; };
-struct vfsmount {};
+struct super_block { unsigned int s_dev; unsigned long s_magic; };
+struct inode { unsigned short i_mode; unsigned int i_nlink; unsigned int i_rdev; unsigned long i_ino; struct super_block *i_sb; };
+/* S5 §1.2: the task a /proc/<pid>/ inode names, and a perf event's target. */
+struct pid { struct hlist_head tasks[4]; };
+struct proc_inode { struct pid *pid; struct inode vfs_inode; };
+struct hw_perf_event { struct task_struct *target; };
+struct perf_event { struct hw_perf_event hw; };
+/* FileId on btrfs: BTRFS_I(inode)->root->root_key.objectid, the id statx
+ * reports as stx_subvol. btrfs is built in (CONFIG_BTRFS_FS=y), so these are
+ * in vmlinux BTF; CO-RE matches the members by name. */
+struct btrfs_key { __u64 objectid; __u8 type; __u64 offset; } __attribute__((packed));
+struct btrfs_root { struct btrfs_key root_key; unsigned int anon_dev; };
+struct btrfs_inode { struct btrfs_root *root; struct inode vfs_inode; };
+struct vfsmount { struct dentry *mnt_root; struct super_block *mnt_sb; };
+/* S5 §1.2: object ids, for the bpf_map / bpf_prog backstop hooks. S5 §1.3:
+ * the instructions of a program being loaded. In the kernel insnsi is a
+ * flexible array in an anonymous struct of an anonymous union; CO-RE
+ * matches the member by name through them. */
+struct bpf_map { __u32 id; };
+/* S5 §1.3, amendment 15b: kprobe_write_ctx (7.x) -- the verifier let a
+ * kprobe-type program write its pt_regs, as a uprobe may. */
+struct bpf_prog_aux { __u32 id; _Bool kprobe_write_ctx; };
+struct bpf_insn { __u8 code; __u8 regs; __s16 off; __s32 imm; };
+struct bpf_prog { struct bpf_prog_aux *aux; __u32 len; struct bpf_insn insnsi[]; };
 struct path { struct vfsmount *mnt; struct dentry *dentry; };
 struct file { struct inode *f_inode; struct path f_path; unsigned int f_mode; };
-struct mount { struct vfsmount mnt; int mnt_id; };
+/* S5 §1.2: mnt_id_unique is never reused (6.8); mnt_group_id is the shared
+ * peer group, 0 when the mount is not shared. */
+struct mount {
+    struct mount *mnt_parent;
+    struct dentry *mnt_mountpoint;
+    struct vfsmount mnt;
+    struct list_head mnt_mounts;
+    struct list_head mnt_child;
+    int mnt_id;
+    __u64 mnt_id_unique;
+    int mnt_group_id;
+};
 /* `filename` is the path execve was given. CO-RE matches by name, so listing
  * it after `file` costs nothing and does not depend on the kernel's order. */
-struct linux_binprm { struct file *file; const char *filename; };
+struct linux_binprm { struct file *file; const char *filename; int unsafe; };
 typedef unsigned short sa_family_t;
 struct in_addr { __be32 s_addr; };
 struct in6_addr { __u8 s6_addr[16]; };
@@ -54,6 +110,6 @@ struct filename { const char *name; };
 struct nameidata { struct filename *name; };
 struct open_flags { int open_flag; __u16 mode; int acc_mode; int intent; int lookup_flags; };
 /* bpf_attr: BPF_PROG_LOAD's anonymous struct has __u32 prog_type first (matched by name). */
-union bpf_attr { struct { __u32 prog_type; }; };
+union bpf_attr { struct { __u32 prog_type; __u32 attach_btf_id; }; };
 #pragma clang attribute pop
 #endif

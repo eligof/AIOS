@@ -8,7 +8,7 @@ SENTINEL=$(cd "$HERE/../../.." && pwd)
 cd "$SENTINEL"
 ./target/debug/ebpf-loadtest load >/tmp/ev.jsonl 2>/tmp/ev.err &
 LOADER=$!
-sleep 1
+wait_attached /tmp/ev.err
 sh -c 'sleep 0; true'
 sleep 1
 kill -INT "$LOADER" 2>/dev/null || true

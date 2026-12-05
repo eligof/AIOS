@@ -2,15 +2,23 @@
 # so a home-directory autostart is watched from its first instruction.
 #
 # RefuseManualStop: stopping the daemon is what the kernel-side lockdown exists
-# to punish (§8.3). `systemctl kill` is the documented escape.
+# to punish (§8.3). The self-guard refuses every signal but those of PID 1
+# running systemd-shutdown (S5 §1.2) -- `systemctl kill` included -- so the
+# manager never stops it: it runs in its own slice, which shutdown.target
+# does not stop, and the final SIGTERM of systemd-shutdown ends it.
 
 [Unit]
 Description=AIOS: Sentinel runtime security
 DefaultDependencies=no
-After=local-fs.target
+# After ldconfig.service: once the self-guard is up, /etc/ld.so.cache (and
+# /etc/ld.so.preload) is written by nothing but the daemon (S5 §1.2) -- a
+# crafted cache would run code in PID 1 on its next re-exec -- so the cache
+# rebuild after a /usr update comes first.
+After=local-fs.target ldconfig.service
 Before=sysinit.target network-pre.target
 Wants=network-pre.target
 RefuseManualStop=yes
+IgnoreOnIsolate=yes
 # PID 1 mounts bpffs itself as an API filesystem and exposes no mount unit for
 # it, so Requires=sys-fs-bpf.mount would fail every boot. The daemon pins its
 # maps there and exits non-zero without it (§12); a failed assertion says so
@@ -20,6 +28,10 @@ AssertPathIsMountPoint=/sys/fs/bpf
 
 [Service]
 Type=notify
+Slice=aios_sentinel.slice
+# Should a stop be asked for anyway, give up on it quickly: the signals the
+# manager would send are refused.
+TimeoutStopSec=5s
 # Every generation renders this file (header-only when the manifest has no
 # home entries), so it always exists.
 ExecStart=/usr/bin/sentineld --home-binds /etc/aios/sentinel/home-binds
@@ -34,6 +46,29 @@ RestartPreventExitStatus=3
 OOMScoreAdjust=-1000
 LogsDirectory=aios/sentinel
 LogsDirectoryMode=0700
+# No seccomp sandboxing (S5 §1.1). sentineld is trusted by a mark the kernel
+# gives the exec of its binary, and an exec under a seccomp filter gets none:
+# the filter, or a user-notification supervisor behind it, could drive the
+# trusted process. An unmarked restart refuses to take the kernel side, so a
+# directive that makes systemd install a filter would turn every restart into
+# a lockdown: SystemCallFilter=, SystemCallArchitectures=,
+# SystemCallErrorNumber=, SystemCallLog=, MemoryDenyWriteExecute=,
+# RestrictNamespaces=, LockPersonality=, RestrictRealtime=, RestrictSUIDSGID=,
+# RestrictAddressFamilies=, PrivateDevices=, DynamicUser=,
+# ProtectKernelTunables=, ProtectKernelModules=, ProtectKernelLogs=,
+# ProtectClock=, ProtectHostname=. NoNewPrivileges= installs none itself; it
+# stays out with them as the flag an unprivileged filter needs.
+# tests/bats/sentinel-pkgbuild.bats refuses every one of them here.
+#
+# No mount namespace of its own either (S5 §1.2). The daemon guards the mounts
+# its pins hang on in the system's mount table, and refuses to start outside
+# PID 1's mount namespace: PrivateTmp=, PrivateMounts=, PrivateNetwork=,
+# PrivateIPC=, PrivateUsers=, PrivatePIDs=, PrivateBPF=, ProtectSystem=,
+# ProtectHome=, ProtectControlGroups=, ProtectProc=, ProcSubset=, MountAPIVFS=,
+# BindLogSockets=, ReadWritePaths=, ReadOnlyPaths=, InaccessiblePaths=,
+# ExecPaths=, NoExecPaths=, TemporaryFileSystem=, BindPaths=,
+# BindReadOnlyPaths=, RootDirectory=, RootImage= and the rest the same test
+# lists would each give it one.
 
 [Install]
 WantedBy=sysinit.target

@@ -10,7 +10,7 @@ CC=$(command -v cc || command -v clang)
 "$CC" -o /tmp/bpf_probe tests/vm/payloads/bpf_probe.c
 ./target/debug/ebpf-loadtest load >/tmp/ev.jsonl 2>/tmp/ev.err &
 LOADER=$!
-sleep 1
+wait_attached /tmp/ev.err
 timeout 10 /tmp/bpf_probe || true
 sleep 1
 kill -INT "$LOADER" 2>/dev/null || true

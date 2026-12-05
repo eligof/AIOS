@@ -6,6 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ipnet::IpNet;
 use sentinel_common::event::{Action, Mode};
+use sentinel_common::rule::KRule;
 use sentinel_common::wire::KVerdict;
 use sentinel_detect::beacon::{Beacon, BeaconConfig};
 use sentinel_detect::dns_tunnel::{DnsReason, DnsTunnel, DnsTunnelConfig};
@@ -15,6 +16,7 @@ use sentinel_rules::validate::parse_duration_ms;
 use sentinel_rules::window::WindowState;
 use sentinel_rules::{compile::Tables, RuleError};
 
+use crate::kernel::ActiveSet;
 use crate::resolve::Resolved;
 
 /// What happened, or would have happened (spec §6, §9).
@@ -217,37 +219,13 @@ impl RuleSet {
         }
     }
 
-    /// Every rule this event hits: the kernel's own match first, then the user
-    /// rules in source order.
+    /// Every user-space rule this event hits, in source order. The kernel's
+    /// own match is named by [`KernelGenerations::decide`]: it was judged by
+    /// whichever rules the kernel held then, not necessarily these.
     pub fn decide(&mut self, r: &Resolved, policy: &Policy, now_ms: u64) -> Vec<Decision> {
         let mut out = Vec::new();
         let protected = policy.is_protected_event(r);
 
-        // 1. The kernel already decided this one (spec §5.3).
-        //
-        // `matched_rule` is a position in the kernel's own RULES map, which
-        // holds only the kernel-evaluable rules -- not an index into the
-        // source list. The compiled `KRule` carries the source index for
-        // exactly this reason. An out-of-range position is a stale event from
-        // before a `LoadGeneration` swap, and is dropped.
-        if r.matched_rule >= 0 {
-            if let Some(kr) = self.tables.rules.get(r.matched_rule as usize) {
-                let (idx, action, mode) =
-                    (kr.index, action_from_u8(kr.action), mode_from_u8(kr.mode));
-                if (idx as usize) < self.rules.len() {
-                    // The kernel's verdict wins over our own reading of the
-                    // rule: it is what actually happened in the hook.
-                    let outcome = match r.kverdict {
-                        KVerdict::Denied => Outcome::Denied,
-                        KVerdict::WouldDeny => Outcome::WouldDeny,
-                        KVerdict::None => Self::outcome_for(action, mode, protected),
-                    };
-                    out.push(self.decision(idx, action, mode, outcome));
-                }
-            }
-        }
-
-        // 2. User-space rules.
         let view = r.as_event();
         let hits: Vec<(u32, Action, Mode, Option<String>)> = self
             .user
@@ -280,6 +258,145 @@ impl RuleSet {
         }
 
         out
+    }
+}
+
+/// The rule id of a kernel hit whose rules user space no longer knows (S5
+/// §1.6): a set never loaded by this instance (the previous instance's, after
+/// a restart), a generation older than the ones kept, or a position its
+/// rules lack. The hit is still reported -- a kernel denial is never dropped
+/// for want of a name.
+pub const PREVIOUS_GENERATION: &str = "previous-generation";
+
+/// At most this many generations of kernel rules are kept to name hits by.
+/// Events can sit in the ring across many quick swaps -- the drain shares the
+/// daemon's lock with `LoadGeneration` -- and [`KernelGenerations::drained`]
+/// lets go of the ones no unread event can need; this bounds the rest.
+pub const MAX_GENERATIONS: usize = 256;
+
+/// One generation's kernel rules, as user space needs them to name a hit:
+/// where and since when the kernel held them, the compiled rules by
+/// position, and the source rules those name.
+#[derive(Debug, Clone)]
+struct KernelGeneration {
+    at: ActiveSet,
+    krules: Vec<KRule>,
+    /// `(id, desc, severity)` of source rule `i`, which `KRule::index` names.
+    names: Vec<(String, String, String)>,
+}
+
+/// The kernel rule generations a hit still in the ring may have been judged
+/// by, newest first (S5 §1.6). `matched_rule` is a position in the set the
+/// hook read, and an event can be drained after the swap that replaced that
+/// set's rules -- or after the next one, which wrote the same set again.
+#[derive(Debug, Clone, Default)]
+pub struct KernelGenerations {
+    gens: VecDeque<KernelGeneration>,
+}
+
+impl KernelGenerations {
+    /// The kernel now holds `rs`'s tables, as `at` says.
+    pub fn loaded(&mut self, at: ActiveSet, rs: &RuleSet) {
+        self.gens.push_front(KernelGeneration {
+            at,
+            krules: rs.tables.rules.clone(),
+            names: rs
+                .rules
+                .iter()
+                .map(|r| (r.id.clone(), r.desc.clone(), r.severity.clone()))
+                .collect(),
+        });
+        self.gens.truncate(MAX_GENERATIONS);
+    }
+
+    /// An event stamped `ts_ns` came out of the ring: let go of the
+    /// generations no event still in it can have been judged by. Let H be
+    /// the newest generation in force at `ts_ns`. The hook that stamped it
+    /// started after H's first grace-period wait began (else the wait would
+    /// have outlasted it, and `ts_ns < since_ns`), and that wait began after
+    /// H-1's first wait had outlasted every hook on H-3 and older. So every
+    /// event of H-3 and older was reserved before this one, and the ring is
+    /// read in reservation order: none is left. H-2 and H-1 are kept.
+    pub fn drained(&mut self, ts_ns: u64) {
+        if let Some(h) = self.gens.iter().position(|g| g.at.since_ns <= ts_ns) {
+            self.gens.truncate(h + 3);
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.gens.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.gens.is_empty()
+    }
+
+    /// The generation that judged an event of `set` stamped at `ts_ns`: the
+    /// newest one in that set that was already in force then.
+    fn judged_by(&self, set: u8, ts_ns: u64) -> Option<&KernelGeneration> {
+        self.gens
+            .iter()
+            .find(|g| g.at.set == set && g.at.since_ns <= ts_ns)
+    }
+
+    /// The decision for the kernel's own match on this event, if it had one
+    /// (spec §5.3): named by the rules that judged it, or, when those are no
+    /// longer known, as a [`PREVIOUS_GENERATION`] hit -- critical when the
+    /// kernel denied.
+    pub fn decide(&self, r: &Resolved, protected: bool) -> Option<Decision> {
+        if r.matched_rule < 0 {
+            return None;
+        }
+        // `matched_rule` is a position in the kernel's own RULES set, which
+        // holds only the kernel-evaluable rules -- not an index into the
+        // source list. The compiled `KRule` carries the source index for
+        // exactly this reason.
+        let hit = self.judged_by(r.set, r.ts_ns).and_then(|g| {
+            let kr = g.krules.get(r.matched_rule as usize)?;
+            Some((kr, g.names.get(kr.index as usize)?))
+        });
+        let Some((kr, (id, desc, severity))) = hit else {
+            return Some(Self::unnamed(r));
+        };
+        let (action, mode) = (action_from_u8(kr.action), mode_from_u8(kr.mode));
+        // The kernel's verdict wins over our own reading of the rule: it is
+        // what actually happened in the hook.
+        let outcome = match r.kverdict {
+            KVerdict::Denied => Outcome::Denied,
+            KVerdict::WouldDeny => Outcome::WouldDeny,
+            KVerdict::None => RuleSet::outcome_for(action, mode, protected),
+        };
+        Some(Decision {
+            rule_index: kr.index,
+            rule_id: id.clone(),
+            desc: desc.clone(),
+            severity: severity.clone(),
+            action,
+            mode,
+            outcome,
+        })
+    }
+
+    /// A kernel hit whose rule is not known here: what the kernel did is.
+    fn unnamed(r: &Resolved) -> Decision {
+        let (action, mode, outcome, severity) = match r.kverdict {
+            KVerdict::Denied => (Action::Deny, Mode::Enforce, Outcome::Denied, "critical"),
+            KVerdict::WouldDeny => (Action::Deny, Mode::Audit, Outcome::WouldDeny, "medium"),
+            KVerdict::None => (Action::Alert, Mode::Enforce, Outcome::Alerted, "medium"),
+        };
+        Decision {
+            rule_index: u32::MAX,
+            rule_id: PREVIOUS_GENERATION.to_string(),
+            desc: format!(
+                "a kernel rule of a previous generation (rule set {}, position {}) matched; \
+                 its rules are no longer known",
+                r.set, r.matched_rule
+            ),
+            severity: severity.to_string(),
+            action,
+            mode,
+            outcome,
+        }
     }
 }
 
@@ -650,54 +767,279 @@ match = { exe_deleted = true }
         );
     }
 
+    /// A history holding `rs` alone, as loaded in `set` since `since_ns`.
+    fn loaded(rs: &RuleSet, set: u8, since_ns: u64) -> KernelGenerations {
+        let mut k = KernelGenerations::default();
+        k.loaded(ActiveSet { set, since_ns }, rs);
+        k
+    }
+
+    /// A kernel hit at `pos`, judged by `set` at `ts_ns`.
+    fn kernel_hit(pos: i32, set: u8, ts_ns: u64, v: KVerdict) -> Resolved {
+        let (mut r, _) = exec_for(200, "/usr/bin/x", "session-2.scope", false, false);
+        r.matched_rule = pos;
+        r.set = set;
+        r.ts_ns = ts_ns;
+        r.kverdict = v;
+        r
+    }
+
     #[test]
     fn a_kernel_matched_event_becomes_a_decision_with_the_kernel_verdict() {
-        let mut rs = ruleset();
-        let (mut r, _) = exec_for(200, "/usr/bin/x", "session-2.scope", false, false);
+        let k = loaded(&ruleset(), 1, 100);
         // The kernel matched its first rule (exec-memfd) and denied it.
-        r.matched_rule = 0;
-        r.kverdict = KVerdict::Denied;
-        let d = rs.decide(&r, &policy(), 0);
-        assert_eq!(d[0].rule_id, "exec-memfd");
-        assert_eq!(d[0].outcome, Outcome::Denied);
-        assert_eq!(d[0].action, Action::Deny);
+        let d = k
+            .decide(&kernel_hit(0, 1, 150, KVerdict::Denied), false)
+            .unwrap();
+        assert_eq!(d.rule_id, "exec-memfd");
+        assert_eq!(d.outcome, Outcome::Denied);
+        assert_eq!(d.action, Action::Deny);
+    }
+
+    #[test]
+    fn an_event_with_no_kernel_hit_has_no_kernel_decision() {
+        let k = loaded(&ruleset(), 1, 100);
+        assert!(k
+            .decide(&kernel_hit(-1, 1, 150, KVerdict::None), false)
+            .is_none());
     }
 
     #[test]
     fn a_kernel_hit_is_named_by_its_source_rule_not_its_map_position() {
-        let mut rs = ruleset_from(PACK_KERNEL_LAST);
-        let (mut r, _) = exec_for(200, "/usr/bin/x", "session-2.scope", false, false);
+        let rs = ruleset_from(PACK_KERNEL_LAST);
         // The kernel reports position 1 in its own RULES map, which holds only
         // the two kernel rules: that is source rule 2, not source rule 1.
-        r.matched_rule = 1;
-        r.kverdict = KVerdict::Denied;
-        // The divergence this guards against: position 1 of the kernel map is
-        // source rule 2, while source rule 1 is a different rule entirely.
         assert_eq!(rs.tables.rules[1].index, 2);
         assert_eq!(rs.rules[1].id, "k-memfd");
-        let d = rs.decide(&r, &policy(), 0);
-        assert_eq!(d[0].rule_id, "k-deleted", "named the wrong source rule");
-        assert_eq!(d[0].severity, "high");
-    }
-
-    #[test]
-    fn an_out_of_range_kernel_index_is_dropped() {
-        let mut rs = ruleset();
-        let (mut r, _) = exec_for(200, "/usr/bin/x", "session-2.scope", false, false);
-        // A stale index from before a LoadGeneration swap.
-        r.matched_rule = 99;
-        r.kverdict = KVerdict::Denied;
-        assert!(rs.decide(&r, &policy(), 0).is_empty());
+        let k = loaded(&rs, 0, 0);
+        let d = k
+            .decide(&kernel_hit(1, 0, 10, KVerdict::Denied), false)
+            .unwrap();
+        assert_eq!(d.rule_id, "k-deleted", "named the wrong source rule");
+        assert_eq!(d.severity, "high");
     }
 
     #[test]
     fn a_would_deny_verdict_reports_would_deny() {
-        let mut rs = ruleset();
-        let (mut r, _) = exec_for(200, "/usr/bin/x", "session-2.scope", false, false);
-        r.matched_rule = 0;
-        r.kverdict = KVerdict::WouldDeny;
-        let d = rs.decide(&r, &policy(), 0);
-        assert_eq!(d[0].outcome, Outcome::WouldDeny);
+        let k = loaded(&ruleset(), 0, 0);
+        let d = k
+            .decide(&kernel_hit(0, 0, 10, KVerdict::WouldDeny), false)
+            .unwrap();
+        assert_eq!(d.outcome, Outcome::WouldDeny);
+    }
+
+    #[test]
+    fn an_event_judged_by_the_old_set_after_a_swap_names_the_old_rule() {
+        // Generation A: exec-memfd first. Generation B: k-memfd at position 0
+        // is a different rule, k-deleted at position 1.
+        let a = ruleset();
+        let b = ruleset_from(PACK_KERNEL_LAST);
+        let mut k = KernelGenerations::default();
+        k.loaded(
+            ActiveSet {
+                set: 1,
+                since_ns: 100,
+            },
+            &a,
+        );
+        k.loaded(
+            ActiveSet {
+                set: 0,
+                since_ns: 200,
+            },
+            &b,
+        );
+        // Judged by A (set 1) before the swap, drained after it.
+        let d = k
+            .decide(&kernel_hit(0, 1, 150, KVerdict::Denied), false)
+            .unwrap();
+        assert_eq!(d.rule_id, "exec-memfd");
+        // Judged by B.
+        let d = k
+            .decide(&kernel_hit(1, 0, 250, KVerdict::Denied), false)
+            .unwrap();
+        assert_eq!(d.rule_id, "k-deleted");
+    }
+
+    #[test]
+    fn two_generations_in_one_set_are_told_apart_by_time() {
+        // A in set 1, B in set 0, C in set 1 again: an event of set 1 from
+        // before C was written is A's, not C's.
+        let (a, b, c) = (
+            ruleset(),
+            ruleset_from(PACK_KERNEL_LAST),
+            ruleset_from(PACK_KERNEL_LAST),
+        );
+        let mut k = KernelGenerations::default();
+        k.loaded(
+            ActiveSet {
+                set: 1,
+                since_ns: 100,
+            },
+            &a,
+        );
+        k.loaded(
+            ActiveSet {
+                set: 0,
+                since_ns: 200,
+            },
+            &b,
+        );
+        k.loaded(
+            ActiveSet {
+                set: 1,
+                since_ns: 300,
+            },
+            &c,
+        );
+        let d = k
+            .decide(&kernel_hit(0, 1, 150, KVerdict::Denied), false)
+            .unwrap();
+        assert_eq!(d.rule_id, "exec-memfd", "an A event named by C's rule");
+        let d = k
+            .decide(&kernel_hit(0, 1, 350, KVerdict::Denied), false)
+            .unwrap();
+        assert_eq!(d.rule_id, "k-memfd");
+    }
+
+    #[test]
+    fn a_denial_from_a_set_with_no_known_rules_is_still_a_critical_alert() {
+        // After a restart: the previous instance's set, whose rules this
+        // instance never had.
+        let k = loaded(&ruleset(), 1, 100);
+        let d = k
+            .decide(&kernel_hit(0, 0, 150, KVerdict::Denied), false)
+            .unwrap();
+        assert_eq!(d.rule_id, PREVIOUS_GENERATION);
+        assert_eq!(d.severity, "critical");
+        assert_eq!(d.outcome, Outcome::Denied);
+        assert_eq!(d.action, Action::Deny);
+        assert!(d.desc.contains("set 0"), "{}", d.desc);
+        assert!(!d.acts());
+    }
+
+    #[test]
+    fn a_denial_older_than_every_known_generation_is_still_reported() {
+        let k = loaded(&ruleset(), 1, 100);
+        let d = k
+            .decide(&kernel_hit(0, 1, 50, KVerdict::Denied), false)
+            .unwrap();
+        assert_eq!(d.rule_id, PREVIOUS_GENERATION);
+        assert_eq!(d.outcome, Outcome::Denied);
+    }
+
+    #[test]
+    fn an_out_of_range_kernel_position_is_reported_not_dropped() {
+        let k = loaded(&ruleset(), 0, 0);
+        let d = k
+            .decide(&kernel_hit(99, 0, 10, KVerdict::Denied), false)
+            .unwrap();
+        assert_eq!(d.rule_id, PREVIOUS_GENERATION);
+        assert_eq!(d.severity, "critical");
+        assert!(d.desc.contains("position 99"), "{}", d.desc);
+    }
+
+    #[test]
+    fn an_unattributed_alert_only_hit_is_reported_at_medium() {
+        let k = KernelGenerations::default();
+        let d = k
+            .decide(&kernel_hit(0, 1, 10, KVerdict::None), false)
+            .unwrap();
+        assert_eq!(d.rule_id, PREVIOUS_GENERATION);
+        assert_eq!(d.severity, "medium");
+        assert_eq!(d.outcome, Outcome::Alerted);
+        let d = k
+            .decide(&kernel_hit(0, 1, 10, KVerdict::WouldDeny), false)
+            .unwrap();
+        assert_eq!(d.outcome, Outcome::WouldDeny);
+    }
+
+    #[test]
+    fn many_quick_swaps_keep_every_generation_an_unread_event_may_need() {
+        // swap_atomic: 100 swaps while the drain, which shares the daemon's
+        // lock with LoadGeneration, lags behind them.
+        let rs = ruleset();
+        let mut k = KernelGenerations::default();
+        for g in 0..100u64 {
+            k.loaded(
+                ActiveSet {
+                    set: (g % 2) as u8,
+                    since_ns: 100 * (g + 1),
+                },
+                &rs,
+            );
+        }
+        let d = k
+            .decide(&kernel_hit(0, 0, 150, KVerdict::Denied), false)
+            .unwrap();
+        assert_eq!(
+            d.rule_id, "exec-memfd",
+            "the first generation is still known"
+        );
+    }
+
+    #[test]
+    fn at_most_max_generations_are_kept() {
+        let rs = ruleset();
+        let mut k = KernelGenerations::default();
+        for g in 0..(MAX_GENERATIONS as u64 + 2) {
+            k.loaded(
+                ActiveSet {
+                    set: (g % 2) as u8,
+                    since_ns: 100 * (g + 1),
+                },
+                &rs,
+            );
+        }
+        assert_eq!(k.len(), MAX_GENERATIONS);
+        // The first generation (set 0, since 100) is gone; still reported.
+        let d = k
+            .decide(&kernel_hit(0, 0, 150, KVerdict::Denied), false)
+            .unwrap();
+        assert_eq!(d.rule_id, PREVIOUS_GENERATION);
+    }
+
+    /// Generations A..D, alternating sets 1, 0, 1, 0, from t = 100 to 400.
+    fn four_generations() -> KernelGenerations {
+        let rs = ruleset();
+        let mut k = KernelGenerations::default();
+        for (g, set) in [1u8, 0, 1, 0].into_iter().enumerate() {
+            k.loaded(
+                ActiveSet {
+                    set,
+                    since_ns: 100 * (g as u64 + 1),
+                },
+                &rs,
+            );
+        }
+        k
+    }
+
+    #[test]
+    fn a_drained_event_lets_go_of_generations_no_unread_event_can_name() {
+        // An event stamped after D's boundary was reserved after every hook
+        // on A had finished (D's first wait outlasted them by two swaps), so
+        // nothing of A's is still in the ring. B and C may be.
+        let mut k = four_generations();
+        k.drained(450);
+        assert_eq!(k.len(), 3);
+        let d = k
+            .decide(&kernel_hit(0, 1, 150, KVerdict::Denied), false)
+            .unwrap();
+        assert_eq!(d.rule_id, PREVIOUS_GENERATION, "A was let go");
+        let d = k
+            .decide(&kernel_hit(0, 0, 250, KVerdict::Denied), false)
+            .unwrap();
+        assert_eq!(d.rule_id, "exec-memfd", "B is kept");
+    }
+
+    #[test]
+    fn an_old_drained_event_lets_go_of_nothing_still_needed() {
+        let mut k = four_generations();
+        k.drained(250); // B's: A, B, C and D may all still be in the ring
+        assert_eq!(k.len(), 4);
+        k.drained(50); // older than every generation
+        assert_eq!(k.len(), 4);
     }
 
     #[test]

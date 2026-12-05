@@ -32,7 +32,7 @@ RULES
     --state /tmp/ep/state \
     >/tmp/ep/out 2>/tmp/ep/err &
 DAEMON=$!
-sleep 3
+wait_ready /tmp/ep/err
 grep -qF "sentineld: ready" /tmp/ep/err || { echo "ASSERT FAIL: not ready"; cat /tmp/ep/err; exit 1; }
 
 # Three spellings of the same program, one at a time: each must add an

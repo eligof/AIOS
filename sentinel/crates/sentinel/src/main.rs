@@ -290,6 +290,9 @@ fn print_status(s: &serde_json::Value) {
     if let Some(e) = s.get("storeError").and_then(|e| e.as_str()) {
         println!("store error    {e}");
     }
+    if let Some(w) = s.get("trustWarning").and_then(|w| w.as_str()) {
+        println!("trust warning  {w}");
+    }
 }
 
 /// Offline validation: the same load + validate + `compile_all` that sentineld runs.

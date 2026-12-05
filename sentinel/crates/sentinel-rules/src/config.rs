@@ -5,6 +5,7 @@ use globset::Glob;
 use serde::{Deserialize, Serialize};
 
 use crate::validate::{parse_duration_ms, parse_severity};
+use sentinel_common::wire::MAX_BPF_LOADERS;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -114,6 +115,23 @@ pub fn validate(c: &SentinelConfig) -> Vec<String> {
     for u in &c.never_act_on {
         if Glob::new(u).is_err() {
             e.push(format!("never_act_on: glob {u:?} does not compile"));
+        }
+    }
+
+    // bpf_loaders (S5 §1.3): executables, matched by their file identity.
+    if c.bpf_loaders.len() > MAX_BPF_LOADERS {
+        e.push(format!(
+            "bpf_loaders: at most {MAX_BPF_LOADERS} executables, got {}",
+            c.bpf_loaders.len()
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for l in &c.bpf_loaders {
+        if !l.starts_with('/') {
+            e.push(format!("bpf_loaders: {l:?} must be an absolute path"));
+        }
+        if !seen.insert(l.as_str()) {
+            e.push(format!("bpf_loaders: {l:?} is listed twice"));
         }
     }
 

@@ -22,7 +22,7 @@ publish = false
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
-toml = "0.8"
+toml = "1.2"
 globset = "0.4.21"
 ipnet = "2.12"
 psl = "2.1.252"

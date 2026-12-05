@@ -41,7 +41,7 @@ jobs:
       - name: Install pinned nightly for the eBPF build
         run: rustup toolchain install nightly-2026-11-03 --profile minimal -c rust-src
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
 

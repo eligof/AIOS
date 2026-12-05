@@ -7,8 +7,8 @@
 //! A tgid is never trusted: it outlives the process that owned it.
 
 use crate::maps::{
-    BPF_LOADERS, CGROUP_MOVE, CONFIG, DENY_KFUNCS, GUARDED_BPF, GUARDED_MNTPTS, GUARDED_SYSFILES,
-    LOADER_GEN, SENTINEL_EXE, SHUTDOWN_EXE, TRUST,
+    BPF_LOADERS, CGROUP_MOVE, CONFIG, DENY_KFUNCS, EXECUTOR_EXE, GUARDED_BPF, GUARDED_MNTPTS,
+    GUARDED_SYSFILES, HEARTBEAT, LOADER_GEN, SENTINEL_EXE, SHUTDOWN_EXE, TRUST,
 };
 use crate::{emit, facts_kern, shim};
 use aya_ebpf::bindings::task_struct;
@@ -561,6 +561,42 @@ pub fn cgroup_write_refused(m: u32) -> bool {
     sentinel_common::wire::cgroup_write_refused(m, pid1, ending)
 }
 
+/// Is the current task systemd's executor attaching itself at a restart of
+/// the daemon (S5 §4 gauntlet, P1): a direct child of PID 1 running
+/// `systemd-executor`, while no daemon beats? Asked only of a write the
+/// cgroup guard would refuse.
+#[inline(always)]
+pub fn executor_attaching() -> bool {
+    let want = match EXECUTOR_EXE.get(0) {
+        Some(w) if w.is_set() => *w,
+        _ => return false,
+    };
+    let Some(core) = (unsafe { shim::current_core() }) else {
+        return false;
+    };
+    let hb = HEARTBEAT.get(0).copied().unwrap_or(0);
+    let now = unsafe { aya_ebpf::helpers::bpf_ktime_get_ns() };
+    sentinel_common::wire::executor_attach(
+        core.ppid,
+        unsafe { shim::current_exe_file_id() } == Some(want),
+        sentinel_common::wire::daemon_beating(hb, now),
+    )
+}
+
+/// The cgroup guard on a write-open of `dentry`, which met the marks `m`
+/// (`cgroup_write_refused`), with the executor's attach of the daemon's
+/// unit at a restart let through (S5 §4 gauntlet, P1).
+#[inline(always)]
+pub fn cgroup_open_refused(m: u32, dentry: *const c_void) -> bool {
+    if !cgroup_write_refused(m) {
+        return false;
+    }
+    // The names first: no map lookup or task read for any other write.
+    let service_procs = m & GM_CG_CTL == 0 && unsafe { shim::cg_service_procs(dentry) };
+    let attach = service_procs && executor_attaching();
+    !sentinel_common::wire::executor_may_attach(m, attach, service_procs)
+}
+
 /// sb_set_mnt_opts(sb, mnt_opts, kern_flags, set_kern_flags, ret@4): every
 /// superblock a mount gets, by `mount(2)` or `fsconfig(FSCONFIG_CMD_CREATE)`
 /// alike -- `vfs_get_tree` asks before the tree is returned (S5 §1.5). A
@@ -645,7 +681,10 @@ pub fn guard_cgroup_move(ctx: LsmContext) -> i32 {
         if !selfguard_on() || current_is_daemon() || current_tgid() == 1 {
             return 0;
         }
-        if shim::inode_cg_self(ctx.arg(0)) {
+        // The executor's own attach checks the cgroup it is in -- where PID
+        // 1's CLONE_INTO_CGROUP put it -- as the move's common ancestor (S5
+        // §4 gauntlet, P1); its write-open was judged by name already.
+        if shim::inode_cg_self(ctx.arg(0)) && !executor_attaching() {
             return refuse(GuardReason::Cgroup);
         }
         0
@@ -1085,9 +1124,12 @@ pub fn bpf_guarded(kind: u32, id: u64) -> bool {
 
 /// Whether the self-guard refuses this `bpf()` command, and why. `id` is the
 /// object a `*_GET_FD_BY_ID` asks for, `None` when it could not be read:
-/// then the command is refused (fail closed). Decided before any event is
-/// built, so a full ring cannot turn it into an allow.
-pub fn bpf_refusal(cmd: u32, prog_type: u32, id: Option<u32>) -> Option<GuardReason> {
+/// then the command is refused (fail closed). `insn_cnt` is a
+/// `BPF_PROG_LOAD`'s (`u32::MAX` when unreadable): a refused load that can
+/// only be a feature probe is refused as `BpfProbe`, a low alert (S5 §4
+/// gauntlet, P3). Decided before any event is built, so a full ring cannot
+/// turn it into an allow.
+pub fn bpf_refusal(cmd: u32, prog_type: u32, insn_cnt: u32, id: Option<u32>) -> Option<GuardReason> {
     if !selfguard_on() || exempt() {
         return None;
     }
@@ -1114,7 +1156,11 @@ pub fn bpf_refusal(cmd: u32, prog_type: u32, id: Option<u32>) -> Option<GuardRea
             if is_hostile_prog_type(prog_type)
                 && !(current_is_loader() && loader_prog_type(prog_type)) =>
         {
-            Some(GuardReason::BpfLoad)
+            Some(if sentinel_common::wire::bpf_feature_probe(prog_type, insn_cnt) {
+                GuardReason::BpfProbe
+            } else {
+                GuardReason::BpfLoad
+            })
         }
         // Nothing but PID 1 and the daemon needs to open a pin, and a pinned
         // link reaches no LSM hook of its own: refuse every BPF_OBJ_GET.

@@ -15,7 +15,15 @@ import time
 
 import pytest
 
-from .serial import Serial, Shell, choose_boot_entry, expect_unless, login_root_shell, unlock_luks
+from .serial import (
+    Serial,
+    SerialFailure,
+    Shell,
+    choose_boot_entry,
+    expect_unless,
+    login_root_shell,
+    unlock_luks,
+)
 from .vm import E2E_INSTALL, Vm, default_config, missing_requirements
 
 USER = E2E_INSTALL["USERNAME"]
@@ -39,6 +47,14 @@ ADD_FAIL_HEALTH = (
 # How aios-install says it failed: die's error line, or the exit trap's line for a command
 # that failed under set -e (installer/lib/common.sh, cleanup.sh). The whole line.
 INSTALL_FAILURE = r"aios-install: (?:error: |step \d+ \([^)\n]*\) failed)[^\n]*\n"
+# The install's failures at a step that downloads: the preflight's mirror check
+# (installer/lib/network.sh) and the bootstrap's pacstrap. QEMU's user networking has failed
+# to resolve the mirrors (S5 §4.1); these, and only these, start over on a fresh disk.
+NETWORK_FAILURE = re.compile(
+    r"aios-install: (?:error: (?:no network: |no CachyOS mirror answered|the package mirrors are unreachable)"
+    r"|step (?:1|9) \((?:preflight|bootstrap)\) failed)"
+)
+INSTALL_ATTEMPTS = 3
 
 # (f): gen-3's main UKI after three failed boots: no tries left (UkiName: +LEFT-DONE).
 GEN3_BAD_UKI = "aios-gen-0003-cachyos+0-3.efi"
@@ -80,6 +96,45 @@ def expect_install(serial: Serial, pattern: str, timeout: float) -> re.Match[str
     """Wait for aios-install to print `pattern`; fail at once when it reports a failure,
     instead of after the timeout."""
     return expect_unless(serial, pattern, INSTALL_FAILURE, timeout)
+
+
+def is_network_failure(message: str) -> bool:
+    """Whether a SerialFailure from expect_install (its message starts with the installer's
+    failure line) is a step that downloads."""
+    return NETWORK_FAILURE.match(message) is not None
+
+
+def run_install(serial: Serial) -> None:
+    """The ISO's serial boot entry, then aios-install from the fw_cfg config, up to its
+    reboot."""
+    choose_boot_entry(serial, ISO_SERIAL_TITLE, ISO_SERIAL_KEY, BOOT_TIMEOUT)
+    expect_install(serial, r"aios-install: step 1/13: preflight", BOOT_TIMEOUT)
+    expect_install(serial, r"gen-0001 built in /mnt/aios-top", INSTALL_TIMEOUT)
+    expect_install(serial, r"aios-install: installation complete", 10 * 60)
+    expect_install(serial, r"aios-install: rebooting into AIOS", 60)
+
+
+def install_from_iso(machine: Machine, attempts: int = INSTALL_ATTEMPTS) -> None:
+    """Install the ISO unattended (the VM was started with install=True), then power on from
+    the disk. An install that failed at a step that downloads starts over on a fresh disk —
+    the preflight changed nothing, and prepare() wipes what a failed bootstrap left — at
+    most `attempts` times in all; its transcript is kept as serial-attempt<N>.log. Any other
+    failure, and any timeout, fails at once (S5 §4.1)."""
+    cfg = machine.vm.cfg
+    for attempt in range(1, attempts + 1):
+        try:
+            run_install(machine.serial)
+            break
+        except SerialFailure as err:
+            if attempt == attempts or not is_network_failure(str(err)):
+                raise
+            print(f"install attempt {attempt} failed at a network step; starting over: {str(err).splitlines()[0]}")
+            machine.vm.stop()
+            if cfg.transcript.exists():
+                cfg.transcript.rename(cfg.workdir / f"serial-attempt{attempt}.log")
+            machine.vm.prepare(E2E_INSTALL)
+            machine.vm.start(install=True)
+    machine.restart_from_disk()
 
 
 class Machine:
@@ -219,14 +274,9 @@ def machine(request: pytest.FixtureRequest):
 
 def test_01_unattended_install_from_the_iso(machine: Machine) -> None:
     """The serial boot entry, then aios-install from the fw_cfg config, then the reboot,
-    which powers the VM on again from the disk alone."""
-    serial = machine.serial
-    choose_boot_entry(serial, ISO_SERIAL_TITLE, ISO_SERIAL_KEY, BOOT_TIMEOUT)
-    expect_install(serial, r"aios-install: step 1/13: preflight", BOOT_TIMEOUT)
-    expect_install(serial, r"gen-0001 built in /mnt/aios-top", INSTALL_TIMEOUT)
-    expect_install(serial, r"aios-install: installation complete", 10 * 60)
-    expect_install(serial, r"aios-install: rebooting into AIOS", 60)
-    machine.restart_from_disk()
+    which powers the VM on again from the disk alone. An install that failed at a step that
+    downloads starts over (install_from_iso)."""
+    install_from_iso(machine)
 
 
 def test_02_gen1_boots_with_secure_boot_and_plan_is_clean(machine: Machine) -> None:

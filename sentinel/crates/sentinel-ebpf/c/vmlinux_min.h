@@ -121,6 +121,6 @@ struct filename { const char *name; };
 struct nameidata { struct filename *name; };
 struct open_flags { int open_flag; __u16 mode; int acc_mode; int intent; int lookup_flags; };
 /* bpf_attr: BPF_PROG_LOAD's anonymous struct has __u32 prog_type first (matched by name). */
-union bpf_attr { struct { __u32 prog_type; __u32 attach_btf_id; }; };
+union bpf_attr { struct { __u32 prog_type; __u32 insn_cnt; __u32 attach_btf_id; }; };
 #pragma clang attribute pop
 #endif

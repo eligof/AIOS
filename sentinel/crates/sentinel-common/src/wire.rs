@@ -74,7 +74,7 @@ pub struct OpenPayload {
     pub _pad: u8,
     pub mode: u32,
     /// A refused write's refusing mount, by the `FileId` of its root (S5
-    /// §3.3): set by `write_refused_mount` and `write_refused_want`,
+    /// §3.3): set by `write_refused_open` and `write_refused_want`,
     /// `FileId::NONE` on every other record.
     pub mount_root: FileId,
 }
@@ -669,6 +669,44 @@ pub const GM_CG: u32 = GM_CG_SELF | GM_CG_ANCESTOR | GM_CG_CTL;
 /// shutdown, with limits of their own -- above it; this one sits directly
 /// under `-.slice`.
 pub const DAEMON_SLICE: &str = "aios_sentinel.slice";
+/// The daemon's unit (packaging/aios-sentinel), whose cgroup sits directly
+/// in `DAEMON_SLICE`: the one cgroup systemd's executor may attach itself to
+/// at a restart (`executor_may_attach`).
+pub const DAEMON_SERVICE: &str = "aios-sentinel.service";
+
+/// How old the heartbeat is when no daemon beats any more (S5 §4 gauntlet,
+/// P1): the daemon beats every 500 ms, and the unit restarts it
+/// `RestartSec=1` after it died, so the restart always finds the beat
+/// older than this. Keep it between the two.
+pub const DAEMON_GONE_NS: u64 = 750_000_000;
+
+/// Does a daemon beat (`HEARTBEAT[0]` is `hb_ns`, the clock `now_ns`)? Never
+/// beaten: no daemon.
+pub const fn daemon_beating(hb_ns: u64, now_ns: u64) -> bool {
+    hb_ns != 0 && now_ns.saturating_sub(hb_ns) <= DAEMON_GONE_NS
+}
+
+/// Is the writer systemd's executor placing the daemon at a restart (S5 §4
+/// gauntlet, P1)? systemd 262 starts a unit by posix-spawning
+/// `systemd-executor` from PID 1 -- into the unit's cgroup with
+/// `CLONE_INTO_CGROUP` where it can -- and the executor then writes its own
+/// pid to the unit's `cgroup.procs` (`cg_attach`, `exec_invoke`). Without
+/// this, a dead daemon's marks refused that write and the unit could never
+/// start again (status 219/CGROUP). Only a direct child of PID 1 running
+/// `systemd-executor` (by `FileId`), and only while no daemon beats: the
+/// live daemon's cgroup stays its own.
+pub const fn executor_attach(ppid: u32, exe_is_executor: bool, daemon_beating: bool) -> bool {
+    ppid == 1 && exe_is_executor && !daemon_beating
+}
+
+/// May a write the cgroup guard would refuse go through as the executor's
+/// attach (`executor_attach`): `marks` met, the file being the service's
+/// own `cgroup.procs` (`<DAEMON_SLICE>/<DAEMON_SERVICE>/cgroup.procs`) --
+/// never another cgroup of the slice, another file, or `cgroup.kill` and
+/// `cgroup.freeze`.
+pub const fn executor_may_attach(marks: u32, executor_attach: bool, service_procs: bool) -> bool {
+    marks & GM_CG_CTL == 0 && executor_attach && service_procs
+}
 
 /// The cgroup guard's verdict on a write in a cgroup that met the marks
 /// `marks` (S5 §1.5): refused under `GM_CG_SELF` -- to PID 1 only for
@@ -703,6 +741,23 @@ pub const CGROUP_SUPER_MAGIC: u64 = 0x27e0eb;
 /// moved there and frozen (S5 §1.5)?
 pub const fn cgroup_v1_superblock(magic: u64) -> bool {
     magic == CGROUP_SUPER_MAGIC
+}
+
+/// Is a `BPF_PROG_LOAD` the self-guard refuses by type only a feature probe
+/// (S5 §4 gauntlet, P3): at most two instructions of a kprobe (2),
+/// tracepoint (5) or perf event (7) program? libbpf probes with exactly
+/// these -- `r0 = 0; exit` (the perf link probe, a tracepoint) or one call
+/// and `exit` (bpf_cookie, a kprobe). Such a program can neither observe
+/// nor blind: its return value only filters the perf event it is attached
+/// to; a helper call in it gets the context in r1 and nothing else (r2-r5
+/// unset, which the verifier refuses to read), so no map, no output and no
+/// `bpf_override_return` (two arguments), and `bpf_send_signal` would get a
+/// pointer for a signal number; the kfuncs that act on the system are
+/// refused to every program (`DENY_KFUNCS`). Not raw tracepoints, tracing
+/// (`fmod_ret`), extension or LSM programs: their return value alone acts.
+/// The insn count is the kernel's own copy, so no user write races it.
+pub const fn bpf_feature_probe(prog_type: u32, insn_cnt: u32) -> bool {
+    insn_cnt <= 2 && matches!(prog_type, 2 | 5 | 7)
 }
 /// Capacity of `GUARD_IDS` (`core.c` sizes the map with the same number).
 pub const MAX_GUARD_IDS: usize = 1024;
@@ -774,6 +829,10 @@ pub enum GuardReason {
     /// the guard is up, in any mount namespace: a v1 freezer would stop
     /// the daemon through writes no hook sees.
     CgroupV1Mount = 17,
+    /// A `BpfLoad` refusal of what can only be a feature probe
+    /// (`bpf_feature_probe`): libbpf's, made by `systemd --user` at every
+    /// login. Refused all the same, and a low alert, not a critical one.
+    BpfProbe = 18,
 }
 
 impl GuardReason {
@@ -796,6 +855,7 @@ impl GuardReason {
             15 => Some(GuardReason::Sched),
             16 => Some(GuardReason::CgroupV1),
             17 => Some(GuardReason::CgroupV1Mount),
+            18 => Some(GuardReason::BpfProbe),
             _ => None,
         }
     }
@@ -820,6 +880,7 @@ impl GuardReason {
             GuardReason::Sched => "sched",
             GuardReason::CgroupV1 => "cgroup-v1",
             GuardReason::CgroupV1Mount => "cgroup-v1-mount",
+            GuardReason::BpfProbe => "bpf-probe",
         }
     }
 }
@@ -1065,13 +1126,14 @@ mod tests {
 
     #[test]
     fn guard_reasons_round_trip_and_are_named() {
-        for v in 1..=17u8 {
+        for v in 1..=18u8 {
             let r = GuardReason::from_u8(v).expect("a reason");
             assert_eq!(r as u8, v);
             assert!(!r.name().is_empty());
         }
         assert_eq!(GuardReason::from_u8(0), None);
-        assert_eq!(GuardReason::from_u8(18), None);
+        assert_eq!(GuardReason::from_u8(19), None);
+        assert_eq!(GuardReason::BpfProbe.name(), "bpf-probe");
         assert_eq!(GuardReason::CgroupV1Mount.name(), "cgroup-v1-mount");
         assert_eq!(GuardReason::Cgroup.name(), "cgroup");
         assert_eq!(GuardReason::Sched.name(), "sched");
@@ -1429,6 +1491,57 @@ mod tests {
     }
 
     #[test]
+    fn the_daemon_s_service_cgroup_is_the_unit_s() {
+        // The executor's cg_attach names <slice>/<unit>/cgroup.procs: the unit
+        // file's own name (this include fails to build without it).
+        let unit = include_str!("../../../../packaging/aios-sentinel/aios-sentinel.service");
+        assert!(unit.contains("ExecStart=/usr/bin/sentineld"));
+        assert_eq!(DAEMON_SERVICE, "aios-sentinel.service");
+    }
+
+    #[test]
+    fn a_daemon_is_beating_only_with_a_fresh_heartbeat() {
+        // (heartbeat, now): beats every 500 ms; gone past DAEMON_GONE_NS, which
+        // stays below the unit's RestartSec (1 s), so the restart finds it gone.
+        let s = 1_000_000_000u64;
+        assert!(daemon_beating(10 * s, 10 * s + 500_000_000));
+        assert!(daemon_beating(10 * s, 10 * s + DAEMON_GONE_NS));
+        assert!(!daemon_beating(10 * s, 10 * s + DAEMON_GONE_NS + 1));
+        assert!(
+            !daemon_beating(10 * s, 11 * s),
+            "the restart, RestartSec after"
+        );
+        assert!(!daemon_beating(0, 10 * s), "never beat: no daemon");
+        const _: () = assert!(DAEMON_GONE_NS > 500_000_000 && DAEMON_GONE_NS < 1_000_000_000);
+    }
+
+    #[test]
+    fn systemd_s_executor_may_attach_itself_to_the_service_only_while_no_daemon_beats() {
+        // (writer's parent tgid, writer runs systemd-executor, a daemon beats)
+        assert!(executor_attach(1, true, false));
+        assert!(
+            !executor_attach(1, true, true),
+            "the live daemon's cgroup is its own"
+        );
+        assert!(
+            !executor_attach(2, true, false),
+            "not PID 1's child: not its spawn"
+        );
+        assert!(!executor_attach(1, false, false), "another image");
+        // (marks, the executor attaching, the file is the service's cgroup.procs)
+        assert!(executor_may_attach(GM_CG_SELF, true, true));
+        assert!(
+            !executor_may_attach(GM_CG_SELF, true, false),
+            "another file or cgroup"
+        );
+        assert!(!executor_may_attach(GM_CG_SELF, false, true));
+        assert!(
+            !executor_may_attach(GM_CG_SELF | GM_CG_CTL, true, true),
+            "never cgroup.kill or cgroup.freeze"
+        );
+    }
+
+    #[test]
     fn only_the_cgroup_v1_superblock_is_refused_a_mount() {
         assert!(cgroup_v1_superblock(0x27e0eb));
         assert!(!cgroup_v1_superblock(0x6367_7270)); // cgroup2
@@ -1531,5 +1644,25 @@ mod tests {
         assert_eq!(core::mem::offset_of!(ExecCommit, env_total), 4720);
         assert_eq!(core::mem::offset_of!(ExecCommit, _pad), 4732);
         assert_eq!(ENV_WINDOW, 4096);
+    }
+
+    #[test]
+    fn only_a_two_instruction_tracing_program_is_a_feature_probe() {
+        // (prog_type, insn_cnt): libbpf's probes -- perf link (tracepoint),
+        // bpf_cookie (kprobe) -- are r0 = 0; exit, or one call and exit.
+        for t in [2, 5, 7] {
+            assert!(bpf_feature_probe(t, 2), "{t}");
+            assert!(bpf_feature_probe(t, 1), "{t}");
+            assert!(
+                !bpf_feature_probe(t, 3),
+                "{t}: three instructions are a program"
+            );
+        }
+        // Raw tracepoints (writable), tracing (fmod_ret), extension and LSM
+        // programs act through their return value alone: never a probe.
+        for t in [17, 24, 26, 28, 29] {
+            assert!(!bpf_feature_probe(t, 2), "{t}");
+        }
+        assert!(!bpf_feature_probe(5, u32::MAX), "unreadable");
     }
 }

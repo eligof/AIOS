@@ -6,10 +6,12 @@
  *   bpf_ops decoy PATH [PROG_ID]               a map shaped and named like Sentinel's
  *                                              GUARDED_BPF, holding a key, pinned at PATH,
  *                                              and bound to program PROG_ID if given
- *   bpf_ops prog TYPE                          load a 2-instruction program of TYPE:
+ *   bpf_ops prog TYPE                          load a 3-instruction program of TYPE:
  *       kprobe tracepoint raw_tp perf_event tracing lsm ext socket_filter
  *       sched_cls cgroup_skb cgroup_sock cgroup_device cgroup_sock_addr syscall
  *       uprobe_multi (a kprobe-type program for a uprobe_multi link)
+ *   bpf_ops probe TYPE                         load libbpf's 2-instruction feature
+ *                                              probe (r0 = 0; exit) as TYPE
  *   bpf_ops ctxwrite TYPE                      load a TYPE program that writes its context
  *                                              (pt_regs ip, as a uprobe on 7.x may)
  *   bpf_ops struct_ops ID MEMBER [vmlinux]     load a struct_ops program for member
@@ -242,7 +244,17 @@ static int load(const char *type, const struct bpf_insn *insn, int n)
 	return fd == -2 ? 2 : done(fd);
 }
 
+/* A program of the named type: three instructions, so not the shape of
+ * a feature probe (S5 §4 gauntlet, P3), which the guard reports apart. */
 static int prog(const char *type)
+{
+	struct bpf_insn insn[] = { MOV_IMM(BPF_REG_0, 0), MOV_IMM(BPF_REG_0, 0), EXIT() };
+
+	return load(type, insn, 3);
+}
+
+/* libbpf's feature probe: r0 = 0; exit. */
+static int probe(const char *type)
 {
 	struct bpf_insn insn[] = { MOV_IMM(BPF_REG_0, 0), EXIT() };
 
@@ -422,6 +434,8 @@ int main(int argc, char **argv)
 		return decoy(argv[2], NULL);
 	if (!strcmp(argv[1], "prog"))
 		return prog(argv[2]);
+	if (!strcmp(argv[1], "probe"))
+		return probe(argv[2]);
 	if (!strcmp(argv[1], "subprog"))
 		return subprog(argv[2]);
 	if (!strcmp(argv[1], "ctxwrite"))

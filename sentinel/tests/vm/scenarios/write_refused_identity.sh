@@ -7,7 +7,10 @@
 # time the daemon reads it -- one alert per refused write. A refused write
 # on a read-only mount that is no home bind raises nothing. The old daemon
 # matched the path_openat record's path lexically: the symlink, the unlink,
-# the rename and the chmod went unseen.
+# the rename and the chmod went unseen. Reading a home bind raises nothing:
+# touch_atime asks the read-only mount for write access to update atime and
+# gets -EROFS (S5 §4 gauntlet run 1: every login's shell and generators
+# raised persistence-write by reading their files).
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 SENTINEL=$(cd "$HERE/../../.." && pwd)
@@ -24,6 +27,8 @@ mkdir -p $D/rules $D/alerts $D/src $D/home/u/.config/autostart $D/ro
 mount -t tmpfs -o size=8m tmpfs $D/src
 mkdir -p $D/src/autostart
 echo keep >$D/src/autostart/keep.desktop
+printf '#!/bin/sh\nexit 0\n' >$D/src/autostart/run.sh
+chmod +x $D/src/autostart/run.sh
 echo 'export A=1' >$D/src/bashrc
 : >$D/home/u/.bashrc
 mount --bind $D/src/autostart $D/home/u/.config/autostart
@@ -76,12 +81,35 @@ attempt() {
     echo "$desc: refused, one persistence-write"
 }
 
+# Reads, a stat, a directory listing and execs that read a bound file: none
+# of them is a write. The refused write after them is the drain's marker: a
+# read's alert would have reached the store before it.
+n=$(count)
+cat $D/home/u/.bashrc >/dev/null
+cat $D/home/u/.config/autostart/keep.desktop >/dev/null
+ls $D/home/u/.config/autostart >/dev/null
+stat $D/home/u/.bashrc $D/home/u/.config/autostart >/dev/null
+sh $D/home/u/.bashrc
+$D/home/u/.config/autostart/run.sh
+attempt "a write after the reads" sh -c "echo y >>$D/home/u/.bashrc"
+[ "$(count)" -eq $((n + 1)) ] || {
+    echo "ASSERT FAIL: reading a home bind raised persistence-write"; cat $D/a.json; exit 1; }
+echo "reads, a stat, a listing and execs that read a home bind: nothing"
+
 attempt "a write through the bound path" sh -c "echo y >>$D/home/u/.bashrc"
 ln -s $D/home/u/.bashrc $D/link
 attempt "a write through a symlink" sh -c "echo y >>$D/link"
 attempt "a create in the bound directory" touch $D/home/u/.config/autostart/evil.desktop
 attempt "a create from a private mount namespace" \
     unshare -m --propagation private touch $D/home/u/.config/autostart/evil2.desktop
+# The three routes of a write-open: an existing name (vfs_open), a plain
+# O_WRONLY with no create and no truncate (vfs_open), and O_TRUNC
+# (do_open's mnt_want_write).
+attempt "an append to an existing file in the bound directory" \
+    sh -c "echo y >>$D/home/u/.config/autostart/keep.desktop"
+attempt "a write-open with no create or truncate" \
+    dd if=/dev/null of=$D/home/u/.bashrc conv=nocreat,notrunc status=none
+attempt "a truncating write" sh -c "echo y >$D/home/u/.bashrc"
 attempt "an unlink" rm -f $D/home/u/.config/autostart/keep.desktop
 attempt "a rename" mv $D/home/u/.config/autostart/keep.desktop $D/home/u/.config/autostart/moved.desktop
 attempt "a mode change" chmod 600 $D/home/u/.bashrc

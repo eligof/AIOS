@@ -118,6 +118,10 @@ pub fn guard_message(reason: GuardReason) -> &'static str {
         GuardReason::Signal => "refused: a signal to sentineld",
         GuardReason::Ptrace => "refused: ptrace attach of sentineld",
         GuardReason::BpfLoad => "refused: a BPF program able to observe or blind the system",
+        GuardReason::BpfProbe => {
+            "refused: a BPF feature probe (two instructions of a kprobe, tracepoint or perf \
+             event program, as libbpf makes), which could neither observe nor blind anything"
+        }
         GuardReason::BpfFd => "refused: an fd to one of Sentinel's BPF objects",
         GuardReason::Umount => {
             "refused: taking away the bpffs that holds Sentinel's pins (an unmount, a move or a \
@@ -875,10 +879,16 @@ impl Daemon {
     }
 
     /// A self-guard event (S5 §1): every refusal, and a mount over a guarded
-    /// directory, is a critical alert naming the actor and its ancestry.
+    /// directory, is a critical alert naming the actor and its ancestry --
+    /// but a refused feature probe, which could neither observe nor blind
+    /// anything, is a low `bpf-probe-refused` (S5 §4 gauntlet, P3).
     fn raise_guard(&mut self, r: &Resolved, reason: GuardReason, refused: bool, now_ms: u64) {
         let outcome = if refused { "denied" } else { "alerted" };
-        let mut a = self.blank_alert("self-guard", "critical", outcome);
+        let (rule, severity) = match reason {
+            GuardReason::BpfProbe => ("bpf-probe-refused", "low"),
+            _ => ("self-guard", "critical"),
+        };
+        let mut a = self.blank_alert(rule, severity, outcome);
         a.ts = Self::format_ts(now_ms);
         a.action = if refused { "deny" } else { "alert" }.to_string();
         a.message = guard_message(reason).to_string();
@@ -931,6 +941,20 @@ impl Daemon {
             "sinceHeartbeatMs": since_beat_ms,
         });
         self.raise(a);
+    }
+
+    /// What the pins' mount watch found (S5 §1.2), raised as `raise_bpffs`
+    /// unless `final_shutdown`: PID 1 runs systemd-shutdown, whose first act
+    /// makes every mount private (`MS_REC|MS_PRIVATE` on `/`) before its
+    /// SIGTERM broadcast. The kernel side lets it; the watch has already
+    /// guarded the mounts as they are, and this raises nothing (S5 §4.5).
+    pub fn on_pin_watch(&mut self, what: &str, now_ms: u64, final_shutdown: bool) {
+        if final_shutdown {
+            eprintln!("sentineld: mount watch, at the final shutdown (no alert): {what}");
+            return;
+        }
+        eprintln!("sentineld: mount watch: {what}");
+        self.raise_bpffs(what, now_ms);
     }
 
     /// The pins' mount watch found Sentinel's bpffs taken, or the mounts it
@@ -1241,9 +1265,9 @@ impl Daemon {
             return;
         };
         // S5 §3.3: one refused write can be refused twice on its way -- an
-        // open's lookup (mnt_want_write), then its file (do_dentry_open) --
-        // and both fexits report it: a thread's second record for the same
-        // mount within 1 ms is the same refusal.
+        // open's lookup of an uncached name (mnt_want_write), then its file
+        // (vfs_open) -- and both fexits report it: a thread's second record
+        // for the same mount within 1 ms is the same refusal.
         if kind == EventKind::WriteRefused {
             // SAFETY: the kernel wrote the open variant for this kind.
             let root = unsafe { ev.payload.open }.mount_root;
@@ -2273,6 +2297,31 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
         assert!(!d.read_view().alerts.iter().any(|a| a.rule == "self-guard"));
     }
 
+    // Gauntlet run 2: systemd-shutdown makes every mount private
+    // (`MS_REC|MS_PRIVATE` on `/`) before its SIGTERM broadcast. The kernel
+    // lets PID 1 as systemd-shutdown change propagation; the pin watch,
+    // which sees the change while the daemon still runs, raises nothing then.
+    #[test]
+    fn the_pin_watch_raises_nothing_for_the_final_shutdowns_mount_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(dir.path());
+        d.on_pin_watch("the mounts Sentinel's pins hang on changed", 1000, true);
+        assert!(!d
+            .read_view()
+            .alerts
+            .iter()
+            .any(|a| a.rule == "bpffs-tamper"));
+        d.on_pin_watch("the mounts Sentinel's pins hang on changed", 2000, false);
+        let t: Vec<_> = d
+            .read_view()
+            .alerts
+            .into_iter()
+            .filter(|a| a.rule == "bpffs-tamper")
+            .collect();
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].severity, "critical");
+    }
+
     #[test]
     fn a_taken_bpffs_is_a_critical_alert_and_a_decoy_a_medium_one() {
         let dir = tempfile::tempdir().unwrap();
@@ -2295,7 +2344,7 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
 
     #[test]
     fn every_guard_reason_has_a_message() {
-        for v in 1..=17u8 {
+        for v in 1..=18u8 {
             assert!(!guard_message(GuardReason::from_u8(v).unwrap()).is_empty());
         }
         assert!(guard_message(GuardReason::CgroupV1Mount).starts_with("refused: "));
@@ -3548,5 +3597,30 @@ match = { managed_home = true }
         assert_eq!(crit.len(), 2, "/home/x/dl at the start, /dev/shm now");
         assert_eq!(crit[1].event["exe_on"], "/dev/shm");
         assert!(count_rule(&d, "exe-on-root-gone").is_empty());
+    }
+
+    #[test]
+    fn a_refused_feature_probe_is_a_low_alert_not_a_critical_self_guard() {
+        // systemd --user's libbpf probes at every login (S5 §4 gauntlet, P3).
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        d.on_event(
+            &guard_event(EventKind::Bpf, 200, GuardReason::BpfProbe, true),
+            k.as_mut(),
+        );
+        let alerts = d.read_view().alerts;
+        assert!(
+            alerts.iter().all(|a| a.rule != "self-guard"),
+            "no critical self-guard"
+        );
+        let a = alerts
+            .iter()
+            .find(|a| a.rule == "bpf-probe-refused")
+            .expect("a bpf-probe-refused alert");
+        assert_eq!(a.severity, "low");
+        assert_eq!(a.outcome, "denied");
+        assert_eq!(a.event["guard"], "bpf-probe");
+        assert_eq!(a.message, guard_message(GuardReason::BpfProbe));
+        assert_eq!(a.process.as_ref().unwrap().pid, 200);
     }
 }

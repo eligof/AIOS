@@ -71,6 +71,7 @@ from .rows import (
     parse_helper,
     parse_props,
     props_cmd,
+    remount_failures,
     render_dump,
     resync,
     sh,
@@ -1045,6 +1046,10 @@ def test_700_a_clean_reboot_holds_the_lockdown_after_the_final_broadcast(g: Gaun
     assert not problems, "\n".join(problems) + f"\n{result}"
     assert shutdown_s < SHUTDOWN_STALL, f"the probe reported {shutdown_s:.0f} s after systemctl reboot: a stop job stalled"
     assert net.shutdown.accepted == 1, "the host accepted a connection after the lockdown armed"
+    # systemd-shutdown's last word: /, /usr and /etc are remounted read-only before the reboot.
+    restart = g.machine.serial.expect(r"reboot: Restarting system", 120)
+    writable = remount_failures(g.machine.serial.text[line.end() : restart.start()])
+    assert not writable, "the final shutdown left mounts writable:\n" + "\n".join(writable)
 
     shell = g.machine.boot()
     assert g.machine.gen() == 1

@@ -564,6 +564,23 @@ def shutdown_problems(r: dict, *, lockdown_after: float = 5.0) -> list[str]:
     return problems
 
 
+REMOUNT_FAILED = re.compile(r"Failed to remount '([^']*)' read-only: ([^\r\n]*)")
+OPTION_REJECTED = re.compile(r"[a-z0-9]+: Bad value for '[^']*'")
+
+
+def remount_failures(console: str) -> list[str]:
+    """What the console says the final shutdown left writable: each mount systemd-shutdown
+    could not remount read-only, with its error, then each option the filesystem rejected
+    and how often. systemd-shutdown passes a mount's options back from mountinfo, so an
+    option the kernel shows but does not take (btrfs's empty "compress=", which a top-level
+    mount without compress in the initrd made) fails every remount."""
+    problems = [f"{m.group(1)}: {m.group(2).strip()}" for m in REMOUNT_FAILED.finditer(console)]
+    rejected = OPTION_REJECTED.findall(console)
+    for what in dict.fromkeys(rejected):
+        problems.append(f"{what} ({rejected.count(what)} times)")
+    return problems
+
+
 def gap_in(low_ms: int, high_ms: int) -> Callable[[dict], bool]:
     """A lockdown-gap alert's key: a gap of a length only the row's RestartSec drop-in makes."""
 

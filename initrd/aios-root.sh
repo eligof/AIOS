@@ -88,7 +88,14 @@ gen=$(generation_from_cmdline)
 log "preparing generation $gen"
 
 mkdir -p "$TOP"
-mount -t btrfs -o subvolid=5 "$DEVICE" "$TOP"
+# compress=zstd as every other mount of this filesystem has it. Nothing orders this before
+# /sysusr/usr (mount.usr=, read-only). When /usr comes first, this rw mount turns the
+# superblock rw, and btrfs's internal reconfigure for that keeps the compress flag but
+# takes the type and level from this mount's options (fs/btrfs/super.c, btrfs_reconfigure).
+# Without compress here the whole filesystem then shows "compress=" with no type, and
+# systemd-shutdown's read-only remount of /, /usr and /etc, which passes those options
+# back, fails: "btrfs: Bad value for 'compress'".
+mount -t btrfs -o subvolid=5,compress=zstd "$DEVICE" "$TOP"
 trap unmount_top EXIT
 
 # A symlink at a generation's name or at @blank (even a dangling one) stops the boot:

@@ -769,6 +769,31 @@ mod tests {
         assert_eq!(restored.compute_hash(), a.hash);
     }
 
+    // Detectors put floats in `event` (dns_tunnel's entropy `bits`). Gauntlet
+    // run 3 wrote 3.7720552088742005, which serde_json's default float parser
+    // reads back one ulp off (3.772055208874201), so `sentinel verify` called
+    // the chain broken. That record's value, then a sweep: about one in
+    // thirteen values in this range failed before `float_roundtrip`.
+    #[test]
+    fn hash_survives_a_round_trip_of_any_float_in_event() {
+        let mut values = vec![f64::from_bits(0x400e_2d2b_4806_91b2)];
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..10_000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            values.push((seed >> 11) as f64 / (1u64 << 53) as f64 * 8.0);
+        }
+        for bits in values {
+            let mut a = sample();
+            a.event = serde_json::json!({"on": "dns", "detector": "dns_tunnel", "bits": bits});
+            a.seal(GENESIS);
+            let line = serde_json::to_string(&a).expect("Alert serialises");
+            let restored: Alert = serde_json::from_str(&line).expect("Alert deserialises");
+            assert_eq!(restored.compute_hash(), a.hash, "bits {bits:?}: {line}");
+        }
+    }
+
     fn store_alert(id: &str) -> Alert {
         let mut a = sample();
         a.id = id.to_string();

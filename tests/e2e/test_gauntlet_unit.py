@@ -1350,7 +1350,7 @@ def test_the_shutdown_result_is_checked_against_the_broadcast() -> None:
     assert "exitrd" in rows.shutdown_problems({**good, "exitrd": True})[0]
 
 
-def test_remount_failures_names_each_mount_the_final_shutdown_left_writable() -> None:
+def test_final_mount_failures_names_each_mount_the_final_shutdown_left_behind() -> None:
     # As gauntlet run 2's console showed them, timestamps and an OSC 3008 prefix included.
     console = (
         "\x1b]3008;end=e975c264\x1b\\[   23.417450] btrfs: Bad value for 'compress'\r\n"
@@ -1361,14 +1361,36 @@ def test_remount_failures_names_each_mount_the_final_shutdown_left_writable() ->
         "[   23.427799] (sd-remount)[1164]: Failed to remount '/' read-only: Invalid argument\r\n"
         "[   23.432158] systemd-shutdown[1]: Unable to finalize remaining file systems, DM devices, ignoring.\r\n"
     )
-    assert rows.remount_failures(console) == [
-        "/usr: Invalid argument",
-        "/etc: Invalid argument",
-        "/: Invalid argument",
+    assert rows.final_mount_failures(console) == [
+        "remount /usr read-only: Invalid argument",
+        "remount /etc read-only: Invalid argument",
+        "remount / read-only: Invalid argument",
+        "unmount /etc: Operation not permitted",
         "btrfs: Bad value for 'compress' (2 times)",
     ]
+    # Run 4, the compress fix in: Sentinel's unmount guard alone refused systemd-shutdown's
+    # (sd-umount), a fork of PID 1.
+    run4 = (
+        "[  344.855756] (sd-umount)[2832]: Failed to unmount /etc: Operation not permitted\r\n"
+        "[  344.868786] systemd-shutdown[1]: Unable to finalize remaining file systems, DM devices, ignoring.\r\n"
+    )
+    assert rows.final_mount_failures(run4) == ["unmount /etc: Operation not permitted"]
+    # Run 5, the guard fixed: /etc, busy with systemd-shutdown's own mapping of ld.so.cache,
+    # moved and still busy -- the one failure expected without an exitrd.
+    run5 = (
+        "[  342.706666] (sd-umount)[2809]: Failed to unmount /run/shutdown/mounts/36c584f125d3d25f: "
+        "Device or resource busy\r\n"
+        "[  342.719569] systemd-shutdown[1]: Unable to finalize remaining file systems, DM devices, ignoring.\r\n"
+    )
+    assert rows.final_mount_failures(run5) == []
+    assert rows.final_mount_failures(run5.replace("/run/shutdown/mounts/36c584f125d3d25f", "/etc")) == []
+    # Only one: a second busy mount, or a busy mount that is not /etc, is reported.
+    two = run5 + "[  342.8] (sd-umount)[2810]: Failed to unmount /run/shutdown/mounts/0123456789abcdef: Device or resource busy\r\n"
+    assert rows.final_mount_failures(two) == ["unmount /run/shutdown/mounts/0123456789abcdef: Device or resource busy"]
+    log = "[  342.7] (sd-umount)[2808]: Failed to unmount /var/log: Device or resource busy\r\n"
+    assert rows.final_mount_failures(log) == ["unmount /var/log: Device or resource busy"]
     clean = "[   23.4] systemd-shutdown[1]: All filesystems unmounted.\r\n[   23.5] reboot: Restarting system\r\n"
-    assert rows.remount_failures(clean) == []
+    assert rows.final_mount_failures(clean) == []
 
 
 def test_gap_and_heartbeat_keys_take_only_the_drop_ins_lengths() -> None:

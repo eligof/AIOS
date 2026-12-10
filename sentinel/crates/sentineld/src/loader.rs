@@ -2299,8 +2299,9 @@ fn guarded_mountpoints(
 /// directory beneath for anyone to fill: with PID 1's next binary, an
 /// `ld.so.preload`, a `system.conf.d` drop-in or a `nextroot`. So each is
 /// guarded like the mounts the pins hang on: by unique id, and its
-/// mountpoint against a peer's unmount; systemd-shutdown as PID 1 may
-/// still unmount it. A directory of its parent's mount adds none.
+/// mountpoint against a peer's unmount; systemd-shutdown may still unmount
+/// it, as PID 1 or from the fork it unmounts in, `(sd-umount)`. A directory
+/// of its parent's mount adds none.
 fn own_mounts(dirs: &[PathBuf]) -> Result<Vec<[sentinel_sys::mounts::MountFacts; 2]>, KernelError> {
     let id = |p: &Path| {
         sentinel_sys::mounts::mount_id_of(p)

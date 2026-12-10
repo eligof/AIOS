@@ -18,5 +18,5 @@ pub use rule::{
 pub use wire::{
     CidrEntry, EventHeader, EventPayload, ExecCommit, FileId, FsId, FsKey, GuardReason, KConfig,
     KVerdict, PortRange, RawEvent, ARGV_LEN, CFG_ENFORCE, CFG_SELFGUARD, ENV_WINDOW, EXE_LEN,
-    MARK_DAEMON, MARK_LOADER, NAME_LEN, PATH_LEN,
+    MARK_DAEMON, MARK_LOADER, MARK_SHUTDOWN, NAME_LEN, PATH_LEN,
 };

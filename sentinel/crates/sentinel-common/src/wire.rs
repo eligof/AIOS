@@ -384,6 +384,10 @@ pub struct FsKey {
 /// the image that earns them, copied to children, cleared by any other exec.
 pub const MARK_DAEMON: u32 = 1 << 0;
 pub const MARK_LOADER: u32 = 1 << 1;
+/// A fork PID 1 made as systemd-shutdown (S5 §1.2), and its forks, until one
+/// execs: systemd 262 unmounts from such a fork, `(sd-umount)`. Set at fork,
+/// not at exec commit.
+pub const MARK_SHUTDOWN: u32 = 1 << 2;
 
 /// Bits 8..31 of a loader mark hold the `LOADER_GEN` it was made under (S5
 /// §2.4); bits 0..7 are the marks themselves.
@@ -1213,8 +1217,20 @@ mod tests {
     #[test]
     fn the_trust_marks_are_distinct_bits() {
         assert_eq!(MARK_DAEMON & MARK_LOADER, 0);
-        assert_ne!(MARK_DAEMON, 0);
-        assert_ne!(MARK_LOADER, 0);
+        assert_eq!((MARK_DAEMON | MARK_LOADER) & MARK_SHUTDOWN, 0);
+        for m in [MARK_DAEMON, MARK_LOADER, MARK_SHUTDOWN] {
+            assert_ne!(m, 0);
+            assert!(
+                m < 1 << LOADER_GEN_SHIFT,
+                "{m:#x} overlaps the loader generation"
+            );
+        }
+    }
+
+    #[test]
+    fn the_shutdown_mark_is_no_loader_mark() {
+        assert!(!loader_mark_counts(MARK_SHUTDOWN, 0));
+        assert!(loader_mark_counts(loader_mark(5) | MARK_SHUTDOWN, 5));
     }
 
     /// A `struct bpf_insn` as the kernel holds it, read as a little-endian

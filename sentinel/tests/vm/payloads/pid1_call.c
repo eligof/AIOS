@@ -14,6 +14,9 @@
  *     connect ADDR PORT  a UDP socket, connect(ADDR:PORT), close: the LSM
  *                        hook runs before routing, and UDP never blocks
  *     kill PID SIG       kill(PID, SIG)
+ *     forkumount PATH    fork, and in the child -- which execs nothing, as
+ *                        systemd-shutdown's (sd-umount) -- umount2(PATH,
+ *                        MNT_DETACH), then exit; the result is the child's
  * The result is one line: "errno=N" when the call failed, "ret=N" when it
  * returned N >= 0. Exit 0 when the call was made, 1 when it could not be,
  * 2 on a usage error. Exec only a +x file in no executable format: the LSM
@@ -26,10 +29,12 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mount.h>
 #include <sys/ptrace.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -37,11 +42,12 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-static const pid_t T = 1;
+/* The tracee being driven: PID 1, or for a moment the child it forked. */
+static pid_t T = 1;
 static int pending_sig;
 
 struct op {
-	char kind; /* 'e' exec, 'c' connect, 'k' kill */
+	char kind; /* 'e' exec, 'c' connect, 'k' kill, 'u' forkumount */
 	char path[256];
 	struct sockaddr_in sa;
 	long pid, sig;
@@ -65,6 +71,11 @@ static int parse_op(int argc, char **argv, struct op *o)
 		o->kind = 'k';
 		o->pid = atol(argv[1]);
 		o->sig = atol(argv[2]);
+		return 0;
+	}
+	if (argc == 2 && !strcmp(argv[0], "forkumount") && strlen(argv[1]) < sizeof(o->path)) {
+		o->kind = 'u';
+		strcpy(o->path, argv[1]);
 		return 0;
 	}
 	return -1;
@@ -113,6 +124,18 @@ static long self_call(const struct op *o)
 		return r;
 	case 'k':
 		return kill((pid_t)o->pid, (int)o->sig) < 0 ? -errno : 0;
+	case 'u': {
+		pid_t c = fork();
+		int st;
+
+		if (c < 0)
+			return -errno;
+		if (c == 0)
+			_exit(umount2(o->path, MNT_DETACH) ? errno : 0);
+		if (waitpid(c, &st, 0) != c || !WIFEXITED(st))
+			return -EINVAL;
+		return -WEXITSTATUS(st);
+	}
 	}
 	return -EINVAL;
 }
@@ -194,6 +217,48 @@ static long inject(const struct user_regs_struct *base, unsigned long sc_ip, lon
 	return -600000;
 }
 
+/* PID 1 forks -- clone(SIGCHLD | CLONE_PTRACE): the child starts traced by
+ * us and stopped, with no fork event stop in PID 1 -- and the child, a copy
+ * that has exec'd nothing, makes umount2(path, MNT_DETACH) through the same
+ * syscall instruction, then exit_group(0) (or SIGKILL when it cannot be
+ * driven). PID 1's SIGCHLD stays queued for it. Returns the child's umount2
+ * result, or <= -100000. */
+static long fork_umount(const struct user_regs_struct *saved, unsigned long sc_ip,
+			unsigned long path)
+{
+	struct user_regs_struct cr;
+	int keep = pending_sig, sig, st, got;
+	long child, r = -300000;
+
+	child = inject(saved, sc_ip, SYS_clone, SIGCHLD | CLONE_PTRACE, 0, 0);
+	if (child <= 0)
+		return child == 0 ? -900000 : child;
+	T = (pid_t)child;
+	got = next_stop(&sig) == 0 && !ptrace(PTRACE_GETREGS, T, 0, &cr);
+	if (got)
+		r = inject(&cr, sc_ip, SYS_umount2, (long)path, MNT_DETACH, 0);
+	if (got) {
+		cr.rip = sc_ip;
+		cr.rax = SYS_exit_group;
+		cr.orig_rax = -1;
+		cr.rdi = 0;
+	}
+	if (!got || ptrace(PTRACE_SETREGS, T, 0, &cr) || ptrace(PTRACE_CONT, T, 0, 0))
+		kill(T, SIGKILL);
+	for (;;) {
+		pid_t w = waitpid(T, &st, __WALL);
+
+		if (w < 0 && errno == EINTR)
+			continue;
+		if (w != T || WIFEXITED(st) || WIFSIGNALED(st))
+			break;
+		ptrace(PTRACE_CONT, T, 0, 0);
+	}
+	T = 1;
+	pending_sig = keep;
+	return r;
+}
+
 static int seize(FILE *err)
 {
 	if (ptrace(PTRACE_SEIZE, T, 0, 0)) {
@@ -263,6 +328,11 @@ static long pid1_call(const struct op *o)
 	}
 	case 'k':
 		r = inject(&saved, sc_ip, SYS_kill, o->pid, o->sig, 0);
+		break;
+	case 'u':
+		if (poke_buf(buf, o->path, strlen(o->path) + 1))
+			break;
+		r = fork_umount(&saved, sc_ip, buf);
 		break;
 	}
 	if (patched)

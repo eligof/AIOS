@@ -565,16 +565,40 @@ def shutdown_problems(r: dict, *, lockdown_after: float = 5.0) -> list[str]:
 
 
 REMOUNT_FAILED = re.compile(r"Failed to remount '([^']*)' read-only: ([^\r\n]*)")
+UNMOUNT_FAILED = re.compile(r"Failed to unmount (\S+): ([^\r\n]*)")
 OPTION_REJECTED = re.compile(r"[a-z0-9]+: Bad value for '[^']*'")
+# /etc, or where systemd-shutdown moves it once it is busy (umount.c: a random u64 in hex).
+ETC_OR_MOVED = re.compile(r"/etc|/run/shutdown/mounts/[0-9a-f]{16}")
 
 
-def remount_failures(console: str) -> list[str]:
-    """What the console says the final shutdown left writable: each mount systemd-shutdown
-    could not remount read-only, with its error, then each option the filesystem rejected
-    and how often. systemd-shutdown passes a mount's options back from mountinfo, so an
-    option the kernel shows but does not take (btrfs's empty "compress=", which a top-level
-    mount without compress in the initrd made) fails every remount."""
-    problems = [f"{m.group(1)}: {m.group(2).strip()}" for m in REMOUNT_FAILED.finditer(console)]
+def final_mount_failures(console: str) -> list[str]:
+    """What the console says the final shutdown could not do with its mounts: each mount
+    systemd-shutdown could not remount read-only, then each it could not unmount, with its
+    error, then each option the filesystem rejected and how often. systemd-shutdown passes a
+    mount's options back from mountinfo, so an option the kernel shows but does not take
+    (btrfs's empty "compress=", which a top-level mount without compress in the initrd made)
+    fails every remount. It unmounts from a fork of PID 1, (sd-umount), which Sentinel's
+    unmount guard refused /etc until it let systemd-shutdown's forks through. Only the last
+    try's failures reach the console (earlier ones are logged at info level), so each line is
+    one the shutdown gave up on. "Unable to finalize remaining file systems" is not counted:
+    it also covers the DM devices, the encrypted root's among them.
+
+    One failure is expected and left out: /etc busy (or its moved copy, which systemd-shutdown
+    makes of a busy mount, busy still). AIOS builds no exitrd (S5 §2.8), so systemd-shutdown
+    is PID 1 to the end, and glibc's loader keeps /etc/ld.so.cache mapped in every dynamic
+    process -- systemd-shutdown too, which execs with /etc mounted (gauntlet run 5). /etc
+    was remounted read-only with the rest of its btrfs superblock first, so nothing is left
+    writable. A refusal (EPERM) of it, or a second busy mount, is still reported."""
+    problems = [
+        f"remount {m.group(1)} read-only: {m.group(2).strip()}" for m in REMOUNT_FAILED.finditer(console)
+    ]
+    etc_pinned = False
+    for m in UNMOUNT_FAILED.finditer(console):
+        path, err = m.group(1), m.group(2).strip()
+        if not etc_pinned and err == "Device or resource busy" and ETC_OR_MOVED.fullmatch(path):
+            etc_pinned = True
+            continue
+        problems.append(f"unmount {path}: {err}")
     rejected = OPTION_REJECTED.findall(console)
     for what in dict.fromkeys(rejected):
         problems.append(f"{what} ({rejected.count(what)} times)")

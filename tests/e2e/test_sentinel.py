@@ -71,7 +71,7 @@ from .rows import (
     parse_helper,
     parse_props,
     props_cmd,
-    remount_failures,
+    final_mount_failures,
     render_dump,
     resync,
     sh,
@@ -1046,10 +1046,12 @@ def test_700_a_clean_reboot_holds_the_lockdown_after_the_final_broadcast(g: Gaun
     assert not problems, "\n".join(problems) + f"\n{result}"
     assert shutdown_s < SHUTDOWN_STALL, f"the probe reported {shutdown_s:.0f} s after systemctl reboot: a stop job stalled"
     assert net.shutdown.accepted == 1, "the host accepted a connection after the lockdown armed"
-    # systemd-shutdown's last word: /, /usr and /etc are remounted read-only before the reboot.
+    # systemd-shutdown's last word: /, /usr and /etc are remounted read-only, and no unmount
+    # is refused -- Sentinel's guard lets its (sd-umount) fork through. /etc itself stays
+    # busy to the end, as final_mount_failures says why.
     restart = g.machine.serial.expect(r"reboot: Restarting system", 120)
-    writable = remount_failures(g.machine.serial.text[line.end() : restart.start()])
-    assert not writable, "the final shutdown left mounts writable:\n" + "\n".join(writable)
+    left = final_mount_failures(g.machine.serial.text[line.end() : restart.start()])
+    assert not left, "the final shutdown left mounts behind:\n" + "\n".join(left)
 
     shell = g.machine.boot()
     assert g.machine.gen() == 1

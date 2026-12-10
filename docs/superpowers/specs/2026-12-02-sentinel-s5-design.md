@@ -104,8 +104,9 @@ id spaces — and also holds the mounts the pins hang on (bpffs and every mount 
 never-reused unique id) and the own mounts of `/usr`, `/etc` and `/run`. The unmount guard
 covers all of them and any peer's copy (found by its mountpoint, `GUARDED_MNTPTS`), and
 also refuses moving them (`move_mount`, `MS_MOVE`), mounting over them and changing their
-propagation; an unmount is left to PID 1 running systemd-shutdown alone, the rest to it
-and the daemon. `mount_setattr(2)` reaches no LSM hook: the daemon's pin watch re-guards
+propagation; an unmount is left to systemd-shutdown alone — PID 1 running it, or a fork
+it made that has exec'd nothing since (`MARK_SHUTDOWN`, set at fork: systemd 262 unmounts
+from `(sd-umount)`, a fork of PID 1) — the rest to PID 1 as systemd-shutdown and the daemon. `mount_setattr(2)` reaches no LSM hook: the daemon's pin watch re-guards
 changed mounts and re-pins from its held fds on a fresh bpffs (critical `bpffs-tamper`).
 PID 1 lost its exemptions — code injected into PID 1 would inherit them — and keeps only
 `BPF_OBJ_GET`, the cgroup writes systemd's realize makes, kfunc calls while the deny set
@@ -1263,6 +1264,13 @@ system, which the VM suite could not see, and what their fixes leave open.
   PID 1 runs a copy of systemd-shutdown that neither the guard nor the lockdown exempts.
   Masked, `systemd-shutdown` stays PID 1 to the end and §2.8's "AIOS ships no exitrd" holds;
   the reboot row's probe asserts no exitrd at the broadcast, so one added later trips it.
+  The cost: `/etc` is never unmounted. glibc 2.44's loader keeps `/etc/ld.so.cache` mapped in
+  every dynamic process, and systemd-shutdown execs with `/etc` mounted, so its unmount (and
+  that of the copy systemd-shutdown moves it to, `/run/shutdown/mounts/<hex>`) fails
+  `EBUSY` — after `/etc` was remounted read-only with the rest of its btrfs superblock, so
+  nothing is left writable (gauntlet run 5). The reboot row allows that one busy unmount
+  and fails on any other, and on a refused one: the unmount guard exempts systemd-shutdown's
+  `(sd-umount)` forks (§1.2).
 - **§13's RSS budget is the daemon's own memory** (plan amendment 14, decided after run 1):
   `RssAnon + RssShmem` ≤ 64 MiB. `VmRSS` is reported in the row's message and in
   `budget.json`, not limited: its `RssFile` holds the `EVENTS` and `COMMITS` ring mappings

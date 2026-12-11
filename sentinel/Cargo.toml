@@ -39,7 +39,7 @@ aya-build = "0.2.1"
 # float_roundtrip: the alert chain hashes a record's floats as sealed and checks them as
 # read back; the default parser reads about one value in thirteen one ulp off.
 serde_json = { version = "1", features = ["float_roundtrip"] }
-sha2 = "0.10"
+sha2 = "0.11"
 ulid = "3"
 sentinel-rules = { path = "crates/sentinel-rules" }
 sentinel-detect = { path = "crates/sentinel-detect" }

@@ -1350,6 +1350,27 @@ def test_the_shutdown_result_is_checked_against_the_broadcast() -> None:
     assert "exitrd" in rows.shutdown_problems({**good, "exitrd": True})[0]
 
 
+def test_remount_failures_names_each_mount_the_final_shutdown_left_writable() -> None:
+    # As gauntlet run 2's console showed them, timestamps and an OSC 3008 prefix included.
+    console = (
+        "\x1b]3008;end=e975c264\x1b\\[   23.417450] btrfs: Bad value for 'compress'\r\n"
+        "[   23.427050] (sd-remount)[1161]: Failed to remount '/usr' read-only: Invalid argument\r\n"
+        "[   23.427291] btrfs: Bad value for 'compress'\r\n"
+        "[   23.427300] (sd-remount)[1162]: Failed to remount '/etc' read-only: Invalid argument\r\n"
+        "[   23.427565] (sd-umount)[1163]: Failed to unmount /etc: Operation not permitted\r\n"
+        "[   23.427799] (sd-remount)[1164]: Failed to remount '/' read-only: Invalid argument\r\n"
+        "[   23.432158] systemd-shutdown[1]: Unable to finalize remaining file systems, DM devices, ignoring.\r\n"
+    )
+    assert rows.remount_failures(console) == [
+        "/usr: Invalid argument",
+        "/etc: Invalid argument",
+        "/: Invalid argument",
+        "btrfs: Bad value for 'compress' (2 times)",
+    ]
+    clean = "[   23.4] systemd-shutdown[1]: All filesystems unmounted.\r\n[   23.5] reboot: Restarting system\r\n"
+    assert rows.remount_failures(clean) == []
+
+
 def test_gap_and_heartbeat_keys_take_only_the_drop_ins_lengths() -> None:
     gap = rows.gap_in(15_000, 90_000)
     assert gap({"event": {"on": "lockdown", "gapMs": 20_400}})

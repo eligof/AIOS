@@ -291,6 +291,12 @@ def test_02_gen1_boots_with_secure_boot_and_plan_is_clean(machine: Machine) -> N
     assert state.output == "running", shell.run("systemctl --failed --no-legend").output
     assert_sentinel_running(shell)
     assert "enabled (user)" in shell.check("bootctl status 2>/dev/null | grep -i 'secure boot'")
+    # The filesystem is compressed with zstd, and shows it: an empty "compress=" (a mount
+    # without compress turned the superblock rw in the initrd) fails every read-only
+    # remount systemd-shutdown makes.
+    for path in ("/", "/usr", "/etc"):
+        fs_options = shell.check(f"findmnt -no FS-OPTIONS {path}")
+        assert re.search(r"(^|,)compress=zstd(:\d+)?(,|$)", fs_options), f"{path}: {fs_options!r}"
     plan = shell.run("aios plan", 300)
     assert plan.rc == 0, plan.output
     assert "no changes" in plan.output

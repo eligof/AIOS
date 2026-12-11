@@ -64,7 +64,7 @@ call_index() {
     run "$SCRIPT"
 
     [ "$status" -eq 0 ]
-    called "mount -t btrfs -o subvolid=5 /dev/mapper/fake-aios $AIOS_TOP"
+    called "mount -t btrfs -o subvolid=5,compress=zstd /dev/mapper/fake-aios $AIOS_TOP"
     called "btrfs subvolume show $AIOS_TOP/@blank"
     called "btrfs subvolume show $AIOS_TOP/@root-live"
     called "btrfs subvolume delete --recursive $AIOS_TOP/@root-live"
@@ -264,7 +264,7 @@ call_index() {
 
 @test "a failed top-level mount touches no subvolume and unmounts nothing" {
     subvol @root-live
-    fail_call "mount -t btrfs -o subvolid=5 /dev/mapper/fake-aios $AIOS_TOP"
+    fail_call "mount -t btrfs -o subvolid=5,compress=zstd /dev/mapper/fake-aios $AIOS_TOP"
 
     run "$SCRIPT"
 

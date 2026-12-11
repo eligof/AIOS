@@ -84,7 +84,7 @@ package_set_sha256 = "…"            # sha256 of sorted `pacman -Qq` output
 5. `systemd-cryptsetup@aios` unlocks LUKS: TPM2 + PIN, or passphrase, or recovery key.
 6. `aios-root.service` runs in the initrd (`After=cryptsetup.target`, `Before=sysroot.mount`, `DefaultDependencies=no`) and executes `/usr/lib/aios/initrd/aios-root.sh`:
    - Parses `aios.gen=` from `/proc/cmdline`. If it's absent, or any `aios.gen=` value isn't a 4-digit generation (empty and `0000` included, even next to a valid one), it fails with "aios: no generation on cmdline". Conflicting values fail too.
-   - Mounts the btrfs top level (`subvolid=5`) at `/run/aios/top`.
+   - Mounts the btrfs top level (`subvolid=5,compress=zstd`) at `/run/aios/top`. `compress=zstd` is required: when the read-only `/sysusr/usr` is mounted first, this rw mount turns the superblock rw through btrfs's internal reconfigure, which keeps the compress flag but takes the type from this mount. Without it the filesystem shows an empty `compress=`, and systemd-shutdown's read-only remount of `/`, `/usr` and `/etc` fails with EINVAL.
    - If `@usr-gen-N`, `@etc-gen-N` or `@blank` is a symlink, even a dangling one, it fails with "aios: <name> is a symlink, not a subvolume" before deleting anything: btrfs resolves the path, so the boot would use another subvolume's content.
    - If `@usr-gen-N` or `@etc-gen-N` is missing, it fails with "aios: generation N missing — pick another boot entry".
    - If `@blank` is missing, it fails with "aios: @blank missing — reinstall required" before deleting anything.

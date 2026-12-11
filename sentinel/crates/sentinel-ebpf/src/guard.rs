@@ -27,7 +27,7 @@ use sentinel_common::wire::{
     GuardReason, KVerdict, RawEvent, BPF_CMD_MAP_FD_HOOK, BPF_CMD_PROG_FD_HOOK,
     BPF_CMD_PROG_LOAD_HOOK, BPF_KIND_LINK, BPF_KIND_MAP, BPF_KIND_MOUNT, BPF_KIND_PROG,
     BPF_PROG_TYPE_STRUCT_OPS, CFG_SELFGUARD, DENY_KFUNCS_RESOLVED, GM_ANCESTOR, GM_CG_CTL,
-    GM_GUARD, MARK_DAEMON, SYSFILE_KEEP, SYSFILE_KILL_SWITCH, SYSFILE_LOADER,
+    GM_GUARD, MARK_DAEMON, MARK_SHUTDOWN, SYSFILE_KEEP, SYSFILE_KILL_SWITCH, SYSFILE_LOADER,
     SYSFILE_USR,
 };
 
@@ -80,7 +80,8 @@ pub fn current_tgid() -> u32 {
 /// `bpf_refusal`; the backstops still refuse it Sentinel's maps and
 /// programs), the cgroup writes its realize makes (`cgroup_write_refused`),
 /// kfunc calls while the deny set is unresolved (`all_kfuncs_refused`); and,
-/// as systemd-shutdown, signals and unmounts (`shutdown_exempt`). It loads
+/// as systemd-shutdown, signals (`shutdown_exempt`) and unmounts, which its
+/// forks make too (`shutdown_code`). It loads
 /// no program of a hostile type once the guard is up.
 #[inline(always)]
 pub fn exempt() -> bool {
@@ -99,6 +100,16 @@ pub fn pid1_shutting_down() -> bool {
         Some(want) if want.is_set() => (unsafe { shim::current_exe_file_id() }) == Some(*want),
         _ => false,
     }
+}
+
+/// Is the current task systemd-shutdown's own code: PID 1 running it, or a
+/// fork PID 1 made as systemd-shutdown that has exec'd nothing since
+/// (`MARK_SHUTDOWN`, set in `task_alloc`)? systemd 262 makes every unmount
+/// of its final shutdown in such a fork, `(sd-umount)`, so that a hung
+/// unmount cannot hang the shutdown.
+#[inline(always)]
+pub fn shutdown_code() -> bool {
+    pid1_shutting_down() || current_marks() & MARK_SHUTDOWN != 0
 }
 
 /// Who may signal the daemon and take its bpffs away: itself, and PID 1 as
@@ -402,9 +413,12 @@ pub fn exec_commit(ctx: LsmContext) -> i32 {
 }
 
 /// task_alloc(task, clone_flags, ret@2): a new process or thread inherits
-/// its creator's marks, so every thread the daemon spawns is the daemon. A
-/// marked task whose child cannot carry the mark does not get the child
-/// (-ENOMEM): an unmarked daemon thread would be refused its own files.
+/// its creator's marks, so every thread the daemon spawns is the daemon; a
+/// fork PID 1 makes as systemd-shutdown gets `MARK_SHUTDOWN`. A task whose
+/// child cannot carry the daemon's or a loader's mark does not get the
+/// child (-ENOMEM): an unmarked daemon thread would be refused its own
+/// files. A child that cannot carry `MARK_SHUTDOWN` alone is made without
+/// it: its unmounts are refused, as anyone's are.
 #[lsm(hook = "task_alloc")]
 pub fn task_alloc(ctx: LsmContext) -> i32 {
     unsafe {
@@ -412,7 +426,10 @@ pub fn task_alloc(ctx: LsmContext) -> i32 {
         if ret != 0 {
             return ret as i32;
         }
-        let marks = current_marks();
+        let mut marks = current_marks();
+        if pid1_shutting_down() {
+            marks |= MARK_SHUTDOWN;
+        }
         if marks == 0 {
             return 0;
         }
@@ -420,7 +437,8 @@ pub fn task_alloc(ctx: LsmContext) -> i32 {
         let mut init = marks;
         let p = TRUST.get_or_insert(child, &mut init);
         if p.is_null() {
-            return -12; // -ENOMEM
+            // -ENOMEM
+            return if marks & !MARK_SHUTDOWN != 0 { -12 } else { 0 };
         }
         *p = marks;
         0
@@ -1462,7 +1480,8 @@ pub fn guard_pivotroot(ctx: LsmContext) -> i32 {
 }
 
 /// sb_umount(mnt, flags, ret@2): the pins' bpffs stays mounted for everyone
-/// but PID 1 as systemd-shutdown. Unmounting it drops every pin, and with
+/// but systemd-shutdown -- PID 1 running it, or a fork it made, as its
+/// `(sd-umount)` (`shutdown_code`). Unmounting it drops every pin, and with
 /// them every link the daemon does not hold; a lazy unmount of `/sys`
 /// detaches it without this hook ever seeing the bpffs; and an unmount
 /// propagates from a peer's copy -- in a namespace `unshare -m
@@ -1477,7 +1496,7 @@ pub fn guard_umount(ctx: LsmContext) -> i32 {
         if ret != 0 {
             return ret as i32;
         }
-        if !selfguard_on() || pid1_shutting_down() {
+        if !selfguard_on() || shutdown_code() {
             return 0;
         }
         match holds_pins(ctx.arg(0)) {

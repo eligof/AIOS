@@ -69,8 +69,10 @@ pub static QUARANTINE: HashMap<u64, u8> = HashMap::with_max_entries(1024, 0);
 pub static CONFIG: Array<KConfig> = Array::with_max_entries(1, 0);
 
 /// Trust marks (S5 §1.1): `MARK_DAEMON` on the daemon's threads,
-/// `MARK_LOADER` on `bpf_loaders` (§1.3). Set at exec commit, copied at
-/// fork, gone with the task — never a tgid.
+/// `MARK_LOADER` on `bpf_loaders` (§1.3) -- set at exec commit -- and
+/// `MARK_SHUTDOWN` on the forks PID 1 makes as systemd-shutdown (§1.2), set
+/// at fork. Copied at fork, cleared by any exec that earns none, gone with
+/// the task — never a tgid.
 #[btf_map]
 pub static TRUST: TaskStorage<u32> = TaskStorage::new();
 /// The daemon's executable, recorded by its first start.

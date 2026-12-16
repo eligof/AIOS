@@ -109,7 +109,9 @@ pub fn alert_line(a: &serde_json::Value) -> String {
         ),
         _ => s("message").to_string(),
     };
-    format!(
+    // Printed to an operator's terminal: the exe and the message are any user's choice,
+    // so whatever a terminal would act on is escaped (code scanning alert #3).
+    sentinel_rules::text::terminal_safe(&format!(
         "{:<26}  {:<8}  {:<18}  {:<8}  {:<12}  {}",
         s("id"),
         time,
@@ -117,7 +119,7 @@ pub fn alert_line(a: &serde_json::Value) -> String {
         s("severity"),
         s("outcome"),
         who
-    )
+    ))
 }
 
 /// A connected client.
@@ -238,6 +240,30 @@ mod tests {
             "/usr/bin/bash",
         ] {
             assert!(line.contains(want), "{want:?} missing from {line:?}");
+        }
+    }
+
+    /// Code scanning alert #3: `sentinel alerts` and `sentinel watch` print this line to
+    /// an operator's terminal, and the exe and the message are any user's choice.
+    #[test]
+    fn the_alert_table_line_carries_no_terminal_control_characters() {
+        for a in [
+            serde_json::json!({
+                "id": "01JCZZ", "ts": "2026-11-12T16:42:51.123Z", "rule": "exec-devshm",
+                "severity": "high", "outcome": "denied",
+                "process": {"pid": 4242, "exe": "/dev/shm/x\u{1b}]52;c;cm0g\u{7}\u{1b}[2J\r\n\u{9b}6n\u{202e}"}
+            }),
+            serde_json::json!({
+                "id": "01JD00", "ts": "2026-11-12T16:00:00.000Z", "rule": "lockdown-gap",
+                "severity": "critical", "outcome": "alerted", "message": "x\u{1b}[2Jy"
+            }),
+        ] {
+            let line = alert_line(&a);
+            assert!(
+                !line.chars().any(|c| c.is_control() || c == '\u{202e}'),
+                "{line:?}"
+            );
+            assert!(line.contains(r"\x1b"), "{line}");
         }
     }
 

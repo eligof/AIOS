@@ -43,6 +43,12 @@ pub fn encode_fields(fields: &[(&str, &str)]) -> Vec<u8> {
 
 /// The one-line form used for the journal MESSAGE and the TTY broadcast.
 pub fn summary(a: &Alert) -> String {
+    // Written to every TTY and to the journal: the exe and the message are any user's
+    // choice, so whatever a terminal would act on is escaped (code scanning alert #2).
+    sentinel_rules::text::terminal_safe(&summary_raw(a))
+}
+
+fn summary_raw(a: &Alert) -> String {
     match &a.process {
         Some(p) => format!(
             "sentinel: {} [{}] {} — pid {} {} (uid {})",
@@ -269,5 +275,28 @@ mod tests {
             line.contains("lockdown engaged"),
             "a host-level alert has only its message to say what happened: {line}"
         );
+    }
+
+    /// Code scanning alert #2: the summary goes to every TTY, root's included, and the
+    /// executable's name is any user's choice -- its control characters are escaped.
+    #[test]
+    fn a_summary_carries_no_terminal_control_characters() {
+        let mut a = alert_at("A5", "exec-devshm", "high", "denied");
+        a.process = Some(crate::alert::ProcRef {
+            pid: 4242,
+            exe: "/dev/shm/x\x1b]52;c;cm0gLXJmIH4=\x07\x1b[2J\r\n\u{9b}6n\u{202e}".to_string(),
+            argv: String::new(),
+            uid: 1000,
+            unit: String::new(),
+        });
+        let line = summary(&a);
+        assert!(
+            !line.chars().any(|c| c.is_control() || c == '\u{202e}'),
+            "{line:?}"
+        );
+        assert!(line.contains(r"/dev/shm/x\x1b]52;c;"), "{line}");
+        a.process = None;
+        a.message = "bad\x1b[2Jname".to_string();
+        assert!(!summary(&a).contains('\x1b'));
     }
 }

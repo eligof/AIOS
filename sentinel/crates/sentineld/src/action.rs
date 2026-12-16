@@ -304,6 +304,7 @@ mod tests {
             argv: "bash -i".to_string(),
             uid: 1000,
             unit: "session-2.scope".to_string(),
+            system_unit: true,
             cgroup_id: 77,
         }
     }

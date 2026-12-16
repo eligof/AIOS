@@ -96,6 +96,9 @@ pub struct Resolved {
     /// The same chain by pid, for the alert record.
     pub ancestor_pids: Vec<u32>,
     pub unit: String,
+    /// `unit` is the system manager's own (`proc::system_unit_from_cgroup`): only then
+    /// may `never_act_on` exempt it.
+    pub system_unit: bool,
     pub path: String,
     pub managed_home: bool,
     /// Destination of a connect or listen, as `(address, port)`.
@@ -356,6 +359,7 @@ impl Resolved {
         let mut exe = me.map(|p| p.exe.clone()).unwrap_or_default();
         let argv = me.map(|p| p.argv.clone()).unwrap_or_default();
         let unit = me.map(|p| p.unit.clone()).unwrap_or_default();
+        let system_unit = me.is_some_and(|p| p.system_unit);
         let chain = table.ancestors(h.pid);
         let parent_exe = chain.first().map(|p| p.exe.clone()).unwrap_or_default();
         let ancestors: Vec<String> = chain.iter().map(|p| p.exe.clone()).collect();
@@ -528,6 +532,7 @@ impl Resolved {
             ancestors,
             ancestor_pids,
             unit,
+            system_unit,
             path,
             managed_home,
             net,
@@ -559,6 +564,7 @@ impl Resolved {
         };
         let argv = commit_argv(c);
         let unit = me.map(|p| p.unit.clone()).unwrap_or_default();
+        let system_unit = me.is_some_and(|p| p.system_unit);
         let chain = table.ancestors(h.pid);
         let env = &c.env[..(c.env_len as usize).min(ENV_WINDOW)];
         let libs = crate::proc::ld_libraries(env);
@@ -601,6 +607,7 @@ impl Resolved {
             ancestors: chain.iter().map(|p| p.exe.clone()).collect(),
             ancestor_pids: chain.iter().map(|p| p.pid).collect(),
             unit,
+            system_unit,
             path: String::new(),
             managed_home: false,
             net: None,
@@ -685,6 +692,7 @@ mod tests {
                 argv: format!("{exe} -i"),
                 uid: 1000,
                 unit: "session-2.scope".to_string(),
+                system_unit: true,
                 cgroup_id: 77,
             });
         }

@@ -1,5 +1,6 @@
 use crate::{home_binds, RenderCtx};
 use aios_manifest::Manifest;
+use std::collections::BTreeSet;
 
 /// Escape a path for one fstab field: space, tab, newline and backslash become octal escapes.
 pub fn fstab_escape(p: &str) -> String {
@@ -43,7 +44,38 @@ pub fn fstab(m: &Manifest, ctx: &RenderCtx) -> String {
     }
     // `nofail`: a user who deletes or replaces a bind target must not be able to drop the
     // next boot into emergency mode.
-    for bind in home_binds(m) {
+    let binds = home_binds(m);
+    // Code scanning alert #4: the user owns every directory between the home and a
+    // nested managed path, so could rename one away (the bind moves with it) and recreate
+    // it holding a symlink, which systemd refuses to mount over and `nofail` lets boot
+    // past. Each such directory is bound onto itself: a mount point can be neither
+    // renamed nor removed, and the home itself sits in root's /home. One not yet pinned
+    // can only be swapped before the boot that first pins it.
+    let targets: BTreeSet<&str> = binds.iter().map(|b| b.target.as_str()).collect();
+    let mut pins = BTreeSet::new();
+    for bind in &binds {
+        let home = format!("/home/{}/", bind.user);
+        let Some(rel) = bind.target.strip_prefix(&home) else {
+            continue;
+        };
+        let parts: Vec<&str> = rel.split('/').collect();
+        for depth in 1..parts.len() {
+            let dir = format!("{home}{}", parts[..depth].join("/"));
+            if !targets.contains(dir.as_str()) {
+                pins.insert(dir);
+            }
+        }
+    }
+    // `private`: /home is shared, so a pin would join its peer group, and every bind made
+    // under the pin would be copied, hidden, onto /home's peer too -- twice over for a
+    // pin inside a pin. Private, each managed path is mounted once (e2e test (g)).
+    for dir in &pins {
+        let dir = fstab_escape(dir);
+        lines.push(format!(
+            "{dir} {dir} none bind,private,nofail,x-systemd.requires-mounts-for=/home 0 0"
+        ));
+    }
+    for bind in binds {
         lines.push(format!(
             "{} {} none bind,ro,nofail,x-systemd.requires-mounts-for=/home 0 0",
             fstab_escape(&bind.bind_source),

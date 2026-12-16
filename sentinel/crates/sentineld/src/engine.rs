@@ -121,8 +121,13 @@ impl Policy {
     /// empty `exe` means a kernel thread or a process that died before the
     /// read — nothing that can be frozen either way, and nothing a user-space
     /// process can fake, because a deleted or memfd image still reports a path.
+    ///
+    /// `never_act_on` is matched against the unit only when it is the system
+    /// manager's own (`Resolved::system_unit`): a user's `systemd-evil.service`
+    /// under `user@<uid>.service` is not exempt (code scanning alert #1).
     pub fn is_protected_event(&self, r: &Resolved) -> bool {
-        self.is_protected(r.pid, &r.unit) || r.exe.is_empty()
+        let unit = if r.system_unit { r.unit.as_str() } else { "" };
+        self.is_protected(r.pid, unit) || r.exe.is_empty()
     }
 }
 
@@ -709,6 +714,7 @@ match = { exe_deleted = true }
             argv: exe.to_string(),
             uid: 1000,
             unit: unit.to_string(),
+            system_unit: true,
             cgroup_id: 77,
         }
     }
@@ -1131,6 +1137,23 @@ match = { exe_deleted = true }
             );
             assert!(!hit.acts());
         }
+    }
+
+    /// Code scanning alert #1: `never_act_on` names units of the system manager. A user
+    /// service of the same name -- `systemd-evil.service` under `user@1000.service` -- is
+    /// acted on like any other process.
+    #[test]
+    fn a_user_unit_named_like_a_never_act_on_unit_is_acted_on() {
+        let mut rs = ruleset();
+        let (mut r, _) = exec_for(300, "/usr/bin/bash", "systemd-evil.service", false, true);
+        r.system_unit = false;
+        let d = rs.decide(&r, &policy(), 0);
+        let hit = d
+            .iter()
+            .find(|x| x.rule_id == "reverse-shell")
+            .expect("rule hit");
+        assert_ne!(hit.outcome, Outcome::Suppressed);
+        assert!(hit.acts());
     }
 
     #[test]

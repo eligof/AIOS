@@ -1545,6 +1545,7 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
             argv: format!("{exe} -i"),
             uid: 1000,
             unit: "session-2.scope".to_string(),
+            system_unit: true,
             cgroup_id: 77,
         }
     }

@@ -306,8 +306,9 @@ def test_02_gen1_boots_with_secure_boot_and_plan_is_clean(machine: Machine) -> N
 def test_03_runtime_state_is_ephemeral_and_declared_state_persists(machine: Machine) -> None:
     """(a) runtime writes to /etc, /var/tmp and /root vanish at reboot, /usr is read-only;
     (b) /persist and /home survive, and so does a USBGuard rule added at runtime (spec §5.5);
-    (g, part 1) plant a symlink where ~/.ssh/authorized_keys is bind-mounted, by moving the
-    protected ~/.ssh away (spec §4.4)."""
+    (g, part 1) the user can move no parent of a managed home path away, each being a mount
+    point; with ~/.ssh's pin taken away, as before the boot that first pinned it, plant a
+    symlink where ~/.ssh/authorized_keys is bind-mounted, by moving ~/.ssh away (spec §4.4)."""
     shell = machine.shell
     assert shell is not None
     shell.check("echo e2e | tee /etc/aios-e2e /var/tmp/aios-e2e /root/aios-e2e /persist/aios-e2e")
@@ -319,6 +320,18 @@ def test_03_runtime_state_is_ephemeral_and_declared_state_persists(machine: Mach
     assert "Read-only file system" in erofs.output
     # (g)'s positive control: the bind the symlink is about to dodge is in place.
     machine.assert_ro_bind(f"/home/{USER}/.ssh/authorized_keys")
+    # Code scanning alert #4: every directory between the home and a managed path is a
+    # mount point of its own, so the user can move none of them away (spec §4.4). Each is
+    # renamed within its own directory, on one mount: across two (a nested pin's parent is
+    # a pin) rename(2) fails EXDEV first and mv falls back to copy and delete, which leaves
+    # the pin standing but fails for another reason.
+    for parent in (".ssh", ".config", ".config/systemd", ".local/share"):
+        moved = shell.run(f"runuser -u {USER} -- mv /home/{USER}/{parent} /home/{USER}/{parent}-moved")
+        assert moved.rc != 0, f"{parent}: {moved.output}"
+        assert "Device or resource busy" in moved.output, moved.output
+    # What a user could still do before the boot that first pinned them: root takes the
+    # pin and its binds away, then the user moves ~/.ssh and plants the symlink.
+    shell.check(f"umount -R /home/{USER}/.ssh")
     machine.as_user(
         f"cd /home/{USER} && mv .ssh .ssh-moved && mkdir -m 0700 .ssh"
         " && ln -s /etc/nftables.conf .ssh/authorized_keys"

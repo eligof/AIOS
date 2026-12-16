@@ -11,6 +11,9 @@ pub struct Proc {
     pub argv: String,
     pub uid: u32,
     pub unit: String,
+    /// `unit` is the system manager's own (`system_unit_from_cgroup`): only then may
+    /// `never_act_on` exempt it.
+    pub system_unit: bool,
     pub cgroup_id: u64,
 }
 
@@ -69,15 +72,32 @@ pub fn cgroup_v2_line(contents: &str) -> &str {
 pub fn unit_from_cgroup(contents: &str) -> String {
     let path = cgroup_v2_line(contents).strip_prefix("0::").unwrap_or("");
     path.rsplit('/')
-        .find(|c| {
-            c.ends_with(".service")
-                || c.ends_with(".scope")
-                || c.ends_with(".slice")
-                || c.ends_with(".socket")
-                || c.ends_with(".mount")
-        })
+        .find(|c| unit_like(c))
         .unwrap_or("")
         .to_string()
+}
+
+fn unit_like(c: &str) -> bool {
+    [".service", ".scope", ".slice", ".socket", ".mount"]
+        .iter()
+        .any(|s| c.ends_with(s))
+}
+
+/// Whether `unit_from_cgroup` names a unit of the system manager (PID 1), and so one
+/// `never_act_on` may exempt (code scanning alert #1). PID 1 names the slices and the
+/// first unit below them; everything under that unit is the unit's own cgroup tree --
+/// delegated to a user's manager under `user@<uid>.service`, or to a container -- and
+/// whoever owns it names what is in it, `systemd-evil.service` included. So the unit
+/// must be the first non-slice unit on the path, with no unit-like component below it.
+pub fn system_unit_from_cgroup(contents: &str) -> bool {
+    let Some(path) = cgroup_v2_line(contents).strip_prefix("0::") else {
+        return false;
+    };
+    let units: Vec<&str> = path.split('/').filter(|c| unit_like(c)).collect();
+    match units.iter().position(|c| !c.ends_with(".slice")) {
+        Some(i) => i == units.len() - 1,
+        None => false,
+    }
 }
 
 /// `/proc/<pid>/cmdline` is NUL-separated; join with spaces.
@@ -210,6 +230,7 @@ impl ProcSource for RealProc {
         let cgroup_file =
             std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
         let unit = unit_from_cgroup(&cgroup_file);
+        let system_unit = system_unit_from_cgroup(&cgroup_file);
         // The cgroup id is the inode of the cgroup directory, which is what
         // bpf_get_current_cgroup_id() returns on the kernel side -- but
         // only for the cgroup v2 (unified-hierarchy) line. `cgroup_v2_line`
@@ -237,6 +258,7 @@ impl ProcSource for RealProc {
             argv: argv_from_cmdline(&Self::read_bytes(pid, "cmdline").unwrap_or_default()),
             uid,
             unit,
+            system_unit,
             cgroup_id,
         })
     }
@@ -353,6 +375,37 @@ mod tests {
         );
         assert_eq!(unit_from_cgroup("0::/"), "");
         assert_eq!(unit_from_cgroup(""), "");
+    }
+
+    /// Code scanning alert #1: a unit below a delegated one is named by whoever owns the
+    /// delegation -- a user, under `user@<uid>.service` -- so it is no unit of PID 1.
+    #[test]
+    fn only_a_unit_of_the_system_manager_is_a_system_unit() {
+        for (path, want) in [
+            ("0::/system.slice/systemd-journald.service", true),
+            ("0::/system.slice/system-getty.slice/getty@tty1.service", true),
+            ("0::/user.slice/user-1000.slice/session-2.scope", true),
+            ("0::/system.slice/docker-abc.scope", true),
+            // A delegated unit's own processes, in a cgroup of its own naming.
+            ("0::/system.slice/systemd-nspawn@c.service/supervisor", true),
+            // Named by the user's manager, or by a container's.
+            (
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/systemd-evil.service",
+                false,
+            ),
+            ("0::/user.slice/user-1000.slice/user@1000.service/init.scope", false),
+            (
+                "0::/system.slice/systemd-nspawn@c.service/payload/system.slice/systemd-logind.service",
+                false,
+            ),
+            // No unit at all.
+            ("0::/user.slice", false),
+            ("0::/", false),
+            ("", false),
+            ("12:pids:/system.slice/sshd.service\n", false),
+        ] {
+            assert_eq!(system_unit_from_cgroup(path), want, "{path}");
+        }
     }
 
     #[test]
@@ -507,6 +560,7 @@ mod tests {
             argv: "bash -i".to_string(),
             uid: 1000,
             unit: "session-2.scope".to_string(),
+            system_unit: true,
             cgroup_id: 77,
         });
         assert_eq!(p.read(4242).unwrap().exe, "/usr/bin/bash");

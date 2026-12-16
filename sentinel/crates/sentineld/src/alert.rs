@@ -112,7 +112,9 @@ impl Alert {
         }
         let mut h = Sha256::new();
         h.update(canonical(&v).as_bytes());
-        format!("{:x}", h.finalize())
+        // Two lowercase hex digits a byte, as `{:x}` gave sha2 0.10's digest: the chains
+        // already on disk must keep verifying.
+        h.finalize().iter().map(|b| format!("{b:02x}")).collect()
     }
 
     /// Chain this record onto `prev` and fill `hash`.
@@ -694,6 +696,17 @@ mod tests {
         a.hash = "deadbeef".to_string();
         assert_eq!(a.compute_hash(), h1);
         assert_eq!(h1.len(), 64);
+    }
+
+    /// The hash text is pinned, not just stable: a dependency bump that changed its
+    /// formatting (sha2 0.11's digest has no `LowerHex`) would break every chain already
+    /// on disk.
+    #[test]
+    fn the_hash_of_the_sample_is_pinned() {
+        assert_eq!(
+            sample().compute_hash(),
+            "a0b5b00eb6e32bbad139d4cf51a2e14f4d76ad48be7087264edc243256b1d391"
+        );
     }
 
     #[test]

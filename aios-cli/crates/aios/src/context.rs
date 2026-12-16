@@ -118,10 +118,15 @@ impl Context {
                 "aios: cannot make a private mount namespace ({what}): {e}"
             ))
         };
-        rustix::thread::unshare(UnshareFlags::NEWNS).map_err(|e| failed("unshare", e))?;
+        // SAFETY: rustix makes `unshare` unsafe for `UnshareFlags::FILES`, which can leave
+        // one thread with fds another cannot use. Only the mount namespace is unshared
+        // here, and before any thread starts.
+        unsafe { rustix::thread::unshare_unsafe(UnshareFlags::NEWNS) }
+            .map_err(|e| failed("unshare", e))?;
+        // `DOWNSTREAM` is `MS_SLAVE`, renamed in rustix 1.
         mount_change(
             "/",
-            MountPropagationFlags::SLAVE | MountPropagationFlags::REC,
+            MountPropagationFlags::DOWNSTREAM | MountPropagationFlags::REC,
         )
         .map_err(|e| failed("making / a recursive slave", e))
     }

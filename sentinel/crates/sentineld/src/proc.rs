@@ -23,6 +23,11 @@ pub trait ProcSource: Send {
     fn read(&self, pid: u32) -> Option<Proc>;
     /// Every pid currently alive (the start-up scan).
     fn pids(&self) -> Vec<u32>;
+    /// When the process now holding `pid` started, in `CLOCK_BOOTTIME` ns,
+    /// rounded down to a clock tick; `None` when that cannot be read (gone).
+    fn start_boot_ns(&self, _pid: u32) -> Option<u64> {
+        None
+    }
     /// The canonical form of an absolute path (symlinks and `..` resolved),
     /// or `None` if it cannot be resolved (gone, unreadable). Exec rules
     /// match on this, so `/bin/sh` and `/usr/bin/../bin/bash` cannot dodge a
@@ -98,6 +103,15 @@ pub fn system_unit_from_cgroup(contents: &str) -> bool {
         Some(i) => i == units.len() - 1,
         None => false,
     }
+}
+
+/// Field 22 of a `/proc/<pid>/stat` line, `starttime`: clock ticks after boot.
+/// The command name (field 2) is any user's choice, parentheses and spaces
+/// included, so the fields are counted from the last `)`.
+pub fn start_ticks_from_stat(stat: &str) -> Option<u64> {
+    let (_, rest) = stat.rsplit_once(')')?;
+    // `rest` starts at field 3, `state`.
+    rest.split_whitespace().nth(22 - 3)?.parse().ok()
 }
 
 /// `/proc/<pid>/cmdline` is NUL-separated; join with spaces.
@@ -210,6 +224,14 @@ impl RealProc {
 }
 
 impl ProcSource for RealProc {
+    fn start_boot_ns(&self, pid: u32) -> Option<u64> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let ticks = start_ticks_from_stat(&stat)?;
+        // SAFETY: sysconf has no preconditions.
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        let hz = u64::try_from(hz).ok().filter(|h| *h > 0)?;
+        Some(ticks.saturating_mul(1_000_000_000 / hz))
+    }
     fn read(&self, pid: u32) -> Option<Proc> {
         use std::os::unix::fs::MetadataExt;
         let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
@@ -324,6 +346,8 @@ pub struct FakeProc {
     pub exes: HashMap<u32, String>,
     /// path -> the file it names, for `is_file`.
     pub files: HashMap<String, sentinel_common::wire::FileId>,
+    /// pid -> when it started, for `start_boot_ns`.
+    pub starts: HashMap<u32, u64>,
 }
 
 impl FakeProc {
@@ -353,11 +377,48 @@ impl ProcSource for FakeProc {
     fn is_on(&self, path: &str, fs: &sentinel_common::wire::FsId) -> bool {
         self.files.get(path).map(|f| f.fs()) == Some(*fs)
     }
+    fn start_boot_ns(&self, pid: u32) -> Option<u64> {
+        self.starts.get(&pid).copied()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_start_time_is_field_22_counted_past_the_command_name() {
+        let tail = "S 1 2 2 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 98765 1000 50";
+        for comm in [
+            "bash",
+            "a) b (c",
+            "x)",
+            ") 7 7 7 7 7 7 7 7 7 7 7 7 7 7 7 7 7 7 7 7 (",
+        ] {
+            let line = format!("4242 ({comm}) {tail}\n");
+            assert_eq!(start_ticks_from_stat(&line), Some(98765), "{line}");
+        }
+        assert_eq!(start_ticks_from_stat("4242 (bash) S 1 2"), None);
+        assert_eq!(start_ticks_from_stat(""), None);
+    }
+
+    /// This process started after boot and before now, on the clock the
+    /// kernel's events are compared to.
+    #[test]
+    fn our_own_start_is_read_on_the_boot_clock() {
+        let start = RealProc
+            .start_boot_ns(std::process::id())
+            .expect("our own stat is readable");
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: a valid out-pointer.
+        unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
+        let now = ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64;
+        assert!(start > 0 && start <= now, "start {start}, now {now}");
+        assert!(now - start < 3_600_000_000_000, "started within the hour");
+    }
 
     #[test]
     fn unit_is_the_last_unit_like_component() {

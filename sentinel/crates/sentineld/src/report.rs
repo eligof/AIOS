@@ -131,21 +131,36 @@ impl Sink for SystemSink {
         if broadcasts(&a.severity) {
             let line = format!("\r\n{msg}\r\n");
             for t in Self::ttys() {
-                // O_NONBLOCK on both the open and the write: a terminal whose
-                // reader is gone, or whose output is stopped, would otherwise
-                // block this thread inside the event loop and start costing
-                // ring-buffer drops (spec §13). A broadcast is best effort.
-                use std::os::unix::fs::OpenOptionsExt;
-                if let Ok(mut f) = std::fs::OpenOptions::new()
-                    .write(true)
-                    .custom_flags(libc::O_NONBLOCK)
-                    .open(&t)
-                {
+                if let Ok(mut f) = open_tty(&t) {
                     let _ = f.write_all(line.as_bytes());
                 }
             }
         }
     }
+}
+
+/// The flags [`open_tty`] adds to a write-only open.
+pub const TTY_OPEN_FLAGS: i32 = libc::O_NONBLOCK | libc::O_NOCTTY;
+
+/// Open a terminal to broadcast to.
+///
+/// O_NONBLOCK on both the open and the write: a terminal whose reader is gone,
+/// or whose output is stopped, would otherwise block this thread inside the
+/// event loop and start costing ring-buffer drops (spec §13). A broadcast is
+/// best effort.
+///
+/// O_NOCTTY, and write-only: the daemon is a session leader with no
+/// controlling terminal, and a terminal it opened that way would become its
+/// controlling terminal -- a user's pty, whose master closing would hang it up
+/// and have the kernel SIGHUP the daemon past the self-guard (code scanning
+/// alert #51). Linux already declines a write-only open; O_NOCTTY says so
+/// outright.
+pub fn open_tty(path: &str) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(TTY_OPEN_FLAGS)
+        .open(path)
 }
 
 /// A sink that records instead of writing, for tests.
@@ -298,5 +313,86 @@ mod tests {
         a.process = None;
         a.message = "bad\x1b[2Jname".to_string();
         assert!(!summary(&a).contains('\x1b'));
+    }
+
+    /// Set in the child [`a_broadcast_never_gives_the_daemon_a_controlling_terminal`]
+    /// starts.
+    const CTTY_CHILD: &str = "SENTINELD_TEST_CTTY_CHILD";
+
+    /// Code scanning alert #51: systemd makes the daemon a session leader with no
+    /// controlling terminal, and the first terminal such a process opens without
+    /// O_NOCTTY becomes its controlling terminal. A user who allocates a pty and
+    /// trips a high alert would then own the daemon's terminal: closing the master
+    /// hangs it up and the kernel's SIGHUP kills the daemon, past the self-guard.
+    /// The check runs in a child made a session leader the same way.
+    #[test]
+    fn a_broadcast_never_gives_the_daemon_a_controlling_terminal() {
+        use std::os::unix::process::CommandExt;
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "report::tests::ctty_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CTTY_CHILD, "1");
+        // SAFETY: setsid is async-signal-safe; the child has no other threads yet.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let out = cmd.output().expect("spawn the child");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "{text}");
+        assert!(text.contains("1 passed"), "the child ran the check: {text}");
+    }
+
+    /// The child half of the test above; passes trivially when run on its own.
+    #[test]
+    fn ctty_child() {
+        if std::env::var_os(CTTY_CHILD).is_none() {
+            return;
+        }
+        // SAFETY: plain libc calls on a pty this test owns; ptsname_r gets a
+        // buffer of the length it is told.
+        let slave = unsafe {
+            let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+            assert!(
+                master >= 0,
+                "posix_openpt: {}",
+                std::io::Error::last_os_error()
+            );
+            assert_eq!(libc::grantpt(master), 0);
+            assert_eq!(libc::unlockpt(master), 0);
+            let mut buf = [0 as libc::c_char; 64];
+            assert_eq!(libc::ptsname_r(master, buf.as_mut_ptr(), buf.len()), 0);
+            std::ffi::CStr::from_ptr(buf.as_ptr())
+                .to_string_lossy()
+                .into_owned()
+        };
+        // The broadcast's own open, then the same flags on a read-write open,
+        // which Linux would otherwise make the controlling terminal: the
+        // second shows O_NOCTTY is what holds.
+        use std::os::unix::fs::OpenOptionsExt;
+        let _w = open_tty(&slave).expect("open the pty slave");
+        let _rw = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(TTY_OPEN_FLAGS)
+            .open(&slave)
+            .expect("open the pty slave read-write");
+        let ctty = std::fs::OpenOptions::new().write(true).open("/dev/tty");
+        assert!(
+            ctty.is_err(),
+            "opening {slave} made it this session's controlling terminal"
+        );
     }
 }

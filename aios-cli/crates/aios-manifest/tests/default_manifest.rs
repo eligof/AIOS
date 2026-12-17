@@ -148,6 +148,13 @@ fn default_home_manages_autostart_vectors() {
         (".zprofile", "home/tester/zprofile"),
         (".zlogin", "home/tester/zlogin"),
         (".zlogout", "home/tester/zlogout"),
+        // zsh runs `<file>.zwc` in place of a startup file it is no older than
+        // (code scanning alert #53): each is pinned to an empty, read-only file.
+        (".zshenv.zwc", "home/tester/zwc-empty"),
+        (".zprofile.zwc", "home/tester/zwc-empty"),
+        (".zshrc.zwc", "home/tester/zwc-empty"),
+        (".zlogin.zwc", "home/tester/zwc-empty"),
+        (".zlogout.zwc", "home/tester/zwc-empty"),
         (".profile", "home/tester/profile"),
         (".bashrc", "home/tester/bashrc"),
         (".bash_profile", "home/tester/bash_profile"),

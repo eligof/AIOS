@@ -1,7 +1,12 @@
 //! DNS-tunnel detector: high-entropy labels or a high rate of unique
 //! subdomains under one registered domain (§5.4). Pure; clock passed in.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::hash_map::RandomState;
+use std::collections::HashMap;
+use std::hash::BuildHasher;
+
+/// How long a subdomain counts toward the rate trigger.
+const RATE_WINDOW_MS: u64 = 60_000;
 
 #[derive(Debug, Clone)]
 pub struct DnsTunnelConfig {
@@ -38,7 +43,12 @@ pub struct DnsHit {
 
 #[derive(Default)]
 struct DomainState {
-    recent: VecDeque<(u64, String)>,
+    /// Each subdomain queried in the last minute, as a keyed hash, and when it
+    /// was last queried. At most `unique_per_min + 1` of them: one more than
+    /// the threshold is all the rate trigger needs to know, so a flood of
+    /// queries costs O(threshold) each, whatever came before (code scanning
+    /// alert #55).
+    seen: HashMap<u64, u64>,
     last_seen: u64,
     last_fired: Option<u64>,
 }
@@ -46,6 +56,8 @@ struct DomainState {
 pub struct DnsTunnel {
     cfg: DnsTunnelConfig,
     domains: HashMap<String, DomainState>,
+    /// Keyed per process, so no one can choose names that collide.
+    hasher: RandomState,
 }
 
 impl DnsTunnel {
@@ -53,6 +65,7 @@ impl DnsTunnel {
         DnsTunnel {
             cfg,
             domains: HashMap::new(),
+            hasher: RandomState::new(),
         }
     }
 
@@ -69,18 +82,19 @@ impl DnsTunnel {
 
         self.evict_if_needed();
         let cfg = self.cfg.clone();
+        let key = (!sub.is_empty()).then(|| self.hasher.hash_one(sub));
         let st = self.domains.entry(registered.clone()).or_default();
         st.last_seen = now_ms;
 
         // rate: distinct subdomains in the last minute
-        if !sub.is_empty() {
-            st.recent.push_back((now_ms, sub.to_string()));
-        }
-        while let Some(&(t, _)) = st.recent.front() {
-            if now_ms.saturating_sub(t) > 60_000 {
-                st.recent.pop_front();
-            } else {
-                break;
+        st.seen
+            .retain(|_, t| now_ms.saturating_sub(*t) <= RATE_WINDOW_MS);
+        if let Some(key) = key {
+            let cap = (cfg.unique_per_min as usize).saturating_add(1);
+            if let Some(t) = st.seen.get_mut(&key) {
+                *t = now_ms;
+            } else if st.seen.len() < cap {
+                st.seen.insert(key, now_ms);
             }
         }
 
@@ -106,18 +120,21 @@ impl DnsTunnel {
         }
 
         // rate trigger
-        let unique: HashSet<&str> = st.recent.iter().map(|(_, s)| s.as_str()).collect();
-        if unique.len() as u32 > cfg.unique_per_min {
+        let unique = st.seen.len() as u32;
+        if unique > cfg.unique_per_min {
             st.last_fired = Some(now_ms);
             return Some(DnsHit {
                 domain: registered,
-                reason: DnsReason::HighRate {
-                    unique: unique.len() as u32,
-                },
+                reason: DnsReason::HighRate { unique },
             });
         }
 
         None
+    }
+
+    /// How many subdomains of `domain` the rate count holds right now.
+    pub fn retained(&self, domain: &str) -> usize {
+        self.domains.get(domain).map_or(0, |st| st.seen.len())
     }
 
     fn refiring(st: &DomainState, now_ms: u64, refire_ms: u64) -> bool {

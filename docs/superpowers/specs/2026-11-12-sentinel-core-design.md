@@ -154,8 +154,8 @@ Kernel rules also emit their event with the verdict, so the alert carries full c
 
 Configured in `[sentinel.beacon]` and `[sentinel.dns_tunnel]` (§11.1). Each has a `severity` and an `action` (`alert`, `freeze` or `kill`; default `alert`).
 
-- **beacon:** per (executable, destination address, port), the intervals between connects over a sliding hour. Fires when there are at least `min_connects` (default 6) and the coefficient of variation of the intervals is at most `max_cov` (default 0.2, so up to about 20 % jitter is still periodic). `allow` lists destinations (CIDRs) and executables that are never reported (NTP, mirror checks, the resolver).
-- **dns_tunnel:** per registered domain (public-suffix aware), from the resolved monitor: labels at least `label_len` long (default 20) with Shannon entropy above `entropy` bits per character (default 3.5), or more than `unique_per_min` distinct subdomains per minute (default 30). Host-level: the alert names the domain, not a process.
+- **beacon:** per (executable, destination address, port), the intervals between connects over a sliding hour. Fires when there are at least `min_connects` (default 6) and the coefficient of variation of the intervals is at most `max_cov` (default 0.2, so up to about 20 % jitter is still periodic). `allow` lists destinations (CIDRs) and executables that are never reported (NTP, mirror checks, the resolver). A key keeps at most its latest 64 connects (`min_connects`, if larger), and a key in its refire cooldown is not re-scored, so a flood of connects to one destination costs the same per event as a handful (code scanning alert #52).
+- **dns_tunnel:** per registered domain (public-suffix aware), from the resolved monitor: labels at least `label_len` long (default 20) with Shannon entropy above `entropy` bits per character (default 3.5), or more than `unique_per_min` distinct subdomains per minute (default 30). Host-level: the alert names the domain, not a process. A domain holds each subdomain once, as a per-process keyed hash with its last query time, and at most `unique_per_min + 1` of them -- one past the threshold is all the trigger needs -- so a query costs O(threshold) however many came before (code scanning alert #55).
 
 ### 5.5 Default rule pack
 
@@ -183,7 +183,7 @@ Shipped in the default manifest as `sentinel/rules/default.toml` (copied by the 
 ## 6. Actions
 
 - **deny:** the LSM hook returns `-EPERM`. The event carries the verdict and becomes an alert with `outcome = "denied"`.
-- **freeze:** `sentineld` takes the process and all its descendants from the process table, creates `/sys/fs/cgroup/aios-sentinel.slice/q-<alert-id>/`, writes each pid to its `cgroup.procs`, rescans until no new descendant appears, and sets `cgroup.freeze = 1`. The cgroup id goes into the `quarantine` map: LSM `socket_connect` and `socket_sendmsg` deny for it, and its existing TCP and UDP sockets are destroyed (`bpf_sock_destroy` from a socket iterator). The original cgroup of each process is recorded. A sibling process can't thaw it, unlike `SIGSTOP`.
+- **freeze:** `sentineld` takes the process and all its descendants from the process table, creates `/sys/fs/cgroup/aios-sentinel.slice/q-<alert-id>/`, writes each pid to its `cgroup.procs`, rescans until no new descendant appears, and sets `cgroup.freeze = 1`. The cgroup id goes into the `quarantine` map: LSM `socket_connect` and `socket_sendmsg` deny for it, and its existing TCP and UDP sockets are destroyed (`bpf_sock_destroy` from a socket iterator). The original cgroup of each process is recorded. A sibling process can't thaw it, unlike `SIGSTOP`. The table is as of the triggering event, so a pid in it whose process has since exited may belong to another by the time the freeze runs: a pid whose current process started (`/proc/<pid>/stat` field 22, on `CLOCK_BOOTTIME`) after the event is left alone (code scanning alert #54).
 - **kill:** the same move, then `cgroup.kill = 1`, which kills the tree atomically even while it forks.
 - **release** (`sentinel quarantine release <id>`, root): unfreeze, remove from the `quarantine` map, move the processes back to their recorded cgroups. **kill** (`sentinel quarantine kill <id>`): `cgroup.kill = 1`.
 - **Never acted on:** PID 1, `sentineld`, `systemd-journald`, kernel threads, and units matching `never_act_on`. A rule that hits one alerts with `outcome = "suppressed"`. `never_act_on` matches only a unit of the system manager: the first non-slice unit on the process's cgroup path, with no unit below it (code scanning alert #1). Whoever owns a delegated tree names what is in it, so `systemd-evil.service` under `user@1000.service`, or `systemd-logind.service` inside a container's tree, is acted on like any process. `unit` in alerts and rules is still the last unit on the path.
@@ -238,7 +238,7 @@ Every refusal is a critical alert with the actor's process tree. The unit adds `
 - `id` is a ULID. `hash` = SHA-256 over the record without `hash`, in canonical JSON (sorted keys, no whitespace), which includes `prev_hash`. The first record of a fresh store chains from 64 zeros.
 - Store: `/var/log/aios/sentinel/alerts.jsonl` (`/var/log` is persistent, Base ISO §2). It rotates at 64 MiB to `alerts.<n>.jsonl`, and the new file's first record chains from the old file's last hash. `sentinel verify` checks the whole chain. Self-guard keeps other writers out (§8.2).
 - Journal: each alert is also logged (`SYSLOG_IDENTIFIER=sentineld`, `PRIORITY` from severity: critical 2, high 3, medium 4, low 5, info 6, `AIOS_SENTINEL_ALERT=<id>`).
-- `high` and `critical` alerts are also written to every logged-in TTY (wall-style). The Cockpit replaces this later.
+- `high` and `critical` alerts are also written to every logged-in TTY (wall-style). The Cockpit replaces this later. Each terminal is opened write-only, non-blocking and `O_NOCTTY`: the daemon is a session leader without a controlling terminal, and must never gain one a user's pty could hang up (code scanning alert #51).
 
 ## 10. Interfaces
 
@@ -250,7 +250,7 @@ Socket `/run/aios-sentinel/io.aios.Sentinel`. The peer's credentials (`SO_PEERCR
 |---|---|---|
 | `Status` | read | Version, programs attached, heartbeat age, lockdown state and counts, rules loaded (by kind and mode), loaded generation, ring buffer drops, quarantines |
 | `ListAlerts(since?, min_severity?, limit?)`, `GetAlert(id)` | read | |
-| `WatchAlerts` | read | Streams new alerts (`more: true`); the Cockpit's feed |
+| `WatchAlerts` | read | Streams new alerts (`more: true`); the Cockpit's feed. Each subscriber has a queue of 64 alerts, shared copies, and is dropped once it is full; `wheel` peers together hold at most 16 subscribers (a 17th gets `TooManyWatchers`), root's are not counted, so it is never shut out; a stream leaves at once when it ends, a quiet one checks every 5 s that its client is still there, and a write gives up after 10 s (code scanning alert #50) |
 | `ListQuarantine` | read | |
 | `Release(id)`, `Kill(id)` | root | §6 |
 | `LoadGeneration(gen, files)` | root | §11.3 |

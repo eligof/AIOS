@@ -49,3 +49,64 @@ fn a_domain_does_not_refire_within_the_hour() {
         .observe("b8e2d6f0a4c71593e0b6d2f8a1c5074e.evil.example", 1_000)
         .is_none());
 }
+
+/// Code scanning alert #55: a flood of queries over a few subdomains keeps one entry per
+/// subdomain, not one per query, so each query costs the same however many came before.
+#[test]
+fn repeated_subdomains_are_held_once_each() {
+    let mut d = DnsTunnel::new(cfg());
+    for i in 0..10_000u64 {
+        assert!(d.observe(&format!("s{}.tun.example", i % 5), i).is_none());
+    }
+    assert_eq!(d.retained("tun.example"), 5);
+}
+
+/// Past the threshold there is nothing more to learn: a domain holds at most
+/// `unique_per_min + 1` subdomains, and still fires.
+#[test]
+fn a_domain_holds_at_most_one_more_than_the_threshold() {
+    let mut d = DnsTunnel::new(cfg());
+    let mut hits = 0;
+    for i in 0..1_000u64 {
+        if d.observe(&format!("s{i}.tun.example"), i * 10).is_some() {
+            hits += 1;
+        }
+    }
+    assert_eq!(hits, 1, "fires once, then the hour's cooldown");
+    assert!(
+        d.retained("tun.example") <= 31,
+        "{}",
+        d.retained("tun.example")
+    );
+}
+
+/// Hiding the unique names among a flood of one repeated name does not lower the count.
+#[test]
+fn uniques_among_a_flood_of_repeats_still_fire() {
+    let mut d = DnsTunnel::new(cfg());
+    let mut hit = None;
+    for i in 0..30u64 {
+        for j in 0..300u64 {
+            assert!(d.observe("www.tun.example", i * 1_000 + j).is_none());
+        }
+        hit = d.observe(&format!("s{i}.tun.example"), i * 1_000 + 500);
+    }
+    // `www` and s0..s29: 31 names, one past the threshold.
+    let h = hit.expect("rate trigger");
+    assert_eq!(h.reason, DnsReason::HighRate { unique: 31 });
+}
+
+/// A subdomain last seen more than a minute ago no longer counts.
+#[test]
+fn a_subdomain_seen_over_a_minute_ago_is_forgotten() {
+    let mut d = DnsTunnel::new(cfg());
+    for i in 0..20u64 {
+        assert!(d.observe(&format!("s{i}.tun.example"), i).is_none());
+    }
+    for i in 20..31u64 {
+        assert!(d
+            .observe(&format!("s{i}.tun.example"), 70_000 + i)
+            .is_none());
+    }
+    assert_eq!(d.retained("tun.example"), 11);
+}

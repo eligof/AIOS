@@ -108,6 +108,9 @@ impl Partial {
 /// `src` is read for the rescan: a process that forked while its siblings were
 /// being moved is in `/proc` but not in `table`, which is a snapshot taken
 /// before the move began.
+///
+/// `born_by_ns` is when the triggering event happened, in `CLOCK_BOOTTIME`
+/// ns: every process the table holds for the tree had started by then.
 pub fn freeze(
     k: &mut dyn Kernel,
     table: &Table,
@@ -115,6 +118,7 @@ pub fn freeze(
     alert_id: &str,
     root_pid: u32,
     kill: bool,
+    born_by_ns: u64,
 ) -> Result<Quarantine, KernelError> {
     let cgroup = format!("{QUARANTINE_SLICE}/q-{alert_id}");
     let cgroup_id = k.cgroup_create(&cgroup)?;
@@ -128,7 +132,7 @@ pub fn freeze(
         mapped: false,
     };
 
-    match take_tree(k, table, src, root_pid, kill, &mut st) {
+    match take_tree(k, table, src, root_pid, kill, born_by_ns, &mut st) {
         Ok(()) => Ok(Quarantine {
             alert_id: alert_id.to_string(),
             cgroup: st.cgroup,
@@ -154,9 +158,18 @@ fn take_tree(
     src: &dyn ProcSource,
     root_pid: u32,
     kill: bool,
+    born_by_ns: u64,
     st: &mut Partial,
 ) -> Result<(), KernelError> {
     for pid in table.descendants(root_pid) {
+        // The table is as of the triggering event; a pid in it that has since
+        // gone to a process started after that event is someone else's, so
+        // moving it by number would freeze -- or kill -- an unrelated process
+        // (code scanning alert #54). An unreadable start means the pid is gone
+        // and `attach` skips it anyway.
+        if src.start_boot_ns(pid).is_some_and(|s| s > born_by_ns) {
+            continue;
+        }
         attach(k, st, pid)?;
     }
 
@@ -334,7 +347,7 @@ mod tests {
     #[test]
     fn freeze_moves_the_whole_tree_then_freezes_then_cuts_the_network() {
         let (t, mut k, src) = setup();
-        let q = freeze(&mut k, &t, &src, "A1", 200, false).expect("freeze succeeds");
+        let q = freeze(&mut k, &t, &src, "A1", 200, false, u64::MAX).expect("freeze succeeds");
         assert_eq!(q.cgroup, "/sys/fs/cgroup/aios-sentinel.slice/q-A1");
         let mut pids = q.pids.clone();
         pids.sort_unstable();
@@ -365,7 +378,7 @@ mod tests {
     #[test]
     fn freeze_records_the_original_cgroup_of_each_process() {
         let (t, mut k, src) = setup();
-        let q = freeze(&mut k, &t, &src, "A1", 200, false).unwrap();
+        let q = freeze(&mut k, &t, &src, "A1", 200, false, u64::MAX).unwrap();
         assert_eq!(
             q.original.get(&200).map(String::as_str),
             Some("/user.slice/session-2.scope")
@@ -376,7 +389,7 @@ mod tests {
     #[test]
     fn kill_freezes_first_then_kills() {
         let (t, mut k, src) = setup();
-        let q = freeze(&mut k, &t, &src, "A2", 200, true).unwrap();
+        let q = freeze(&mut k, &t, &src, "A2", 200, true, u64::MAX).unwrap();
         let ops = ops(&k);
         let freeze_at = ops.iter().position(|o| *o == "cgroup_freeze").unwrap();
         let kill_at = ops.iter().position(|o| *o == "cgroup_kill").unwrap();
@@ -384,12 +397,49 @@ mod tests {
         assert!(k.killed.contains(&q.cgroup));
     }
 
+    /// Code scanning alert #54: the table is as of the triggering event, and a
+    /// pid in it may since have exited and been given to another process. One
+    /// that started after the event is not the process the rule judged, and is
+    /// left alone.
+    #[test]
+    fn a_table_pid_now_held_by_a_process_born_after_the_trigger_is_left_alone() {
+        let (t, mut k, mut src) = setup();
+        // 201 exited after the event; its pid now belongs to an unrelated
+        // process, a child of pid 1, started after it.
+        src.add(p(201, 1));
+        src.starts.insert(200, 5_000);
+        src.starts.insert(201, 9_000);
+        let q = freeze(&mut k, &t, &src, "R1", 200, false, 6_000).unwrap();
+        assert_eq!(q.pids, vec![200]);
+        assert!(
+            !k.calls
+                .iter()
+                .any(|c| c.starts_with("cgroup_attach") && c.ends_with(" 201")),
+            "{:?}",
+            k.calls
+        );
+    }
+
+    /// A process that started by the event's time, to the tick, is the one the
+    /// table holds.
+    #[test]
+    fn a_table_pid_born_by_the_trigger_is_taken() {
+        let (t, mut k, mut src) = setup();
+        src.starts.insert(200, 5_000);
+        src.starts.insert(201, 6_000);
+        let mut pids = freeze(&mut k, &t, &src, "R2", 200, false, 6_000)
+            .unwrap()
+            .pids;
+        pids.sort_unstable();
+        assert_eq!(pids, vec![200, 201]);
+    }
+
     #[test]
     fn a_failed_freeze_reports_the_error_and_leaves_nothing_quarantined() {
         let (t, mut k, src) = setup();
         k.fail_on
             .insert("cgroup_freeze /sys/fs/cgroup/aios-sentinel.slice/q-A3 on".to_string());
-        let e = freeze(&mut k, &t, &src, "A3", 200, false).unwrap_err();
+        let e = freeze(&mut k, &t, &src, "A3", 200, false, u64::MAX).unwrap_err();
         assert!(e.to_string().contains("cgroup_freeze"), "error was {e}");
         assert!(
             k.quarantined.is_empty(),
@@ -402,7 +452,7 @@ mod tests {
         let (t, mut k, src) = setup();
         let cgroup = "/sys/fs/cgroup/aios-sentinel.slice/q-A3b";
         k.fail_on.insert(format!("cgroup_freeze {cgroup} on"));
-        freeze(&mut k, &t, &src, "A3b", 200, false).unwrap_err();
+        freeze(&mut k, &t, &src, "A3b", 200, false, u64::MAX).unwrap_err();
         // Spec §6: the process is then neither frozen nor killed -- and not
         // left sitting in a cgroup nothing holds a record of either.
         for pid in [200u32, 201] {
@@ -423,7 +473,7 @@ mod tests {
         let (t, mut k, src) = setup();
         // Every process in the tree is already gone, so none has a cgroup.
         k.pid_cgroups.clear();
-        let e = freeze(&mut k, &t, &src, "A3c", 200, false).unwrap_err();
+        let e = freeze(&mut k, &t, &src, "A3c", 200, false, u64::MAX).unwrap_err();
         assert!(e.to_string().contains("200"), "error was {e}");
         assert!(k.frozen.is_empty(), "nothing was frozen");
         assert!(k
@@ -447,7 +497,7 @@ mod tests {
             extras: vec![p(202, 201), p(203, 202)],
             scans: std::cell::Cell::new(0),
         };
-        let q = freeze(&mut k, &t, &src, "A7", 200, false).unwrap();
+        let q = freeze(&mut k, &t, &src, "A7", 200, false, u64::MAX).unwrap();
         let mut pids = q.pids.clone();
         pids.sort_unstable();
         assert_eq!(
@@ -471,7 +521,7 @@ mod tests {
         base.add(p(300, 1));
         k.pid_cgroups
             .insert(300, "/user.slice/session-2.scope".to_string());
-        let q = freeze(&mut k, &t, &base, "A8", 200, false).unwrap();
+        let q = freeze(&mut k, &t, &base, "A8", 200, false, u64::MAX).unwrap();
         assert!(
             !q.pids.contains(&300),
             "an unrelated process must not be quarantined: {:?}",
@@ -482,7 +532,7 @@ mod tests {
     #[test]
     fn release_unfreezes_restores_cgroups_and_clears_the_map() {
         let (t, mut k, src) = setup();
-        let q = freeze(&mut k, &t, &src, "A4", 200, false).unwrap();
+        let q = freeze(&mut k, &t, &src, "A4", 200, false, u64::MAX).unwrap();
         k.cgroup_pids.insert(q.cgroup.clone(), q.pids.clone());
         k.calls.clear();
         release(&mut k, &q).expect("release succeeds");
@@ -500,7 +550,7 @@ mod tests {
     #[test]
     fn release_moves_only_the_recorded_processes_the_quarantine_still_holds() {
         let (t, mut k, src) = setup();
-        let q = freeze(&mut k, &t, &src, "A5", 200, false).unwrap();
+        let q = freeze(&mut k, &t, &src, "A5", 200, false, u64::MAX).unwrap();
         assert_eq!(q.pids, vec![200, 201]);
         // 200's owner killed it in the freezer; its pid may now name an
         // unrelated process anywhere. The quarantine holds 201 only.
@@ -525,7 +575,7 @@ mod tests {
     #[test]
     fn kill_quarantine_kills_an_existing_quarantine() {
         let (t, mut k, src) = setup();
-        let q = freeze(&mut k, &t, &src, "A5", 200, false).unwrap();
+        let q = freeze(&mut k, &t, &src, "A5", 200, false, u64::MAX).unwrap();
         k.calls.clear();
         kill_quarantine(&mut k, &q).expect("kill succeeds");
         assert!(k.killed.contains(&q.cgroup));
@@ -535,7 +585,7 @@ mod tests {
     fn the_registry_tracks_and_drops_quarantines() {
         let (t, mut k, src) = setup();
         let mut reg = Registry::default();
-        let q = freeze(&mut k, &t, &src, "A6", 200, false).unwrap();
+        let q = freeze(&mut k, &t, &src, "A6", 200, false, u64::MAX).unwrap();
         reg.insert(q);
         assert_eq!(reg.list().len(), 1);
         assert!(reg.get("A6").is_some());
@@ -572,7 +622,7 @@ mod tests {
     #[test]
     fn a_quarantine_holds_a_service_when_any_process_came_from_one() {
         let (t, mut k, src) = setup();
-        let mut q = freeze(&mut k, &t, &src, "S1", 200, false).unwrap();
+        let mut q = freeze(&mut k, &t, &src, "S1", 200, false, u64::MAX).unwrap();
         assert!(!q.holds_a_service(), "both came from session-2.scope");
         q.original
             .insert(201, "/sys/fs/cgroup/system.slice/foo.service".to_string());
@@ -584,7 +634,7 @@ mod tests {
     #[test]
     fn a_quarantine_round_trips_as_its_record() {
         let (t, mut k, src) = setup();
-        let mut q = freeze(&mut k, &t, &src, "S2", 200, false).unwrap();
+        let mut q = freeze(&mut k, &t, &src, "S2", 200, false, u64::MAX).unwrap();
         q.frozen_at_ns = 5;
         q.deadline_ns = Some(30_000_000_005);
         let text = serde_json::to_string(&q).unwrap();

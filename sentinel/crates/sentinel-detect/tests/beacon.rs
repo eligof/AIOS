@@ -73,3 +73,36 @@ fn a_wall_clock_that_steps_back_does_not_panic() {
         let _ = b.observe("/tmp/implant", "203.0.113.5", 443, t);
     }
 }
+
+/// Code scanning alert #52: one key's history is capped, so a flood of connects to one
+/// destination costs the same per event as a handful, not a scan of the whole hour.
+#[test]
+fn one_key_keeps_at_most_max_samples_connects() {
+    let mut b = Beacon::new(BeaconConfig {
+        refire_ms: 0,
+        ..cfg()
+    });
+    let mut last = None;
+    for i in 0..1_000u64 {
+        if let Some(h) = b.observe("/tmp/implant", "203.0.113.5", 443, i * 1_000) {
+            last = Some(h);
+        }
+    }
+    let h = last.expect("still periodic, still fires");
+    assert_eq!(h.count as usize, sentinel_detect::beacon::MAX_SAMPLES);
+}
+
+/// A `min_connects` above the cap still fires: the cap never holds fewer than that.
+#[test]
+fn a_min_connects_above_the_cap_still_fires() {
+    let n = sentinel_detect::beacon::MAX_SAMPLES as u32 + 10;
+    let mut b = Beacon::new(BeaconConfig {
+        min_connects: n,
+        ..cfg()
+    });
+    let mut hit = None;
+    for i in 0..u64::from(n) {
+        hit = b.observe("/tmp/implant", "203.0.113.5", 443, i * 1_000);
+    }
+    assert_eq!(hit.expect("fires at min_connects").count, n);
+}

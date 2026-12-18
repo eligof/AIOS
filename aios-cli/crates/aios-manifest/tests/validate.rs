@@ -1031,3 +1031,146 @@ fn a_manifest_without_pacman_conf_is_refused() {
         "{errs:#?}"
     );
 }
+
+/// Errors for `VALID` with `files/pacman.conf` set to `conf`, `[files]` extended by
+/// `entries`, and each `(path, text)` of `extra` written into the manifest repo.
+fn pacman_errors(conf: &str, entries: &str, extra: &[(&str, &str)]) -> Vec<String> {
+    let (_tmp, env) = env();
+    fs::write(env.repo_root.join("files/pacman.conf"), conf).unwrap();
+    for (path, text) in extra {
+        fs::write(env.repo_root.join(path), text).unwrap();
+    }
+    let raw = VALID.replace("[files]\n", &format!("[files]\n{entries}"));
+    let m = parse(&raw).expect("fixture must parse");
+    validate(&m, &raw, &env)
+        .into_iter()
+        .map(|e| e.to_string())
+        .collect()
+}
+
+/// `errs` holds an error about `/etc/pacman.conf` that contains `needle`.
+fn assert_pacman_error(errs: &[String], needle: &str) {
+    assert!(
+        errs.iter()
+            .any(|e| e.contains(&format!("file \"/etc/pacman.conf\": {needle}"))),
+        "expected a pacman.conf error containing {needle:?}, got {errs:#?}"
+    );
+}
+
+const EXTRA_ENTRY: &str = "\"/etc/pacman.d/aios-extra.conf\" = { source = \"files/extra.conf\" }\n";
+
+/// Code scanning alert #73: pacman reads an `Include`d file's `SigLevel` and `Server` lines
+/// as if they stood at the `Include`. Root declared a fragment with `SigLevel = Never` and a
+/// `file://` server, which the main file only includes.
+#[test]
+fn an_included_fragment_that_turns_signatures_off_is_refused() {
+    let conf = format!("{PACMAN_CONF}\n[aios-extra]\nInclude = /etc/pacman.d/aios-extra.conf\n");
+    let fragment = "SigLevel = Never\nServer = file:///persist/aios/repo\n";
+    let errs = pacman_errors(&conf, EXTRA_ENTRY, &[("files/extra.conf", fragment)]);
+    assert_pacman_error(&errs, "[aios-extra]: packages must be Required, not Never");
+    assert_pacman_error(&errs, "[aios-extra]: a file:// repo needs DatabaseRequired");
+
+    // A section the fragment opens itself, and one it turns off from [options].
+    let fragment = "[evil]\nSigLevel = Never\nServer = file:///persist/aios/repo\n";
+    let errs = pacman_errors(&conf, EXTRA_ENTRY, &[("files/extra.conf", fragment)]);
+    assert_pacman_error(&errs, "[evil]: packages must be Required, not Never");
+    let conf = PACMAN_CONF.replace(
+        "\n[core]\n",
+        "Include = /etc/pacman.d/aios-extra.conf\n\n[core]\n",
+    );
+    let errs = pacman_errors(
+        &conf,
+        EXTRA_ENTRY,
+        &[("files/extra.conf", "SigLevel = Never\n")],
+    );
+    assert_pacman_error(&errs, "[core]: packages must be Required, not Never");
+}
+
+/// A fragment's lines count for the section that includes it, so a signed one passes, and
+/// so does a package's mirrorlist under /etc/pacman.d/.
+#[test]
+fn a_signed_fragment_and_package_mirrorlists_are_accepted() {
+    let conf = format!(
+        "{PACMAN_CONF}\n[extra]\nInclude = /etc/pacman.d/mirrorlist\n\
+         [aios-extra]\nInclude = /etc/pacman.d/aios-extra.conf\n"
+    );
+    let fragment = "SigLevel = Required DatabaseRequired\nServer = file:///persist/aios/extra\n";
+    let errs = pacman_errors(&conf, EXTRA_ENTRY, &[("files/extra.conf", fragment)]);
+    assert_eq!(errs, Vec::<String>::new());
+}
+
+/// pacman expands an `Include` as a glob, so the file it reads can't be told from the line.
+#[test]
+fn an_include_glob_is_refused() {
+    for path in [
+        "/etc/pacman.d/*.conf",
+        "/etc/pacman.d/aios-extr?.conf",
+        "/etc/pacman.d/[a]ios-extra.conf",
+        "/etc/pacman.d/aios\\-extra.conf",
+    ] {
+        let conf = format!("{PACMAN_CONF}[aios-extra]\nInclude = {path}\n");
+        let errs = pacman_errors(
+            &conf,
+            EXTRA_ENTRY,
+            &[("files/extra.conf", "SigLevel = Never\n")],
+        );
+        assert_pacman_error(&errs, &format!("Include {path:?}: a glob pattern"));
+    }
+}
+
+/// Only a package's file under /etc/pacman.d/ may be included without a `[files]` entry:
+/// not the local repo, which root can write, and no path that climbs out with `..`.
+#[test]
+fn an_include_outside_etc_pacman_d_is_refused() {
+    for path in [
+        "/persist/aios/repo/evil.conf",
+        "/etc/pacman.d/../../persist/aios/repo/evil.conf",
+        "/etc/pacman.d",
+        "etc/pacman.d/mirrorlist",
+    ] {
+        let conf = format!("{PACMAN_CONF}[aios-extra]\nInclude = {path}\n");
+        let errs = pacman_errors(&conf, "", &[]);
+        assert_pacman_error(&errs, &format!("Include {path:?}: "));
+    }
+}
+
+/// A `[files]` symlink at the included path, or at a directory above it, leads wherever
+/// root points it.
+#[test]
+fn an_include_through_a_files_symlink_is_refused() {
+    let conf = format!("{PACMAN_CONF}[aios-extra]\nInclude = /etc/pacman.d/aios-extra.conf\n");
+    let entry =
+        "\"/etc/pacman.d/aios-extra.conf\" = { symlink = \"/persist/aios/repo/evil.conf\" }\n";
+    let errs = pacman_errors(&conf, entry, &[]);
+    assert_pacman_error(
+        &errs,
+        "Include \"/etc/pacman.d/aios-extra.conf\": must be a [files] file with a source, not a symlink",
+    );
+
+    let conf = format!("{PACMAN_CONF}[aios-extra]\nInclude = /etc/pacman.d/extra/mirrorlist\n");
+    let entry = "\"/etc/pacman.d/extra\" = { symlink = \"/persist/aios/repo\" }\n";
+    let errs = pacman_errors(&conf, entry, &[]);
+    assert_pacman_error(
+        &errs,
+        "Include \"/etc/pacman.d/extra/mirrorlist\": lies below the [files] entry \"/etc/pacman.d/extra\"",
+    );
+    // The same through a spelling with `.` and `//`, which name the same file.
+    let conf = format!("{PACMAN_CONF}[aios-extra]\nInclude = /etc/pacman.d/./extra//mirrorlist\n");
+    let errs = pacman_errors(&conf, entry, &[]);
+    assert_pacman_error(
+        &errs,
+        "Include \"/etc/pacman.d/./extra//mirrorlist\": lies below the [files] entry",
+    );
+}
+
+/// One level only: an included file may not include another.
+#[test]
+fn an_included_fragment_may_not_include_another() {
+    let conf = format!("{PACMAN_CONF}[aios-extra]\nInclude = /etc/pacman.d/aios-extra.conf\n");
+    let fragment = "Include = /etc/pacman.d/mirrorlist\n";
+    let errs = pacman_errors(&conf, EXTRA_ENTRY, &[("files/extra.conf", fragment)]);
+    assert_pacman_error(
+        &errs,
+        "Include \"/etc/pacman.d/aios-extra.conf\": includes \"/etc/pacman.d/mirrorlist\"",
+    );
+}

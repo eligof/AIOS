@@ -1,5 +1,7 @@
+use crate::pacman_conf::{self, Included};
 use crate::{
-    locate_key, locate_section, locate_value, Manifest, ManifestError, CORE_UNITS, KNOWN_KERNELS,
+    locate_key, locate_section, locate_value, FileEntry, Manifest, ManifestError, CORE_UNITS,
+    KNOWN_KERNELS,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
@@ -302,12 +304,13 @@ impl Validator<'_> {
                             ),
                         );
                     } else if is_pacman_conf(path) {
-                        // Spec 2026-12-18 §2.4 (code scanning alert #58): root can edit the
-                        // manifest, so the setting that makes the local repo's signatures
-                        // count is not left to it.
+                        // Spec 2026-12-18 §2.4 (code scanning alerts #58, #73): root can edit
+                        // the manifest, so the setting that makes the local repo's signatures
+                        // count is not left to it, in this file or in one it includes.
                         match std::fs::read_to_string(env.repo_root.join(src)) {
                             Ok(text) => {
-                                for problem in crate::siglevel::unsigned_repos(&text) {
+                                let resolve = |include: &str| included(m, env, include);
+                                for problem in pacman_conf::problems(&text, resolve) {
                                     self.err(pos, format!("file {path:?}: {problem}"));
                                 }
                             }
@@ -508,6 +511,48 @@ impl Validator<'_> {
 /// `path` names pacman.conf, compared component by component.
 fn is_pacman_conf(path: &str) -> bool {
     Path::new(path) == Path::new(PACMAN_CONF)
+}
+
+/// Where pacman finds the files packages ship for it to include, such as the mirrorlists.
+const PACMAN_D: &str = "/etc/pacman.d";
+
+/// What the plain absolute path a pacman.conf `Include`s is (code scanning alert #73). A
+/// `[files]` file is read from its source; a `[files]` symlink, at the path or at a
+/// directory above it, leads wherever root points it. A path `[files]` doesn't declare comes
+/// from a signed package, which is only trusted for the files under `/etc/pacman.d/`.
+fn included(m: &Manifest, env: &ValidationEnv, include: &str) -> Result<Included, String> {
+    let path = Path::new(include);
+    if let Some(above) = m
+        .files
+        .keys()
+        .find(|k| path.starts_with(k) && path != Path::new(k))
+    {
+        return Err(format!(
+            "lies below the [files] entry {above:?}, which decides where it leads"
+        ));
+    }
+    match m.files.iter().find(|(k, _)| path == Path::new(k)) {
+        Some((
+            _,
+            FileEntry {
+                source: Some(src),
+                symlink: None,
+                ..
+            },
+        )) => {
+            if !is_safe_relative(src) || escapes_repo(&env.repo_root, src) {
+                return Err(format!("its source {src:?} is not in the manifest repo"));
+            }
+            std::fs::read_to_string(env.repo_root.join(src))
+                .map(Included::Fragment)
+                .map_err(|e| format!("cannot read {src:?}: {e}"))
+        }
+        Some(_) => Err("must be a [files] file with a source, not a symlink".to_string()),
+        None if path.starts_with(PACMAN_D) && path != Path::new(PACMAN_D) => Ok(Included::Package),
+        None => Err(format!(
+            "neither a [files] file nor a package's file under {PACMAN_D}/"
+        )),
+    }
 }
 
 /// True if `repo_root/src` resolves (through symlinks) to somewhere outside `repo_root`.

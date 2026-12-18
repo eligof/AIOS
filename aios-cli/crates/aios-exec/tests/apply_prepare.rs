@@ -1,9 +1,10 @@
 mod common;
 
-use aios_exec::{check_trusted_dirs, Output, Step};
+use aios_exec::{check_trusted_dirs, generation_etc, skeleton, Output, Step};
 use common::{mkdir, Fixture, CLEANUP_MOUNTED};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 
 #[test]
 fn mounts_the_top_level_and_records_head_of_a_clean_repo() {
@@ -102,10 +103,12 @@ fn a_dirty_repo_is_committed_for_the_new_generation() {
     );
 }
 
+/// Complete or not: an image left half-built (`.NNNN.tmp`) is no generation.
 #[test]
-fn the_new_id_follows_every_generation_subvolume() {
+fn the_new_id_follows_every_generation_in_gens() {
     let mut fx = Fixture::booted();
-    mkdir(&fx.layout.subvol("@etc-gen-0011"));
+    mkdir(&fx.layout.gens().join("0011"));
+    mkdir(&fx.layout.gens().join(".0013.tmp"));
     fx.runner.respond(
         &common::git(&fx.layout.config, &["status"]),
         Output::ok(" M manifest.toml\n"),
@@ -119,20 +122,84 @@ fn the_new_id_follows_every_generation_subvolume() {
         .any(|c| c.ends_with("commit --no-verify -m 'aios: manifest for gen-0012'")));
 }
 
+/// Verified boot spec 2026-12-18 §4.2: each candidate is a new subvolume filled from the
+/// booted, verified `/usr`, never from what runtime root can write.
 #[test]
-fn snapshots_the_booted_generation_and_blank() {
+fn copies_the_booted_image_into_fresh_candidates() {
     let fx = Fixture::booted();
     fx.run().unwrap();
     assert_eq!(
-        fx.calls()[5..8],
+        fx.calls()[5..11],
         fx.expand(
             "
-            btrfs subvolume snapshot {top}/@usr-gen-0007 {top}/@usr-cand
-            btrfs subvolume snapshot {top}/@etc-gen-0007 {top}/@etc-cand
-            btrfs subvolume snapshot {top}/@blank {top}/@root-cand
+            btrfs subvolume create {top}/@usr-cand
+            cp -a -T {usr} {top}/@usr-cand
+            btrfs subvolume create {top}/@etc-cand
+            cp -a -T {usr}/lib/aios/generation/etc {top}/@etc-cand
+            btrfs subvolume create {top}/@root-cand
+            cp -a -T {usr}/lib/aios/skeleton {top}/@root-cand
             "
         )
     );
+}
+
+#[test]
+fn bootstrap_creates_empty_candidates() {
+    let fx = Fixture::fresh();
+    fx.run().unwrap();
+    assert_eq!(
+        fx.calls()[4..7],
+        fx.expand(
+            "
+            btrfs subvolume create {top}/@usr-cand
+            btrfs subvolume create {top}/@etc-cand
+            btrfs subvolume create {top}/@root-cand
+            "
+        )
+    );
+    assert!(!fx.calls().iter().any(|c| c.starts_with("cp ")));
+}
+
+#[test]
+fn stale_images_are_deleted_before_anything_else() {
+    let fx = Fixture::booted();
+    for stale in [".0005.tmp", ".0008.tmp"] {
+        mkdir(&fx.layout.gens().join(stale).join("x"));
+    }
+    fx.run().unwrap();
+    assert_eq!(
+        fx.calls()[4..9],
+        fx.expand(
+            "
+            btrfs subvolume show {top}/@gens/.0005.tmp
+            btrfs subvolume delete --recursive {top}/@gens/.0005.tmp
+            btrfs subvolume show {top}/@gens/.0008.tmp
+            btrfs subvolume delete --recursive {top}/@gens/.0008.tmp
+            mountpoint -q {cand}
+            "
+        )
+    );
+    assert!(!fx.layout.gens().join(".0005.tmp").exists());
+}
+
+/// btrfs-progs would follow the link and delete its target.
+#[test]
+fn a_symlinked_stale_image_fails_before_any_candidate_is_touched() {
+    let fx = Fixture::booted();
+    std::os::unix::fs::symlink(&fx.layout.home, fx.layout.gens().join(".0005.tmp")).unwrap();
+    mkdir(&fx.layout.subvol("@root-cand"));
+    let err = fx.run().unwrap_err();
+    assert_eq!(err.step, Step::PrepareCandidate);
+    assert_eq!(
+        err.detail,
+        format!(
+            "{} is a symlink, not a subvolume",
+            fx.layout.gens().join(".0005.tmp").display()
+        )
+    );
+    assert_eq!(fx.calls()[4..], fx.expand("umount {top}"));
+    assert!(fx.layout.subvol("@root-cand").is_dir());
+    assert!(fx.layout.home.is_dir());
 }
 
 #[test]
@@ -150,7 +217,7 @@ fn stale_candidates_are_deleted_first() {
             btrfs subvolume delete --recursive {top}/@usr-cand
             btrfs subvolume show {top}/@root-cand
             btrfs subvolume delete --recursive {top}/@root-cand
-            btrfs subvolume snapshot {top}/@usr-gen-0007 {top}/@usr-cand
+            btrfs subvolume create {top}/@usr-cand
             "
         )
     );
@@ -161,7 +228,7 @@ fn assembles_the_candidate_root() {
     let fx = Fixture::booted();
     fx.run().unwrap();
     assert_eq!(
-        fx.calls()[8..14],
+        fx.calls()[11..17],
         fx.expand(
             "
             mount --bind {top}/@root-cand {cand}
@@ -341,31 +408,47 @@ fn a_failed_commit_unmounts_the_top_level() {
 }
 
 #[test]
-fn a_missing_booted_generation_fails_before_any_snapshot() {
-    let fx = Fixture::booted();
-    std::fs::remove_dir(fx.layout.subvol("@etc-gen-0007")).unwrap();
-    let err = fx.run().unwrap_err();
-    assert_eq!(err.step, Step::PrepareCandidate);
-    assert_eq!(
-        err.detail,
-        format!("{} is missing", fx.layout.subvol("@etc-gen-0007").display())
-    );
-    assert!(!fx.calls().iter().any(|c| c.contains("snapshot")));
+fn a_missing_source_fails_before_any_candidate_is_created() {
+    let sources: [fn(&Path) -> PathBuf; 3] = [skeleton, generation_etc, Path::to_path_buf];
+    for source in sources {
+        let fx = Fixture::booted();
+        let missing = source(&fx.layout.usr);
+        fs::remove_dir_all(&missing).unwrap();
+        let err = fx.run().unwrap_err();
+        assert_eq!(err.step, Step::PrepareCandidate);
+        assert_eq!(err.detail, format!("{} is missing", missing.display()));
+        assert!(!fx.calls().iter().any(|c| c.contains("subvolume create")));
+    }
 }
 
 #[test]
-fn a_failed_snapshot_deletes_the_candidates_made_so_far() {
+fn a_missing_gens_subvolume_fails_mount_top() {
+    for fx in [Fixture::booted(), Fixture::fresh()] {
+        fs::remove_dir_all(fx.layout.gens()).unwrap();
+        let err = fx.run().unwrap_err();
+        assert_eq!(err.step, Step::MountTop);
+        assert_eq!(
+            err.detail,
+            format!("{} is missing", fx.layout.gens().display())
+        );
+    }
+}
+
+#[test]
+fn a_failed_copy_deletes_the_candidates_made_so_far() {
     let mut fx = Fixture::booted();
-    let etc = fx.layout.subvol("@etc-gen-0007").display().to_string();
-    fx.runner.fail_on(&["btrfs", "subvolume", "snapshot", &etc]);
+    let etc = generation_etc(&fx.layout.usr).display().to_string();
+    fx.runner.fail_on(&["cp", "-a", "-T", &etc]);
     let err = fx.run().unwrap_err();
     assert_eq!(err.step, Step::PrepareCandidate);
     assert_eq!(
-        fx.calls_after("btrfs subvolume snapshot {top}/@etc-gen-0007"),
+        fx.calls_after("cp -a -T {usr}/lib/aios/generation/etc"),
         fx.expand(
             "
             btrfs subvolume show {top}/@usr-cand
             btrfs subvolume delete --recursive {top}/@usr-cand
+            btrfs subvolume show {top}/@etc-cand
+            btrfs subvolume delete --recursive {top}/@etc-cand
             umount {top}
             "
         )

@@ -4,6 +4,7 @@
 
 use aios_exec::StepError;
 use aios_exec::{apply, ApplyCtx, ApplyOutcome, FakeRunner, Layout, MachineFacts, Mode, Output};
+use aios_exec::{generation_etc, skeleton};
 use aios_gen::GenId;
 use aios_manifest::{parse, Manifest};
 use std::fs;
@@ -127,11 +128,16 @@ pub struct Fixture {
 }
 
 impl Fixture {
-    /// An installed machine that booted gen-7; gen-6 and gen-7 exist. Apply builds gen-8.
+    /// An installed machine that booted gen-7; gen-6 and gen-7 exist (`@gens/NNNN`, and the
+    /// `@usr-gen-N`/`@etc-gen-N` pair gc still counts). `{usr}` is gen-7's verified image.
+    /// Apply builds gen-8.
     pub fn booted() -> Fixture {
         let fx = Fixture::machine(MANIFEST, Mode::Apply { booted: BOOTED }, GenId(8));
         let l = &fx.layout;
         for gen in ["0006", "0007"] {
+            for file in ["usr.erofs", "usr.verity"] {
+                write(&l.gens().join(gen).join(file), "image", 0o644);
+            }
             mkdir(&l.subvol(&format!("@usr-gen-{gen}")));
             mkdir(&l.subvol(&format!("@etc-gen-{gen}")));
             write(
@@ -148,10 +154,17 @@ impl Fixture {
             0o644,
         );
         write(&l.cand.join("etc/old.conf"), "old\n", 0o644);
+        write(
+            &generation_etc(&l.usr).join("hostname"),
+            "nightcity\n",
+            0o644,
+        );
+        mkdir(&skeleton(&l.usr).join("var/lib"));
         fx
     }
 
-    /// An installer target: the top level holds only `@blank`. Bootstrap builds gen-1.
+    /// An installer target: the top level holds only an empty `@gens`. Bootstrap builds
+    /// gen-1.
     pub fn fresh() -> Fixture {
         let fx = Fixture::machine(MANIFEST, Mode::Bootstrap, GenId(1));
         write(
@@ -194,7 +207,7 @@ impl Fixture {
         write(&l.passwd_secret("eli"), &format!("{ELI_HASH}\n"), 0o600);
         fs::set_permissions(&l.config, fs::Permissions::from_mode(0o755)).unwrap();
         fs::set_permissions(&l.secrets, fs::Permissions::from_mode(0o700)).unwrap();
-        mkdir(&l.subvol("@blank"));
+        mkdir(&l.gens());
         mkdir(&l.home);
         mkdir(&l.esp);
         let etc = l.cand.join("etc");
@@ -218,6 +231,8 @@ impl Fixture {
             0o644,
         );
         mkdir(&modules.join("6.1.0-old/kernel"));
+        // The root skeleton aios-base ships, which the next boot starts from.
+        mkdir(&skeleton(&l.cand.join("usr")));
         write(
             &l.cand.join("usr/lib/systemd/system/bluetooth.service"),
             "[Unit]\n",
@@ -322,7 +337,7 @@ impl Fixture {
         calls
     }
 
-    /// `{top}`, `{cand}`, `{config}`, `{persist}`, `{log}`, `{home}`, `{esp}`, `{ro}`
+    /// `{top}`, `{cand}`, `{config}`, `{persist}`, `{log}`, `{home}`, `{esp}`, `{usr}`, `{ro}`
     /// (where readers mount the top level) and `{run}` (the tempdir root) replaced by
     /// their paths; `{set}` by the package set. `{git}` stands for
     /// `<GIT_ENV> GIT_CEILING_DIRECTORIES=<parent of {config}> git -C {config} <GIT_OPTIONS>`.
@@ -354,6 +369,7 @@ impl Fixture {
             ("{log}", l.log.display().to_string()),
             ("{home}", l.home.display().to_string()),
             ("{esp}", l.esp.display().to_string()),
+            ("{usr}", l.usr.display().to_string()),
             ("{run}", self.dir.path().display().to_string()),
             ("{ro}", l.ro_top().display().to_string()),
             ("{keys}", l.keys.display().to_string()),

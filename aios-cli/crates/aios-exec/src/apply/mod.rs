@@ -28,8 +28,8 @@ const CANDIDATES: [&str; 3] = [USR_CAND, ETC_CAND, ROOT_CAND];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    /// `aios apply`: snapshot the booted generation, `pacman -Syu`, then clear the
-    /// `bootctl set-default` override so the new generation boots next.
+    /// `aios apply`: copy the booted generation out of its verified image, `pacman -Syu`,
+    /// then clear the `bootctl set-default` override so the new generation boots next.
     Apply { booted: GenId },
     /// `aios bootstrap` (installer): the top level is already mounted at `layout.top`;
     /// empty candidates, `pacstrap`, a fresh keyring, gen-1. No `bootctl` call.
@@ -241,6 +241,16 @@ impl Run<'_> {
 /// `mkdir -p`.
 fn mkdir(path: &Path) -> Result<(), ExecError> {
     fs::create_dir_all(path).map_err(|e| ExecError::io(path, e))
+}
+
+/// `cp -a -T SRC DST`: DST (an empty directory, or nothing) becomes a copy of the tree SRC,
+/// with owners, modes, links, timestamps and xattrs kept (verified boot spec 2026-12-18 §4.2).
+fn copy_tree(runner: &dyn CommandRunner, src: &Path, dst: &Path) -> Result<(), ExecError> {
+    let cmd = Cmd::new("cp")
+        .args(["-a", "-T"])
+        .arg_path(src)
+        .arg_path(dst);
+    run_ok(runner, &cmd).map(drop)
 }
 
 /// Non-empty, trimmed lines.

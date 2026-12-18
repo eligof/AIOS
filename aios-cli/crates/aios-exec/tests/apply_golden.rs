@@ -12,9 +12,12 @@ mount --make-rprivate {top}
 {git} status --porcelain
 {git} rev-parse --short HEAD
 mountpoint -q {cand}
-btrfs subvolume snapshot {top}/@usr-gen-0007 {top}/@usr-cand
-btrfs subvolume snapshot {top}/@etc-gen-0007 {top}/@etc-cand
-btrfs subvolume snapshot {top}/@blank {top}/@root-cand
+btrfs subvolume create {top}/@usr-cand
+cp -a -T {usr} {top}/@usr-cand
+btrfs subvolume create {top}/@etc-cand
+cp -a -T {usr}/lib/aios/generation/etc {top}/@etc-cand
+btrfs subvolume create {top}/@root-cand
+cp -a -T {usr}/lib/aios/skeleton {top}/@root-cand
 mount --bind {top}/@root-cand {cand}
 mount --bind {top}/@usr-cand {cand}/usr
 mount --bind {top}/@etc-cand {cand}/etc
@@ -234,7 +237,7 @@ fn the_new_generation_lands_on_disk_and_on_the_esp() {
 fn bootstrap_on_a_target_with_generations_is_refused_and_left_alone() {
     // Someone's installed system, maybe in the middle of its own apply.
     let fx = Fixture::fresh();
-    for name in ["@usr-gen-0001", "@usr-cand", "@etc-cand", "@root-cand"] {
+    for name in ["@gens/0001", "@usr-cand", "@etc-cand", "@root-cand"] {
         mkdir(&fx.layout.subvol(name));
     }
     let err = fx.run().unwrap_err();

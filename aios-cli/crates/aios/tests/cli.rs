@@ -229,11 +229,22 @@ impl Machine {
         self.script(&respond, fail_on);
     }
 
-    /// Make a full build possible: `@blank`, the candidate tree the package manager would
-    /// leave (accounts, kernel modules, the UKI ukify builds for gen-2), and a script that
-    /// emulates subvolumes and answers the build's queries, with `fail_on` as in `script`.
+    /// Make a full build possible: gen-1 in `@gens` and its verified `/usr` (the generation's
+    /// `/etc` and the root skeleton), the candidate tree the package manager would leave
+    /// (accounts, kernel modules, the skeleton, the UKI ukify builds for gen-2), and a script
+    /// that emulates subvolumes and answers the build's queries, with `fail_on` as in
+    /// `script`.
     fn buildable(&self, fail_on: &str) {
-        fs::create_dir_all(self.path("top/@blank")).unwrap();
+        for file in ["usr.erofs", "usr.verity"] {
+            self.write(&format!("top/@gens/0001/{file}"), "image", 0o644);
+        }
+        for dir in [
+            "usr/lib/aios/generation/etc",
+            "usr/lib/aios/skeleton",
+            "cand/usr/lib/aios/skeleton",
+        ] {
+            fs::create_dir_all(self.path(dir)).unwrap();
+        }
         self.write(
             "cand/etc/passwd",
             "root:x:0:0::/root:/usr/bin/bash\n",

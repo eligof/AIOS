@@ -1,6 +1,6 @@
-use super::{mkdir, Mode, Run, CANDIDATES, ETC_CAND, ROOT_CAND, USR_CAND};
-use crate::{btrfs, check_trusted_dirs, run_ok, Cmd, ExecError};
-use aios_gen::{next_id, parse_subvol, GenId};
+use super::{copy_tree, mkdir, Mode, Run, CANDIDATES, ETC_CAND, ROOT_CAND, USR_CAND};
+use crate::{btrfs, check_trusted_dirs, generation_etc, gens_fs, run_ok, skeleton, Cmd, ExecError};
+use aios_gen::{next_id, GenId};
 use std::path::Path;
 
 /// The empty tree of a SHA-1 repository (what `git init` makes), which git knows without
@@ -40,21 +40,17 @@ fn git(repo: &Path) -> Cmd {
 
 impl Run<'_> {
     /// Mount the top level (apply only; bootstrap gets it mounted) and pick the generation
-    /// id: max of every `@usr-gen-*`/`@etc-gen-*` + 1, or gen-1 on an empty bootstrap target.
-    /// Then make the top level private (`mount --make-rprivate`), since the candidate tree
-    /// is bound from it. A bootstrap target that already holds generations is refused
-    /// before anything is run on it.
+    /// id: the highest `@gens/NNNN`, complete or not, + 1, or gen-1 on an empty bootstrap
+    /// target (verified boot spec 2026-12-18 §4.2). Then make the top level private
+    /// (`mount --make-rprivate`), since the candidate tree is bound from it. A bootstrap
+    /// target that already holds generations is refused before anything is run on it.
     pub(super) fn mount_top(&mut self) -> Result<(), ExecError> {
         let l = self.ctx.layout;
         if let Mode::Apply { .. } = self.ctx.mode {
             btrfs::mount_top(self.ctx.runner, &l.device, &l.top, false)?;
             self.top_mounted = true;
         }
-        let ids: Vec<GenId> = btrfs::list_names(&l.top)?
-            .iter()
-            .filter_map(|name| parse_subvol(name))
-            .map(|(_, id)| id)
-            .collect();
+        let ids = gens_fs::list_gen_names(l)?;
         self.gen = match self.ctx.mode {
             Mode::Bootstrap if !ids.is_empty() => {
                 return Err(ExecError(format!(
@@ -100,13 +96,22 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Unmount a candidate tree left mounted by a run that crashed earlier in this boot,
-    /// delete stale candidates, then create fresh ones: snapshots of the booted generation
-    /// plus `@blank` -> `@root-cand` (apply), or three empty subvolumes (bootstrap, whose
-    /// pacstrap can't install over `@blank`'s symlinks; see `pacstrap`). `@blank` must
-    /// exist either way. From here on a failure deletes the candidates.
+    /// Delete the images an earlier apply left half-built (`@gens/.NNNN.tmp`; apply only),
+    /// unmount a candidate tree left mounted by a run that crashed earlier in this boot,
+    /// delete stale candidates, then create fresh ones (verified boot spec 2026-12-18 §4.2).
+    /// apply fills each new, empty subvolume from the booted, verified `/usr`
+    /// (`layout.usr`), never from anything runtime root can write: `@usr-cand` with `/usr`,
+    /// `@etc-cand` with the generation's `/etc` in it, `@root-cand` with the root skeleton.
+    /// All three sources must exist before anything is created. bootstrap's stay empty
+    /// (pacstrap can't install over the skeleton's symlinks; see `pacstrap`). From the
+    /// stale candidates on, a failure deletes the candidates.
     pub(super) fn prepare_candidate(&mut self) -> Result<(), ExecError> {
         let (runner, l) = (self.ctx.runner, self.ctx.layout);
+        if let Mode::Apply { .. } = self.ctx.mode {
+            for gen in gens_fs::list_image_tmps(l)? {
+                btrfs::delete_recursive(runner, &l.image_tmp(gen))?;
+            }
+        }
         self.candidates = true;
         // Counted as mounted until known otherwise, so a check that fails makes the
         // cleanup unmount before it deletes anything.
@@ -118,22 +123,22 @@ impl Run<'_> {
         for name in CANDIDATES {
             btrfs::delete_recursive(runner, &l.subvol(name))?;
         }
-        let blank = l.subvol("@blank");
-        let mut sources = vec![blank.clone()];
-        if let Mode::Apply { booted } = self.ctx.mode {
-            sources.push(l.subvol(&booted.usr_subvol()));
-            sources.push(l.subvol(&booted.etc_subvol()));
-        }
-        if let Some(missing) = sources.iter().find(|s| !s.is_dir()) {
-            return Err(ExecError(format!("{} is missing", missing.display())));
-        }
         match self.ctx.mode {
-            Mode::Apply { booted } => {
-                let usr = l.subvol(&booted.usr_subvol());
-                btrfs::snapshot(runner, &usr, &l.subvol(USR_CAND))?;
-                let etc = l.subvol(&booted.etc_subvol());
-                btrfs::snapshot(runner, &etc, &l.subvol(ETC_CAND))?;
-                btrfs::snapshot(runner, &blank, &l.subvol(ROOT_CAND))
+            Mode::Apply { .. } => {
+                let sources = [
+                    (l.usr.clone(), USR_CAND),
+                    (generation_etc(&l.usr), ETC_CAND),
+                    (skeleton(&l.usr), ROOT_CAND),
+                ];
+                if let Some((missing, _)) = sources.iter().find(|(s, _)| !s.is_dir()) {
+                    return Err(ExecError(format!("{} is missing", missing.display())));
+                }
+                for (source, name) in &sources {
+                    let cand = l.subvol(name);
+                    btrfs::create(runner, &cand)?;
+                    copy_tree(runner, source, &cand)?;
+                }
+                Ok(())
             }
             Mode::Bootstrap => {
                 for name in CANDIDATES {

@@ -148,16 +148,16 @@ fn bootstrap_creates_empty_candidates() {
     let fx = Fixture::fresh();
     fx.run().unwrap();
     assert_eq!(
-        fx.calls()[4..7],
+        fx.calls()[4..8],
         fx.expand(
             "
             btrfs subvolume create {top}/@usr-cand
             btrfs subvolume create {top}/@etc-cand
             btrfs subvolume create {top}/@root-cand
+            mount --bind {top}/@root-cand {cand}
             "
         )
     );
-    assert!(!fx.calls().iter().any(|c| c.starts_with("cp ")));
 }
 
 #[test]

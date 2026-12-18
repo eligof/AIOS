@@ -13,13 +13,30 @@ impl Run<'_> {
     /// Spec §4.3 step 8, for the default kernel (`cachyos`) and the fallback (`lts`): an
     /// initramfs (microcode comes from mkinitcpio's `microcode` hook) and a UKI.
     /// Build the UKIs with the PCR key bound read-only into the candidate, unbound again
-    /// right after, also when a build fails (spec 2026-12-18 §3.3).
+    /// right after, also when a build fails (spec 2026-12-18 §3.3), and with the cmdline
+    /// that carries the image's root hash (`write_cmdline`).
     pub(super) fn uki(&mut self) -> Result<(), ExecError> {
         mkdir(&self.build_dir())?;
+        self.write_cmdline()?;
         self.bind_pcr_key()?;
         let built = self.build_ukis();
         let unbound = self.unbind_pcr_key();
         built.and(unbound)
+    }
+
+    /// The UKIs' cmdline, `BUILD_DIR/cmdline`: the candidate's `/etc/kernel/cmdline` plus
+    /// `aios.usrhash=<root hash>` (verified boot spec 2026-12-18 §4.2). The rendered file
+    /// can't carry the hash: it sits inside the hashed image.
+    fn write_cmdline(&self) -> Result<(), ExecError> {
+        let hash = self
+            .usrhash
+            .as_deref()
+            .ok_or_else(|| ExecError::new("internal error: the image step left no root hash"))?;
+        let rendered = self.ctx.layout.cand.join("etc/kernel/cmdline");
+        let base = fs::read_to_string(&rendered).map_err(|e| ExecError::io(&rendered, e))?;
+        let path = self.build_dir().join("cmdline");
+        let line = format!("{} aios.usrhash={hash}\n", base.trim_end());
+        fs::write(&path, line).map_err(|e| ExecError::io(&path, e))
     }
 
     /// Where ukify finds the PCR key in the candidate: a bind of the unlocked keys' `pcr/`,
@@ -77,7 +94,7 @@ impl Run<'_> {
                     "build",
                     &format!("--linux=/usr/lib/modules/{version}/vmlinuz"),
                     &format!("--initrd={initrd}"),
-                    "--cmdline=@/etc/kernel/cmdline",
+                    &format!("--cmdline=@{BUILD_DIR}/cmdline"),
                     "--os-release=@/usr/lib/os-release",
                     &format!("--pcr-private-key={BUILD_DIR}/keys/tpm2-pcr-private-key.pem"),
                     &format!("--pcr-public-key={BUILD_DIR}/keys/tpm2-pcr-public-key.pem"),

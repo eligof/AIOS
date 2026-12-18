@@ -13,6 +13,7 @@ fn step_names_are_kebab_case() {
         (Step::Keyring, "keyring"),
         (Step::RenderEtc, "render-etc"),
         (Step::Services, "services"),
+        (Step::Image, "image"),
         (Step::Uki, "uki"),
         (Step::Sign, "sign"),
         (Step::EspSpace, "esp-space"),

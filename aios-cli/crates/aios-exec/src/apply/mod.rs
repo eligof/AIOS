@@ -4,6 +4,7 @@
 
 mod etc;
 mod finalize;
+mod image;
 mod packages;
 mod pkgdirs;
 mod prepare;
@@ -67,8 +68,8 @@ pub struct ApplyOutcome {
 }
 
 /// Build the next generation. On error or panic, the candidate tree is unmounted, every
-/// candidate subvolume is deleted and the top level is unmounted (best effort, logged to
-/// stderr; see `Run::cleanup`).
+/// candidate subvolume and the half-built image are deleted and the top level is unmounted
+/// (best effort, logged to stderr; see `Run::cleanup`).
 pub fn apply(ctx: &ApplyCtx) -> Result<ApplyOutcome, StepError> {
     let mut run = Run {
         ctx,
@@ -77,6 +78,8 @@ pub fn apply(ctx: &ApplyCtx) -> Result<ApplyOutcome, StepError> {
         top_mounted: false,
         cand_mounted: false,
         candidates: false,
+        image_tmp: false,
+        usrhash: None,
         ukis: Vec::new(),
         esp_tmp: Vec::new(),
         pcr_bound: false,
@@ -113,6 +116,12 @@ struct Run<'a> {
     /// The candidate subvolumes are this run's to delete. Set by `prepare-candidate`, so a
     /// target that bootstrap refuses (it holds a system, maybe mid-apply) is never touched.
     candidates: bool,
+    /// `@gens/.NNNN.tmp` is this run's to delete: the `image` step created it, and finalize
+    /// has not renamed it into place.
+    image_tmp: bool,
+    /// The root hash of the image's dm-verity tree, from `image`, for the UKI cmdline
+    /// (`aios.usrhash=`; verified boot spec 2026-12-18 §4.2).
+    usrhash: Option<String>,
     /// UKIs built in the candidate.
     ukis: Vec<UkiName>,
     /// UKI copies on the ESP not yet renamed into place.
@@ -161,6 +170,7 @@ impl Run<'_> {
         }
         self.step(Step::RenderEtc, Run::render_etc)?;
         self.step(Step::Services, Run::services)?;
+        self.step(Step::Image, Run::image)?;
         self.step(Step::Uki, Run::uki)?;
         self.step(Step::Sign, Run::sign)?;
         self.step(Step::EspSpace, Run::esp_space)?;
@@ -191,7 +201,8 @@ impl Run<'_> {
 
     /// Undo everything that is not finalized. Errors are logged, not returned. While the
     /// candidate tree is still mounted (its unmount failed), its subvolumes are kept:
-    /// `aios-root.service` deletes them at the next boot.
+    /// `aios-root.service` deletes them at the next boot. The half-built image is never
+    /// mounted, so it goes either way.
     fn cleanup(&mut self) {
         eprintln!("aios: {}", Step::Cleanup);
         let (runner, l) = (self.ctx.runner, self.ctx.layout);
@@ -223,6 +234,10 @@ impl Run<'_> {
             for name in CANDIDATES {
                 report(name, btrfs::delete_recursive(runner, &l.subvol(name)));
             }
+        }
+        if self.image_tmp {
+            let tmp = l.image_tmp(self.gen);
+            report(&self.gen.image_tmp(), btrfs::delete_recursive(runner, &tmp));
         }
         for tmp in &self.esp_tmp {
             match fs::remove_file(tmp) {

@@ -176,7 +176,13 @@ impl Layout {
 /// The generation's `/etc` inside its `/usr` image: `usr/lib/aios/generation/etc`, copied in by
 /// apply (spec 2026-12-18 §4.1).
 pub fn generation_etc(usr: &Path) -> PathBuf {
-    usr.join("lib/aios/generation/etc")
+    generation_dir(usr).join("etc")
+}
+
+/// `usr/lib/aios/generation`, which holds [`generation_etc`]: private (0700), since the copy
+/// of `/etc` holds `shadow`.
+pub(crate) fn generation_dir(usr: &Path) -> PathBuf {
+    usr.join("lib/aios/generation")
 }
 
 /// The root skeleton inside a `/usr`: `usr/lib/aios/skeleton`, shipped by `aios-base` (spec

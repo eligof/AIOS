@@ -15,6 +15,8 @@ use std::time::SystemTime;
 use tempfile::TempDir;
 
 const LUKS_UUID: &str = "0b6c2e7f-5d0a-4c2e-9a71-3f1d2c4b5a69";
+/// The root hash `veritysetup format` prints for a build's image.
+const USRHASH: &str = "4392712c1a9e0f8d7b6a5c4e3d2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f";
 
 const MANIFEST: &str = r#"[system]
 hostname = "nightcity"
@@ -272,6 +274,7 @@ impl Machine {
                                "-c", "core.fsmonitor=false", "-c", "commit.gpgsign=false",
                                "rev-parse"], "stdout": "3f9c2a1\n"}},
                     {{"argv": ["mountpoint"], "status": 32}},
+                    {{"argv": ["veritysetup", "format"], "stdout": "Root hash: {USRHASH}\n"}},
                     {{"argv": ["df"], "stdout": "Avail\n2000000000\n"}}
                 ],
                 "fail_on": {fail_on},
@@ -665,6 +668,11 @@ fn apply_builds_gen_2_and_reports_post_commit_failures_as_warnings() {
     assert!(m
         .path("esp/EFI/Linux/aios-gen-0002-cachyos+3.efi")
         .is_file());
+    let cmdline = fs::read_to_string(m.path("cand/var/tmp/aios/cmdline")).unwrap();
+    assert!(
+        cmdline.ends_with(&format!(" aios.usrhash={USRHASH}\n")),
+        "{cmdline}"
+    );
     assert!(!m.path("top/@root-cand").exists());
 }
 

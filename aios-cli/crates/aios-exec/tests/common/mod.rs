@@ -81,6 +81,25 @@ pub const KERNELS: &str = "linux-cachyos 7.3.0-4\nlinux-cachyos-lts 6.18.55-2\n"
 /// What `pacman -Qq` prints in the candidate (deliberately unsorted).
 pub const ALL_PACKAGES: &str = "zsh\nbase\nlinux-cachyos\n";
 
+/// The root hash `veritysetup format` prints for the new image.
+pub const USRHASH: &str = "4392712c1a9e0f8d7b6a5c4e3d2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f";
+
+/// What `veritysetup format DATA HASH` prints, as cryptsetup 2.7 does.
+pub fn verity_format(hash: &str) -> String {
+    format!(
+        "VERITY header information for /run/aios/top/@gens/.0008.tmp/usr.verity\n\
+         UUID:            \t2b2c9e3a-4f2e-4b8e-9c71-0d4e5f6a7b8c\n\
+         Hash type:       \t1\n\
+         Data blocks:     \t262144\n\
+         Data block size: \t4096\n\
+         Hash blocks:     \t2065\n\
+         Hash block size: \t4096\n\
+         Hash algorithm:  \tsha256\n\
+         Salt:            \t9f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0\n\
+         Root hash:      \t{hash}\n"
+    )
+}
+
 /// What sentineld answers to a `LoadGeneration` it accepts.
 pub const SENTINEL_OK: &str = r#"{"parameters":{"ok":true,"changes":["+ exec-shm"]}}"#;
 
@@ -263,6 +282,10 @@ impl Fixture {
                 &["arch-chroot", &cand, "pacman", "-Qq"],
                 Output::ok(ALL_PACKAGES),
             )
+            .respond(
+                &["veritysetup", "format"],
+                Output::ok(verity_format(USRHASH)),
+            )
             .respond(&["df"], Output::ok("     Avail\n2000000000\n"))
             .respond(&["mountpoint"], Output::failed(32, ""));
         Fixture {
@@ -422,7 +445,8 @@ pub fn git<'a>(config: &'a Path, args: &[&'a str]) -> Vec<&'a str> {
     argv
 }
 
-/// The cleanup after a failure once the candidate tree is mounted (apply mode).
+/// The cleanup after a failure once the candidate tree is mounted, before the image step
+/// (apply mode).
 pub const CLEANUP_MOUNTED: &str = "
 umount -R {cand}
 btrfs subvolume show {top}/@usr-cand
@@ -431,5 +455,19 @@ btrfs subvolume show {top}/@etc-cand
 btrfs subvolume delete --recursive {top}/@etc-cand
 btrfs subvolume show {top}/@root-cand
 btrfs subvolume delete --recursive {top}/@root-cand
+umount {top}
+";
+
+/// The cleanup after a failure once the image step created gen-8's image (apply mode).
+pub const CLEANUP_IMAGE: &str = "
+umount -R {cand}
+btrfs subvolume show {top}/@usr-cand
+btrfs subvolume delete --recursive {top}/@usr-cand
+btrfs subvolume show {top}/@etc-cand
+btrfs subvolume delete --recursive {top}/@etc-cand
+btrfs subvolume show {top}/@root-cand
+btrfs subvolume delete --recursive {top}/@root-cand
+btrfs subvolume show {top}/@gens/.0008.tmp
+btrfs subvolume delete --recursive {top}/@gens/.0008.tmp
 umount {top}
 ";

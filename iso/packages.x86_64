@@ -129,13 +129,14 @@ xl2tpd
 zsh
 
 # AIOS (spec §6.1). arch-install-scripts, btrfs-progs, cryptsetup, gptfdisk and tpm2-tools
-# are in the releng list above. The CachyOS keyring and mirrorlists are what
+# are in the releng list above. erofs-utils: aios bootstrap builds gen 1's verified image. The CachyOS keyring and mirrorlists are what
 # `aios bootstrap` needs on the live system (Phase 3 contract 7).
 aios-base
 aios-cli
 cachyos-keyring
 cachyos-mirrorlist
 cachyos-v3-mirrorlist
+erofs-utils
 git
 sbctl
 usbguard

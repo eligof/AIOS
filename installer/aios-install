@@ -40,8 +40,6 @@ LIB=${AIOS_INSTALL_LIB:-/usr/local/lib/aios-install}
 . "$LIB/cpu.sh"
 # shellcheck source=lib/manifest.sh
 . "$LIB/manifest.sh"
-# shellcheck source=lib/skeleton.sh
-. "$LIB/skeleton.sh"
 # shellcheck source=lib/secrets.sh
 . "$LIB/secrets.sh"
 # shellcheck source=lib/usbguard.sh
@@ -68,7 +66,7 @@ ESP=/efi
 KEYS=/run/aios-install/keys
 TOOLS=(wipefs sgdisk blockdev udevadm mkfs.fat cryptsetup systemd-cryptenroll mkfs.btrfs btrfs
     mount umount mountpoint lsblk findmnt env git mkpasswd gpg sbctl aios bootctl usbguard curl install
-    cp mv chown chmod openssl)
+    cp mv chown chmod openssl mkfs.erofs veritysetup)
 
 usage() {
     sed -n '2,8s/^# \{0,1\}//p' "$0"
@@ -278,11 +276,10 @@ main() {
     run_cmd mkfs.btrfs -L aios /dev/mapper/aios
     run_cmd mkdir -p "$TOP"
     mount_tracked -t btrfs -o subvolid=5,compress=zstd /dev/mapper/aios "$TOP"
-    run_cmd btrfs subvolume create "$TOP/@blank"
-    blank_skeleton "$TOP/@blank"
-    run_cmd btrfs property set -ts "$TOP/@blank" ro true
+    # @gens holds the generations' verified images (verified boot spec 2026-12-18 §4.1);
+    # the root skeleton ships in them, from aios-base.
     local sv
-    for sv in @persist @home @log; do
+    for sv in @gens @persist @home @log; do
         run_cmd btrfs subvolume create "$TOP/$sv"
     done
 

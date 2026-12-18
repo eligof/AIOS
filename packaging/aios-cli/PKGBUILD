@@ -7,7 +7,10 @@ pkgrel=1
 pkgdesc="AIOS system manager: declarative manifest, generations, rollback"
 arch=(x86_64)
 license=(GPL-3.0-or-later)
-depends=(btrfs-progs arch-install-scripts mkinitcpio systemd-ukify sbctl git whois)
+# erofs-utils, cryptsetup: mkfs.erofs and veritysetup build each generation's verified /usr
+# image (verified boot spec 2026-12-18 §4.2).
+depends=(btrfs-progs arch-install-scripts mkinitcpio systemd-ukify sbctl git whois erofs-utils
+         cryptsetup)
 makedepends=(cargo)
 # !lto: makepkg.conf's LTO flags target the C toolchain and clash with cargo's own release
 # profile. !debug: no separate -debug package and no debuginfo/strip pass, so no build

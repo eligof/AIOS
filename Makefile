@@ -32,7 +32,8 @@ BATS_FILES := tests/bats/aios-root.bats tests/bats/install-hook.bats tests/bats/
 	tests/bats/installer-config.bats tests/bats/installer-disk.bats \
 	tests/bats/installer-target.bats tests/bats/installer-keys.bats \
 	tests/bats/installer-dryrun.bats tests/bats/iso-profile.bats tests/bats/makefile.bats \
-	tests/bats/pacstrap-layout.bats tests/bats/sentinel-pkgbuild.bats tests/bats/repo-signing.bats
+	tests/bats/pacstrap-layout.bats tests/bats/sentinel-pkgbuild.bats tests/bats/repo-signing.bats \
+	tests/bats/base-pkgbuild.bats
 UNITS := initrd/aios-root.service initrd/sysroot-etc.mount base/aios-health.service \
 	packaging/aios-cli/aios-home.service \
 	packaging/aios-sentinel/aios-sentinel.service packaging/aios-sentinel/aios_sentinel.slice \

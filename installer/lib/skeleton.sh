@@ -1,5 +1,7 @@
 # shellcheck shell=bash
-# skeleton.sh: the @blank root skeleton (spec §2), cloned to @root-live at every boot.
+# skeleton.sh: the root skeleton (spec §2; verified boot spec 2026-12-18 §4.1). aios-base's
+# PKGBUILD builds it into /usr/lib/aios/skeleton, so it sits in every generation's verified
+# image, and the initrd copies it to a fresh @root-live at every boot.
 
 # skeleton_entries: one entry per line, "dir MODE PATH" or "link TARGET PATH", in creation
 # order. The modes are those of Arch's filesystem package.
@@ -29,13 +31,14 @@ link ../../usr/lib/pacman var/lib/pacman
 EOF
 }
 
-# blank_skeleton DIR: create the skeleton inside DIR (the new @blank subvolume).
-blank_skeleton() {
+# make_skeleton DIR: create the skeleton inside DIR, which must exist (the PKGBUILD's
+# $pkgdir/usr/lib/aios/skeleton).
+make_skeleton() {
     local kind arg path
     while read -r kind arg path; do
         case $kind in
-            dir) run_cmd install -d -m "$arg" "$1/$path" ;;
-            link) run_cmd ln -s "$arg" "$1/$path" ;;
+            dir) install -d -m "$arg" "$1/$path" ;;
+            link) ln -s "$arg" "$1/$path" ;;
         esac
     done < <(skeleton_entries)
 }

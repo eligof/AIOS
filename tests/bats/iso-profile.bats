@@ -55,7 +55,7 @@ unit_key() {
     [ -z "$(packages | sort | uniq -d)" ]
     for p in base linux mkinitcpio mkinitcpio-archiso edk2-shell memtest86+-efi iwd zsh \
         arch-install-scripts sbctl btrfs-progs cryptsetup gptfdisk tpm2-tools git usbguard whois \
-        aios-cli aios-base cachyos-keyring cachyos-mirrorlist cachyos-v3-mirrorlist; do
+        aios-cli aios-base cachyos-keyring cachyos-mirrorlist cachyos-v3-mirrorlist erofs-utils; do
         packages | grep -qx -- "$p" || { echo "missing $p"; return 1; }
     done
 }

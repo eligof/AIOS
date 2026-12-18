@@ -485,3 +485,27 @@ def test_09_a_second_apply_without_rebooting_succeeds_and_leaks_no_mounts(machin
     assert_no_aios_mounts(shell, "mounts left in the host namespace")
     assert "reboot to activate gen-" in shell.check("aios apply --yes --upgrade", APPLY_TIMEOUT)
     assert_no_aios_mounts(shell, "the second apply leaked mounts")
+
+
+def test_10_a_repo_signed_with_the_runtime_keyring_is_refused(machine: Machine) -> None:
+    """(i) Code scanning alert #58: root re-signs aios-local's database with pacman's master key
+    from the live /etc, which runtime root can read. Every build makes a fresh keyring that
+    does not know that key, so the apply fails at packages and no generation appears."""
+    shell = machine.shell
+    assert shell is not None
+    repo = "/persist/aios/repo"
+    before = shell.check("aios gen list")
+    shell.check(f"cp -a {repo}/aios-local.db.tar.gz.sig /root/db.sig.orig")
+    shell.check(
+        "gpg --homedir /etc/pacman.d/gnupg --batch --yes --detach-sign "
+        f"--output {repo}/aios-local.db.tar.gz.sig {repo}/aios-local.db.tar.gz"
+    )
+    # A real attacker changes the database too; a newer mtime makes pacman -Sy fetch it (and
+    # its signature) instead of keeping the copy it already verified.
+    shell.check(f"touch {repo}/aios-local.db.tar.gz")
+    result = shell.run("aios apply --yes --upgrade", APPLY_TIMEOUT)
+    shell.check(f"cp -a /root/db.sig.orig {repo}/aios-local.db.tar.gz.sig")
+    assert result.rc != 0, result.output
+    assert "step packages failed" in result.output, result.output
+    assert shell.check("aios gen list") == before
+    assert_no_aios_mounts(shell, "the refused apply leaked mounts")

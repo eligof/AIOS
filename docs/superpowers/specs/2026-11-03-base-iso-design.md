@@ -242,13 +242,14 @@ Each step aborts on failure (or panic). Abort unmounts and deletes the candidate
    - binds of `/var/cache/pacman/pkg` and `/var/log`
    - a bind of `/persist/aios/repo` at `persist/aios/repo`, so the `[aios-local]` server `file:///persist/aios/repo` resolves in the chroot (§4.6)
 4. Packages (operands always follow `--`, here and for `systemctl` and `chown`; `pacstrap` can't take one, so it relies on the manifest's ban on a leading `-`):
+   - First the keyring step (apply only; bootstrap runs it after pacstrap, below): `arch-chroot /run/aios/cand rm -rf -- /etc/pacman.d/gnupg`, `pacman-key --init`, then `pacman-key --populate` with no names, which trusts every keyring the candidate's packages ship (Arch, CachyOS and aios-local's). A generation's keyring holds pacman's local master secret key, which runtime root can read from `/etc`; a package signed with it would verify in any candidate that inherited that keyring. So every build verifies with a keyring no runtime root has seen (2026-12-18 spec §2.5, code scanning alert #58).
    - `arch-chroot /run/aios/cand pacman -Syu --needed --noconfirm -- <install set>`
    - `pacman -Rns --noconfirm -- <removed set>` (if any)
    - `pacman -D --asexplicit -- <install set>`
    - Remove orphans: `pacman -Qdtq`, piped to `pacman -Rns --noconfirm --` if non-empty.
    - Bootstrap instead runs `pacstrap -C /run/aios/aios-pacstrap.conf /run/aios/cand --dbpath=/run/aios/cand/usr/lib/pacman/ <install set>` on the host. pacstrap itself passes pacman `-b <root>/var/lib/pacman/` (unless `-P`), which beats the config's `DBPath`; the `--dbpath` after the root reaches pacman after that and wins. pacman takes `DBPath` and `HookDir` from that config as they are, not below the new root, so the config is the manifest's `pacman.conf` rewritten: `DBPath = /run/aios/cand/usr/lib/pacman/` and `HookDir = /run/aios/cand/etc/pacman.d/hooks/` right after `[options]` (added at the top if missing), replacing the manifest's own; no `LogFile`, which then defaults to the new root's `/var/log/pacman.log` (the `@log` bind); and `file:///persist/` servers pointed at the candidate's bind of the local repo. `/run/aios/cand/usr/lib/pacman` is created first. The config stays in `/run/aios` (tmpfs) for inspection.
    - While pacstrap runs, the candidate's `/etc/pacman.d/hooks/90-mkinitcpio-install.hook`, `60-mkinitcpio-remove.hook` and `zz-sbctl.hook` are symlinks to `/dev/null`, so it builds no throwaway initramfs and sbctl's hook (`sbctl sign-all`, with no keys in the candidate) can't fail. Afterwards, those the manifest's `[files]` doesn't declare are removed again.
-   - Bootstrap then runs the keyring step: `arch-chroot /run/aios/cand pacman-key --init`, then `pacman-key --populate archlinux cachyos`. pacstrap copied the live system's keyring (§6.2 step 9) into the candidate's `/etc/pacman.d/gnupg`; this makes sure it has a local master key and trusts the Arch and CachyOS keys from the keyring packages it just installed.
+   - Bootstrap then runs the keyring step: `arch-chroot /run/aios/cand rm -rf -- /etc/pacman.d/gnupg`, `pacman-key --init`, then `pacman-key --populate`. pacstrap verified with the live system's keyring (§6.2 step 9) and copied it into the candidate's `/etc/pacman.d/gnupg`; the step replaces that copy with a keyring of the new system's own, with a fresh local master key, trusting the Arch, CachyOS and aios-local keys from the keyring packages it just installed.
    - In the chroot, the same three hooks are masked through `[files]` symlinks to `/dev/null` (the default manifest declares all three), so pacman never writes `/boot` or the ESP and never runs `sbctl sign-all`, which finds no keys there (the UKIs are signed on the host, step 9).
 5. Render config into `@etc-cand`:
    - `[files]` entries, with mode, owner and symlinks. An entry with an owner is written without its setuid/setgid bits, chowned (`chown -h` in the chroot), and only then given its full mode, through a descriptor that never follows a symlink: chown clears those bits, and the file is never setuid root in between.
@@ -336,6 +337,7 @@ All system interaction goes through `CommandRunner` and `SystemProbe`, so no uni
 - `/usr/lib/aios/cmdline-hardening` (§5.3)
 - `/usr/lib/initcpio/install/aios`. It adds `aios-root.service`, `sysroot-etc.mount`, `/usr/lib/aios/initrd/aios-root.sh` and `btrfs` to the initrd, and enables both units in the initrd.
 - `/usr/lib/systemd/system/aios-health.service` and `/usr/lib/aios/aios-health.sh`
+- `/usr/share/pacman/keyrings/aios.gpg` and `aios-trusted`: the aios-local signing key as a pacman keyring (see Packaging). The PKGBUILD refuses to build without them.
 - `/usr/lib/NetworkManager/conf.d/90-aios-privacy.conf`: `wifi.cloned-mac-address=stable`, `ethernet.cloned-mac-address=stable`, `wifi.scan-rand-mac-address=yes`, `ipv6.ip6-privacy=2`.
 - `/usr/lib/systemd/resolved.conf.d/90-aios-dot.conf`: `DNS=9.9.9.9#dns.quad9.net 149.112.112.112#dns.quad9.net 1.1.1.1#cloudflare-dns.com`, `DNSOverTLS=yes`, `DNSSEC=allow-downgrade`.
 - `/usr/lib/systemd/zram-generator.conf`: `zram-size = min(ram / 2, 8192)`, `compression-algorithm = zstd`.
@@ -351,9 +353,10 @@ All system interaction goes through `CommandRunner` and `SystemProbe`, so no uni
 
 **Packaging:**
 - PKGBUILDs live in `packaging/aios-cli/` and `packaging/aios-base/`.
-- `make repo` builds them with `makepkg` (no root) and creates `build/repo/aios-local.db.tar.gz` via `repo-add`.
-- The ISO uses this repo. The installer copies it to `/persist/aios/repo`, and the installed `pacman.conf` points `[aios-local]` at `file:///persist/aios/repo`. In the candidate chroot that's a bind of the same path. `[aios-local]` is the last repo in `pacman.conf`, so a package dropped into it can never shadow a signed one. `aios-cli` and `aios-base` come only from this unsigned repo, so a runtime root compromise could persist by planting packages in `/persist/aios/repo` until follow-up #2 (repo signing) lands.
-- The repo is unsigned (`SigLevel = Optional TrustAll`) for v0.1, because it's built locally on the same machine. Signing the repo is follow-up #2.
+- `make repo` builds them with `makepkg` (no root) and creates `build/repo/aios-local.db.tar.gz` via `repo-add`. It signs every package (`makepkg --sign`) and the database (`repo-add --sign --verify`) with the repo key: an ed25519 key that `packaging/repo-key.sh` (`make repo-key`) makes once in its own GnuPG home, `AIOS_REPO_GNUPGHOME` (default `~/.local/share/aios/repo-gnupg`, outside `build/` so a clean build never rotates it). The key never reaches an installed system; its public half goes into `build/keyring/` for aios-base, and `make keys` pins its fingerprint (`AIOS_REPO_KEY`) for the installer.
+- The ISO uses this repo. The installer copies it to `/persist/aios/repo`, and the installed `pacman.conf` points `[aios-local]` at `file:///persist/aios/repo`. In the candidate chroot that's a bind of the same path. `[aios-local]` is the last repo in `pacman.conf`, so it never shadows a package from the repos above.
+- The installed `[aios-local]` is `SigLevel = Required DatabaseRequired`: runtime root can write `/persist/aios/repo`, but cannot sign. Validation refuses a manifest whose `pacman.conf` accepts an unsigned or `TrustAll` package from any repo, or an unsigned database from a `file://` repo, since root can edit the manifest too (2026-12-18 spec §2.4).
+- The ISO build reads its own `build/repo` with `SigLevel = Never` (`iso/pacman.conf.in`): the build host's keyring does not know the repo key, and even `Optional` checks a signature that exists.
 
 ## 5. Hardening
 
@@ -477,7 +480,7 @@ The renderer adds `lockdown=integrity` when `kernel.lockdown = "integrity"`, and
    - The disk's `diskseq` (`/sys/class/block/<dev>/diskseq`), model, serial and size are recorded.
    - Network: `curl -fsI` (HTTP errors fail too) to `https://geo.mirror.pkgbuild.com`, and to `cachyos.db` on the first `https` `Server` of `/etc/pacman.d/cachyos-mirrorlist`.
    - x86-64-v3 detection (`/lib/ld-linux-x86-64.so.2 --help` lists "x86-64-v3 (supported, searched)"). If v3 isn't supported, the v3 CachyOS repos are dropped from the generated `pacman.conf`.
-   - The live keyring trusts exactly the pinned CachyOS keys (step 9).
+   - The live keyring trusts exactly the pinned CachyOS keys and exactly the pinned aios-local key, `repo@aios.invalid` (step 9). The live ISO's aios-base ships that key as a pacman keyring, so `pacman-init.service` trusts it.
    - The filled-in manifest (and, without v3, the stripped `pacman.conf`), the yescrypt hash of `USER_PASSWORD` (`mkpasswd`) and the `usbguard generate-policy` output are made now and kept in memory. Steps 6 and 12 write them.
 2. Confirm the wipe:
    - It shows the recorded model, serial, size and diskseq, and `lsblk -o NAME,SIZE,FSTYPE,LABEL,MODEL <disk>`.
@@ -501,7 +504,7 @@ The renderer adds `lockdown=integrity` when `kernel.lockdown = "integrity"`, and
    - `sbctl create-keys`.
    - Then `aios bootstrap` (step 9) can sign.
 9. `aios bootstrap --target /mnt/aios-top --esp /efi --manifest /mnt/aios-top/@persist/aios/config/manifest.toml --luks-uuid <uuid>`.
-   - It takes `--luks-uuid` (from `cryptsetup luksUUID`). Its pacstrap verifies with, and copies, the live keyring. So step 1 checks that this keyring trusts exactly the CachyOS keys pinned in `installer/lib/keys.sh`, which `make keys` (part of `make iso`) generates from the build host's keyring.
+   - It takes `--luks-uuid` (from `cryptsetup luksUUID`). Its pacstrap verifies with, and copies, the live keyring. So step 1 checks that this keyring trusts exactly the CachyOS keys and the aios-local key pinned in `installer/lib/keys.sh`, which `make keys` (part of `make iso`) generates from the build host's keyring and `build/keyring/aios-trusted`.
 10. `bootctl install --esp-path=/efi`. Write `loader.conf` (`default aios-gen-*-cachyos*`, `timeout 3`, `editor no`). Sign `systemd-bootx64.efi` and `BOOTX64.EFI` with `sbctl sign -s`. With the ESP at `/efi`, the paths sbctl saves in its database (`/efi/EFI/...`, kept in `@persist`) are the ones the installed system re-signs.
 11. If `sbctl status` reports Setup Mode, run `sbctl enroll-keys --microsoft`. If that fails, the install still completes, and the summary points to `aios secureboot enroll`.
 12. Write the USBGuard rules from step 1 to `@persist/var/lib/usbguard/rules.conf` (§5.5).
@@ -586,7 +589,7 @@ AIOS/
 ## 11. Open follow-ups (tracked, not blocking v0.1)
 
 1. Signed NVIDIA modules under lockdown (§5.4).
-2. Signed `aios-local` repo.
+2. Done (code scanning alert #58): `make repo` signs the `aios-local` packages and database with a build-host key that aios-base ships as a pacman keyring; the installed system requires those signatures, validation refuses a `pacman.conf` that turns them off, and every build verifies with a fresh keyring (§4.3 step 4, §4.6; `2026-12-18-verified-boot-chain-design.md` §2).
 3. "Block USB while locked" (Cockpit).
 4. Offline install from the ISO's local repo.
 5. Managed home paths for the compositor chosen by the Cockpit, plus `~/.config/systemd/user.conf` (§4.4).

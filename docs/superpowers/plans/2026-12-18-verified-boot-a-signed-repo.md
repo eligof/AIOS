@@ -19,7 +19,7 @@ Spec: `docs/superpowers/specs/2026-12-18-verified-boot-chain-design.md` §2.
 
 Verification commands (run from the repo root):
 - `PATH=$PWD/build/hosttools/bin:$HOME/.cargo/bin:$PATH make check`
-- `PATH=$PWD/build/hosttools/root/usr/bin:$PWD/build/hosttools/bin:$HOME/.cargo/bin:$PATH make iso SUDO=` then `make e2e`
+- `PATH=$PWD/build/hosttools/bin:$PWD/build/hosttools/root/usr/bin:$HOME/.cargo/bin:$PATH make iso SUDO=` then `make e2e` (hosttools/bin first: its swtpm is the wrapper that finds its libraries)
 
 ---
 
@@ -649,7 +649,7 @@ def test_10_a_repo_signed_with_the_runtime_keyring_is_refused(machine: Machine) 
 ```
 
 - [ ] **Step 2:** `make e2e-unit` (harness lint and type checks), then build the ISO and run the full e2e:
-  - `PATH=$PWD/build/hosttools/root/usr/bin:$PWD/build/hosttools/bin:$HOME/.cargo/bin:$PATH make iso SUDO=`, then `make e2e`.
+  - `PATH=$PWD/build/hosttools/bin:$PWD/build/hosttools/root/usr/bin:$HOME/.cargo/bin:$PATH make iso SUDO=`, then `make e2e`.
   - Expected: test_e2e 10 passed, test_sentinel 24 passed.
 
 - [ ] **Step 3: Commit**: `test(e2e): a repo re-signed with the runtime keyring's master key is refused`.

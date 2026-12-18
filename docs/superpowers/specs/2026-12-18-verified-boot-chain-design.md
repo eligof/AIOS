@@ -90,8 +90,10 @@ fails, so no `aios-base` ever ships without the key.
 - **Why the check:** root can edit the manifest, and `commit-manifest` commits a dirty
   tree. Without the check, root would turn the check off and swap the packages in one
   step. The `aios` binary runs from a verified `/usr` (Part C), so the check holds.
-- The ISO build's `iso/pacman.conf.in` keeps `Optional TrustAll`. The build host builds
-  the repo itself; the threat is the installed system.
+- The ISO build's `iso/pacman.conf.in` reads its own `build/repo` with `SigLevel = Never`.
+  The build host built and signed the repo itself, and its keyring does not know the repo
+  key; even `Optional` checks a signature that is there. The threat is the installed
+  system.
 
 ### 2.5 A fresh keyring for every build
 

@@ -97,6 +97,12 @@ pub trait Kernel: Send {
     fn cgroup_remove(&mut self, path: &str) -> Result<(), KernelError>;
     fn cgroup_attach(&mut self, path: &str, pid: u32) -> Result<(), KernelError>;
     fn cgroup_freeze(&mut self, path: &str, on: bool) -> Result<(), KernelError>;
+    /// Whether `path`'s own `cgroup.freeze` is set.
+    fn cgroup_frozen(&self, path: &str) -> Result<bool, KernelError>;
+    /// Wait, at most `limit`, until every process in `path`, whose
+    /// `cgroup.freeze` was just set, is frozen (`cgroup.events` says
+    /// `frozen 1`); whether it got there.
+    fn cgroup_settle(&self, path: &str, limit: std::time::Duration) -> bool;
     fn cgroup_kill(&mut self, path: &str) -> Result<(), KernelError>;
     /// The cgroup path of a live process, recorded before a freeze so
     /// `release` can put it back (spec §6).
@@ -304,6 +310,12 @@ impl Kernel for FakeKernel {
             self.frozen.remove(path);
         }
         Ok(())
+    }
+    fn cgroup_frozen(&self, path: &str) -> Result<bool, KernelError> {
+        Ok(self.frozen.contains(path))
+    }
+    fn cgroup_settle(&self, _path: &str, _limit: std::time::Duration) -> bool {
+        true
     }
     fn cgroup_kill(&mut self, path: &str) -> Result<(), KernelError> {
         self.record(format!("cgroup_kill {path}"))?;

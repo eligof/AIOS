@@ -2909,6 +2909,27 @@ impl Kernel for RealKernel {
             .map_err(|e| KernelError(format!("cgroup_freeze {path}: {e}")))
     }
 
+    fn cgroup_frozen(&self, path: &str) -> Result<bool, KernelError> {
+        std::fs::read_to_string(format!("{path}/cgroup.freeze"))
+            .map(|v| v.trim() == "1")
+            .map_err(|e| KernelError(format!("cgroup_frozen {path}: {e}")))
+    }
+
+    fn cgroup_settle(&self, path: &str, limit: std::time::Duration) -> bool {
+        let start = std::time::Instant::now();
+        loop {
+            match std::fs::read_to_string(format!("{path}/cgroup.events")) {
+                Ok(ev) if ev.lines().any(|l| l.trim() == "frozen 1") => return true,
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+            if start.elapsed() >= limit {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     fn cgroup_kill(&mut self, path: &str) -> Result<(), KernelError> {
         std::fs::write(format!("{path}/cgroup.kill"), "1")
             .map_err(|e| KernelError(format!("cgroup_kill {path}: {e}")))

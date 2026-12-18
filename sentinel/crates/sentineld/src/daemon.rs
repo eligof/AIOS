@@ -1260,6 +1260,17 @@ impl Daemon {
 
     /// The whole hot path for one raw event.
     pub fn on_event(&mut self, ev: &RawEvent, k: &mut dyn Kernel) {
+        self.on_event_with(ev, k, &mut Vec::new);
+    }
+
+    /// [`Daemon::on_event`], with `ahead`: the forks queued behind this event
+    /// in the ring, for an action it takes (code scanning alert #81).
+    pub fn on_event_with(
+        &mut self,
+        ev: &RawEvent,
+        k: &mut dyn Kernel,
+        ahead: &mut dyn FnMut() -> Vec<action::Fork>,
+    ) {
         let now_ms = k.wall_ms();
         self.last_wall_ms = now_ms;
 
@@ -1310,7 +1321,7 @@ impl Daemon {
         if r.kind == EventKind::Connect {
             if let Some((dest, port)) = r.net.clone() {
                 if let Some(hit) = self.detectors.on_connect(&r.exe, &dest, port, now_ms) {
-                    self.raise_detector(hit, &r, now_ms, k);
+                    self.raise_detector(hit, &r, now_ms, k, ahead);
                 }
             }
         }
@@ -1326,7 +1337,7 @@ impl Daemon {
         decisions.extend(self.rules.decide(&r, &self.policy, now_ms));
         self.kernel_rules.drained(r.ts_ns);
         for d in decisions {
-            self.apply(&r, d, now_ms, k);
+            self.apply(&r, d, now_ms, k, ahead);
         }
 
         // 6. An exit is processed last, so the alert above still saw the pid.
@@ -1341,6 +1352,17 @@ impl Daemon {
     /// check record carries those. A commit handled after its pid's exit
     /// (`table::MAX_RECENT_EXITS`) raises its alerts and leaves no entry.
     pub fn on_commit(&mut self, c: &sentinel_common::wire::ExecCommit, k: &mut dyn Kernel) {
+        self.on_commit_with(c, k, &mut Vec::new);
+    }
+
+    /// [`Daemon::on_commit`], with `ahead`: the forks queued behind this
+    /// commit, for an action it takes (code scanning alert #81).
+    pub fn on_commit_with(
+        &mut self,
+        c: &sentinel_common::wire::ExecCommit,
+        k: &mut dyn Kernel,
+        ahead: &mut dyn FnMut() -> Vec<action::Fork>,
+    ) {
         let now_ms = k.wall_ms();
         self.last_wall_ms = now_ms;
         // The executable is resolved against what the table holds for the
@@ -1364,7 +1386,7 @@ impl Daemon {
         self.table.record_context(r.pid, r.detail.clone(), now_ms);
         let decisions = self.rules.decide(&r, &self.policy, now_ms);
         for d in decisions {
-            self.apply(&r, d, now_ms, k);
+            self.apply(&r, d, now_ms, k, ahead);
         }
         if exited {
             self.table.retire(r.pid);
@@ -1373,14 +1395,26 @@ impl Daemon {
 
     /// One ring record, by the ring it came from.
     pub fn on_record(&mut self, r: &crate::Record, k: &mut dyn Kernel) {
+        self.on_record_with(r, k, &mut Vec::new);
+    }
+
+    /// [`Daemon::on_record`], with `ahead`: the forks the drain finds queued
+    /// behind `r` in the ring when an action asks (code scanning alert #81).
+    pub fn on_record_with(
+        &mut self,
+        r: &crate::Record,
+        k: &mut dyn Kernel,
+        ahead: &mut dyn FnMut() -> Vec<action::Fork>,
+    ) {
         match r {
-            crate::Record::Event(ev) => self.on_event(ev, k),
-            crate::Record::Commit(c) => self.on_commit(c, k),
+            crate::Record::Event(ev) => self.on_event_with(ev, k, ahead),
+            crate::Record::Commit(c) => self.on_commit_with(c, k, ahead),
         }
     }
 
     /// Take `r`'s process tree, under the brake, naming the quarantine after
-    /// `id`.
+    /// `id`. `ahead` gives the forks queued behind the event, which the table
+    /// has not seen yet (code scanning alert #81).
     fn act(
         &mut self,
         id: &str,
@@ -1388,6 +1422,7 @@ impl Daemon {
         kill: bool,
         now_ms: u64,
         k: &mut dyn Kernel,
+        ahead: &mut dyn FnMut() -> Vec<action::Fork>,
     ) -> (Outcome, String, Option<action::Quarantine>) {
         if self.brake.trip(now_ms) {
             if self.brake.just_engaged() {
@@ -1404,11 +1439,29 @@ impl Daemon {
         let src = &*self.procs;
         // The event's time on CLOCK_BOOTTIME, which a process's start is read
         // on. The offset is today's, so a suspend since the event only makes
-        // this later: never a process of the event's tree left out.
-        let born_by_ns = r
-            .ts_ns
-            .saturating_add(k.boottime_ns().saturating_sub(k.monotonic_ns()));
-        match action::freeze(k, &self.table, src, id, r.pid, kill, born_by_ns) {
+        // this later: never a process of the event's tree left out. The
+        // queued forks' stamps move the same way.
+        let to_boot = k.boottime_ns().saturating_sub(k.monotonic_ns());
+        let born_by_ns = r.ts_ns.saturating_add(to_boot);
+        let mut ahead_boot = || -> Vec<action::Fork> {
+            ahead()
+                .into_iter()
+                .map(|f| action::Fork {
+                    ts_ns: f.ts_ns.saturating_add(to_boot),
+                    ..f
+                })
+                .collect()
+        };
+        match action::freeze_with(
+            k,
+            &self.table,
+            src,
+            id,
+            r.pid,
+            kill,
+            born_by_ns,
+            &mut ahead_boot,
+        ) {
             Ok(q) => (
                 if kill {
                     Outcome::Killed
@@ -1423,7 +1476,14 @@ impl Daemon {
     }
 
     /// Run a decision's action, then store and emit its alert.
-    fn apply(&mut self, r: &Resolved, d: Decision, now_ms: u64, k: &mut dyn Kernel) {
+    fn apply(
+        &mut self,
+        r: &Resolved,
+        d: Decision,
+        now_ms: u64,
+        k: &mut dyn Kernel,
+        ahead: &mut dyn FnMut() -> Vec<action::Fork>,
+    ) {
         let mut outcome = d.outcome;
         let mut message = String::new();
         let mut quarantine = None;
@@ -1431,7 +1491,7 @@ impl Daemon {
         let id = ulid::Ulid::generate().to_string();
 
         if d.acts() {
-            let (o, m, q) = self.act(&id, r, d.outcome == Outcome::Killed, now_ms, k);
+            let (o, m, q) = self.act(&id, r, d.outcome == Outcome::Killed, now_ms, k, ahead);
             outcome = o;
             message = m;
             quarantine = q;
@@ -1460,6 +1520,7 @@ impl Daemon {
         r: &Resolved,
         now_ms: u64,
         k: &mut dyn Kernel,
+        ahead: &mut dyn FnMut() -> Vec<action::Fork>,
     ) {
         let mut outcome = match hit.action {
             Action::Alert => Outcome::Alerted,
@@ -1476,7 +1537,7 @@ impl Daemon {
             if self.policy.is_protected_event(r) {
                 outcome = Outcome::Suppressed;
             } else {
-                let (o, m, q) = self.act(&id, r, outcome == Outcome::Killed, now_ms, k);
+                let (o, m, q) = self.act(&id, r, outcome == Outcome::Killed, now_ms, k, ahead);
                 outcome = o;
                 message = m;
                 quarantine = q;
@@ -2965,6 +3026,44 @@ match = { dest = ["10.0.2.99/32"], port = [9] }
             "{:?}",
             k.calls
         );
+    }
+
+    /// Code scanning alert #81: the shell the rule hit forked and exited
+    /// before its record was handled. Its child, given to pid 1, is no
+    /// descendant in the table or in `/proc`; the fork queued behind the
+    /// record names it, and the freeze takes it.
+    #[test]
+    fn a_freeze_takes_a_child_whose_fork_is_still_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(dir.path());
+        let mut src = FakeProc::default();
+        src.add(p(1, 0, "/usr/lib/systemd/systemd"));
+        src.add(p(300, 1, "/usr/bin/bash"));
+        d.procs = Box::new(src);
+        k.pid_cgroups.remove(&200);
+        k.pid_cgroups
+            .insert(300, "/user.slice/session-2.scope".to_string());
+        let c = commit_event(200);
+        let queued = vec![action::Fork {
+            parent: 200,
+            child: 300,
+            ts_ns: c.hdr.ts_ns + 1,
+        }];
+        d.on_record_with(&crate::Record::Commit(c), k.as_mut(), &mut || {
+            queued.clone()
+        });
+
+        let hit = d
+            .store
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.rule == "reverse-shell")
+            .expect("reverse-shell alert");
+        assert_eq!(hit.outcome, "frozen", "{}", hit.message);
+        let q = d.quarantines.get(&hit.id).expect("registered");
+        assert_eq!(q.pids, vec![300]);
+        assert!(k.frozen.contains(&q.cgroup));
     }
 
     #[test]

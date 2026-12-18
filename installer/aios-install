@@ -316,7 +316,9 @@ main() {
     run_cmd mkdir -p /var/lib/sbctl
     mount_tracked --bind "$KEYS/sbctl" /var/lib/sbctl
     run_cmd sbctl create-keys
-    run_cmd openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 \
+    local pcr_bits
+    pcr_bits=$(pcr_key_bits)
+    run_cmd openssl genpkey -algorithm RSA -pkeyopt "rsa_keygen_bits:$pcr_bits" \
         -out "$KEYS/pcr/tpm2-pcr-private-key.pem"
     run_cmd openssl pkey -in "$KEYS/pcr/tpm2-pcr-private-key.pem" -pubout \
         -out "$KEYS/pcr/tpm2-pcr-public-key.pem"

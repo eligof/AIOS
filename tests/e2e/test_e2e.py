@@ -439,7 +439,7 @@ def test_06_apply_builds_gen2_with_a_new_package(machine: Machine) -> None:
     shell = machine.shell
     assert shell is not None
     shell.check(ADD_TREE)
-    applied = shell.check("aios apply --yes", APPLY_TIMEOUT)
+    applied = shell.check(apply(), APPLY_TIMEOUT)
     assert "reboot to activate gen-0002" in applied, applied
     assert "aios: sentinel: persistence-write: severity medium \u2192 low" in applied, applied
     assert_no_aios_mounts(shell, "apply leaked mounts under /run/aios")
@@ -472,7 +472,7 @@ def test_08_a_failing_generation_falls_back_after_three_boots(machine: Machine) 
     shell = machine.shell
     assert shell is not None
     shell.check(ADD_FAIL_HEALTH)
-    assert "reboot to activate gen-0003" in shell.check("aios apply --yes", APPLY_TIMEOUT)
+    assert "reboot to activate gen-0003" in shell.check(apply(), APPLY_TIMEOUT)
 
     for attempt in range(1, 4):
         shell = machine.reboot()

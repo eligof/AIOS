@@ -3,6 +3,7 @@ console on a unix socket. Part of `make check` (make e2e-unit)."""
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -1048,3 +1049,26 @@ def test_bad_gens_reads_the_bad_line_of_aios_status() -> None:
 def test_the_fallback_check_names_gen3s_exhausted_uki() -> None:
     # UkiName::file_name: aios-gen-NNNN-<flavor>+LEFT-DONE.efi; three tries, none left.
     assert GEN3_BAD_UKI == "aios-gen-0003-cachyos+0-3.efi"
+
+
+def raw_apply_lines(source: str) -> list[int]:
+    """Lines where a string starts an `aios apply` with nothing on its stdin: such an apply
+    waits at "Signing passphrase: " until the e2e timeout (spec 2026-12-18 §3.2)."""
+    return [
+        node.lineno
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and re.match(r"aios apply\b", node.value)
+    ]
+
+
+def test_every_e2e_apply_carries_the_signing_passphrase() -> None:
+    for name in ("test_e2e.py", "test_sentinel.py"):
+        source = (Path(__file__).parent / name).read_text()
+        assert raw_apply_lines(source) == [], f"{name}: use apply(), it pipes the passphrase"
+
+
+def test_the_raw_apply_check_finds_a_bare_apply() -> None:
+    assert raw_apply_lines('shell.check("aios apply --yes")\n') == [1]
+    assert raw_apply_lines("shell.check(apply())\n") == []

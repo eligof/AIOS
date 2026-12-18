@@ -68,7 +68,8 @@ class VmConfig:
     ovmf_vars: Path = OVMF_DIR / "OVMF_VARS.4m.fd"
     memory: str = "4G"
     cpus: int = 4
-    disk_size: str = "20G"
+    # One compressed /usr image per generation (verified boot spec 2026-12-18 §4.4).
+    disk_size: str = "40G"
     qemu: str = "qemu-system-x86_64"
     swtpm: str = "swtpm"
     kvm: Path = Path("/dev/kvm")

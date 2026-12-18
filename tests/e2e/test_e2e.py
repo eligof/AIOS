@@ -52,6 +52,11 @@ ADD_FAIL_HEALTH = (
     f"sed -i 's/^extra_cmdline = \\[\"console=ttyS0,115200\"\\]/"
     f"extra_cmdline = [\"console=ttyS0,115200\", \"aios.test.fail_health=1\"]/' {MANIFEST}"
 )
+# (l): the flag off again, so gen-5 fails only for its tampered image.
+REMOVE_FAIL_HEALTH = (
+    f"sed -i 's/^extra_cmdline = \\[\"console=ttyS0,115200\", \"aios.test.fail_health=1\"\\]/"
+    f"extra_cmdline = [\"console=ttyS0,115200\"]/' {MANIFEST}"
+)
 
 # How aios-install says it failed: die's error line, or the exit trap's line for a command
 # that failed under set -e (installer/lib/common.sh, cleanup.sh). The whole line.
@@ -67,6 +72,13 @@ INSTALL_ATTEMPTS = 3
 
 # (f): gen-3's main UKI after three failed boots: no tries left (UkiName: +LEFT-DONE).
 GEN3_BAD_UKI = "aios-gen-0003-cachyos+0-3.efi"
+# (l): gen-5's main UKI after three boots that stopped in the initrd.
+GEN5_BAD_UKI = "aios-gen-0005-cachyos+0-3.efi"
+# (l): what a boot of a tampered image shows: dm-verity refuses the block (KERN_ERR, which
+# the console's quiet level still prints), then aios-root.sh stops the boot.
+TAMPERED_BOOT = re.compile(
+    r"data block \d+ is corrupted.*?aios: generation 0005 does not verify", re.S
+)
 UKI_DIR = "/efi/EFI/Linux"
 
 # What a generation renders for Sentinel (spec §5.5), and the manifest repo's rule file.
@@ -178,6 +190,22 @@ class Machine:
         self.shell.send_only("systemctl reboot")
         return self.boot()
 
+    def boot_with_pin(self) -> Shell:
+        """From power-on or reboot once test_12 enrolled the TPM: the PIN, then log in."""
+        self.serial.expect(r"TPM2 PIN", BOOT_TIMEOUT)
+        time.sleep(0.5)
+        self.serial.sendline(PIN)
+        # A PIN the policy refused would end at the passphrase prompt, and no login would come.
+        self.shell = login_root_shell(self.serial, USER, PASSWORD, HOST, BOOT_TIMEOUT)
+        return self.shell
+
+    def power_cycle(self) -> None:
+        """Pull the plug and power on from the disk, for a boot that stopped in the initrd
+        (its root account is locked, so nothing there reboots). The TPM keeps its state."""
+        self.vm.stop()
+        self.vm.start(install=False)
+        self.shell = None
+
     def gen(self) -> int:
         """The booted generation, from aios.gen= on the kernel cmdline."""
         assert self.shell is not None
@@ -237,6 +265,35 @@ def bad_gens(status: str) -> list[int]:
     m = re.search(r"^bad:\s+(.*)$", status, re.M)
     assert m, f"no bad: line in {status!r}"
     return [int(n) for n in re.findall(r"gen-(\d+)", m.group(1))]
+
+
+def cmdline_usrhash(cmdline: str) -> str:
+    """The root hash aios.usrhash= carries on a kernel cmdline: the one the initrd opened /usr
+    against (spec 2026-12-18 §4.3). Exactly one value, however often it is given."""
+    key = "aios.usrhash="
+    values = {t.removeprefix(key) for t in cmdline.split() if t.startswith(key)}
+    assert len(values) == 1, f"aios.usrhash= on {cmdline!r}"
+    return values.pop()
+
+
+def verity_digest(table: str) -> str:
+    """The root digest of a dm-verity target as `dmsetup table` prints it: "START LENGTH
+    verity VERSION DATA HASH DATA_BS HASH_BS BLOCKS HASH_START ALG DIGEST SALT ..."."""
+    fields = table.split()
+    assert len(fields) >= 13 and fields[2] == "verity", f"not a dm-verity table: {table!r}"
+    return fields[11]
+
+
+def assert_verified_usr(shell: Shell) -> None:
+    """Code scanning alert #59 (spec 2026-12-18 §4.4): /usr is the booted generation's EROFS
+    image, read-only, on the dm-verity device the initrd opened against the root hash on the
+    signed UKI cmdline."""
+    assert shell.check("findmnt -fno FSTYPE -M /usr") == "erofs"
+    assert shell.check("findmnt -fno SOURCE -M /usr") == "/dev/mapper/aios-usr"
+    options = shell.check("findmnt -fno OPTIONS -M /usr")
+    assert has_option(options, "ro"), f"/usr is mounted {options!r}"
+    digest = verity_digest(shell.check("dmsetup table aios-usr"))
+    assert digest == cmdline_usrhash(shell.check("cat /proc/cmdline"))
 
 
 def has_option(options: str, name: str) -> bool:
@@ -301,10 +358,11 @@ def test_02_gen1_boots_with_secure_boot_and_plan_is_clean(machine: Machine) -> N
     assert state.output == "running", shell.run("systemctl --failed --no-legend").output
     assert_sentinel_running(shell)
     assert "enabled (user)" in shell.check("bootctl status 2>/dev/null | grep -i 'secure boot'")
-    # The filesystem is compressed with zstd, and shows it: an empty "compress=" (a mount
-    # without compress turned the superblock rw in the initrd) fails every read-only
-    # remount systemd-shutdown makes.
-    for path in ("/", "/usr", "/etc"):
+    assert_verified_usr(shell)
+    # The btrfs filesystem is compressed with zstd, and shows it: an empty "compress=" (a
+    # mount without compress turned the superblock rw in the initrd) fails every read-only
+    # remount systemd-shutdown makes. /usr is the generation's EROFS image.
+    for path in ("/", "/etc"):
         fs_options = shell.check(f"findmnt -no FS-OPTIONS {path}")
         assert re.search(r"(^|,)compress=zstd(:\d+)?(,|$)", fs_options), f"{path}: {fs_options!r}"
     plan = shell.run("aios plan", 300)
@@ -448,6 +506,7 @@ def test_06_apply_builds_gen2_with_a_new_package(machine: Machine) -> None:
     shell = machine.reboot()
 
     assert machine.gen() == 2
+    assert_verified_usr(shell)
     shell.check("command -v tree")
     assert shell.check("systemctl is-active aios-sentinel.service") == "active"
     rule = shell.check(f"grep -A4 'persistence-write' {SENTINEL_RULES}")
@@ -463,6 +522,7 @@ def test_07_rollback_boots_gen1_without_the_package(machine: Machine) -> None:
     shell = machine.reboot()
 
     assert machine.gen() == 1
+    assert_verified_usr(shell)
     assert shell.run("command -v tree").rc == 1
 
 
@@ -565,8 +625,38 @@ def test_12_the_tpm_unlocks_the_disk_with_the_signed_pcr_policy(machine: Machine
     assert re.search(r'"tpm2_pubkey_pcrs"\s*:\s*\[\s*11\s*\]', tokens), tokens
 
     shell.send_only("systemctl reboot")
-    machine.serial.expect(r"TPM2 PIN", BOOT_TIMEOUT)
-    time.sleep(0.5)
-    machine.serial.sendline(PIN)
-    # A PIN the policy refused would end at the passphrase prompt, and no login would come.
-    machine.shell = login_root_shell(machine.serial, USER, PASSWORD, HOST, BOOT_TIMEOUT)
+    machine.boot_with_pin()
+
+
+def test_13_a_tampered_generation_image_does_not_boot(machine: Machine) -> None:
+    """(l) Code scanning alert #59: nothing root writes to a generation on disk runs at a
+    later boot. One byte of gen-5's usr.erofs changes after the apply; dm-verity refuses the
+    block against the root hash in the signed UKI, so each of 3 boots stops in the initrd,
+    and the next boot is gen-4, the newest generation with boot tries left."""
+    shell = machine.shell
+    assert shell is not None
+    shell.check(REMOVE_FAIL_HEALTH)
+    assert "reboot to activate gen-0005" in shell.check(apply(), APPLY_TIMEOUT)
+    top = "/run/e2e-top"
+    shell.check(f"mkdir -p {top} && mount -o subvolid=5 /dev/mapper/aios {top}")
+    shell.check(f"btrfs property set -ts {top}/@gens/0005 ro false")
+    # The first byte of the EROFS superblock (offset 1024), in the image's first data block.
+    image = f"{top}/@gens/0005/usr.erofs"
+    shell.check(f"head -c 1 /dev/zero | dd of={image} bs=1 seek=1024 count=1 conv=notrunc status=none")
+    shell.check(f"sync && umount {top}")
+
+    shell.send_only("systemctl reboot")
+    for attempt in range(1, 4):
+        if attempt > 1:
+            machine.power_cycle()
+        machine.serial.expect(r"TPM2 PIN", BOOT_TIMEOUT)
+        time.sleep(0.5)
+        machine.serial.sendline(PIN)
+        machine.serial.expect(TAMPERED_BOOT, BOOT_TIMEOUT)
+    machine.power_cycle()
+    shell = machine.boot_with_pin()
+
+    assert machine.gen() == 4
+    assert_verified_usr(shell)
+    assert shell.run(f"test -e {UKI_DIR}/{GEN5_BAD_UKI}").rc == 0
+    assert 5 in bad_gens(shell.check("aios status"))

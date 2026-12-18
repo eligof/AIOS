@@ -820,16 +820,21 @@ from .test_e2e import (  # noqa: E402
     ADD_TREE,
     ISO_SERIAL_KEY,
     GEN3_BAD_UKI,
+    GEN5_BAD_UKI,
+    REMOVE_FAIL_HEALTH,
+    TAMPERED_BOOT,
     ISO_SERIAL_TITLE,
     MANIFEST,
     Machine,
     bad_gens,
+    cmdline_usrhash,
     expect_install,
     has_option,
     install_from_iso,
     is_network_failure,
     leaked_aios_mounts,
     should_delete_vm,
+    verity_digest,
 )
 
 GEN1_BUILT = r"gen-0001 built in /mnt/aios-top"
@@ -1039,6 +1044,11 @@ def test_the_manifest_edits_apply_once_to_the_installed_manifest(tmp_path: Path)
         subprocess.run(["sh", "-c", cmd], check=True)
         assert manifest.read_text().count(expected) == 1, cmd
 
+    # test_13 takes the flag off again: extra_cmdline is back to the console alone.
+    subprocess.run(["sh", "-c", REMOVE_FAIL_HEALTH.replace(MANIFEST, str(manifest))], check=True)
+    assert "fail_health" not in manifest.read_text()
+    assert 'extra_cmdline = ["console=ttyS0,115200"]' in manifest.read_text()
+
 
 def test_bad_gens_reads_the_bad_line_of_aios_status() -> None:
     status = "booted:  gen-0002\ndefault: gen-0002\nbad:     gen-0003, gen-0005\ndrift:   none\n"
@@ -1072,3 +1082,38 @@ def test_every_e2e_apply_carries_the_signing_passphrase() -> None:
 def test_the_raw_apply_check_finds_a_bare_apply() -> None:
     assert raw_apply_lines('shell.check("aios apply --yes")\n') == [1]
     assert raw_apply_lines("shell.check(apply())\n") == []
+
+
+HASH = "0123456789abcdef" * 4
+
+
+def test_the_usrhash_is_read_from_the_cmdline() -> None:
+    assert cmdline_usrhash(f"root=/dev/mapper/aios aios.usrhash={HASH} quiet\n") == HASH
+    assert cmdline_usrhash(f"aios.usrhash={HASH} aios.usrhash={HASH}") == HASH
+    for bad in ("quiet", f"usrhash={HASH}", f"aios.usrhash={HASH} aios.usrhash=f{HASH[1:]}"):
+        with pytest.raises(AssertionError):
+            cmdline_usrhash(bad)
+
+
+def test_the_root_digest_is_field_12_of_a_verity_table() -> None:
+    table = f"0 4194304 verity 1 7:0 7:1 4096 4096 524288 1 sha256 {HASH} {'ab' * 32}\n"
+    assert verity_digest(table) == HASH
+    with pytest.raises(AssertionError):
+        verity_digest("0 4194304 linear 7:0 0")
+    with pytest.raises(AssertionError):
+        verity_digest(f"0 4194304 verity 1 7:0 7:1 4096 4096 524288 1 sha256 {HASH}")
+
+
+def test_a_tampered_boot_is_verity_refusing_the_block_then_the_initrd_stopping() -> None:
+    console = (
+        "[    4.2] device-mapper: verity: 7:0: data block 0 is corrupted\r\n"
+        "[    4.3] aios-root.sh[312]: aios: generation 0005 does not verify \u2014 pick another boot entry\r\n"
+    )
+    assert TAMPERED_BOOT.search(console)
+    # Without verity's refusal (say, a superblock erofs itself rejects) it is not the test's boot.
+    assert not TAMPERED_BOOT.search(console.split("\n", 1)[1])
+    assert not TAMPERED_BOOT.search(console.replace("0005", "0004"))
+
+
+def test_the_fallback_check_names_gen5s_exhausted_uki() -> None:
+    assert GEN5_BAD_UKI == "aios-gen-0005-cachyos+0-3.efi"

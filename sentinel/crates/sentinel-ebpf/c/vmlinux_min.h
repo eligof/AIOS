@@ -32,9 +32,14 @@ struct files_struct { struct fdtable *fdt; };
 struct kernfs_node { __u64 id; };
 struct cgroup { struct kernfs_node *kn; };
 struct css_set { struct cgroup *dfl_cgrp; };
+/* Code scanning alert #63: signal->live counts the thread group's threads
+ * not yet past do_exit's decrement of it. */
+typedef struct { int counter; } atomic_t;
+struct signal_struct { atomic_t live; };
 struct task_struct {
     int pid; int tgid;
     int exit_code;
+    struct signal_struct *signal;
     struct task_struct *real_parent;
     const struct cred *cred;
     struct seccomp seccomp;

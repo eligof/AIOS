@@ -188,11 +188,14 @@ pub struct ReadSource {
 impl ReadSource {
     /// Read (and walk) the store's snapshot: the slow part, lock-free.
     pub fn view(self) -> ReadView {
+        let pruned = matches!(&self.store, Some(Ok(s)) if s.pruned);
         let read = self
             .store
             .map(|s| s.and_then(|s| s.read_all().map_err(|e| e.to_string())));
         let chain = match (&read, self.verify) {
-            (Some(Ok(all)), true) => crate::alert::verify_chain(all).map_err(|e| e.to_string()),
+            (Some(Ok(all)), true) => {
+                crate::alert::verify_chain(all, pruned).map_err(|e| e.to_string())
+            }
             (Some(Err(e)), true) => Err(e.clone()),
             _ => Ok(0),
         };
@@ -562,15 +565,49 @@ fn set_socket_group(path: &std::path::Path) {
 }
 
 /// Serve one connection until the peer goes away.
-pub fn serve_conn(mut stream: UnixStream, svc: Arc<Service>) {
-    let Ok(peer) = peer_of(&stream) else { return };
-    let Some(_slot) = svc.conns.take(peer.uid == 0) else {
-        let _ = stream.write_all(&encode_error(
-            "TooManyConnections",
-            serde_json::json!({ "max": MAX_WHEEL_CONNS }),
-        ));
-        return;
+pub fn serve_conn(stream: UnixStream, svc: Arc<Service>) {
+    if let Some(a) = admit(stream, &svc.conns) {
+        serve_admitted(a, svc);
+    }
+}
+
+/// A connection let in: its peer, and the slot it holds until it closes.
+pub struct Admitted {
+    stream: UnixStream,
+    peer: Peer,
+    _slot: ConnSlot,
+}
+
+/// Let a new connection in, on the accepting thread, before any thread is
+/// made for it (code scanning alerts #60, #61, #65): a connection past
+/// [`MAX_WHEEL_CONNS`] is sent an error frame and closed, costing no thread.
+/// The frame is written without blocking -- a fresh socket's buffer takes it
+/// -- so a client cannot hold up the accepting thread.
+pub fn admit(stream: UnixStream, conns: &Arc<ConnSlots>) -> Option<Admitted> {
+    let peer = peer_of(&stream).ok()?;
+    let Some(slot) = conns.take(peer.uid == 0) else {
+        if stream.set_nonblocking(true).is_ok() {
+            let _ = (&stream).write_all(&encode_error(
+                "TooManyConnections",
+                serde_json::json!({ "max": MAX_WHEEL_CONNS }),
+            ));
+        }
+        return None;
     };
+    Some(Admitted {
+        stream,
+        peer,
+        _slot: slot,
+    })
+}
+
+/// Serve an admitted connection until it closes, times out or errs.
+pub fn serve_admitted(a: Admitted, svc: Arc<Service>) {
+    let Admitted {
+        mut stream,
+        peer,
+        _slot,
+    } = a;
     let limits = limits_for(&peer);
     // A timed-out read ends the connection like a hang-up does.
     if stream.set_read_timeout(limits.idle).is_err() {
@@ -1177,6 +1214,36 @@ mod tests {
         assert_eq!(slots.wheel_in_use(), 0);
         assert!(slots.take(false).is_some());
         drop(r);
+    }
+
+    /// Code scanning alerts #61, #65: the cap is checked on the accepting
+    /// thread, before any thread is made: a connection past it is refused
+    /// with an error frame and closed, and holds nothing.
+    #[test]
+    fn a_connection_past_the_cap_is_refused_before_a_thread_is_made() {
+        let slots = std::sync::Arc::new(ConnSlots::default());
+        // The test runs as an unprivileged user: a `wheel`-class peer.
+        let (server, client) = UnixStream::pair().unwrap();
+        let admitted = admit(server, &slots).expect("a free slot");
+        assert_eq!(slots.wheel_in_use(), 1);
+        drop(admitted);
+        assert_eq!(slots.wheel_in_use(), 0, "the slot goes with the connection");
+        drop(client);
+
+        let held: Vec<_> = (0..MAX_WHEEL_CONNS)
+            .map(|_| slots.take(false).unwrap())
+            .collect();
+        let (server, mut client) = UnixStream::pair().unwrap();
+        assert!(admit(server, &slots).is_none());
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).unwrap();
+        let text = String::from_utf8_lossy(&reply);
+        assert!(
+            text.contains("io.aios.Sentinel.TooManyConnections"),
+            "{text}"
+        );
+        assert_eq!(slots.wheel_in_use(), MAX_WHEEL_CONNS);
+        drop(held);
     }
 
     /// Code scanning alert #60: a `wheel` connection cannot sit idle forever or

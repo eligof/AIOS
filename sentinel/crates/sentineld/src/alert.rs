@@ -142,6 +142,11 @@ pub trait FileMarker: Send + std::fmt::Debug {
 /// Rotation threshold (spec §9).
 pub const ROTATE_AT: u64 = 64 * 1024 * 1024;
 
+/// Rotated files kept (spec §9, code scanning alert #68): with the live
+/// file, the store holds at most `(KEEP_ROTATED + 1) * ROTATE_AT` bytes, so
+/// alerts any user can provoke cannot fill the filesystem it shares.
+pub const KEEP_ROTATED: usize = 4;
+
 /// A store error. The daemon downgrades these to "alerts still reach the
 /// journal and the TTY" rather than exiting (spec §12).
 #[derive(Debug)]
@@ -416,13 +421,16 @@ impl Store {
         Ok(rotated)
     }
 
-    /// The rotated files, oldest first, then the live file.
-    fn files(&self) -> Result<Vec<String>, StoreError> {
-        let mut out: Vec<String> = self.rotated()?.into_iter().map(|(_, n)| n).collect();
+    /// The rotated files, oldest first, then the live file; and whether the
+    /// oldest records were pruned (the oldest rotated file is not the first).
+    fn files(&self) -> Result<(Vec<String>, bool), StoreError> {
+        let rotated = self.rotated()?;
+        let pruned = rotated.first().is_some_and(|(n, _)| *n > 1);
+        let mut out: Vec<String> = rotated.into_iter().map(|(_, n)| n).collect();
         if self.dir.exists(LIVE) {
             out.push(LIVE.to_string());
         }
-        Ok(out)
+        Ok((out, pruned))
     }
 
     /// The store's files as they are now -- open, with their lengths -- to
@@ -432,7 +440,8 @@ impl Store {
     /// and an open per file.
     pub fn snapshot(&self) -> Result<Snapshot, StoreError> {
         let mut files = Vec::new();
-        for name in self.files()? {
+        let (names, pruned) = self.files()?;
+        for name in names {
             let shown = self.dir.display_of(&name);
             let f = match self.dir.open_file(&name, libc::O_RDONLY, 0) {
                 Ok(f) => f,
@@ -444,7 +453,7 @@ impl Store {
             };
             files.push((shown, f, len));
         }
-        Ok(Snapshot { files })
+        Ok(Snapshot { files, pruned })
     }
 
     /// Every record, oldest first, across rotated files.
@@ -542,7 +551,21 @@ impl Store {
         }
         // The next append makes a new live file.
         self.live_marked = false;
+        self.prune()?;
         self.sync_dir()
+    }
+
+    /// Remove the oldest rotated files past [`KEEP_ROTATED`] (code scanning
+    /// alert #68). The journal holds its own copy of every alert (spec §9).
+    fn prune(&self) -> Result<(), StoreError> {
+        let rotated = self.rotated()?;
+        let excess = rotated.len().saturating_sub(KEEP_ROTATED);
+        for (_, name) in &rotated[..excess] {
+            if let Err(e) = self.dir.remove(name) {
+                return err(format!("cannot prune {}: {e}", self.dir.display_of(name)));
+            }
+        }
+        Ok(())
     }
 
     /// Walk the whole chain. Returns the number of records, or an error
@@ -560,7 +583,9 @@ impl Store {
     /// itself, which keeps other writers from truncating it in the first
     /// place.
     pub fn verify(&self) -> Result<usize, StoreError> {
-        verify_chain(&self.read_all()?)
+        let snap = self.snapshot()?;
+        let pruned = snap.pruned;
+        verify_chain(&snap.read_all()?, pruned)
     }
 }
 
@@ -570,6 +595,9 @@ impl Store {
 #[derive(Debug)]
 pub struct Snapshot {
     files: Vec<(String, std::fs::File, u64)>,
+    /// The oldest records were pruned (see [`KEEP_ROTATED`]): the first
+    /// record kept chains from one that is gone.
+    pub pruned: bool,
 }
 
 impl Snapshot {
@@ -617,8 +645,15 @@ thread_local! {
 
 /// Walk a chain read in full (see [`Store::verify`]). Returns the number of
 /// records, or an error naming the index of the first bad one.
-pub fn verify_chain(all: &[Alert]) -> Result<usize, StoreError> {
-    let mut prev = GENESIS.to_string();
+///
+/// `pruned`: the store removed its oldest files ([`KEEP_ROTATED`]), so the
+/// first record kept chains from a record that is gone, not from
+/// [`GENESIS`]; the walk starts from it. Every link after it is checked.
+pub fn verify_chain(all: &[Alert], pruned: bool) -> Result<usize, StoreError> {
+    let mut prev = match all.first() {
+        Some(a) if pruned => a.prev_hash.clone(),
+        _ => GENESIS.to_string(),
+    };
     for (i, a) in all.iter().enumerate() {
         if a.prev_hash != prev {
             return err(format!(
@@ -901,22 +936,71 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut s = Store::open(dir.path()).unwrap();
         s.rotate_at = 1;
-        for i in 0..5 {
+        // No more than `KEEP_ROTATED`, so none is pruned.
+        for i in 0..KEEP_ROTATED {
             s.append(store_alert(&format!("a{i}"))).unwrap();
         }
-        for n in 1..=5 {
+        for n in 1..=KEEP_ROTATED {
             assert!(dir.path().join(format!("alerts.{n}.jsonl")).exists());
         }
 
         // Simulate an admin deleting a middle rotated file.
         std::fs::remove_file(dir.path().join("alerts.2.jsonl")).unwrap();
 
-        s.append(store_alert("a5")).unwrap();
+        s.append(store_alert("next")).unwrap();
         assert!(
-            dir.path().join("alerts.6.jsonl").exists(),
-            "must number past the highest existing file (5), not reuse the gap left at 2"
+            dir.path()
+                .join(format!("alerts.{}.jsonl", KEEP_ROTATED + 1))
+                .exists(),
+            "must number past the highest existing file, not reuse the gap left at 2"
         );
         assert!(!dir.path().join("alerts.2.jsonl").exists());
+    }
+
+    /// Code scanning alert #68: rotation keeps the newest `KEEP_ROTATED`
+    /// files and removes the older ones; the chain over what is kept still
+    /// verifies, through the store and through a snapshot (`VerifyChain`).
+    #[test]
+    fn rotation_keeps_only_the_newest_rotated_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path()).unwrap();
+        s.rotate_at = 1;
+        let extra = 3;
+        for i in 0..KEEP_ROTATED + extra {
+            s.append(store_alert(&format!("a{i}"))).unwrap();
+        }
+        let mut kept: Vec<usize> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| {
+                let n = e.unwrap().file_name().into_string().unwrap();
+                n.strip_prefix("alerts.")?
+                    .strip_suffix(".jsonl")?
+                    .parse()
+                    .ok()
+            })
+            .collect();
+        kept.sort();
+        assert_eq!(kept, (extra + 1..=KEEP_ROTATED + extra).collect::<Vec<_>>());
+        assert_eq!(s.verify().unwrap(), KEEP_ROTATED);
+        let snap = s.snapshot().unwrap();
+        assert!(snap.pruned);
+        let all = snap.read_all().unwrap();
+        assert_eq!(verify_chain(&all, true).unwrap(), KEEP_ROTATED);
+        // The chain goes on across another rotation and pruning.
+        s.append(store_alert("after")).unwrap();
+        assert_eq!(s.verify().unwrap(), KEEP_ROTATED);
+        assert_eq!(s.read_all().unwrap().last().unwrap().id, "after");
+    }
+
+    /// Unpruned, the walk still starts from GENESIS: a store whose first
+    /// record chains from elsewhere is broken.
+    #[test]
+    fn an_unpruned_chain_must_start_from_genesis() {
+        let mut a = store_alert("a1");
+        a.prev_hash = "ff".repeat(32);
+        a.hash = a.compute_hash();
+        assert!(verify_chain(std::slice::from_ref(&a), false).is_err());
+        assert_eq!(verify_chain(std::slice::from_ref(&a), true).unwrap(), 1);
     }
 
     // Review finding 2: a crash that tears the live file's final write in
@@ -1377,6 +1461,6 @@ mod tests {
             .unwrap();
         let all = s.snapshot().unwrap().read_all().unwrap();
         assert_eq!(all.len(), 2);
-        assert_eq!(verify_chain(&all).unwrap(), 2);
+        assert_eq!(verify_chain(&all, false).unwrap(), 2);
     }
 }

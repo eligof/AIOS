@@ -78,7 +78,7 @@ One BPF ring buffer (8 MiB) carries fixed-size events defined in `sentinel-commo
 | Event | Hook | Captured | Filtered in the kernel |
 |---|---|---|---|
 | `exec` | `tp_btf/sched_process_exec`, LSM `bprm_check_security` | pid, ppid, uid/euid, cgroup id, exe path, first 256 bytes of argv, flags: `memfd`, `deleted` (link count 0), `outside_usr` (the file's mount is not the read-only `/usr`), `stdio_socket` (fd 0, 1 or 2 is a socket), `env_ld` (`LD_PRELOAD` or `LD_LIBRARY_PATH` in the first 4 KiB of the new environment) | — |
-| `fork`, `exit` | `tp_btf/sched_process_fork`, `sched_process_exit` | pid, ppid, exit code | — |
+| `fork`, `exit` | `tp_btf/sched_process_fork`, `sched_process_exit` | pid, ppid, exit code; per process: a thread's creation, and the end of a thread that leaves others running, are not reported (code scanning alert #63) | — |
 | `connect` | LSM `socket_connect` | pid, family, protocol, destination address and port | AF_UNIX and loopback skipped |
 | `listen` | LSM `socket_listen` | pid, local address and port | AF_UNIX skipped |
 | `open` | LSM `file_open` | pid, path, access mode, device class | Only device classes (camera: V4L2 major 81; mic: ALSA capture PCMs `/dev/snd/pcmC*D*c`; input: evdev major 13; `uinput`; `hidraw`) and Sentinel's own files |
@@ -119,7 +119,7 @@ except   = { ancestors = ["/usr/bin/sshd"] }
 
 - `match`: every listed predicate must hold. A list value matches if any element does.
 - `except`: the rule does not fire if any listed predicate holds.
-- `window = { count = 5, within = "60s", by = "exe" }` (optional): fire only when `count` matching events with the same `by` key (`exe`, `uid`, `unit` or `dest`) occur within `within`. Windows make a rule user-space only (§5.3).
+- `window = { count = 5, within = "60s", by = "exe" }` (optional): fire only when `count` matching events with the same `by` key (`exe`, `uid`, `unit` or `dest`) occur within `within`. Windows make a rule user-space only (§5.3). A window keeps only the latest `count` events per key, and at most 4096 keys per rule: keys whose window has passed are dropped first, then the least recently seen (code scanning alert #62).
 - `mode = "audit"`: the action is not taken. The alert says what would have happened (`outcome = "would-deny"` and so on). New rules can be trialed this way.
 - Rule files that fail to parse, unknown keys, duplicate ids, predicates that don't apply to the rule's `on`, empty matches, and globs that don't compile are errors.
 
@@ -236,7 +236,7 @@ Every refusal is a critical alert with the actor's process tree. The unit adds `
 ```
 
 - `id` is a ULID. `hash` = SHA-256 over the record without `hash`, in canonical JSON (sorted keys, no whitespace), which includes `prev_hash`. The first record of a fresh store chains from 64 zeros.
-- Store: `/var/log/aios/sentinel/alerts.jsonl` (`/var/log` is persistent, Base ISO §2). It rotates at 64 MiB to `alerts.<n>.jsonl`, and the new file's first record chains from the old file's last hash. `sentinel verify` checks the whole chain. Self-guard keeps other writers out (§8.2).
+- Store: `/var/log/aios/sentinel/alerts.jsonl` (`/var/log` is persistent, Base ISO §2). It rotates at 64 MiB to `alerts.<n>.jsonl`, and the new file's first record chains from the old file's last hash. The four newest rotated files are kept and older ones removed, so the store never takes more than 320 MiB of the filesystem it shares, however many alerts a user provokes (code scanning alert #68); the journal keeps its own copy of each alert. `sentinel verify` checks the whole chain that is kept, from its oldest record. Self-guard keeps other writers out (§8.2).
 - Journal: each alert is also logged (`SYSLOG_IDENTIFIER=sentineld`, `PRIORITY` from severity: critical 2, high 3, medium 4, low 5, info 6, `AIOS_SENTINEL_ALERT=<id>`).
 - `high` and `critical` alerts are also written to every logged-in TTY (wall-style). The Cockpit replaces this later. Each terminal is opened write-only, non-blocking and `O_NOCTTY`: the daemon is a session leader without a controlling terminal, and must never gain one a user's pty could hang up (code scanning alert #51).
 
@@ -244,7 +244,7 @@ Every refusal is a critical alert with the actor's process tree. The unit adds `
 
 ### 10.1 varlink `io.aios.Sentinel`
 
-Socket `/run/aios-sentinel/io.aios.Sentinel`. The peer's credentials (`SO_PEERCRED`) decide access: root and the `wheel` group may read, only root may change anything. `wheel` peers together hold at most 32 connections (the next gets `TooManyConnections`), each closed after 60 s without a call and limited to 64 KiB of unfinished frame; root's connections are not counted or timed, so the operator is never shut out (code scanning alert #60). A client that keeps a connection open between calls (the Cockpit) reconnects when it is closed.
+Socket `/run/aios-sentinel/io.aios.Sentinel`. The peer's credentials (`SO_PEERCRED`) decide access: root and the `wheel` group may read, only root may change anything. `wheel` peers together hold at most 32 connections (the next gets `TooManyConnections` on the accepting thread and costs no thread of its own, code scanning alerts #61 and #65), each closed after 60 s without a call and limited to 64 KiB of unfinished frame; root's connections are not counted or timed, so the operator is never shut out (code scanning alert #60). A client that keeps a connection open between calls (the Cockpit) reconnects when it is closed.
 
 | Method | Access | |
 |---|---|---|

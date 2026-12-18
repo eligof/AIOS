@@ -122,6 +122,24 @@ pub fn alert_line(a: &serde_json::Value) -> String {
     ))
 }
 
+/// `v` as pretty JSON for an operator's terminal (code scanning alert #64). serde_json
+/// escapes the C0 controls in a string but leaves DEL, the C1 controls and the bidi
+/// overrides raw, and an alert's exe, argv and paths are any user's choice. Those come
+/// out as `\uXXXX` escapes: the same JSON value, nothing a terminal acts on. They can
+/// only stand inside a string -- the JSON around them is ASCII -- so the escape is valid.
+pub fn json_text(v: &serde_json::Value) -> Result<String> {
+    let raw = serde_json::to_string_pretty(v)?;
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        if (c.is_control() && c != '\n') || sentinel_rules::text::is_bidi_control(c) {
+            out.push_str(&format!("\\u{:04x}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
 /// A connected client.
 pub struct Client(sentinel_client::Client);
 
@@ -265,6 +283,32 @@ mod tests {
             );
             assert!(line.contains(r"\x1b"), "{line}");
         }
+    }
+
+    /// Code scanning alert #64: `sentinel show` and the `--json` outputs print the
+    /// alert's JSON, where serde_json leaves DEL, the C1 controls and the bidi
+    /// overrides raw. They come out as JSON escapes: the same value, nothing a
+    /// terminal acts on.
+    #[test]
+    fn json_output_carries_no_terminal_control_characters() {
+        let a = serde_json::json!({
+            "process": {"exe": "/dev/shm/x\u{9b}2J\u{7f}\u{85}\u{202e}\u{2066}y\u{1b}]52;c;x\u{7}"},
+            "ancestors": [{"argv": ["sh", "-c", "\u{9b}6n"]}],
+            "message": "caf\u{e9} \u{65e5}\u{672c}"
+        });
+        let out = json_text(&a).unwrap();
+        assert!(
+            !out.chars().any(|c| (c.is_control() && c != '\n')
+                || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')),
+            "{out:?}"
+        );
+        assert!(out.contains(r"\u009b"), "{out}");
+        assert!(
+            out.contains("caf\u{e9} \u{65e5}\u{672c}"),
+            "other text is kept: {out}"
+        );
+        let back: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(back, a, "the same value");
     }
 
     #[test]

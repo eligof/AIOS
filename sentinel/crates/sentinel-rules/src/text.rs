@@ -22,7 +22,8 @@ pub fn terminal_safe(s: &str) -> String {
     out
 }
 
-fn is_bidi_control(c: char) -> bool {
+/// The Unicode bidirectional overrides and isolates, which reorder what a reader sees.
+pub fn is_bidi_control(c: char) -> bool {
     matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 

@@ -56,6 +56,29 @@ int shim_task_cgroup_id(const void *task, unsigned long long *out) {
     return BPF_CORE_READ_INTO(out, t, cgroups, dfl_cgrp, kn, id);
 }
 
+/* Code scanning alert #63: 1 when `task` leads its thread group -- a new
+ * process -- and 0 for a thread clone(CLONE_THREAD) made; negative when
+ * unread. sched_process_fork fires for both. */
+int shim_task_is_leader(const void *task) {
+    const struct task_struct *t = task;
+    int pid = 0, tgid = 0;
+    if (BPF_CORE_READ_INTO(&pid, t, pid) || BPF_CORE_READ_INTO(&tgid, t, tgid))
+        return -1;
+    return pid == tgid;
+}
+
+/* Code scanning alert #63: 1 when the exiting `task` leaves no live thread
+ * in its group -- the process is gone -- and 0 while others run on;
+ * negative when unread. do_exit drops signal->live before
+ * sched_process_exit fires, which fires for every thread. */
+int shim_task_group_dead(const void *task) {
+    const struct task_struct *t = task;
+    int live = 1;
+    if (BPF_CORE_READ_INTO(&live, t, signal, live.counter))
+        return -1;
+    return live == 0;
+}
+
 int shim_task_exit_code(const void *task, int *out) {
     const struct task_struct *t = task;
     return BPF_CORE_READ_INTO(out, t, exit_code);

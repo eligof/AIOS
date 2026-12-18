@@ -12,7 +12,7 @@ use crate::maps::{
 };
 use crate::{emit, facts_kern, shim};
 use aya_ebpf::bindings::task_struct;
-use aya_ebpf::helpers::bpf_get_current_pid_tgid;
+use aya_ebpf::helpers::{bpf_get_current_pid_tgid, bpf_get_current_uid_gid};
 use aya_ebpf::helpers::generated::bpf_get_current_task_btf;
 use aya_ebpf::{
     macros::{fexit, lsm},
@@ -362,11 +362,16 @@ pub fn current_is_loader() -> bool {
 /// amendment 7). The generation is read before the list: the daemon removes
 /// a loader and then bumps the generation, so a mark made from a list that
 /// still held a removed loader carries the generation the bump invalidates.
-fn marks_for(id: &FileId) -> u32 {
+///
+/// `MARK_DAEMON` needs a real uid of 0 as well (code scanning alert #66):
+/// the daemon runs as root, and an unprivileged user's run of the binary --
+/// held at a FIFO for a config -- would otherwise be a process no one may
+/// signal.
+fn marks_for(id: &FileId, root: bool) -> u32 {
     let gen = loader_gen();
     let mut m = 0;
     if let Some(exe) = SENTINEL_EXE.get(0) {
-        if exe.is_set() && exe == id {
+        if root && exe.is_set() && exe == id {
             m |= MARK_DAEMON;
         }
     }
@@ -390,8 +395,10 @@ pub fn exec_commit(ctx: LsmContext) -> i32 {
         let marks = if shim::exec_untrusted(bprm) {
             0
         } else {
+            // The creds are the new image's by now; the uid is init_user_ns's.
+            let root = bpf_get_current_uid_gid() as u32 == 0;
             match shim::exec_file_id(bprm) {
-                Some(id) => marks_for(&id),
+                Some(id) => marks_for(&id, root),
                 None => 0,
             }
         };

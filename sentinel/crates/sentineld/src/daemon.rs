@@ -3044,6 +3044,35 @@ match = { dest = ["10.0.2.99/32"], port = [9] }
         );
     }
 
+    /// Code scanning alert #63: a new thread is no new process. A fork
+    /// record whose child is the forking process itself -- a CLONE_THREAD
+    /// clone, should the kernel side ever report one -- leaves the entry as
+    /// it was: its executable and parent are kept, not made its own parent.
+    #[test]
+    fn a_fork_record_for_a_thread_leaves_the_process_entry_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(dir.path());
+        let before = d.table.get(200).cloned().expect("200 is in the table");
+        let mut h: EventHeader = unsafe { std::mem::zeroed() };
+        h.kind = EventKind::Fork as u8;
+        h.pid = 200;
+        h.ppid = 1;
+        h.matched_rule = -1;
+        let ev = RawEvent {
+            hdr: h,
+            payload: EventPayload {
+                proc_: sentinel_common::wire::ProcPayload {
+                    child_pid: 200,
+                    exit_code: 0,
+                },
+            },
+        };
+        d.on_event(&ev, k.as_mut());
+        let after = d.table.get(200).expect("200 is still in the table");
+        assert_eq!(after.ppid, before.ppid, "not its own parent");
+        assert_eq!(after.exe, before.exe);
+    }
+
     #[test]
     fn exit_removes_the_pid_from_the_table() {
         let dir = tempfile::tempdir().unwrap();

@@ -540,12 +540,20 @@ pub const WHEEL_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
 /// reads, with small parameters. Root's `LoadGeneration` carries rule files.
 const MAX_PENDING_WHEEL: usize = 64 << 10;
 
-/// What one connection may hold: how long it may sit idle between calls, and
-/// how many bytes of an unfinished frame.
+/// Connections one `wheel` user may hold of the [`MAX_WHEEL_CONNS`].
+pub const MAX_CONNS_PER_UID: usize = 8;
+
+/// The longest one reply may take to write to a `wheel` peer.
+pub const WHEEL_WRITE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What one connection may hold: how long it may sit idle between calls, how
+/// many bytes of an unfinished frame, and how long one reply may take to
+/// write.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ConnLimits {
     pub idle: Option<std::time::Duration>,
     pub max_pending: usize,
+    pub write: Option<std::time::Duration>,
 }
 
 /// The limits for `peer`'s connection.
@@ -554,56 +562,77 @@ pub fn limits_for(peer: &Peer) -> ConnLimits {
         ConnLimits {
             idle: None,
             max_pending: MAX_PENDING,
+            write: None,
         }
     } else {
         ConnLimits {
             idle: Some(WHEEL_IDLE),
             max_pending: MAX_PENDING_WHEEL,
+            write: Some(WHEEL_WRITE),
         }
     }
 }
 
-/// The open connections of `wheel` peers.
+/// The open connections of `wheel` peers: in all, and per user.
 #[derive(Default)]
 pub struct ConnSlots {
-    wheel: std::sync::atomic::AtomicUsize,
+    held: Mutex<Held>,
+}
+
+#[derive(Default)]
+struct Held {
+    total: usize,
+    by_uid: std::collections::HashMap<u32, usize>,
 }
 
 /// One connection's place; giving it back is dropping it.
 pub struct ConnSlot {
-    slots: Option<Arc<ConnSlots>>,
+    slots: Option<(Arc<ConnSlots>, u32)>,
 }
 
 impl ConnSlots {
-    /// A place for a new connection, or `None` when `wheel` peers hold every
-    /// one. Root always gets one.
-    pub fn take(self: &Arc<Self>, root: bool) -> Option<ConnSlot> {
-        use std::sync::atomic::Ordering;
-        if root {
+    /// A place for a new connection of `uid`'s, or `None` when `wheel` peers
+    /// hold every one, or `uid` holds its [`MAX_CONNS_PER_UID`] (code
+    /// scanning alert #83). Root always gets one.
+    pub fn take(self: &Arc<Self>, uid: u32) -> Option<ConnSlot> {
+        if uid == 0 {
             return Some(ConnSlot { slots: None });
         }
-        self.wheel
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < MAX_WHEEL_CONNS).then_some(n + 1)
-            })
-            .ok()?;
+        let mut h = self.lock();
+        let mine = h.by_uid.get(&uid).copied().unwrap_or(0);
+        if h.total >= MAX_WHEEL_CONNS || mine >= MAX_CONNS_PER_UID {
+            return None;
+        }
+        h.total += 1;
+        h.by_uid.insert(uid, mine + 1);
         Some(ConnSlot {
-            slots: Some(self.clone()),
+            slots: Some((self.clone(), uid)),
         })
     }
 
     /// How many `wheel` connections are open.
     pub fn wheel_in_use(&self) -> usize {
-        self.wheel.load(std::sync::atomic::Ordering::Relaxed)
+        self.lock().total
+    }
+
+    /// The counts, even after a thread panicked holding them: each update
+    /// is whole by the time the lock is let go.
+    fn lock(&self) -> std::sync::MutexGuard<'_, Held> {
+        self.held.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
 impl Drop for ConnSlot {
     fn drop(&mut self) {
-        if let Some(slots) = &self.slots {
-            slots
-                .wheel
-                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        if let Some((slots, uid)) = &self.slots {
+            let mut h = slots.lock();
+            h.total = h.total.saturating_sub(1);
+            if let Some(n) = h.by_uid.get_mut(uid) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    h.by_uid.remove(uid);
+                }
+            }
         }
     }
 }
@@ -681,11 +710,11 @@ pub struct Admitted {
 /// -- so a client cannot hold up the accepting thread.
 pub fn admit(stream: UnixStream, conns: &Arc<ConnSlots>) -> Option<Admitted> {
     let peer = peer_of(&stream).ok()?;
-    let Some(slot) = conns.take(peer.uid == 0) else {
+    let Some(slot) = conns.take(peer.uid) else {
         if stream.set_nonblocking(true).is_ok() {
             let _ = (&stream).write_all(&encode_error(
                 "TooManyConnections",
-                serde_json::json!({ "max": MAX_WHEEL_CONNS }),
+                serde_json::json!({ "max": MAX_WHEEL_CONNS, "maxPerUser": MAX_CONNS_PER_UID }),
             ));
         }
         return None;
@@ -699,16 +728,71 @@ pub fn admit(stream: UnixStream, conns: &Arc<ConnSlots>) -> Option<Admitted> {
 
 /// Serve an admitted connection until it closes, times out or errs.
 pub fn serve_admitted(a: Admitted, svc: Arc<Service>) {
+    let limits = limits_for(&a.peer);
+    let root = a.peer.uid == 0;
+    serve_calls(
+        a,
+        &limits,
+        |method, params| handle(method, params, &svc),
+        |stream| stream_alerts(stream, &svc.watchers, WATCH_IDLE, root),
+    );
+}
+
+/// Write all of `bytes`, taking at most `limit` in all when there is one: a
+/// per-call timeout alone lets a client that reads a byte now and then hold
+/// the write -- and its thread -- for as long as it likes.
+pub fn write_within(
+    stream: &mut UnixStream,
+    bytes: &[u8],
+    limit: Option<std::time::Duration>,
+) -> std::io::Result<()> {
+    let Some(limit) = limit else {
+        return stream.write_all(bytes);
+    };
+    let start = std::time::Instant::now();
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let left = limit
+            .checked_sub(start.elapsed())
+            .filter(|d| !d.is_zero())
+            .ok_or(std::io::ErrorKind::TimedOut)?;
+        stream.set_write_timeout(Some(left))?;
+        match stream.write(rest) {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(n) => rest = &rest[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// The call loop of one admitted connection, within `limits`: `answer`
+/// replies to one non-streaming call, `watch` serves `WatchAlerts` to the
+/// end of the connection. The connection's slot is given back when this
+/// returns.
+///
+/// Every frame it writes, a reply or an error, must be written within
+/// `limits.write`: a client that stops reading is dropped at the first that
+/// is not, and its thread and slot go with it (code scanning alert #83).
+pub fn serve_calls(
+    a: Admitted,
+    limits: &ConnLimits,
+    mut answer: impl FnMut(&str, &serde_json::Value) -> Vec<u8>,
+    watch: impl FnOnce(&mut UnixStream),
+) {
     let Admitted {
         mut stream,
         peer,
         _slot,
     } = a;
-    let limits = limits_for(&peer);
     // A timed-out read ends the connection like a hang-up does.
     if stream.set_read_timeout(limits.idle).is_err() {
         return;
     }
+    let send = |stream: &mut UnixStream, frame: &[u8]| -> bool {
+        write_within(stream, frame, limits.write).is_ok()
+    };
     let mut pending: Vec<u8> = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
@@ -720,41 +804,41 @@ pub fn serve_admitted(a: Admitted, svc: Arc<Service>) {
         let (frames, rest) = split_frames(&pending);
         pending = rest;
         if pending.len() > limits.max_pending {
-            let _ = stream.write_all(&encode_error(
-                "InvalidParameter",
-                serde_json::json!({"error": "frame too long"}),
-            ));
+            send(
+                &mut stream,
+                &encode_error(
+                    "InvalidParameter",
+                    serde_json::json!({"error": "frame too long"}),
+                ),
+            );
             return;
         }
         for frame in frames {
-            let Some(call) = Call::parse(&frame) else {
-                let _ = stream.write_all(&encode_error(
+            let reply = match Call::parse(&frame) {
+                None => encode_error(
                     "InvalidParameter",
                     serde_json::json!({"frame": String::from_utf8_lossy(&frame)}),
-                ));
-                continue;
+                ),
+                Some(call) => match short_method(&call.method).map(|m| m.to_string()) {
+                    None => encode_error(
+                        "InterfaceNotFound",
+                        serde_json::json!({"method": call.method}),
+                    ),
+                    Some(method) => {
+                        if let Some(denied) = check_access(&method, &peer) {
+                            denied
+                        } else if method != "WatchAlerts" {
+                            answer(&method, &call.parameters)
+                        } else if let Some(e) = dispatch_watch_precheck(call.more) {
+                            e
+                        } else {
+                            watch(&mut stream);
+                            return;
+                        }
+                    }
+                },
             };
-            let Some(method) = short_method(&call.method).map(|m| m.to_string()) else {
-                let _ = stream.write_all(&encode_error(
-                    "InterfaceNotFound",
-                    serde_json::json!({"method": call.method}),
-                ));
-                continue;
-            };
-            if let Some(denied) = check_access(&method, &peer) {
-                let _ = stream.write_all(&denied);
-                continue;
-            }
-            if method == "WatchAlerts" {
-                if let Some(e) = dispatch_watch_precheck(call.more) {
-                    let _ = stream.write_all(&e);
-                    continue;
-                }
-                stream_alerts(&mut stream, &svc.watchers, WATCH_IDLE, peer.uid == 0);
-                return;
-            }
-            let reply = handle(&method, &call.parameters, &svc);
-            if stream.write_all(&reply).is_err() {
+            if !send(&mut stream, &reply) {
                 return;
             }
         }
@@ -780,18 +864,22 @@ pub fn stream_alerts(
     root: bool,
 ) {
     use std::sync::mpsc::RecvTimeoutError;
-    let _ = stream.set_write_timeout(Some(WATCH_WRITE_TIMEOUT));
+    let limit = Some(WATCH_WRITE_TIMEOUT);
     let Some(sub) = hub.subscribe(root) else {
-        let _ = stream.write_all(&encode_error(
-            "TooManyWatchers",
-            serde_json::json!({ "max": crate::watch::MAX_WATCHERS }),
-        ));
+        let _ = write_within(
+            stream,
+            &encode_error(
+                "TooManyWatchers",
+                serde_json::json!({ "max": crate::watch::MAX_WATCHERS }),
+            ),
+            limit,
+        );
         return;
     };
     loop {
         match sub.rx.recv_timeout(idle) {
             Ok(a) => {
-                if stream.write_all(&encode_watch_item(&a)).is_err() {
+                if write_within(stream, &encode_watch_item(&a), limit).is_err() {
                     return;
                 }
             }
@@ -1407,15 +1495,16 @@ mod tests {
     #[test]
     fn wheel_connections_are_capped_and_root_is_never_shut_out() {
         let slots = std::sync::Arc::new(ConnSlots::default());
-        let held: Vec<_> = (0..MAX_WHEEL_CONNS)
-            .map(|_| slots.take(false).expect("a free slot"))
+        // Every one another user's, so no user reaches their own cap.
+        let held: Vec<_> = (0..MAX_WHEEL_CONNS as u32)
+            .map(|i| slots.take(60_000 + i).expect("a free slot"))
             .collect();
-        assert!(slots.take(false).is_none(), "every slot is taken");
-        let r = slots.take(true).expect("root is not counted");
+        assert!(slots.take(1000).is_none(), "every slot is taken");
+        let r = slots.take(0).expect("root is not counted");
         assert_eq!(slots.wheel_in_use(), MAX_WHEEL_CONNS);
         drop(held);
         assert_eq!(slots.wheel_in_use(), 0);
-        assert!(slots.take(false).is_some());
+        assert!(slots.take(1000).is_some());
         drop(r);
     }
 
@@ -1433,8 +1522,8 @@ mod tests {
         assert_eq!(slots.wheel_in_use(), 0, "the slot goes with the connection");
         drop(client);
 
-        let held: Vec<_> = (0..MAX_WHEEL_CONNS)
-            .map(|_| slots.take(false).unwrap())
+        let held: Vec<_> = (0..MAX_WHEEL_CONNS as u32)
+            .map(|i| slots.take(60_000 + i).unwrap())
             .collect();
         let (server, mut client) = UnixStream::pair().unwrap();
         assert!(admit(server, &slots).is_none());
@@ -1458,6 +1547,7 @@ mod tests {
             ConnLimits {
                 idle: Some(WHEEL_IDLE),
                 max_pending: 64 << 10,
+                write: Some(WHEEL_WRITE),
             }
         );
         assert_eq!(
@@ -1465,8 +1555,90 @@ mod tests {
             ConnLimits {
                 idle: None,
                 max_pending: MAX_PENDING,
+                write: None,
             }
         );
+    }
+
+    /// Code scanning alert #83: one `wheel` user holds at most
+    /// `MAX_CONNS_PER_UID` of the slots, so another can still get in.
+    #[test]
+    fn one_wheel_user_cannot_take_every_slot() {
+        let slots = std::sync::Arc::new(ConnSlots::default());
+        let mine: Vec<_> = (0..MAX_CONNS_PER_UID)
+            .map(|_| slots.take(1000).expect("a free slot"))
+            .collect();
+        assert!(slots.take(1000).is_none(), "1000 holds its share");
+        let theirs = slots.take(1001).expect("another user still gets in");
+        assert_eq!(slots.wheel_in_use(), MAX_CONNS_PER_UID + 1);
+        drop(mine);
+        assert!(slots.take(1000).is_some(), "a closed one is given back");
+        drop(theirs);
+    }
+
+    /// Serve `server` (admitted as the test's own, unprivileged, user) on a
+    /// thread, every reply being `reply`, each write limited to `write`.
+    fn serve_with(
+        slots: &std::sync::Arc<ConnSlots>,
+        server: UnixStream,
+        reply: Vec<u8>,
+        write: std::time::Duration,
+    ) -> std::sync::mpsc::Receiver<()> {
+        let a = admit(server, slots).expect("a free slot");
+        let limits = ConnLimits {
+            write: Some(write),
+            ..limits_for(&a.peer)
+        };
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            serve_calls(a, &limits, |_, _| reply.clone(), |_| {});
+            let _ = done_tx.send(());
+        });
+        done_rx
+    }
+
+    /// Code scanning alert #83: a client that makes calls and never reads the
+    /// replies does not hold its thread, or its slot, past the write limit.
+    #[test]
+    fn a_client_that_never_reads_its_replies_is_dropped_and_frees_its_slot() {
+        let slots = std::sync::Arc::new(ConnSlots::default());
+        let (server, mut client) = UnixStream::pair().unwrap();
+        // Far past what any socket buffer takes.
+        let big = vec![b'x'; 8 << 20];
+        let done = serve_with(&slots, server, big, std::time::Duration::from_millis(100));
+        assert_eq!(slots.wheel_in_use(), 1);
+        client
+            .write_all(b"{\"method\":\"io.aios.Sentinel.Status\"}\0")
+            .unwrap();
+        assert!(
+            done.recv_timeout(std::time::Duration::from_secs(5)).is_ok(),
+            "the connection thread is still blocked writing its reply"
+        );
+        assert_eq!(slots.wheel_in_use(), 0, "the slot was given back");
+        drop(client);
+    }
+
+    /// Code scanning alert #83: the error frames are writes too. A client that
+    /// sends a run of bad frames and reads nothing is dropped at the first
+    /// write that runs out of time, not tried again frame after frame.
+    #[test]
+    fn a_client_that_never_reads_its_error_frames_is_dropped() {
+        let slots = std::sync::Arc::new(ConnSlots::default());
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let done = serve_with(
+            &slots,
+            server,
+            Vec::new(),
+            std::time::Duration::from_millis(100),
+        );
+        // 20 000 bad frames: 40 KiB to send, megabytes of errors to answer.
+        client.write_all(&b"x\0".repeat(20_000)).unwrap();
+        assert!(
+            done.recv_timeout(std::time::Duration::from_secs(5)).is_ok(),
+            "the connection thread is still writing error frames"
+        );
+        assert_eq!(slots.wheel_in_use(), 0);
+        drop(client);
     }
 
     /// Review of #50: once `wheel` peers hold every slot, another is refused

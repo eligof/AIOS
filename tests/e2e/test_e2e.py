@@ -34,6 +34,10 @@ LUKS = E2E_INSTALL["LUKS_PASSPHRASE"]
 SIGNING = E2E_INSTALL["SIGNING_PASSPHRASE"]
 # The TPM2 PIN test_12 enrolls.
 PIN = "4242"
+# How the initrd asks for that PIN at boot. systemd-cryptsetup unlocks through the LUKS2
+# token plugin and says "Please enter LUKS2 token PIN:" (systemd 262); its TPM2 path, and
+# systemd-cryptenroll at enrollment, say "TPM2 PIN".
+BOOT_PIN_PROMPT = r"Please enter (?:LUKS2 token|TPM2) PIN"
 
 
 def apply(args: str = "--yes", passphrase: str = SIGNING) -> str:
@@ -192,7 +196,7 @@ class Machine:
 
     def boot_with_pin(self) -> Shell:
         """From power-on or reboot once test_12 enrolled the TPM: the PIN, then log in."""
-        self.serial.expect(r"TPM2 PIN", BOOT_TIMEOUT)
+        self.serial.expect(BOOT_PIN_PROMPT, BOOT_TIMEOUT)
         time.sleep(0.5)
         self.serial.sendline(PIN)
         # A PIN the policy refused would end at the passphrase prompt, and no login would come.
@@ -651,7 +655,7 @@ def test_13_a_tampered_generation_image_does_not_boot(machine: Machine) -> None:
     for attempt in range(1, 4):
         if attempt > 1:
             machine.power_cycle()
-        machine.serial.expect(r"TPM2 PIN", BOOT_TIMEOUT)
+        machine.serial.expect(BOOT_PIN_PROMPT, BOOT_TIMEOUT)
         time.sleep(0.5)
         machine.serial.sendline(PIN)
         machine.serial.expect(TAMPERED_BOOT, BOOT_TIMEOUT)

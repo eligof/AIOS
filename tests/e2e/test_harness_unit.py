@@ -818,6 +818,7 @@ from .serial import SerialFailure  # noqa: E402
 from .test_e2e import (  # noqa: E402
     ADD_FAIL_HEALTH,
     ADD_TREE,
+    BOOT_PIN_PROMPT,
     ISO_SERIAL_KEY,
     GEN3_BAD_UKI,
     GEN5_BAD_UKI,
@@ -1117,3 +1118,11 @@ def test_a_tampered_boot_is_verity_refusing_the_block_then_the_initrd_stopping()
 
 def test_the_fallback_check_names_gen5s_exhausted_uki() -> None:
     assert GEN5_BAD_UKI == "aios-gen-0005-cachyos+0-3.efi"
+
+
+def test_the_boot_pin_prompt_matches_what_the_initrd_prints() -> None:
+    # The boot of e2e run 5 (systemd 262): the token plugin's wording, which a bare
+    # "TPM2 PIN" never matched, so the boot waited at a prompt nobody answered.
+    assert re.search(BOOT_PIN_PROMPT, "\x1b[0;1;39mPlease enter LUKS2 token PIN: (press TAB for no echo) ")
+    assert re.search(BOOT_PIN_PROMPT, "Please enter TPM2 PIN: ")
+    assert not re.search(BOOT_PIN_PROMPT, "Please enter passphrase or recovery key for disk aios: ")

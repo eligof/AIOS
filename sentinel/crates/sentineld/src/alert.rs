@@ -583,9 +583,7 @@ impl Store {
     /// itself, which keeps other writers from truncating it in the first
     /// place.
     pub fn verify(&self) -> Result<usize, StoreError> {
-        let snap = self.snapshot()?;
-        let pruned = snap.pruned;
-        verify_chain(&snap.read_all()?, pruned)
+        verify_snapshot(self.snapshot()?)
     }
 }
 
@@ -601,18 +599,32 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// Every record, oldest first. The last file's final line may be half
-    /// written -- an append in flight -- and is left out when it has no
-    /// newline and does not parse; anywhere else a bad line is an error.
+    /// Every record, oldest first (see [`Snapshot::walk`]).
     pub fn read_all(self) -> Result<Vec<Alert>, StoreError> {
+        let mut out = Vec::new();
+        self.walk(|a| {
+            out.push(a);
+            std::ops::ControlFlow::Continue(())
+        })?;
+        Ok(out)
+    }
+
+    /// Hand `f` every record, oldest first, one at a time, until it breaks
+    /// (code scanning alert #71: a read never needs the whole store in
+    /// memory). The last file's final line may be half written -- an append
+    /// in flight -- and is left out when it has no newline and does not
+    /// parse; anywhere else a bad line is an error.
+    pub fn walk(
+        self,
+        mut f: impl FnMut(Alert) -> std::ops::ControlFlow<()>,
+    ) -> Result<(), StoreError> {
         #[cfg(test)]
         if let Some(hook) = READ_HOOK.take() {
             hook();
         }
-        let mut out = Vec::new();
         let last = self.files.len().saturating_sub(1);
-        for (n, (shown, f, len)) in self.files.into_iter().enumerate() {
-            let mut r = BufReader::new(f.take(len));
+        for (n, (shown, file, len)) in self.files.into_iter().enumerate() {
+            let mut r = BufReader::new(file.take(len));
             let mut line = Vec::new();
             for i in 1.. {
                 line.clear();
@@ -625,13 +637,77 @@ impl Snapshot {
                     continue;
                 }
                 match serde_json::from_slice::<Alert>(&line) {
-                    Ok(a) => out.push(a),
+                    Ok(a) => {
+                        if f(a).is_break() {
+                            return Ok(());
+                        }
+                    }
                     Err(_) if n == last && !line.ends_with(b"\n") => break,
                     Err(e) => return err(format!("{shown}: line {i}: {e}")),
                 }
             }
         }
-        Ok(out)
+        Ok(())
+    }
+}
+
+/// The chain walk of [`verify_chain`], one record at a time, so a walk over
+/// the store ([`Snapshot::walk`]) can check it without holding the records.
+pub struct ChainCheck {
+    /// The hash the next record must chain from; `None` before the first
+    /// record of a pruned store, which chains from a record that is gone.
+    prev: Option<String>,
+    records: usize,
+}
+
+impl ChainCheck {
+    /// `pruned`: see [`verify_chain`].
+    pub fn new(pruned: bool) -> ChainCheck {
+        ChainCheck {
+            prev: (!pruned).then(|| GENESIS.to_string()),
+            records: 0,
+        }
+    }
+
+    /// Check the next record. The error names its index.
+    pub fn push(&mut self, a: &Alert) -> Result<(), StoreError> {
+        let i = self.records;
+        let prev = self.prev.as_deref().unwrap_or(&a.prev_hash);
+        if a.prev_hash != prev {
+            return err(format!(
+                "record {i} ({}) chains from {}, expected {prev}",
+                a.id, a.prev_hash
+            ));
+        }
+        if a.hash != a.compute_hash() {
+            return err(format!("record {i} ({}) hash mismatch", a.id));
+        }
+        self.prev = Some(a.hash.clone());
+        self.records += 1;
+        Ok(())
+    }
+
+    /// How many records were checked.
+    pub fn records(&self) -> usize {
+        self.records
+    }
+}
+
+/// Walk `snap` with a [`ChainCheck`]: the number of records, or the first
+/// error, a bad record or a read failure.
+pub fn verify_snapshot(snap: Snapshot) -> Result<usize, StoreError> {
+    let mut check = ChainCheck::new(snap.pruned);
+    let mut bad = None;
+    snap.walk(|a| match check.push(&a) {
+        Ok(()) => std::ops::ControlFlow::Continue(()),
+        Err(e) => {
+            bad = Some(e);
+            std::ops::ControlFlow::Break(())
+        }
+    })?;
+    match bad {
+        Some(e) => Err(e),
+        None => Ok(check.records()),
     }
 }
 
@@ -650,23 +726,11 @@ thread_local! {
 /// first record kept chains from a record that is gone, not from
 /// [`GENESIS`]; the walk starts from it. Every link after it is checked.
 pub fn verify_chain(all: &[Alert], pruned: bool) -> Result<usize, StoreError> {
-    let mut prev = match all.first() {
-        Some(a) if pruned => a.prev_hash.clone(),
-        _ => GENESIS.to_string(),
-    };
-    for (i, a) in all.iter().enumerate() {
-        if a.prev_hash != prev {
-            return err(format!(
-                "record {i} ({}) chains from {}, expected {prev}",
-                a.id, a.prev_hash
-            ));
-        }
-        if a.hash != a.compute_hash() {
-            return err(format!("record {i} ({}) hash mismatch", a.id));
-        }
-        prev = a.hash.clone();
+    let mut check = ChainCheck::new(pruned);
+    for a in all {
+        check.push(a)?;
     }
-    Ok(all.len())
+    Ok(check.records())
 }
 
 #[cfg(test)]
@@ -846,6 +910,46 @@ mod tests {
         let mut a = sample();
         a.id = id.to_string();
         a
+    }
+
+    /// Code scanning alert #71: the read methods walk the store one record at a time, so
+    /// a walk can stop early and the chain is checked without holding every record.
+    #[test]
+    fn a_walk_hands_over_one_record_at_a_time_and_can_stop() {
+        use std::ops::ControlFlow;
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path()).unwrap();
+        for i in 0..5 {
+            s.append(store_alert(&format!("a{i}"))).unwrap();
+        }
+        let mut seen = Vec::new();
+        s.snapshot()
+            .unwrap()
+            .walk(|a| {
+                seen.push(a.id);
+                if seen.len() == 2 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .unwrap();
+        assert_eq!(seen, ["a0", "a1"]);
+
+        let mut check = ChainCheck::new(false);
+        let mut bad = None;
+        s.snapshot()
+            .unwrap()
+            .walk(|a| match check.push(&a) {
+                Ok(()) => ControlFlow::Continue(()),
+                Err(e) => {
+                    bad = Some(e);
+                    ControlFlow::Break(())
+                }
+            })
+            .unwrap();
+        assert!(bad.is_none(), "{bad:?}");
+        assert_eq!(check.records(), 5);
     }
 
     #[test]

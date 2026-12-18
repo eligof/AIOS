@@ -230,7 +230,8 @@ impl Daemon {
     /// daemon reads the store with its lock released ([`Daemon::read_source`]).
     #[cfg(test)]
     pub(crate) fn read_view(&self) -> crate::varlink::ReadView {
-        self.read_source(crate::varlink::StoreRead::Chain).view()
+        self.read_source(crate::varlink::StoreRead::Chain)
+            .view_all()
     }
 
     /// What a read method needs, under the daemon lock: the Status
@@ -243,7 +244,6 @@ impl Daemon {
             status: self.status.clone(),
             store: (store != StoreRead::Nothing)
                 .then(|| self.store.snapshot().map_err(|e| e.to_string())),
-            verify: store == StoreRead::Chain,
             quarantines: self
                 .quarantines
                 .list()

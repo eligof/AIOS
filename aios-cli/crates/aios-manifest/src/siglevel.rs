@@ -3,6 +3,8 @@
 //! trusted package signature, and a repo served from `file://` -- a local directory that
 //! runtime root can write -- a trusted database signature too.
 
+use crate::pacman_conf::{line, Line};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Check {
     Never,
@@ -88,31 +90,30 @@ struct Section {
 
 /// Every way a repo in `text` (a pacman.conf) accepts an unsigned or untrusted package or,
 /// for a `file://` repo, database: one message each, in file order. Empty = all signed.
-/// `Include`d files are not read: pacman takes only `Server` lines from them, never a
-/// `SigLevel`.
+/// `Include` lines are skipped: [`crate::pacman_conf::problems`] inlines the included files
+/// the manifest provides before it calls this (code scanning alert #73).
 pub fn unsigned_repos(text: &str) -> Vec<String> {
     let mut options = Level::default();
     let mut options_bad = Vec::new();
     let mut repos: Vec<Section> = Vec::new();
     let mut in_options = false;
     for raw in text.lines() {
-        let line = raw.split('#').next().unwrap_or("").trim();
-        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-            in_options = name == "options";
-            if !in_options {
-                repos.push(Section {
-                    name: name.to_string(),
-                    level: Level::default(),
-                    local: false,
-                    bad_tokens: Vec::new(),
-                });
+        let (key, value) = match line(raw) {
+            Line::Section(name) => {
+                in_options = name == "options";
+                if !in_options {
+                    repos.push(Section {
+                        name: name.to_string(),
+                        level: Level::default(),
+                        local: false,
+                        bad_tokens: Vec::new(),
+                    });
+                }
+                continue;
             }
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
+            Line::Pair(key, value) => (key, value),
+            Line::Blank | Line::Flag => continue,
         };
-        let (key, value) = (key.trim(), value.trim());
         match (key, in_options, repos.last_mut()) {
             ("SigLevel", true, _) => {
                 for t in value.split_whitespace() {
@@ -128,7 +129,7 @@ pub fn unsigned_repos(text: &str) -> Vec<String> {
                     }
                 }
             }
-            ("Server", false, Some(repo)) => repo.local |= value.starts_with("file://"),
+            ("Server", false, Some(repo)) => repo.local |= is_file_url(value),
             _ => {}
         }
     }
@@ -161,6 +162,12 @@ pub fn unsigned_repos(text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// A `file:` URL, as curl reads one: the scheme in any case, with one slash or more.
+fn is_file_url(url: &str) -> bool {
+    url.split_once(':')
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("file"))
 }
 
 #[cfg(test)]
@@ -243,5 +250,18 @@ mod tests {
                 "[x]: a file:// repo needs DatabaseRequired".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn the_file_scheme_is_matched_without_regard_to_case() {
+        // curl reads URL schemes case-insensitively, and accepts `file:/path`.
+        for server in ["FILE:///r", "File:///r", "file:/r"] {
+            let text = conf(&format!("[x]\nServer = {server}\n"));
+            assert_eq!(
+                unsigned_repos(&text),
+                vec!["[x]: a file:// repo needs DatabaseRequired".to_string()],
+                "{server}"
+            );
+        }
     }
 }

@@ -1,3 +1,4 @@
+use aios_gen::GenId;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -28,6 +29,9 @@ pub struct Layout {
     pub log: PathBuf,
     /// The running system's `/etc`, for drift. `AIOS_LIVE_ETC`, default `/etc`.
     pub live_etc: PathBuf,
+    /// The booted generation's `/usr`: its verified image, which holds the generation's
+    /// `/etc` and the root skeleton (spec 2026-12-18 §4.1). `AIOS_USR`, default `/usr`.
+    pub usr: PathBuf,
     /// Kernel cmdline. `AIOS_CMDLINE`, default `/proc/cmdline`.
     pub proc_cmdline: PathBuf,
     /// efivarfs. `AIOS_EFIVARS`, default `/sys/firmware/efi/efivars`.
@@ -66,6 +70,7 @@ impl Layout {
             home: path("AIOS_HOME", "/home"),
             log: path("AIOS_LOG", "/var/log"),
             live_etc: path("AIOS_LIVE_ETC", "/etc"),
+            usr: path("AIOS_USR", "/usr"),
             proc_cmdline: path("AIOS_CMDLINE", "/proc/cmdline"),
             efivars: path("AIOS_EFIVARS", "/sys/firmware/efi/efivars"),
             lock: path("AIOS_LOCK", "/run/aios.lock"),
@@ -90,6 +95,7 @@ impl Layout {
             home: root.join("home"),
             log: root.join("log"),
             live_etc: root.join("live-etc"),
+            usr: root.join("usr"),
             proc_cmdline: root.join("cmdline"),
             efivars: root.join("efivars"),
             lock: root.join("aios.lock"),
@@ -116,6 +122,22 @@ impl Layout {
     /// A subvolume in the top level, e.g. `@usr-gen-0007`.
     pub fn subvol(&self, name: &str) -> PathBuf {
         self.top.join(name)
+    }
+
+    /// The `@gens` subvolume, which holds one subvolume per generation (spec 2026-12-18
+    /// §4.1).
+    pub fn gens(&self) -> PathBuf {
+        self.top.join("@gens")
+    }
+
+    /// `@gens/NNNN`, generation `gen`'s subvolume ([`GenId::gens_dir`]).
+    pub fn gen_dir(&self, gen: GenId) -> PathBuf {
+        self.top.join(gen.gens_dir())
+    }
+
+    /// `@gens/.NNNN.tmp`, where apply builds generation `gen`'s image ([`GenId::image_tmp`]).
+    pub fn image_tmp(&self, gen: GenId) -> PathBuf {
+        self.top.join(gen.image_tmp())
     }
 
     /// Where UKIs live on the ESP.
@@ -149,4 +171,16 @@ impl Layout {
         let rel = abs.strip_prefix("/persist").unwrap_or(abs);
         self.persist.join(rel.trim_start_matches('/'))
     }
+}
+
+/// The generation's `/etc` inside its `/usr` image: `usr/lib/aios/generation/etc`, copied in by
+/// apply (spec 2026-12-18 §4.1).
+pub fn generation_etc(usr: &Path) -> PathBuf {
+    usr.join("lib/aios/generation/etc")
+}
+
+/// The root skeleton inside a `/usr`: `usr/lib/aios/skeleton`, shipped by `aios-base` (spec
+/// 2026-12-18 §4.1).
+pub fn skeleton(usr: &Path) -> PathBuf {
+    usr.join("lib/aios/skeleton")
 }

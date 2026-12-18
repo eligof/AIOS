@@ -19,7 +19,7 @@ mod trust;
 pub use apply::{apply, ApplyCtx, ApplyOutcome, Mode};
 pub use error::ExecError;
 pub use facts::{read_hashes, MachineFacts};
-pub use layout::Layout;
+pub use layout::{generation_etc, skeleton, Layout};
 pub use probe::{parse_unit_state, read_etc_entry, DirProbe};
 pub use runner::{
     run_ok, status_error, Cmd, CommandRunner, Effect, FakeRunner, Output, RealRunner,

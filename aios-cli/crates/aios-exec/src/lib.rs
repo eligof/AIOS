@@ -6,6 +6,7 @@ pub mod btrfs;
 mod error;
 pub mod etcfs;
 mod facts;
+pub mod gens_fs;
 pub mod home;
 pub mod keystore;
 mod layout;

@@ -286,6 +286,20 @@ impl Validator<'_> {
                                 "file {path:?}: source {src:?} resolves outside the manifest repo"
                             ),
                         );
+                    } else if path == "/etc/pacman.conf" {
+                        // Spec 2026-12-18 §2.4 (code scanning alert #58): root can edit the
+                        // manifest, so the setting that makes the local repo's signatures
+                        // count is not left to it.
+                        match std::fs::read_to_string(env.repo_root.join(src)) {
+                            Ok(text) => {
+                                for problem in crate::siglevel::unsigned_repos(&text) {
+                                    self.err(pos, format!("file {path:?}: {problem}"));
+                                }
+                            }
+                            Err(e) => {
+                                self.err(pos, format!("file {path:?}: cannot read {src:?}: {e}"))
+                            }
+                        }
                     }
                 }
                 (None, Some(_)) => {}

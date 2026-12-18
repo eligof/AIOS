@@ -117,7 +117,8 @@ def run_install(serial: Serial) -> None:
     """The ISO's serial boot entry, then aios-install from the fw_cfg config, up to its
     reboot."""
     choose_boot_entry(serial, ISO_SERIAL_TITLE, ISO_SERIAL_KEY, BOOT_TIMEOUT)
-    expect_install(serial, r"aios-install: step 1/13: preflight", BOOT_TIMEOUT)
+    # Any step count: the installer's dry-run golden (tests/bats) pins it.
+    expect_install(serial, r"aios-install: step 1/\d+: preflight", BOOT_TIMEOUT)
     expect_install(serial, r"gen-0001 built in /mnt/aios-top", INSTALL_TIMEOUT)
     expect_install(serial, r"aios-install: installation complete", 10 * 60)
     expect_install(serial, r"aios-install: rebooting into AIOS", 60)

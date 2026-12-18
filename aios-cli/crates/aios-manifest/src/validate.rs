@@ -41,15 +41,24 @@ const SYSTEM_TREES: &[&str] = &[
     "/var/lib/pacman",
 ];
 
-/// Kernel parameters aios puts on the command line itself (`aios-render`'s `cmdline` and the
-/// hardening file). `kernel.extra_cmdline` may not set them again.
+/// Kernel parameters aios puts on the command line itself (`aios-render`'s `cmdline`, the
+/// hardening file and `aios.usrhash=`, which apply adds to each UKI), and the ones
+/// systemd-veritysetup-generator acts on (`usrhash`, `roothash`, `systemd.verity`,
+/// `rd.systemd.verity`; verified boot spec 2026-12-18 §4.2). `kernel.extra_cmdline` may not
+/// set them. `installer/lib/config.sh` keeps the same list.
 const RESERVED_CMDLINE_KEYS: &[&str] = &[
     "root",
     "rootflags",
     "rw",
     "ro",
     "mount.usr",
+    "mount.usrfstype",
     "mount.usrflags",
+    "aios.usrhash",
+    "usrhash",
+    "roothash",
+    "systemd.verity",
+    "rd.systemd.verity",
     "rd.luks.name",
     "aios.gen",
     "lockdown",

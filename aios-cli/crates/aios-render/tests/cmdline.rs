@@ -10,8 +10,9 @@ fn full_cmdline_in_spec_order() {
 root=/dev/mapper/aios \
 rootflags=subvol=@root-live,compress=zstd \
 rw \
-mount.usr=/dev/mapper/aios \
-mount.usrflags=subvol=@usr-gen-0007,ro,compress=zstd \
+mount.usr=/dev/mapper/aios-usr \
+mount.usrfstype=erofs \
+mount.usrflags=ro,x-systemd.device-timeout=0 \
 aios.gen=0007 \
 init_on_alloc=1 init_on_free=1 slab_nomerge page_alloc.shuffle=1 \
 randomize_kstack_offset=on vsyscall=none debugfs=off \
@@ -49,11 +50,25 @@ fn whitespace_is_normalized_to_single_spaces() {
     assert_eq!(line.matches('\n').count(), 1);
 }
 
+/// Verified boot spec 2026-12-18 §4.2: `/usr` is the generation's verified image, which
+/// the initrd opens as `aios-usr`; the generation shows only in `aios.gen=`.
 #[test]
-fn generation_drives_usr_subvolume_and_gen_token() {
+fn generation_drives_only_the_gen_token() {
     let mut c = ctx();
     c.gen = GenId(12);
     let line = cmdline(&manifest(), &c);
-    assert!(line.contains(" mount.usrflags=subvol=@usr-gen-0012,ro,compress=zstd "));
+    let gen7 = cmdline(&manifest(), &ctx());
+    assert_eq!(line, gen7.replace(" aios.gen=0007 ", " aios.gen=0012 "));
     assert_eq!(gen_from_cmdline(&line), Some(GenId(12)));
+}
+
+/// The rendered cmdline sits inside the hashed image, so it can't name the root hash:
+/// `uki` appends `aios.usrhash=`, and nothing names one systemd's veritysetup generator
+/// would act on.
+#[test]
+fn no_root_hash_is_rendered() {
+    let line = cmdline(&manifest(), &ctx());
+    for key in ["aios.usrhash=", "usrhash=", "roothash=", "systemd.verity"] {
+        assert!(!line.contains(key), "{key} in {line}");
+    }
 }

@@ -538,6 +538,14 @@ fn extra_cmdline_token_may_not_override_aios_parameters() {
         "rdinit=/bin/sh",
         "apparmor=0",
         "security=none",
+        // Verified boot spec 2026-12-18 §4.2: the verified /usr, and what
+        // systemd-veritysetup-generator would act on.
+        "mount.usrfstype=ext4",
+        "aios.usrhash=4392712c1a9e0f8d7b6a5c4e3d2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f",
+        "usrhash=4392712c1a9e0f8d7b6a5c4e3d2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f",
+        "roothash=4392712c1a9e0f8d7b6a5c4e3d2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f",
+        "systemd.verity=0",
+        "rd.systemd.verity=no",
     ] {
         let raw = with_extra_cmdline(&format!("\"{t}\""));
         assert_error(

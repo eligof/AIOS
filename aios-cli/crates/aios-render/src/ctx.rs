@@ -4,7 +4,7 @@ use aios_gen::GenId;
 /// which validates the values; the fields are public only so tests can write fixtures.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderCtx {
-    /// The generation being rendered (`aios.gen=`, `@usr-gen-NNNN`, fstab header).
+    /// The generation being rendered (`aios.gen=`, fstab header).
     pub gen: GenId,
     /// UUID of the LUKS2 partition, for `rd.luks.name=`.
     pub luks_uuid: String,

@@ -743,6 +743,35 @@ def test_shell_runs_numbered_commands_and_returns_status_and_output(sock_path: P
     console.join()
 
 
+def test_shell_answers_a_commands_prompts_in_order(sock_path: Path) -> None:
+    """aios tpm enroll asks on the terminal: the signing passphrase, then cryptenroll's
+    passphrase and PIN. Each answer goes out only after its prompt shows."""
+    steps = iter([
+        b"Signing passphrase: ",
+        b"\r\nPlease enter TPM2 PIN: ",
+        b"\r\nenrolled\r\n__AIOS_E2E_END_1_0__\r\n",
+    ])
+
+    def reply(line: str) -> bytes:
+        match = SENTINEL_LINE.match(line)
+        if match:
+            return b"__AIOS_E2E_BEGIN_1__\r\n" + next(steps)
+        return next(steps)
+
+    console = FakeConsole(sock_path, on_line=reply)
+    shell = Shell(connect(sock_path))
+
+    result = shell.run_answering(
+        "aios tpm enroll", [(r"Signing passphrase: ", "sign-pass"), (r"TPM2 PIN: ", "4242")], 5
+    )
+
+    assert result.rc == 0
+    assert result.output.endswith("enrolled")
+    assert console.lines[1:] == ["sign-pass", "4242"]
+    shell.serial.close()
+    console.join()
+
+
 def test_boot_menu_luks_and_login_are_answered_in_order(sock_path: Path) -> None:
     # dmesg -n 1: kernel messages on the console would land inside command output.
     setup = "stty -echo; dmesg -n 1; PS1=; PS2=; export SYSTEMD_PAGER= SYSTEMD_COLORS=0 PAGER=cat"

@@ -23,6 +23,11 @@ pkgver() {
 
 prepare() {
   [[ -d $_root/aios-cli ]] || { error "run from packaging/<pkg> inside the AIOS repo"; return 1; }
+  # The aios-local signing key (spec 2026-12-18 §2.2): no aios-base ships without it.
+  [[ -f ${AIOS_KEYRING_DIR:-}/aios.gpg && -f ${AIOS_KEYRING_DIR:-}/aios-trusted ]] || {
+    error "AIOS_KEYRING_DIR must hold aios.gpg and aios-trusted: build with make repo"
+    return 1
+  }
 }
 
 package() {
@@ -40,6 +45,11 @@ package() {
   install -Dm644 "$_root/base/zram-generator.conf" "$lib/systemd/zram-generator.conf"
   install -Dm644 "$_root/base/usbguard.service.d/90-aios-rules.conf" \
     "$lib/systemd/system/usbguard.service.d/90-aios-rules.conf"
+
+  # The aios-local signing key as a pacman keyring (spec 2026-12-18 §2.2, code scanning
+  # alert #58): pacman-key --populate trusts it on the live ISO and in every build.
+  install -Dm644 "$AIOS_KEYRING_DIR/aios.gpg" "$pkgdir/usr/share/pacman/keyrings/aios.gpg"
+  install -Dm644 "$AIOS_KEYRING_DIR/aios-trusted" "$pkgdir/usr/share/pacman/keyrings/aios-trusted"
 
   # Initrd pieces. The units stay outside the host's unit path; the mkinitcpio hook
   # copies them into the initrd's /usr/lib/systemd/system/.

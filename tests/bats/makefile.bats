@@ -193,21 +193,34 @@ EOF
     [ -n "$repo" ] && [ -n "$prof" ] && [ "$repo" -lt "$prof" ]
 }
 
-# makepkg rewrites pkgver= in the PKGBUILD it runs on, so make repo runs it on copies.
-@test "make repo builds from copies of the PKGBUILDs and leaves the tracked ones alone" {
+# The fake key's fingerprint (make repo reads it from build/keyring/aios-trusted).
+FPR=0123456789ABCDEF0123456789ABCDEF01234567
+
+# fake_repo: the three PKGBUILDs in $W, a fake packaging/repo-key.sh, and a makepkg that
+# rewrites pkgver= (as the real one does) and logs where and how it ran.
+fake_repo() {
     for p in aios-base aios-cli aios-sentinel; do
         mkdir -p "$W/packaging/$p"
         printf 'pkgname=%s\npkgver=0.1.0\n' "$p" >"$W/packaging/$p/PKGBUILD"
     done
+    printf '#!/bin/sh\nmkdir -p "$1"\necho "%s:4:" >"$1/aios-trusted"\n: >"$1/aios.gpg"\necho %s\n' \
+        "$FPR" "$FPR" >"$W/packaging/repo-key.sh"
+    chmod +x "$W/packaging/repo-key.sh"
     cat >"$FAKES/makepkg" <<'MKPKG'
 #!/bin/sh
-echo "makepkg in $PWD root=$AIOS_SRC_ROOT dest=$PKGDEST" >>"$MAKEPKG_LOG"
+echo "makepkg in $PWD root=$AIOS_SRC_ROOT dest=$PKGDEST keyring=$AIOS_KEYRING_DIR gnupg=$GNUPGHOME args=$*" >>"$MAKEPKG_LOG"
 sed -i 's/^pkgver=.*/pkgver=0.1.0.r99.gabc/' PKGBUILD
 echo pkg >"$PKGDEST/$(sed -n 's/^pkgname=//p' PKGBUILD)-1-any.pkg.tar.zst"
 MKPKG
     chmod +x "$FAKES/makepkg"
-    fake repo-add
+    printf '#!/bin/sh\necho "repo-add gnupg=$GNUPGHOME args=$*" >>"%s"\n' "$LOG" >"$FAKES/repo-add"
+    chmod +x "$FAKES/repo-add"
     export MAKEPKG_LOG=$LOG
+}
+
+# makepkg rewrites pkgver= in the PKGBUILD it runs on, so make repo runs it on copies.
+@test "make repo builds from copies of the PKGBUILDs and leaves the tracked ones alone" {
+    fake_repo
     before=$(cat "$W"/packaging/*/PKGBUILD)
     run mk repo
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
@@ -217,6 +230,17 @@ MKPKG
     grep -q "makepkg in $W/build/pkgbuild/aios-sentinel root=$W dest=$W/build/repo" "$LOG"
     grep -q "makepkg in $W/build/pkgbuild/aios-cli root=$W dest=$W/build/repo" "$LOG"
     grep -q 'pkgver=0.1.0.r99.gabc' "$W/build/pkgbuild/aios-cli/PKGBUILD"
+}
+
+# Code scanning alert #58 (spec 2026-12-18 §2.2): every package and the database are signed
+# with the repo key, from its own GnuPG home, and aios-base gets the public keyring.
+@test "make repo signs every package and the database with the repo key" {
+    fake_repo
+    export AIOS_REPO_GNUPGHOME=$BATS_TEST_TMPDIR/repo-gnupg
+    run mk repo
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ "$(grep -c "^makepkg in .* keyring=$W/build/keyring gnupg=$AIOS_REPO_GNUPGHOME args=-f -d --noconfirm --sign --key $FPR\$" "$LOG")" -eq 3 ]
+    grep -q "^repo-add gnupg=$AIOS_REPO_GNUPGHOME args=--sign --key $FPR --verify build/repo/aios-local.db.tar.gz " "$LOG"
 }
 
 @test "the PKGBUILDs take the source root from AIOS_SRC_ROOT" {

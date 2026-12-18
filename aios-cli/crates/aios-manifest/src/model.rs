@@ -2,7 +2,8 @@ use crate::sentinel::Sentinel;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Packages AIOS always installs, whatever the manifest says (spec §4.6).
+/// Packages AIOS always installs, whatever the manifest says (spec §4.6). `erofs-utils`
+/// builds each generation's `/usr` image (verified boot spec 2026-12-18 §4.2).
 pub const CORE_PACKAGES: &[&str] = &[
     "base",
     "aios-cli",
@@ -11,6 +12,7 @@ pub const CORE_PACKAGES: &[&str] = &[
     "btrfs-progs",
     "cryptsetup",
     "dosfstools",
+    "erofs-utils",
     "tpm2-tss",
     "sbctl",
     "systemd-ukify",

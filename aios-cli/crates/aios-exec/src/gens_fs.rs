@@ -1,7 +1,7 @@
 //! The generations in `@gens` (spec 2026-12-18 §4.1), read from the mounted top level. A
 //! generation is complete when `@gens/NNNN` is a subvolume holding `usr.erofs` and
-//! `usr.verity` as regular files. Nothing here is trusted: the root hash lives only in the
-//! signed UKI cmdline.
+//! `usr.verity` as regular files. `@gens` itself must not be a symlink, as in the initrd
+//! (§4.3). Nothing here is trusted: the root hash lives only in the signed UKI cmdline.
 
 use crate::{CommandRunner, ExecError, Layout};
 use aios_gen::{parse_gen_dir, parse_image_tmp, GenId};
@@ -35,9 +35,10 @@ pub fn list_gens(runner: &dyn CommandRunner, layout: &Layout) -> Result<Vec<GenI
     Ok(complete)
 }
 
-/// `Ok` iff generation `gen` is complete: `@gens/NNNN` is a subvolume root, not a symlink,
-/// and holds `usr.erofs` and `usr.verity` as regular files (not symlinks). `Err` names the
-/// first problem, or the path and error of a failed file access.
+/// `Ok` iff generation `gen` is complete: `@gens` is not a symlink, `@gens/NNNN` is a
+/// subvolume root, not a symlink, and holds `usr.erofs` and `usr.verity` as regular files
+/// (not symlinks). `Err` names the first problem, or the path and error of a failed file
+/// access.
 pub fn check_gen(runner: &dyn CommandRunner, layout: &Layout, gen: GenId) -> Result<(), String> {
     inspect(runner, layout, gen).unwrap_or_else(|e| Err(e.to_string()))
 }
@@ -48,6 +49,9 @@ fn inspect(
     layout: &Layout,
     gen: GenId,
 ) -> Result<Result<(), String>, ExecError> {
+    if is_symlink(&layout.gens())? {
+        return Ok(Err("@gens is a symlink, not a subvolume".to_string()));
+    }
     let name = gen.gens_dir();
     let dir = layout.gen_dir(gen);
     let problem = match fs::symlink_metadata(&dir) {
@@ -76,9 +80,25 @@ fn check_files(dir: &Path, name: &str) -> Result<Result<(), String>, ExecError> 
     Ok(Ok(()))
 }
 
-/// The ids `parse` finds among the entry names of `@gens`, ascending.
+/// Something is at `path` and it is a symlink (`lstat`). Nothing there is not one.
+fn is_symlink(path: &Path) -> Result<bool, ExecError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(meta.file_type().is_symlink()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(ExecError::io(path, e)),
+    }
+}
+
+/// The ids `parse` finds among the entry names of `@gens`, ascending. A symlinked `@gens` is
+/// refused: `read_dir` would follow it, and gc deletes what is listed.
 fn list_parsed(layout: &Layout, parse: fn(&str) -> Option<GenId>) -> Result<Vec<GenId>, ExecError> {
     let gens = layout.gens();
+    if is_symlink(&gens)? {
+        return Err(ExecError(format!(
+            "{} is a symlink, not a subvolume",
+            gens.display()
+        )));
+    }
     let entries = match fs::read_dir(&gens) {
         Ok(entries) => entries,
         Err(e) if e.kind() == ErrorKind::NotFound => {

@@ -210,3 +210,34 @@ fn an_unreadable_generation_fails_the_listing() {
     assert_eq!(check, Err(denied.clone()));
     assert_eq!(list.unwrap_err().to_string(), denied);
 }
+
+/// `read_dir` follows a symlink, and gc deletes what the listings name: a symlinked `@gens`
+/// would hand it another tree. The initrd refuses one too (verified boot spec 2026-12-18
+/// §4.3).
+#[test]
+fn a_symlinked_gens_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = Layout::under(dir.path());
+    fs::create_dir_all(&l.top).unwrap();
+    let elsewhere = dir.path().join("elsewhere");
+    for name in ["0001", ".0002.tmp"] {
+        fs::create_dir_all(elsewhere.join(name)).unwrap();
+    }
+    fs::write(elsewhere.join("0001/usr.erofs"), "erofs").unwrap();
+    fs::write(elsewhere.join("0001/usr.verity"), "verity").unwrap();
+    symlink(&elsewhere, l.gens()).unwrap();
+    let fake = subvolumes();
+    let refused = format!("{} is a symlink, not a subvolume", l.gens().display());
+    assert_eq!(list_gen_names(&l).unwrap_err().to_string(), refused);
+    assert_eq!(list_image_tmps(&l).unwrap_err().to_string(), refused);
+    assert_eq!(list_gens(&fake, &l).unwrap_err().to_string(), refused);
+    assert_eq!(
+        check_gen(&fake, &l, GenId(1)),
+        Err("@gens is a symlink, not a subvolume".to_string())
+    );
+    // Dangling, too.
+    fs::remove_file(l.gens()).unwrap();
+    symlink("missing", l.gens()).unwrap();
+    assert_eq!(list_gen_names(&l).unwrap_err().to_string(), refused);
+    assert!(fake.calls().is_empty());
+}

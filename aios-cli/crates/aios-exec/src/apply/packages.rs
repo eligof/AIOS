@@ -105,10 +105,16 @@ impl Run<'_> {
         fs::read_to_string(&path).map_err(|e| ExecError::io(&path, e))
     }
 
-    /// Bootstrap only: a fresh keyring in the new root, trusting Arch and CachyOS.
+    /// A new pacman keyring for every build (spec 2026-12-18 §2.5, code scanning alert #58).
+    /// A generation's keyring holds pacman's local master secret key, which runtime root can
+    /// read from `/etc`; packages signed with it would verify against any keyring that
+    /// inherits it. So the candidate's keyring is deleted and made again, trusting every
+    /// keyring the packages in the candidate's `/usr` ship (no names, as the ISO's
+    /// pacman-init does): Arch, CachyOS and aios-local's.
     pub(super) fn keyring(&mut self) -> Result<(), ExecError> {
+        self.chroot(&["rm", "-rf", "--", "/etc/pacman.d/gnupg"], &[])?;
         self.chroot(&["pacman-key", "--init"], &[])?;
-        self.chroot(&["pacman-key", "--populate", "archlinux", "cachyos"], &[])?;
+        self.chroot(&["pacman-key", "--populate"], &[])?;
         Ok(())
     }
 }

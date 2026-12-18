@@ -21,6 +21,9 @@ mount --bind {top}/@etc-cand {cand}/etc
 mount --bind {persist}/var/cache/pacman/pkg {cand}/var/cache/pacman/pkg
 mount --bind {log} {cand}/var/log
 mount --bind {persist}/aios/repo {cand}/persist/aios/repo
+arch-chroot {cand} rm -rf -- /etc/pacman.d/gnupg
+arch-chroot {cand} pacman-key --init
+arch-chroot {cand} pacman-key --populate
 arch-chroot {cand} pacman -Syu --needed --noconfirm -- {set}
 arch-chroot {cand} pacman -Qqe
 arch-chroot {cand} pacman -Rns --noconfirm -- nano
@@ -68,8 +71,9 @@ mount --bind {persist}/var/cache/pacman/pkg {cand}/var/cache/pacman/pkg
 mount --bind {log} {cand}/var/log
 mount --bind {persist}/aios/repo {cand}/persist/aios/repo
 pacstrap -C {run}/aios-pacstrap.conf {cand} --dbpath={cand}/usr/lib/pacman/ {set}
+arch-chroot {cand} rm -rf -- /etc/pacman.d/gnupg
 arch-chroot {cand} pacman-key --init
-arch-chroot {cand} pacman-key --populate archlinux cachyos
+arch-chroot {cand} pacman-key --populate
 arch-chroot {cand} pacman -Q -- linux-cachyos linux-cachyos-lts
 arch-chroot {cand} pacman -Qq
 arch-chroot {cand} pacman -Qlq

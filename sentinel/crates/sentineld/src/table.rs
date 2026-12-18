@@ -150,13 +150,22 @@ impl Table {
     }
 
     /// An exec committed (S5 §3.2): the image, argv and cgroup changed.
-    /// `/proc` answers for the parent, uid, unit and cgroup -- and repairs a
-    /// link a missed or out-of-order fork left wrong; a process already gone
+    /// `/proc` answers for the uid, unit and cgroup; a process already gone
     /// keeps what its fork recorded, and one never seen takes the record's
     /// parent, so even a short-lived program is in the table. `exe` (the
     /// kernel's path, canonicalised; `None` for a memfd or deleted image, or
     /// a relative path) and `argv` come from the record and win over
     /// `/proc`, which may be stale or empty by now.
+    ///
+    /// The parent stays the one the table recorded while the table still
+    /// holds it, alive or a tombstone (code scanning alert #77). Once the
+    /// parent has exited, `/proc` and the record name the reaper -- a
+    /// subreaper or pid 1 -- and taking it would cut the original parent out
+    /// of the chain just before the exec rules read it: fork, let the parent
+    /// exit, exec, and no `parent` or `ancestors` rule matched. The same
+    /// holds for `CLONE_PARENT`, where the kernel names the forker's parent:
+    /// the table keeps the forker. `/proc`'s parent repairs only a link to a
+    /// parent the table never held (a missed fork).
     ///
     /// True when the pid's exit, stamped after this commit's `ts_ns`, was
     /// already handled (see [`MAX_RECENT_EXITS`]). The entry is then the dead
@@ -175,6 +184,11 @@ impl Table {
     ) -> bool {
         let exited = self.exited_at.get(&pid).is_some_and(|e| *e >= ts_ns);
         let fresh = if exited { None } else { src.read(pid) };
+        let recorded = self
+            .procs
+            .get(&pid)
+            .map(|old| old.ppid)
+            .filter(|pp| self.procs.contains_key(pp));
         let mut p = fresh
             .or_else(|| self.procs.get(&pid).cloned())
             .unwrap_or_else(|| Proc {
@@ -182,6 +196,9 @@ impl Table {
                 ppid,
                 ..Proc::default()
             });
+        if let Some(pp) = recorded {
+            p.ppid = pp;
+        }
         if let Some(exe) = exe {
             p.exe = exe.to_string();
         }
@@ -603,18 +620,53 @@ mod tests {
         assert_eq!(t.descendants(100), vec![100]);
     }
 
+    // Code scanning alert #77: fork, let the parent exit, then exec. /proc
+    // (and the commit record) now name the reaper as the parent; the exec
+    // rules must still see the original one.
     #[test]
-    fn a_commit_relinks_a_pid_under_its_real_parent() {
+    fn a_child_that_execs_after_its_parent_exits_keeps_the_parent() {
         let (mut t, mut src) = seeded();
         t.on_fork(200, 201);
-        // /proc disagrees with the fork event: 201's parent is really sshd.
-        src.add(p(201, 100, "/usr/bin/python3"));
-        t.on_commit(201, 200, &src, None, "", 0);
+        t.on_exit(200);
+        src.add(p(201, 1, "/usr/bin/curl"));
+        t.on_commit(201, 1, &src, Some("/usr/bin/curl"), "", 0);
+        let me = t.get(201).unwrap();
+        assert_eq!(me.exe, "/usr/bin/curl", "the exec is taken in");
+        assert_eq!(me.ppid, 200, "the parent is the one that forked it");
+        let exes: Vec<String> = t.ancestors(201).iter().map(|a| a.exe.clone()).collect();
         assert_eq!(
-            t.descendants(200),
-            vec![200],
-            "the stale child link is gone"
+            exes,
+            vec!["/usr/bin/bash", "/usr/bin/sshd", "/usr/lib/systemd/systemd"],
+            "the chain still runs through the dead parent"
         );
+        let mut d = t.descendants(100);
+        d.sort_unstable();
+        assert_eq!(d, vec![100, 201], "a freeze of sshd still takes it");
+    }
+
+    #[test]
+    fn a_commit_keeps_the_parent_its_fork_recorded() {
+        // CLONE_PARENT: /proc names the forker's parent, the fork event the
+        // forker. The forker stays in the chain, as it did with no exec.
+        let (mut t, mut src) = seeded();
+        t.on_fork(200, 201);
+        src.add(p(201, 100, "/usr/bin/python3"));
+        t.on_commit(201, 100, &src, None, "", 0);
+        assert_eq!(t.get(201).unwrap().ppid, 200);
+        assert_eq!(t.get(201).unwrap().exe, "/usr/bin/python3");
+        let mut d = t.descendants(200);
+        d.sort_unstable();
+        assert_eq!(d, vec![200, 201]);
+    }
+
+    #[test]
+    fn a_commit_takes_procs_parent_when_the_recorded_one_is_unknown() {
+        // A missed fork left a link to a parent the table never held.
+        let (mut t, mut src) = seeded();
+        t.insert(p(201, 999, "/usr/bin/bash"));
+        src.add(p(201, 100, "/usr/bin/python3"));
+        t.on_commit(201, 100, &src, None, "", 0);
+        assert_eq!(t.get(201).unwrap().ppid, 100);
         let mut d = t.descendants(100);
         d.sort_unstable();
         assert_eq!(d, vec![100, 200, 201]);

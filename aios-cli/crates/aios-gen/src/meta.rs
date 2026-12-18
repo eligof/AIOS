@@ -1,7 +1,9 @@
 use crate::GenId;
 use serde::{Deserialize, Serialize};
 
-/// Contents of `/etc/aios/generation.toml` inside each `@etc-gen-NNNN` (spec §2).
+/// Contents of a generation's `/etc/aios/generation.toml` (spec §2), which apply also copies
+/// to `@gens/NNNN/generation.toml` for `aios gen list` (verified boot spec 2026-12-18 §4.2;
+/// display only, never trusted).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GenerationMeta {

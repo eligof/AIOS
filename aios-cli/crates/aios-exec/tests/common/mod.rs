@@ -147,9 +147,9 @@ pub struct Fixture {
 }
 
 impl Fixture {
-    /// An installed machine that booted gen-7; gen-6 and gen-7 exist (`@gens/NNNN`, and the
-    /// `@usr-gen-N`/`@etc-gen-N` pair gc still counts). `{usr}` is gen-7's verified image.
-    /// Apply builds gen-8.
+    /// An installed machine that booted gen-7; gen-6 and gen-7 exist (`@gens/NNNN` with both
+    /// image files, and a main UKI each). `{usr}` is gen-7's verified image. Apply builds
+    /// gen-8.
     pub fn booted() -> Fixture {
         let fx = Fixture::machine(MANIFEST, Mode::Apply { booted: BOOTED }, GenId(8));
         let l = &fx.layout;
@@ -157,8 +157,6 @@ impl Fixture {
             for file in ["usr.erofs", "usr.verity"] {
                 write(&l.gens().join(gen).join(file), "image", 0o644);
             }
-            mkdir(&l.subvol(&format!("@usr-gen-{gen}")));
-            mkdir(&l.subvol(&format!("@etc-gen-{gen}")));
             write(
                 &l.uki_dir().join(format!("aios-gen-{gen}-cachyos.efi")),
                 "old",

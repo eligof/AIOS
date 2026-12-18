@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
 
@@ -23,14 +22,6 @@ impl GenId {
 
     pub const fn get(self) -> u32 {
         self.0
-    }
-
-    pub fn usr_subvol(self) -> String {
-        format!("@usr-gen-{self}")
-    }
-
-    pub fn etc_subvol(self) -> String {
-        format!("@etc-gen-{self}")
     }
 
     /// `@gens/NNNN`, the generation's subvolume, relative to the top level (spec 2026-12-18
@@ -73,41 +64,6 @@ impl FromStr for GenId {
         }
         Ok(GenId(n))
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SubvolKind {
-    Usr,
-    Etc,
-}
-
-/// Parse `@usr-gen-NNNN` / `@etc-gen-NNNN`.
-pub fn parse_subvol(name: &str) -> Option<(SubvolKind, GenId)> {
-    let (kind, rest) = if let Some(rest) = name.strip_prefix("@usr-gen-") {
-        (SubvolKind::Usr, rest)
-    } else {
-        let rest = name.strip_prefix("@etc-gen-")?;
-        (SubvolKind::Etc, rest)
-    };
-    rest.parse().ok().map(|id| (kind, id))
-}
-
-/// Generations whose `@usr-gen` and `@etc-gen` subvolumes both exist, ascending.
-pub fn list_complete<S: AsRef<str>>(subvols: &[S]) -> Vec<GenId> {
-    let mut usr = BTreeSet::new();
-    let mut etc = BTreeSet::new();
-    for name in subvols {
-        match parse_subvol(name.as_ref()) {
-            Some((SubvolKind::Usr, id)) => {
-                usr.insert(id);
-            }
-            Some((SubvolKind::Etc, id)) => {
-                etc.insert(id);
-            }
-            None => {}
-        }
-    }
-    usr.intersection(&etc).copied().collect()
 }
 
 /// The generation an entry of `@gens` names: exactly `NNNN` (a name, not a path; spec
@@ -159,12 +115,6 @@ mod tests {
     fn display_is_zero_padded() {
         assert_eq!(GenId(7).to_string(), "0007");
         assert_eq!(GenId(1234).to_string(), "1234");
-    }
-
-    #[test]
-    fn subvolume_names() {
-        assert_eq!(GenId(7).usr_subvol(), "@usr-gen-0007");
-        assert_eq!(GenId(7).etc_subvol(), "@etc-gen-0007");
     }
 
     #[test]
@@ -234,35 +184,6 @@ mod tests {
             parse_image_tmp(tmp.strip_prefix("@gens/").unwrap()),
             Some(gen)
         );
-    }
-
-    #[test]
-    fn parse_subvol_names() {
-        assert_eq!(
-            parse_subvol("@usr-gen-0003"),
-            Some((SubvolKind::Usr, GenId(3)))
-        );
-        assert_eq!(
-            parse_subvol("@etc-gen-0012"),
-            Some((SubvolKind::Etc, GenId(12)))
-        );
-        assert_eq!(parse_subvol("@usr-cand"), None);
-        assert_eq!(parse_subvol("@home"), None);
-        assert_eq!(parse_subvol("@usr-gen-12"), None);
-    }
-
-    #[test]
-    fn list_complete_needs_both_halves() {
-        let subvols = [
-            "@blank",
-            "@usr-gen-0001",
-            "@etc-gen-0001",
-            "@usr-gen-0002",
-            "@etc-gen-0003",
-            "@usr-gen-0003",
-            "@home",
-        ];
-        assert_eq!(list_complete(&subvols), vec![GenId(1), GenId(3)]);
     }
 
     #[test]

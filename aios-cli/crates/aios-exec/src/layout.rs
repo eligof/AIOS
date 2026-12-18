@@ -119,7 +119,7 @@ impl Layout {
             .with_file_name(format!("ro.{}", std::process::id()))
     }
 
-    /// A subvolume in the top level, e.g. `@usr-gen-0007`.
+    /// A subvolume in the top level, e.g. `@usr-cand`.
     pub fn subvol(&self, name: &str) -> PathBuf {
         self.top.join(name)
     }

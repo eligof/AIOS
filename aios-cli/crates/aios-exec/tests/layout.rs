@@ -105,10 +105,7 @@ fn derived_paths() {
         l.manifest_path(),
         Path::new("/persist/aios/config/manifest.toml")
     );
-    assert_eq!(
-        l.subvol("@usr-gen-0007"),
-        Path::new("/run/aios/top/@usr-gen-0007")
-    );
+    assert_eq!(l.subvol("@usr-cand"), Path::new("/run/aios/top/@usr-cand"));
     assert_eq!(l.gens(), Path::new("/run/aios/top/@gens"));
     assert_eq!(l.gen_dir(GenId(7)), Path::new("/run/aios/top/@gens/0007"));
     assert_eq!(

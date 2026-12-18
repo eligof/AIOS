@@ -366,14 +366,13 @@ fn pkgdirs_drops_paths_below_links_and_reports_what_tmpfiles_cannot_name() {
     );
 }
 
-/// What the runtime-writable `@etc-gen-N` holds is never read back.
+/// What the runtime-writable live `/etc` holds is never read back: the previous pkgdirs
+/// come from the booted, verified image.
 #[test]
-fn pkgdirs_of_the_booted_etc_snapshot_are_ignored() {
+fn pkgdirs_of_the_live_etc_are_ignored() {
     let mut fx = Fixture::booted();
     common::write(
-        &fx.layout
-            .subvol("@etc-gen-0007")
-            .join("tmpfiles.d/zz-aios-pkgdirs.conf"),
+        &fx.layout.live_etc.join("tmpfiles.d/zz-aios-pkgdirs.conf"),
         "d /opt 0777 0 0 -\n",
         0o644,
     );

@@ -3,6 +3,7 @@
 mod locate;
 mod model;
 mod sentinel;
+pub mod siglevel;
 mod validate;
 
 pub use locate::{locate, locate_key, locate_section, locate_value, offset_to_line_col};

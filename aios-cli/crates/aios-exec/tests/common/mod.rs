@@ -63,7 +63,7 @@ LogFile      = /var/log/pacman.log
 SigLevel     = Required DatabaseOptional
 
 [aios-local]
-SigLevel = Optional TrustAll
+SigLevel = Required DatabaseRequired
 Server = file:///persist/aios/repo
 
 [core]

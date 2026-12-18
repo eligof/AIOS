@@ -959,3 +959,40 @@ fn a_custom_missing_rule_directory_gets_no_upgrade_hint() {
         "{errs:#?}"
     );
 }
+
+/// Code scanning alert #58 (spec 2026-12-18 §2.4): root can edit the manifest, so a
+/// pacman.conf that lets the local repo's packages in unsigned is refused.
+#[test]
+fn an_unsigned_local_repo_in_pacman_conf_is_refused() {
+    let conf_errors = |siglevel: &str| {
+        let (_tmp, env) = env();
+        fs::write(
+            env.repo_root.join("files/pacman.conf"),
+            format!(
+                "[options]\nArchitecture = x86_64\n[aios-local]\nSigLevel = {siglevel}\n\
+                 Server = file:///persist/aios/repo\n"
+            ),
+        )
+        .unwrap();
+        let raw = VALID.replace(
+            "[files]\n",
+            "[files]\n\"/etc/pacman.conf\" = { source = \"files/pacman.conf\" }\n",
+        );
+        let m = parse(&raw).expect("fixture must parse");
+        validate(&m, &raw, &env)
+            .into_iter()
+            .map(|e| e.to_string())
+            .collect::<Vec<_>>()
+    };
+    let errs = conf_errors("Optional TrustAll");
+    assert!(
+        errs.iter().any(|e| e.contains(
+            "file \"/etc/pacman.conf\": [aios-local]: packages must be Required, not Optional"
+        )),
+        "{errs:#?}"
+    );
+    assert_eq!(
+        conf_errors("Required DatabaseRequired"),
+        Vec::<String>::new()
+    );
+}

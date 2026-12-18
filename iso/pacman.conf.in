@@ -4,7 +4,11 @@
 #
 # Arch's core and extra come first, so the live system gets Arch's packages. [cachyos] is
 # only there for cachyos-keyring and the mirrorlists, and its packages are generic x86_64,
-# so the ISO boots on any x86_64 CPU. [aios-local] is last and unsigned (spec §4.6).
+# so the ISO boots on any x86_64 CPU. [aios-local] is last. It is this build's own
+# build/repo, signed moments before with the repo key, which the build host's pacman keyring
+# does not know, so it is read unchecked here (SigLevel = Never; even Optional checks a
+# signature that is there). The installed system requires the signatures (spec 2026-12-18
+# §2.4).
 
 [options]
 # A private cache (build/iso-pkgcache/, written by make iso-build): a CachyOS host's
@@ -27,5 +31,5 @@ Include = /etc/pacman.d/mirrorlist
 Include = /etc/pacman.d/cachyos-mirrorlist
 
 [aios-local]
-SigLevel = Optional TrustAll
+SigLevel = Never
 Server = file://@AIOS_REPO@

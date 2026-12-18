@@ -26,12 +26,12 @@ SH_SCRIPTS := initrd/aios-root.sh base/aios-health.sh
 BASH_SCRIPTS := initrd/install/aios tests/bats/fakes/btrfs tests/bats/fakes/record \
 	tests/bats/fakes/findmnt tests/bats/fakes/installer iso/profiledef.sh iso/build-profile.sh \
 	tests/e2e/gauntlet/drivers/as_pid.sh tests/e2e/gauntlet/drivers/revshell_bash.sh \
-	tests/e2e/gauntlet/drivers/revshell_py.sh $(INSTALLER_LIBS)
+	tests/e2e/gauntlet/drivers/revshell_py.sh packaging/repo-key.sh $(INSTALLER_LIBS)
 BATS_FILES := tests/bats/aios-root.bats tests/bats/install-hook.bats tests/bats/aios-health.bats \
 	tests/bats/installer-config.bats tests/bats/installer-disk.bats \
 	tests/bats/installer-target.bats tests/bats/installer-keys.bats \
 	tests/bats/installer-dryrun.bats tests/bats/iso-profile.bats tests/bats/makefile.bats \
-	tests/bats/pacstrap-layout.bats tests/bats/sentinel-pkgbuild.bats
+	tests/bats/pacstrap-layout.bats tests/bats/sentinel-pkgbuild.bats tests/bats/repo-signing.bats
 UNITS := initrd/aios-root.service initrd/sysroot-etc.mount base/aios-health.service \
 	packaging/aios-cli/aios-home.service \
 	packaging/aios-sentinel/aios-sentinel.service packaging/aios-sentinel/aios_sentinel.slice \
@@ -50,7 +50,7 @@ ISO_RM_WORK = $(if $(SUDO),$(SUDO),unshare --map-auto --map-root-user) rm -rf --
 	echo "If it reported 'Permission denied', clear it with the same mode that built it (sudo, or SUDO= for unprivileged)."; \
 	exit 1; } >&2
 
-.PHONY: check rust-check sentinel-check release-check shell-check bats-check unit-check e2e-unit tools repo \
+.PHONY: check rust-check sentinel-check release-check shell-check bats-check unit-check e2e-unit tools repo repo-key \
 	keys iso-build iso iso-check clean-iso e2e e2e-gauntlet sentinel-vmtest FORCE
 
 check: rust-check sentinel-check shell-check bats-check unit-check e2e-unit
@@ -184,24 +184,39 @@ FORCE:
 # makepkg rewrites pkgver= in the PKGBUILD it runs on (they have pkgver()), so it runs on
 # copies in build/pkgbuild/; AIOS_SRC_ROOT points the copies back at this checkout.
 PACKAGES := aios-base aios-cli aios-sentinel
-repo:
+
+# The aios-local signing key (spec 2026-12-18 §2.1, code scanning alert #58): made once by
+# packaging/repo-key.sh, kept outside build/ so installed systems keep trusting it. make repo
+# signs every package and the database with it; aios-base ships its public half as a
+# pacman keyring (build/keyring/), and make keys pins its fingerprint for the installer.
+AIOS_REPO_GNUPGHOME ?= $(HOME)/.local/share/aios/repo-gnupg
+export AIOS_REPO_GNUPGHOME
+
+repo-key:
+	packaging/repo-key.sh build/keyring >/dev/null
+
+repo: repo-key
 	rm -rf build/repo build/makepkg build/pkgbuild
 	mkdir -p build/repo build/makepkg
+	fpr=$$(cut -d: -f1 build/keyring/aios-trusted) && \
 	for p in $(PACKAGES); do \
 		mkdir -p build/pkgbuild/$$p && cp packaging/$$p/PKGBUILD build/pkgbuild/$$p/ && \
 		(cd build/pkgbuild/$$p && AIOS_SRC_ROOT=$(CURDIR) PKGDEST=$(CURDIR)/build/repo \
-			BUILDDIR=$(CURDIR)/build/makepkg makepkg -f -d --noconfirm) || exit 1; \
-	done
-	repo-add build/repo/aios-local.db.tar.gz build/repo/*.pkg.tar.zst
+			BUILDDIR=$(CURDIR)/build/makepkg AIOS_KEYRING_DIR=$(CURDIR)/build/keyring \
+			GNUPGHOME=$(AIOS_REPO_GNUPGHOME) makepkg -f -d --noconfirm --sign --key $$fpr) || exit 1; \
+	done && \
+	GNUPGHOME=$(AIOS_REPO_GNUPGHOME) repo-add --sign --key $$fpr --verify \
+		build/repo/aios-local.db.tar.gz build/repo/*.pkg.tar.zst
 	if command -v namcap >/dev/null; then namcap build/repo/*.pkg.tar.zst; fi
 
-# The CachyOS signing keys this host's pacman keyring trusts, pinned for the installer.
-keys:
-	installer/gen-keys.sh installer/lib/keys.sh
+# The CachyOS signing keys this host's pacman keyring trusts, and the aios-local key, pinned
+# for the installer.
+keys: repo-key
+	installer/gen-keys.sh installer/lib/keys.sh build/keyring/aios-trusted
 
 # The profile mkarchiso builds: iso/ plus pacman.conf, the installer and build/repo. repo is
 # rebuilt every time, so the ISO never ships packages older than the checkout.
-iso-build: keys repo
+iso-build: repo keys
 	iso/build-profile.sh $(ISO_BUILD) build/repo installer/lib/keys.sh
 
 # Needs root: run `make iso` yourself (not `sudo make iso`); it asks sudo for the two root

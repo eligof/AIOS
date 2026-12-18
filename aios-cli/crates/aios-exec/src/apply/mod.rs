@@ -141,6 +141,11 @@ impl Run<'_> {
         self.step(Step::CommitManifest, Run::commit_manifest)?;
         self.step(Step::PrepareCandidate, Run::prepare_candidate)?;
         self.step(Step::Assemble, Run::assemble)?;
+        // Apply's pacman verifies with the candidate's keyring, so it is made first;
+        // bootstrap's pacstrap verifies with the live one and copies it in.
+        if self.ctx.mode != Mode::Bootstrap {
+            self.step(Step::Keyring, Run::keyring)?;
+        }
         self.step(Step::Packages, Run::packages)?;
         if self.ctx.mode == Mode::Bootstrap {
             self.step(Step::Keyring, Run::keyring)?;

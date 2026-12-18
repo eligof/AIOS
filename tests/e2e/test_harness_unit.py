@@ -1106,13 +1106,21 @@ def test_the_root_digest_is_field_12_of_a_verity_table() -> None:
 
 
 def test_a_tampered_boot_is_verity_refusing_the_block_then_the_initrd_stopping() -> None:
+    # The console of e2e test_13's first tampered boot (Part C run 1).
     console = (
+        "[    6.221859] aios-root.sh[262]: aios: preparing generation 0005\r\n"
+        "[    6.294281] aios-root.sh[288]: Verity device detected corruption after activation.\r\n"
+        "[    6.301353] aios-root.sh[297]: mount: /run/aios/usr: can't read superblock on /dev/mapper/aios-usr.\r\n"
+        "[    6.303034] aios-root.sh[262]: aios: generation 0005 does not verify \u2014 pick another boot entry\r\n"
+    )
+    assert TAMPERED_BOOT.search(console)
+    kernel = (
         "[    4.2] device-mapper: verity: 7:0: data block 0 is corrupted\r\n"
         "[    4.3] aios-root.sh[312]: aios: generation 0005 does not verify \u2014 pick another boot entry\r\n"
     )
-    assert TAMPERED_BOOT.search(console)
+    assert TAMPERED_BOOT.search(kernel)
     # Without verity's refusal (say, a superblock erofs itself rejects) it is not the test's boot.
-    assert not TAMPERED_BOOT.search(console.split("\n", 1)[1])
+    assert not TAMPERED_BOOT.search(console.replace("Verity device detected corruption", "x"))
     assert not TAMPERED_BOOT.search(console.replace("0005", "0004"))
 
 

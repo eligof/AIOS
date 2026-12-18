@@ -78,10 +78,13 @@ INSTALL_ATTEMPTS = 3
 GEN3_BAD_UKI = "aios-gen-0003-cachyos+0-3.efi"
 # (l): gen-5's main UKI after three boots that stopped in the initrd.
 GEN5_BAD_UKI = "aios-gen-0005-cachyos+0-3.efi"
-# (l): what a boot of a tampered image shows: dm-verity refuses the block (KERN_ERR, which
-# the console's quiet level still prints), then aios-root.sh stops the boot.
+# (l): what a boot of a tampered image shows: dm-verity refuses the block (veritysetup's
+# "Verity device detected corruption after activation.", or the kernel's "data block N is
+# corrupted"), then aios-root.sh stops the boot.
 TAMPERED_BOOT = re.compile(
-    r"data block \d+ is corrupted.*?aios: generation 0005 does not verify", re.S
+    r"(?:Verity device detected corruption|data block \d+ is corrupted)"
+    r".*?aios: generation 0005 does not verify",
+    re.S,
 )
 UKI_DIR = "/efi/EFI/Linux"
 

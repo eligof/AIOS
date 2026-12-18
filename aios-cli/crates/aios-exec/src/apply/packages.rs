@@ -70,9 +70,9 @@ impl Run<'_> {
 
     /// `pacstrap` into the empty candidate root, with the database in the candidate's `/usr`
     /// (see [`pacstrap_conf`]) and the hooks in [`PACSTRAP_MASKS`] masked while it runs.
-    /// The root is empty, not `@blank`: pacman would refuse to install `filesystem` and
-    /// `pacman` over `@blank`'s `bin`, `lib`, ... and `var/lib/pacman` symlinks, which no
-    /// package in an empty database owns yet ("exists in filesystem").
+    /// The root is empty, not the root skeleton: pacman would refuse to install `filesystem`
+    /// and `pacman` over the skeleton's `bin`, `lib`, ... and `var/lib/pacman` symlinks,
+    /// which no package in an empty database owns yet ("exists in filesystem").
     fn pacstrap(&self, set: &[String]) -> Result<(), ExecError> {
         let l = self.ctx.layout;
         let conf = pacstrap_conf_path(l);

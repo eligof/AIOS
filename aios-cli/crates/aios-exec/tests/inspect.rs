@@ -1,5 +1,6 @@
 mod common;
 
+use aios_exec::generation_etc;
 use aios_exec::ops::{
     drift, gen_list, gen_rows, render_gen_list, status, Drift, GenRow, Modified, Status,
     DRIFT_READ_MAX,
@@ -8,6 +9,7 @@ use aios_gen::{GenId, GenerationMeta};
 use common::{mkdir, write, Fixture};
 use std::fs;
 use std::os::unix::fs::symlink;
+use std::path::PathBuf;
 
 fn meta(id: u32, commit: &str) -> String {
     GenerationMeta {
@@ -21,23 +23,30 @@ fn meta(id: u32, commit: &str) -> String {
     .to_toml()
 }
 
-/// gen-6 (bad), gen-7 (booted) and gen-8 (newest, no generation.toml).
+/// gen-6 (bad), gen-7 (booted) and gen-8 (newest, no generation.toml) in `@gens`; gen-9
+/// has no `usr.verity`, so it is no generation.
 fn machine() -> Fixture {
     let fx = Fixture::booted();
     let l = &fx.layout;
     write(
-        &l.subvol("@etc-gen-0006").join("aios/generation.toml"),
+        &l.gen_dir(GenId(6)).join("generation.toml"),
         &meta(6, "1111111"),
         0o644,
     );
     write(
-        &l.subvol("@etc-gen-0007").join("aios/generation.toml"),
+        &l.gen_dir(GenId(7)).join("generation.toml"),
         &meta(7, "3f9c2a1"),
         0o644,
     );
-    mkdir(&l.subvol("@usr-gen-0008"));
-    mkdir(&l.subvol("@etc-gen-0008"));
-    mkdir(&l.subvol("@usr-gen-0009"));
+    for file in ["usr.erofs", "usr.verity"] {
+        write(&l.gen_dir(GenId(8)).join(file), "image", 0o644);
+    }
+    write(&l.gen_dir(GenId(9)).join("usr.erofs"), "image", 0o644);
+    write(
+        &l.gen_dir(GenId(9)).join("generation.toml"),
+        &meta(9, "9999999"),
+        0o644,
+    );
     fs::rename(
         l.uki_dir().join("aios-gen-0006-cachyos.efi"),
         l.uki_dir().join("aios-gen-0006-cachyos+0-3.efi"),
@@ -54,7 +63,7 @@ fn machine() -> Fixture {
 #[test]
 fn rows_carry_metadata_and_boot_states() {
     let fx = machine();
-    let rows = gen_rows(&fx.layout).unwrap();
+    let rows = gen_rows(&fx.runner, &fx.layout).unwrap();
     assert_eq!(
         rows,
         [
@@ -86,7 +95,7 @@ fn rows_carry_metadata_and_boot_states() {
 #[test]
 fn the_table_has_a_header_and_one_line_per_generation() {
     let fx = machine();
-    let table = render_gen_list(&gen_rows(&fx.layout).unwrap());
+    let table = render_gen_list(&gen_rows(&fx.runner, &fx.layout).unwrap());
     assert_eq!(
         table,
         "\
@@ -95,6 +104,36 @@ GEN   CREATED               COMMIT   STATE           KERNELS
 0007  2026-11-07T10:00:00Z  3f9c2a1  booted          linux-cachyos 7.3.0-4
 0008  ?                     ?        default         \n"
     );
+}
+
+/// `generation.toml` sits in `@gens`, which nothing trusts: one that is not a small
+/// regular file is not read (no symlink is followed, no FIFO waited on).
+#[test]
+fn a_generation_toml_that_is_not_a_small_regular_file_shows_as_unknown() {
+    let fx = machine();
+    let l = &fx.layout;
+    let elsewhere = fx.dir.path().join("generation.toml");
+    write(&elsewhere, &meta(6, "1111111"), 0o644);
+    let toml = |n: u32| l.gen_dir(GenId(n)).join("generation.toml");
+    fs::remove_file(toml(6)).unwrap();
+    symlink(&elsewhere, toml(6)).unwrap();
+    fs::remove_file(toml(7)).unwrap();
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        toml(7),
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_raw_mode(0o644),
+        0,
+    )
+    .unwrap();
+    let big = format!("{}# {}\n", meta(8, "8888888"), "x".repeat(64 << 10));
+    write(&toml(8), &big, 0o644);
+    let rows = gen_rows(&fx.runner, l).unwrap();
+    assert_eq!(rows.len(), 3);
+    for row in &rows {
+        assert_eq!((row.created.as_str(), row.commit.as_str()), ("?", "?"));
+        assert!(row.kernels.is_empty());
+    }
 }
 
 #[test]
@@ -118,9 +157,8 @@ fn readers_mount_at_a_private_directory_and_remove_it() {
     let ro = fx.layout.ro_top();
     assert_ne!(ro, fx.layout.top);
     gen_list(&fx.runner, &fx.layout).unwrap();
-    status(&fx.runner, &fx.layout).unwrap();
     assert!(!ro.exists(), "{} left behind", ro.display());
-    assert!(fx.layout.subvol("@etc-gen-0007").is_dir(), "top untouched");
+    assert!(fx.layout.gen_dir(GenId(7)).is_dir(), "top untouched");
 }
 
 #[test]
@@ -142,10 +180,16 @@ fn a_failed_unmount_is_reported_and_keeps_the_mount_point() {
     assert!(fx.layout.ro_top().is_dir(), "still mounted, so not removed");
 }
 
-/// The live /etc and the booted snapshot, identical except for a few runtime changes.
+/// The booted generation's `/etc`, in its verified image (verified boot spec 2026-12-18
+/// §4.4).
+fn snapshot(fx: &Fixture) -> PathBuf {
+    generation_etc(&fx.layout.usr)
+}
+
+/// The live /etc and the booted generation's, identical except for a few runtime changes.
 fn drifted() -> Fixture {
     let fx = machine();
-    let (live, snap) = (&fx.layout.live_etc, fx.layout.subvol("@etc-gen-0007"));
+    let (live, snap) = (&fx.layout.live_etc, snapshot(&fx));
     for etc in [live, &snap] {
         write(&etc.join("hostname"), "nightcity\n", 0o644);
         write(&etc.join("nftables.conf"), "flush ruleset\n", 0o600);
@@ -165,7 +209,7 @@ fn drifted() -> Fixture {
 #[test]
 fn drift_lists_added_modified_and_removed_paths() {
     let fx = drifted();
-    let d = drift(&fx.layout.live_etc, &fx.layout.subvol("@etc-gen-0007")).unwrap();
+    let d = drift(&fx.layout.live_etc, &snapshot(&fx)).unwrap();
     assert_eq!(
         d,
         Drift {
@@ -190,13 +234,13 @@ fn modified(path: &str, what: &[&str]) -> Modified {
 
 /// `drift` of the fixture's live `/etc` against the booted snapshot.
 fn drift_of(fx: &Fixture) -> Drift {
-    drift(&fx.layout.live_etc, &fx.layout.subvol("@etc-gen-0007")).unwrap()
+    drift(&fx.layout.live_etc, &snapshot(fx)).unwrap()
 }
 
 #[test]
 fn files_of_the_same_size_are_compared_byte_for_byte() {
     let fx = drifted();
-    let (live, snap) = (&fx.layout.live_etc, fx.layout.subvol("@etc-gen-0007"));
+    let (live, snap) = (&fx.layout.live_etc, snapshot(&fx));
     write(&live.join("motd"), "abc\n", 0o644);
     write(&snap.join("motd"), "abd\n", 0o644);
     assert!(drift_of(&fx)
@@ -209,7 +253,7 @@ fn files_of_the_same_size_are_compared_byte_for_byte() {
 fn directories_that_changed_mode_appeared_or_went_away_are_drift() {
     use std::os::unix::fs::PermissionsExt;
     let fx = drifted();
-    let (live, snap) = (&fx.layout.live_etc, fx.layout.subvol("@etc-gen-0007"));
+    let (live, snap) = (&fx.layout.live_etc, snapshot(&fx));
     fs::set_permissions(live.join("empty.d"), fs::Permissions::from_mode(0o777)).unwrap();
     fs::set_permissions(snap.join("empty.d"), fs::Permissions::from_mode(0o755)).unwrap();
     mkdir(&live.join("sudoers.d"));
@@ -227,7 +271,7 @@ fn directories_that_changed_mode_appeared_or_went_away_are_drift() {
 #[test]
 fn a_changed_type_is_drift() {
     let fx = drifted();
-    let (live, snap) = (&fx.layout.live_etc, fx.layout.subvol("@etc-gen-0007"));
+    let (live, snap) = (&fx.layout.live_etc, snapshot(&fx));
     write(&snap.join("resolv.conf"), "nameserver ::1\n", 0o644);
     symlink(
         "/run/systemd/resolve/stub-resolv.conf",
@@ -258,7 +302,7 @@ fn mkfifo(path: &std::path::Path) {
 #[test]
 fn special_files_are_compared_without_being_opened() {
     let fx = drifted();
-    let (live, snap) = (&fx.layout.live_etc, fx.layout.subvol("@etc-gen-0007"));
+    let (live, snap) = (&fx.layout.live_etc, snapshot(&fx));
     mkfifo(&live.join("initctl"));
     mkfifo(&snap.join("initctl"));
     write(&snap.join("pipe"), "", 0o644);
@@ -284,7 +328,7 @@ fn special_files_are_compared_without_being_opened() {
 #[test]
 fn files_over_the_read_cap_are_compared_by_size_only() {
     let fx = drifted();
-    let (live, snap) = (&fx.layout.live_etc, fx.layout.subvol("@etc-gen-0007"));
+    let (live, snap) = (&fx.layout.live_etc, snapshot(&fx));
     let sparse = |path: std::path::PathBuf, len: u64| {
         fs::File::create(path).unwrap().set_len(len).unwrap();
     };
@@ -308,7 +352,7 @@ fn files_over_the_read_cap_are_compared_by_size_only() {
 fn a_file_whose_contents_are_not_compared_still_shows_its_mode_change() {
     use std::os::unix::fs::PermissionsExt;
     let fx = drifted();
-    let (live, snap) = (&fx.layout.live_etc, fx.layout.subvol("@etc-gen-0007"));
+    let (live, snap) = (&fx.layout.live_etc, snapshot(&fx));
     for etc in [live, &snap] {
         fs::File::create(etc.join("big"))
             .unwrap()
@@ -379,11 +423,16 @@ fn control_characters_in_paths_are_escaped() {
 #[test]
 fn identical_trees_have_no_drift() {
     let fx = machine();
-    let (live, snap) = (&fx.layout.live_etc, fx.layout.subvol("@etc-gen-0007"));
+    let (live, snap) = (&fx.layout.live_etc, snapshot(&fx));
     for etc in [live, &snap] {
         write(&etc.join("hostname"), "nightcity\n", 0o644);
     }
-    // The snapshot's own generation.toml is ignored, but not the directory it is in.
+    // The generation's own generation.toml is ignored, but not the directory it is in.
+    write(
+        &snap.join("aios/generation.toml"),
+        &meta(7, "3f9c2a1"),
+        0o644,
+    );
     mkdir(&live.join("aios"));
     let d = drift(live, &snap).unwrap();
     assert!(d.is_empty(), "{d:?}");
@@ -392,7 +441,7 @@ fn identical_trees_have_no_drift() {
 #[test]
 fn status_reports_boot_state_and_drift() {
     let fx = drifted();
-    let st = status(&fx.runner, &fx.layout).unwrap();
+    let st = status(&fx.layout).unwrap();
     assert_eq!(st.booted, Some(GenId(7)));
     assert_eq!(st.default, Some(GenId(8)));
     assert_eq!(st.bad, [GenId(6)]);
@@ -410,16 +459,28 @@ drift (discarded at the next boot):
   - /etc/issue
 "
     );
+    assert!(
+        fx.calls().is_empty(),
+        "no top-level mount: {:?}",
+        fx.calls()
+    );
+}
+
+#[test]
+fn status_needs_the_booted_generation_s_etc() {
+    let fx = drifted();
+    fs::remove_dir_all(snapshot(&fx)).unwrap();
+    let err = status(&fx.layout).unwrap_err();
     assert_eq!(
-        fx.calls()[0],
-        "mount -t btrfs -o subvolid=5,ro /dev/mapper/aios {ro}"
+        err.to_string(),
+        format!("{} is missing", snapshot(&fx).display())
     );
 }
 
 #[test]
 fn status_without_a_booted_generation_skips_drift() {
     let fx = Fixture::fresh();
-    let st = status(&fx.runner, &fx.layout).unwrap();
+    let st = status(&fx.layout).unwrap();
     assert_eq!(
         st,
         Status {
@@ -441,7 +502,7 @@ fn status_without_a_booted_generation_skips_drift() {
 fn unreadable_files_are_skipped_with_a_note() {
     use std::os::unix::fs::PermissionsExt;
     let fx = drifted();
-    let (live, snap) = (&fx.layout.live_etc, fx.layout.subvol("@etc-gen-0007"));
+    let (live, snap) = (&fx.layout.live_etc, snapshot(&fx));
     for etc in [live, &snap] {
         write(&etc.join("secret"), "x", 0o000);
     }

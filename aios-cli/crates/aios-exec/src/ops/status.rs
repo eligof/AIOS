@@ -1,7 +1,7 @@
-use super::{with_top, BootState};
+use super::BootState;
 use crate::runner::escape_unprintable;
 use crate::sys::{O_NOFOLLOW, O_NONBLOCK};
-use crate::{CommandRunner, ExecError, Layout};
+use crate::{generation_etc, ExecError, Layout};
 use aios_gen::GenId;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -25,16 +25,17 @@ pub struct Status {
     pub drift: Option<Drift>,
 }
 
-/// How the live `/etc` differs from `@etc-gen-<booted>`: runtime edits a reboot will
-/// discard. Paths are absolute (`/etc/...`, a directory with a trailing `/`), sorted, and
-/// unescaped: `Display` escapes them.
+/// How the live `/etc` differs from the booted generation's, in its verified image
+/// (`/usr/lib/aios/generation/etc`): runtime edits a reboot will discard. Paths are absolute
+/// (`/etc/...`, a directory with a trailing `/`), sorted, and unescaped: `Display` escapes
+/// them.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Drift {
     /// Only in the live `/etc`.
     pub added: Vec<String>,
     /// In both, but different.
     pub modified: Vec<Modified>,
-    /// Only in the snapshot.
+    /// Only in the booted generation's `/etc`.
     pub removed: Vec<String>,
     /// Entries that could not be compared, with the reason.
     pub skipped: Vec<String>,
@@ -55,13 +56,12 @@ impl Drift {
     }
 }
 
-/// Boot state plus drift. Mounts the top level read-only while comparing.
-pub fn status(runner: &dyn CommandRunner, layout: &Layout) -> Result<Status, ExecError> {
+/// Boot state plus drift: the live `/etc` against the booted generation's, read from the
+/// verified image at `/usr` with no top-level mount (verified boot spec 2026-12-18 §4.4).
+pub fn status(layout: &Layout) -> Result<Status, ExecError> {
     let state = BootState::read(layout)?;
     let drift = match state.booted {
-        Some(gen) => Some(with_top(runner, layout, true, |top| {
-            drift(&layout.live_etc, &top.subvol(&gen.etc_subvol()))
-        })?),
+        Some(_) => Some(drift(&layout.live_etc, &generation_etc(&layout.usr))?),
         None => None,
     };
     Ok(Status {
@@ -119,7 +119,7 @@ struct Node {
     rdev: u64,
 }
 
-/// Compare the live `/etc` with a generation's snapshot, the top directory included.
+/// Compare the live `/etc` with a generation's (`snapshot`), the top directory included.
 /// `/etc/aios/generation.toml` is ignored. Type, owner, mode (not for a symlink) and a
 /// device node's number are compared from `lstat`; then a symlink's target, and a regular
 /// file's size and, if the sizes match, its bytes, read through a descriptor that is a

@@ -95,7 +95,7 @@ fn json_script_answers_and_logs_every_call() {
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("fake.json");
     let top = dir.path().join("top");
-    fs::create_dir_all(top.join("@usr-gen-0001")).unwrap();
+    fs::create_dir_all(top.join("@gens/0001")).unwrap();
     fs::create_dir_all(dir.path().join("ro")).unwrap();
     fs::write(
         &script,
@@ -114,7 +114,7 @@ fn json_script_answers_and_logs_every_call() {
             .arg_path(&ro),
     )
     .unwrap();
-    assert!(ro.join("@usr-gen-0001").is_dir());
+    assert!(ro.join("@gens/0001").is_dir());
     let uuid = fake
         .run(&Cmd::new("findmnt").args(["-no", "UUID", "/efi"]))
         .unwrap();
@@ -173,7 +173,7 @@ fn subvolume_emulation_uses_plain_directories() {
     let mut fake = FakeRunner::new();
     fake.emulate_subvolumes();
     fake.run(&btrfs(&["create", &path("@usr-cand")])).unwrap();
-    fake.run(&btrfs(&["snapshot", &path("@blank"), &path("@root-cand")]))
+    fake.run(&btrfs(&["snapshot", &path("@home"), &path("@root-cand")]))
         .unwrap();
     assert!(top.join("@usr-cand").is_dir());
     assert!(top.join("@root-cand").is_dir());
@@ -181,7 +181,7 @@ fn subvolume_emulation_uses_plain_directories() {
         .unwrap();
     assert!(!top.join("@usr-cand").exists());
     fake.fail_on(&["btrfs", "subvolume", "snapshot"]);
-    fake.run(&btrfs(&["snapshot", &path("@blank"), &path("@etc-cand")]))
+    fake.run(&btrfs(&["snapshot", &path("@home"), &path("@etc-cand")]))
         .unwrap();
     assert!(
         !top.join("@etc-cand").exists(),
@@ -196,7 +196,7 @@ fn subvolume_emulation_fails_like_btrfs_on_an_existing_destination() {
     fs::create_dir(&dst).unwrap();
     let mut fake = FakeRunner::new();
     fake.emulate_subvolumes();
-    for args in [vec!["create"], vec!["snapshot", "/top/@blank"]] {
+    for args in [vec!["create"], vec!["snapshot", "/top/@home"]] {
         let cmd = Cmd::new("btrfs").arg("subvolume").args(args).arg_path(&dst);
         let err = fake.run(&cmd).unwrap_err();
         assert!(err.to_string().starts_with(&dst.display().to_string()));
@@ -289,7 +289,7 @@ fn on_success_runs_an_effect_after_matching_successful_commands() {
 fn top_mount_emulation_shows_the_top_level_at_the_mount_point() {
     let dir = tempfile::tempdir().unwrap();
     let (top, ro) = (dir.path().join("top"), dir.path().join("ro.1"));
-    fs::create_dir_all(top.join("@etc-gen-0007")).unwrap();
+    fs::create_dir_all(top.join("@gens/0007")).unwrap();
     fs::create_dir_all(&ro).unwrap();
     let mut fake = FakeRunner::new();
     fake.emulate_top_mounts(&top);
@@ -299,7 +299,7 @@ fn top_mount_emulation_shows_the_top_level_at_the_mount_point() {
             .arg_path(dst)
     };
     fake.run(&mount(&ro)).unwrap();
-    let entry = fs::symlink_metadata(ro.join("@etc-gen-0007")).unwrap();
+    let entry = fs::symlink_metadata(ro.join("@gens/0007")).unwrap();
     assert!(entry.is_dir(), "a directory, not a symlink: {entry:?}");
     fake.run(&Cmd::new("umount").arg_path(&ro)).unwrap();
     assert!(
@@ -308,13 +308,13 @@ fn top_mount_emulation_shows_the_top_level_at_the_mount_point() {
     );
     assert_eq!(fs::read_dir(&ro).unwrap().count(), 0);
     assert!(
-        top.join("@etc-gen-0007").is_dir(),
+        top.join("@gens/0007").is_dir(),
         "the top level is untouched"
     );
     fake.run(&mount(&top)).unwrap();
     fake.run(&Cmd::new("umount").arg_path(&top)).unwrap();
     assert!(
-        top.join("@etc-gen-0007").is_dir(),
+        top.join("@gens/0007").is_dir(),
         "mounting at top itself is a no-op"
     );
 }

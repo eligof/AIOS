@@ -1,4 +1,4 @@
-use super::{mkdir, Mode, Run, ETC_CAND, ROOT_CAND, USR_CAND};
+use super::{mkdir, Mode, Run, CANDIDATES};
 use crate::ops::read_ukis;
 use crate::{btrfs, run_ok, Cmd, ExecError};
 use aios_gen::GenId;
@@ -7,12 +7,15 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 impl Run<'_> {
-    /// Spec §4.3 steps 11–12. The UKIs are first copied to the ESP under a `.tmp` name,
-    /// which systemd-boot ignores, because they live in the candidate tree that is unmounted
-    /// next. They get their real names only after the subvolume renames are on disk
-    /// (`btrfs filesystem sync`), so a bootable UKI never exists without its subvolumes, even
-    /// after a power loss. Renaming the main UKI is the commit point: from then on gen-N+1
-    /// boots, so whatever fails after it is a warning (`after_commit`).
+    /// Spec §4.3 steps 11–12, verified boot spec 2026-12-18 §4.2. The UKIs are first copied
+    /// to the ESP under a `.tmp` name, which systemd-boot ignores, because they live in the
+    /// candidate tree that is unmounted next. The image is made read-only and renamed from
+    /// `@gens/.NNNN.tmp` to `@gens/NNNN`; `btrfs filesystem sync` then puts that rename and
+    /// both image files on disk. Only then do the UKIs get their real names, so a bootable
+    /// UKI never exists without its generation, even after a power loss. Renaming the main
+    /// UKI is the commit point: from then on gen-N+1 boots, so whatever fails after it is a
+    /// warning (`after_commit`). Before it, a failure deletes `@gens/NNNN` again: without
+    /// its main UKI it would never boot.
     pub(super) fn finalize(&mut self) -> Result<(), ExecError> {
         let (runner, l) = (self.ctx.runner, self.ctx.layout);
         let uki_dir = l.uki_dir();
@@ -25,11 +28,11 @@ impl Run<'_> {
         }
         btrfs::umount_recursive(runner, &l.cand)?;
         self.cand_mounted = false;
-        for name in [USR_CAND, ETC_CAND] {
-            btrfs::set_readonly(runner, &l.subvol(name))?;
-        }
-        rename(&l.subvol(USR_CAND), &l.subvol(&self.gen.usr_subvol()))?;
-        rename(&l.subvol(ETC_CAND), &l.subvol(&self.gen.etc_subvol()))?;
+        let image = l.image_tmp(self.gen);
+        btrfs::set_readonly(runner, &image)?;
+        rename(&image, &l.gen_dir(self.gen))?;
+        self.image_tmp = false;
+        self.gen_dir = true;
         btrfs::filesystem_sync(runner, &l.top)?;
         // `uki` builds the main UKI first.
         let main = self
@@ -38,6 +41,7 @@ impl Run<'_> {
             .cloned()
             .ok_or_else(|| ExecError::new("no UKI was built"))?;
         rename(&main, &main.with_extension(""))?;
+        self.gen_dir = false;
         let rest = self.esp_tmp.split_off(1);
         self.esp_tmp.clear();
         self.after_commit(&rest);
@@ -46,8 +50,9 @@ impl Run<'_> {
 
     /// The rest of finalize, once gen-N+1 is installed: rename the other UKIs, fsync the
     /// ESP directory, then (apply) `bootctl set-default ""`, which only moves the default
-    /// to an entry that is on disk; delete `@root-cand` and unmount the top level. Each
-    /// failure becomes a warning (spec §7); a failed fsync also skips `bootctl`.
+    /// to an entry that is on disk; delete the three candidates, which were only scratch
+    /// space for the image (verified boot spec 2026-12-18 §4.2), and unmount the top level.
+    /// Each failure becomes a warning (spec §7); a failed fsync also skips `bootctl`.
     fn after_commit(&mut self, rest: &[PathBuf]) {
         let (runner, l, gen) = (self.ctx.runner, self.ctx.layout, self.gen);
         let mut warnings = Vec::new();
@@ -76,8 +81,10 @@ impl Run<'_> {
         // Spec §11.3. After the commit point, because every outcome is only a warning; the
         // call carries the rendered files, so it needs no mount.
         warnings.extend(self.load_sentinel());
-        if let Err(e) = btrfs::delete_recursive(runner, &l.subvol(ROOT_CAND)) {
-            warnings.push(format!("{e}; the next boot deletes {ROOT_CAND}"));
+        for name in CANDIDATES {
+            if let Err(e) = btrfs::delete_recursive(runner, &l.subvol(name)) {
+                warnings.push(format!("{e}; the next boot deletes {name}"));
+            }
         }
         if self.top_mounted {
             match btrfs::umount(runner, &l.top) {
@@ -90,8 +97,8 @@ impl Run<'_> {
 }
 
 /// Remove every UKI of `gen` in `dir`, whatever its flavor or boot counter. `gen` has no
-/// subvolumes yet (it is one past the newest), so these are left from a generation whose
-/// subvolumes are gone, and one could share the new UKI's entry id.
+/// `@gens/NNNN` yet (it is one past the newest), so these are left from a generation that
+/// is gone, and one could share the new UKI's entry id.
 fn remove_ukis_of(dir: &Path, gen: GenId) -> Result<(), ExecError> {
     for uki in read_ukis(dir)?.iter().filter(|u| u.name.gen == gen) {
         let path = dir.join(&uki.file);

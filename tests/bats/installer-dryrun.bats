@@ -66,7 +66,7 @@ EOF
         ln -s "$BATS_TEST_DIRNAME/fakes/installer" "$T/bin/$n"
     done
     for n in wipefs sgdisk blockdev udevadm mkfs.fat cryptsetup systemd-cryptenroll mkfs.btrfs btrfs \
-        mount umount git aios bootctl install cp mv chown chmod systemctl; do
+        mount umount git aios bootctl install cp mv chown chmod systemctl mkfs.erofs veritysetup; do
         ln -s "$BATS_TEST_DIRNAME/fakes/record" "$T/bin/$n"
     done
     PATH="$T/bin:$PATH"
@@ -133,29 +133,7 @@ systemd-cryptenroll --unlock-key-file=/dev/stdin --recovery-key $p2 <secret
 mkfs.btrfs -L aios /dev/mapper/aios
 mkdir -p /mnt/aios-top
 mount -t btrfs -o subvolid=5,compress=zstd /dev/mapper/aios /mnt/aios-top
-btrfs subvolume create /mnt/aios-top/@blank
-install -d -m 0755 /mnt/aios-top/@blank/usr
-install -d -m 0755 /mnt/aios-top/@blank/etc
-install -d -m 0755 /mnt/aios-top/@blank/persist
-install -d -m 0755 /mnt/aios-top/@blank/home
-install -d -m 0755 /mnt/aios-top/@blank/efi
-install -d -m 0555 /mnt/aios-top/@blank/proc
-install -d -m 0555 /mnt/aios-top/@blank/sys
-install -d -m 0755 /mnt/aios-top/@blank/dev
-install -d -m 0755 /mnt/aios-top/@blank/run
-install -d -m 1777 /mnt/aios-top/@blank/tmp
-install -d -m 0755 /mnt/aios-top/@blank/var
-install -d -m 0755 /mnt/aios-top/@blank/var/log
-install -d -m 0755 /mnt/aios-top/@blank/var/lib
-install -d -m 0755 /mnt/aios-top/@blank/var/cache
-install -d -m 1777 /mnt/aios-top/@blank/var/tmp
-install -d -m 0750 /mnt/aios-top/@blank/root
-ln -s usr/bin /mnt/aios-top/@blank/bin
-ln -s usr/bin /mnt/aios-top/@blank/sbin
-ln -s usr/lib /mnt/aios-top/@blank/lib
-ln -s usr/lib /mnt/aios-top/@blank/lib64
-ln -s ../../usr/lib/pacman /mnt/aios-top/@blank/var/lib/pacman
-btrfs property set -ts /mnt/aios-top/@blank ro true
+btrfs subvolume create /mnt/aios-top/@gens
 btrfs subvolume create /mnt/aios-top/@persist
 btrfs subvolume create /mnt/aios-top/@home
 btrfs subvolume create /mnt/aios-top/@log

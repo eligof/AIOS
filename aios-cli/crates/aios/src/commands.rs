@@ -216,7 +216,7 @@ fn confirm() -> Result<bool, Failure> {
 fn status(cx: &Context) -> Result<(), Failure> {
     use aios_exec::home;
     let _lock = cx.lock(false)?;
-    print!("{}", ops::status(cx.runner(), &cx.layout)?);
+    print!("{}", ops::status(&cx.layout)?);
     // The managed home paths (base ISO spec §4.4). This namespace is a copy of the host's,
     // so it holds the same mounts.
     let check = std::fs::read_to_string(home::TARGETS_FILE)

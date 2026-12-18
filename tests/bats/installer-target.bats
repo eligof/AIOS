@@ -1,6 +1,7 @@
 #!/usr/bin/env bats
 # installer/lib/{manifest,skeleton,secrets,usbguard,boot}.sh: what the installer writes to
-# the target (spec §2, §4.1, §5.5, §6.2 steps 5, 6, 10-12, §9).
+# the target, and the root skeleton aios-base ships (spec §2, §4.1, §5.5, §6.2 steps 5, 6,
+# 10-12, §9; verified boot spec 2026-12-18 §4.1).
 # Literal $ in single quotes is test data; bats runs each test in a subshell.
 # shellcheck disable=SC2016,SC2030,SC2031
 
@@ -83,26 +84,26 @@ setup() {
     done <<<"$sources"
 }
 
-@test "the @blank skeleton has the spec's directories, modes and links" {
-    blank="$BATS_TEST_TMPDIR/blank"
-    mkdir "$blank"
+@test "make_skeleton builds the skeleton's directories, modes and links" {
+    skel="$BATS_TEST_TMPDIR/skeleton"
+    mkdir "$skel"
 
-    blank_skeleton "$blank" 2>/dev/null
+    make_skeleton "$skel"
 
     for d in usr etc persist home efi dev run var var/log var/lib var/cache; do
-        [ "$(stat -c %a "$blank/$d")" = 755 ] || { echo "bad $d"; return 1; }
+        [ "$(stat -c %a "$skel/$d")" = 755 ] || { echo "bad $d"; return 1; }
     done
-    [ "$(stat -c %a "$blank/proc")" = 555 ]
-    [ "$(stat -c %a "$blank/sys")" = 555 ]
-    [ "$(stat -c %a "$blank/tmp")" = 1777 ]
-    [ "$(stat -c %a "$blank/var/tmp")" = 1777 ]
-    [ "$(stat -c %a "$blank/root")" = 750 ]
-    [ "$(readlink "$blank/bin")" = usr/bin ]
-    [ "$(readlink "$blank/sbin")" = usr/bin ]
-    [ "$(readlink "$blank/lib")" = usr/lib ]
-    [ "$(readlink "$blank/lib64")" = usr/lib ]
-    [ "$(readlink "$blank/var/lib/pacman")" = ../../usr/lib/pacman ]
-    [ "$(find "$blank" -mindepth 1 | wc -l)" -eq 21 ]
+    [ "$(stat -c %a "$skel/proc")" = 555 ]
+    [ "$(stat -c %a "$skel/sys")" = 555 ]
+    [ "$(stat -c %a "$skel/tmp")" = 1777 ]
+    [ "$(stat -c %a "$skel/var/tmp")" = 1777 ]
+    [ "$(stat -c %a "$skel/root")" = 750 ]
+    [ "$(readlink "$skel/bin")" = usr/bin ]
+    [ "$(readlink "$skel/sbin")" = usr/bin ]
+    [ "$(readlink "$skel/lib")" = usr/lib ]
+    [ "$(readlink "$skel/lib64")" = usr/lib ]
+    [ "$(readlink "$skel/var/lib/pacman")" = ../../usr/lib/pacman ]
+    [ "$(find "$skel" -mindepth 1 | wc -l)" -eq 21 ]
 }
 
 @test "the skeleton matches spec §2 word for word" {
@@ -113,18 +114,6 @@ setup() {
     [ -n "$dirs" ]
     [ "$(skeleton_entries | awk '$1 == "dir" { print $3 }')" = "$dirs" ]
     [ "$(skeleton_entries | awk '$1 == "link" { print $3, $2 }' | sort)" = "$links" ]
-}
-
-@test "in dry-run mode the skeleton is one command per entry" {
-    export AIOS_INSTALL_DRYRUN=1
-
-    run blank_skeleton /mnt/aios-top/@blank
-
-    [ "$status" -eq 0 ]
-    [ "${#lines[@]}" -eq 21 ]
-    [ "${lines[0]}" = "DRYRUN install -d -m 0755 /mnt/aios-top/@blank/usr" ]
-    [ "${lines[9]}" = "DRYRUN install -d -m 1777 /mnt/aios-top/@blank/tmp" ]
-    [ "${lines[20]}" = "DRYRUN ln -s ../../usr/lib/pacman /mnt/aios-top/@blank/var/lib/pacman" ]
 }
 
 @test "the password reaches mkpasswd on stdin and the yescrypt hash comes back" {

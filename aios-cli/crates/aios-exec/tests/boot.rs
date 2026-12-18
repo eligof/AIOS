@@ -21,13 +21,19 @@ fn set_default(fx: &Fixture, entry: &str) {
     fs::write(fx.layout.loader_entry_default(), efivar(entry)).unwrap();
 }
 
+/// A complete `@gens/NNNN`: both image files.
+fn complete_gen(fx: &Fixture, n: u32) {
+    for file in ["usr.erofs", "usr.verity"] {
+        write(&fx.layout.gen_dir(GenId(n)).join(file), "image", 0o644);
+    }
+}
+
 /// A booted gen-7 machine with gens 1-9 (and their main UKIs), plus a bad gen-9.
 fn many_gens() -> Fixture {
     let fx = Fixture::booted();
     let l = &fx.layout;
     for n in 1..=9 {
-        mkdir(&l.subvol(&GenId(n).usr_subvol()));
-        mkdir(&l.subvol(&GenId(n).etc_subvol()));
+        complete_gen(&fx, n);
     }
     for n in [1, 2, 3, 4, 5, 8] {
         let name = format!("aios-gen-{}-cachyos+3.efi", GenId(n));
@@ -43,16 +49,14 @@ fn many_gens() -> Fixture {
 }
 
 /// gc deleting gen-`n`, whose UKIs are on the ESP: the UKIs (and an ESP fsync) first,
-/// then the subvolumes.
+/// then `@gens/NNNN`.
 fn delete_gen(n: u32) -> String {
     let gen = GenId(n);
     format!(
         "
         fsync {{esp}}/EFI/Linux
-        btrfs subvolume show {{top}}/@usr-gen-{gen}
-        btrfs subvolume delete --recursive {{top}}/@usr-gen-{gen}
-        btrfs subvolume show {{top}}/@etc-gen-{gen}
-        btrfs subvolume delete --recursive {{top}}/@etc-gen-{gen}
+        btrfs subvolume show {{top}}/@gens/{gen}
+        btrfs subvolume delete --recursive {{top}}/@gens/{gen}
         "
     )
 }
@@ -118,62 +122,72 @@ fn rollback_needs_a_boot_entry() {
 }
 
 #[test]
-fn rollback_needs_both_subvolumes() {
-    let fx = many_gens();
-    for (gone, other) in [
-        ("@usr-gen-0003", "@etc-gen-0003"),
-        ("@etc-gen-0004", "@usr-gen-0004"),
-    ] {
-        fs::remove_dir(fx.layout.subvol(gone)).unwrap();
-        let gen = if gone.ends_with('3') {
-            GenId(3)
-        } else {
-            GenId(4)
-        };
-        let err = rollback(&fx.runner, &fx.layout, gen, true).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            format!("gen-{gen} is not installed: {gone} is missing")
-        );
-        assert!(fx.layout.subvol(other).is_dir());
-    }
-    assert!(!fx.calls().iter().any(|c| c.starts_with("bootctl")));
-    assert!(
-        !fx.layout.ro_top().exists(),
-        "the read-only mount point is removed"
-    );
-}
-
-/// A symlink at a generation's name could point at another generation's subvolume, and a
-/// plain directory is no subvolume at all: neither can boot.
-#[test]
-fn rollback_refuses_a_symlinked_or_plain_generation_directory() {
+fn rollback_needs_a_complete_generation() {
     let fx = many_gens();
     let l = &fx.layout;
-    fs::remove_dir(l.subvol("@usr-gen-0003")).unwrap();
-    std::os::unix::fs::symlink(l.subvol("@usr-gen-0004"), l.subvol("@usr-gen-0003")).unwrap();
-    let err = rollback(&fx.runner, l, GenId(3), true).unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        "gen-0003 is not installed: @usr-gen-0003 is a symlink, not a subvolume"
-    );
-    fs::remove_dir(l.subvol("@etc-gen-0004")).unwrap();
-    std::os::unix::fs::symlink("@etc-gen-0005", l.subvol("@etc-gen-0004")).unwrap();
-    let err = rollback(&fx.runner, l, GenId(4), true).unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        "gen-0004 is not installed: @etc-gen-0004 is a symlink, not a subvolume"
-    );
+    fs::remove_file(l.gen_dir(GenId(3)).join("usr.verity")).unwrap();
+    fs::remove_dir_all(l.gen_dir(GenId(4))).unwrap();
+    for (gen, problem) in [
+        (GenId(3), "@gens/0003 has no usr.verity"),
+        (GenId(4), "@gens/0004 is missing"),
+    ] {
+        let err = rollback(&fx.runner, l, gen, true).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("gen-{gen} is not installed: {problem}")
+        );
+    }
+    assert!(!fx.calls().iter().any(|c| c.starts_with("bootctl")));
+    assert!(!l.ro_top().exists(), "the read-only mount point is removed");
+}
+
+/// A symlink at a generation's name could point at another generation's image, and a plain
+/// directory is no subvolume at all: the initrd boots neither (verified boot spec
+/// 2026-12-18 §4.3).
+#[test]
+fn rollback_refuses_a_symlinked_or_plain_generation() {
+    let fx = many_gens();
+    let l = &fx.layout;
+    fs::remove_dir_all(l.gen_dir(GenId(3))).unwrap();
+    std::os::unix::fs::symlink("0004", l.gen_dir(GenId(3))).unwrap();
+    let erofs = l.gen_dir(GenId(4)).join("usr.erofs");
+    fs::remove_file(&erofs).unwrap();
+    std::os::unix::fs::symlink("../0005/usr.erofs", &erofs).unwrap();
+    for (gen, problem) in [
+        (GenId(3), "@gens/0003 is a symlink, not a subvolume"),
+        (GenId(4), "@gens/0004/usr.erofs is not a regular file"),
+    ] {
+        let err = rollback(&fx.runner, l, gen, true).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("gen-{gen} is not installed: {problem}")
+        );
+    }
     // Without subvolume emulation a plain directory has the wrong inode.
     let mut plain = aios_exec::FakeRunner::new();
     plain.emulate_top_mounts(&l.top);
     let err = rollback(&plain, l, GenId(5), true).unwrap_err();
     assert_eq!(
         err.to_string(),
-        "gen-0005 is not installed: @usr-gen-0005 is not a subvolume"
+        "gen-0005 is not installed: @gens/0005 is not a subvolume"
     );
     assert!(!fx.calls().iter().any(|c| c.starts_with("bootctl")));
     assert!(!plain.calls().iter().any(|c| c.starts_with("bootctl")));
+}
+
+#[test]
+fn rollback_refuses_a_symlinked_gens() {
+    let fx = many_gens();
+    let l = &fx.layout;
+    let elsewhere = fx.dir.path().join("elsewhere");
+    fs::rename(l.gens(), &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, l.gens()).unwrap();
+    let err = rollback(&fx.runner, l, GenId(5), true).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "gen-0005 is not installed: @gens is a symlink, not a subvolume"
+    );
+    assert!(!fx.calls().iter().any(|c| c.starts_with("bootctl")));
 }
 
 #[test]
@@ -208,8 +222,10 @@ fn gc_keeps_the_newest_protected_and_gen_one() {
     expected.extend(fx.expand("btrfs filesystem sync {top}\numount {top}"));
     assert_eq!(fx.calls(), expected);
     for n in [2, 4, 5, 6] {
-        assert!(!fx.layout.subvol(&GenId(n).usr_subvol()).exists());
-        assert!(!fx.layout.subvol(&GenId(n).etc_subvol()).exists());
+        assert!(!fx.layout.gen_dir(GenId(n)).exists());
+    }
+    for n in [1, 3, 7, 8, 9] {
+        assert!(fx.layout.gen_dir(GenId(n)).is_dir());
     }
     assert_eq!(
         esp(&fx),
@@ -243,10 +259,10 @@ fn gc_with_keep_zero_still_keeps_booted_and_default() {
 fn gc_deletes_incomplete_generations_and_ignores_their_ukis_for_the_default() {
     let fx = many_gens();
     let l = &fx.layout;
-    mkdir(&l.subvol("@usr-gen-0010"));
-    mkdir(&l.subvol("@etc-gen-0011"));
+    mkdir(&l.gen_dir(GenId(10)));
+    write(&l.gen_dir(GenId(11)).join("usr.erofs"), "image", 0o644);
     write(&l.uki_dir().join("aios-gen-0011-lts+3.efi"), "uki", 0o644);
-    // Newer than gen-8 and not bad, but it has no subvolumes, so it can't boot: gen-8 is
+    // Newer than gen-8 and not bad, but it has no generation, so it can't boot: gen-8 is
     // still what the next boot picks once it is gone, and must stay.
     write(
         &l.uki_dir().join("aios-gen-0012-cachyos+3.efi"),
@@ -255,10 +271,10 @@ fn gc_deletes_incomplete_generations_and_ignores_their_ukis_for_the_default() {
     );
     let deleted = gc_mounted(&fx.runner, l, 0, GcMode::Running).unwrap();
     assert_eq!(deleted, [2, 3, 4, 5, 6, 9, 10, 11, 12].map(GenId));
-    for name in ["@usr-gen-0010", "@etc-gen-0011"] {
-        assert!(!l.subvol(name).exists(), "{name}");
+    for n in [10, 11] {
+        assert!(!l.gen_dir(GenId(n)).exists(), "gen-{n}");
     }
-    assert!(l.subvol("@usr-gen-0008").is_dir() && l.subvol("@etc-gen-0008").is_dir());
+    assert!(l.gen_dir(GenId(8)).is_dir());
     assert_eq!(
         esp(&fx),
         [
@@ -270,17 +286,17 @@ fn gc_deletes_incomplete_generations_and_ignores_their_ukis_for_the_default() {
     let calls = fx.calls();
     let from = calls
         .iter()
-        .rposition(|c| c.ends_with("@etc-gen-0009"))
+        .rposition(|c| c.ends_with("@gens/0009"))
         .unwrap();
     assert_eq!(
         calls[from + 1..],
         fx.expand(
             "
-            btrfs subvolume show {top}/@usr-gen-0010
-            btrfs subvolume delete --recursive {top}/@usr-gen-0010
+            btrfs subvolume show {top}/@gens/0010
+            btrfs subvolume delete --recursive {top}/@gens/0010
             fsync {esp}/EFI/Linux
-            btrfs subvolume show {top}/@etc-gen-0011
-            btrfs subvolume delete --recursive {top}/@etc-gen-0011
+            btrfs subvolume show {top}/@gens/0011
+            btrfs subvolume delete --recursive {top}/@gens/0011
             fsync {esp}/EFI/Linux
             btrfs filesystem sync {top}
             "
@@ -288,12 +304,102 @@ fn gc_deletes_incomplete_generations_and_ignores_their_ukis_for_the_default() {
     );
 }
 
+/// Verified boot spec 2026-12-18 §4.4: a generation without a main UKI is half a pair. No
+/// boot entry boots it, and `aios rollback` needs one.
+#[test]
+fn gc_deletes_a_complete_generation_without_a_main_uki_but_never_the_booted_one() {
+    let fx = Fixture::booted();
+    let l = &fx.layout;
+    complete_gen(&fx, 8);
+    complete_gen(&fx, 9);
+    write(&l.uki_dir().join("aios-gen-0009-lts+3.efi"), "uki", 0o644);
+    fs::remove_file(l.uki_dir().join("aios-gen-0007-cachyos.efi")).unwrap();
+    let deleted = gc_mounted(&fx.runner, l, 5, GcMode::Running).unwrap();
+    assert_eq!(deleted, [8, 9].map(GenId));
+    for n in [8, 9] {
+        assert!(!l.gen_dir(GenId(n)).exists(), "gen-{n}");
+    }
+    assert!(l.gen_dir(GenId(7)).is_dir(), "booted");
+    assert!(l.gen_dir(GenId(6)).is_dir());
+    assert_eq!(esp(&fx), ["aios-gen-0006-cachyos.efi"]);
+    assert_eq!(
+        fx.calls(),
+        fx.expand(
+            "
+            btrfs subvolume show {top}/@gens/0008
+            btrfs subvolume delete --recursive {top}/@gens/0008
+            fsync {esp}/EFI/Linux
+            btrfs subvolume show {top}/@gens/0009
+            btrfs subvolume delete --recursive {top}/@gens/0009
+            btrfs filesystem sync {top}
+            "
+        )
+    );
+}
+
+/// btrfs-progs would delete what a symlink points to; gc fails instead, and its target
+/// (here the newest good generation) stays.
+#[test]
+fn gc_never_follows_a_symlinked_generation() {
+    let fx = many_gens();
+    let l = &fx.layout;
+    std::os::unix::fs::symlink("0008", l.gen_dir(GenId(10))).unwrap();
+    let err = gc_mounted(&fx.runner, l, 0, GcMode::Running).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "{} is a symlink, not a subvolume",
+            l.gen_dir(GenId(10)).display()
+        )
+    );
+    assert!(l.gen_dir(GenId(8)).join("usr.erofs").is_file());
+    assert!(!fx.calls().iter().any(|c| c.ends_with("@gens/0010")));
+}
+
+/// An in-flight image (`@gens/.NNNN.tmp`) may be apply's own: `gc_mounted` runs in its
+/// `esp-space` step. `aios gc` holds the lock no apply runs without, so it deletes them.
+#[test]
+fn only_the_gc_command_deletes_in_flight_images() {
+    let fx = Fixture::booted();
+    let l = &fx.layout;
+    for n in [8, 9] {
+        for file in ["usr.erofs", "usr.verity"] {
+            write(&l.image_tmp(GenId(n)).join(file), "image", 0o644);
+        }
+    }
+    assert!(gc_mounted(&fx.runner, l, 5, GcMode::Running)
+        .unwrap()
+        .is_empty());
+    for n in [8, 9] {
+        assert!(l.image_tmp(GenId(n)).is_dir(), "gen-{n}");
+    }
+    assert!(fx.calls().is_empty(), "{:?}", fx.calls());
+    assert!(gc(&fx.runner, l, 5).unwrap().is_empty());
+    assert_eq!(
+        fx.calls(),
+        fx.expand(
+            "
+            mount -t btrfs -o subvolid=5 /dev/mapper/aios {top}
+            btrfs subvolume show {top}/@gens/.0008.tmp
+            btrfs subvolume delete --recursive {top}/@gens/.0008.tmp
+            btrfs subvolume show {top}/@gens/.0009.tmp
+            btrfs subvolume delete --recursive {top}/@gens/.0009.tmp
+            umount {top}
+            "
+        )
+    );
+    for n in [8, 9] {
+        assert!(!l.image_tmp(GenId(n)).exists(), "gen-{n}");
+    }
+    assert!(l.gen_dir(GenId(6)).is_dir() && l.gen_dir(GenId(7)).is_dir());
+}
+
 #[test]
 fn gc_never_touches_the_booted_generation_even_when_incomplete() {
     let fx = Fixture::booted();
-    fs::remove_dir(fx.layout.subvol("@etc-gen-0007")).unwrap();
+    fs::remove_file(fx.layout.gen_dir(GenId(7)).join("usr.verity")).unwrap();
     assert!(gc(&fx.runner, &fx.layout, 0).unwrap().is_empty());
-    assert!(fx.layout.subvol("@usr-gen-0007").is_dir());
+    assert!(fx.layout.gen_dir(GenId(7)).join("usr.erofs").is_file());
     assert_eq!(
         esp(&fx),
         ["aios-gen-0006-cachyos.efi", "aios-gen-0007-cachyos.efi"]
@@ -314,7 +420,7 @@ fn gc_with_nothing_to_delete() {
     let fx = Fixture::booted();
     assert!(gc(&fx.runner, &fx.layout, 5).unwrap().is_empty());
     assert_eq!(fx.calls().len(), 2);
-    assert!(Path::new(&fx.layout.subvol("@usr-gen-0006")).exists());
+    assert!(Path::new(&fx.layout.gen_dir(GenId(6))).exists());
 }
 
 const UNKNOWN_BOOTED: &str = "cannot determine the booted generation; refusing to garbage-collect";
@@ -324,6 +430,7 @@ const UNKNOWN_BOOTED: &str = "cannot determine the booted generation; refusing t
 fn gc_refuses_when_the_booted_generation_is_unknown() {
     for cmdline in [Some("root=/dev/mapper/aios rw quiet\n"), None] {
         let fx = many_gens();
+        mkdir(&fx.layout.image_tmp(GenId(10)));
         let before = esp(&fx);
         match cmdline {
             Some(text) => write(&fx.layout.proc_cmdline, text, 0o644),
@@ -341,8 +448,12 @@ fn gc_refuses_when_the_booted_generation_is_unknown() {
             fx.calls()
         );
         for n in 1..=9 {
-            assert!(fx.layout.subvol(&GenId(n).usr_subvol()).is_dir(), "gen-{n}");
+            assert!(fx.layout.gen_dir(GenId(n)).is_dir(), "gen-{n}");
         }
+        assert!(
+            fx.layout.image_tmp(GenId(10)).is_dir(),
+            "an in-flight image"
+        );
         assert_eq!(esp(&fx), before);
     }
 }

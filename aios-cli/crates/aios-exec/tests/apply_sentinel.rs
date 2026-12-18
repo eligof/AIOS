@@ -68,7 +68,7 @@ fn rejected_rules_are_a_warning_and_the_generation_is_still_built() {
     let w = sentinel_warnings(&outcome.warnings);
     assert_eq!(w.len(), 1, "{:?}", outcome.warnings);
     assert!(w[0].contains("kept the running set") && w[0].contains("x.toml: bad"));
-    assert!(fx.layout.subvol("@etc-gen-0008").is_dir());
+    assert!(fx.layout.gen_dir(aios_gen::GenId(8)).is_dir());
 }
 
 #[test]

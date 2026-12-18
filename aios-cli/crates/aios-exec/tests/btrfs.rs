@@ -15,16 +15,14 @@ fn calls_with(fake: &FakeRunner, top: &Path) -> Vec<String> {
 #[test]
 fn subvolume_commands() {
     let fake = FakeRunner::new();
-    let (a, b) = (Path::new("/top/@blank"), Path::new("/top/@root-cand"));
-    btrfs::create(&fake, a).unwrap();
-    btrfs::snapshot(&fake, a, b).unwrap();
-    btrfs::set_readonly(&fake, b).unwrap();
+    let tmp = Path::new("/top/@gens/.0007.tmp");
+    btrfs::create(&fake, tmp).unwrap();
+    btrfs::set_readonly(&fake, tmp).unwrap();
     assert_eq!(
         fake.calls(),
         [
-            "btrfs subvolume create /top/@blank",
-            "btrfs subvolume snapshot /top/@blank /top/@root-cand",
-            "btrfs property set -ts /top/@root-cand ro true",
+            "btrfs subvolume create /top/@gens/.0007.tmp",
+            "btrfs property set -ts /top/@gens/.0007.tmp ro true",
         ]
     );
 }
@@ -144,23 +142,20 @@ fn a_symlink_is_never_followed_or_deleted() {
 }
 
 #[test]
-fn snapshot_and_create_refuse_an_existing_destination() {
+fn create_refuses_an_existing_destination() {
     let dir = tempfile::tempdir().unwrap();
     let top = dir.path();
-    fs::create_dir(top.join("@blank")).unwrap();
+    fs::create_dir(top.join("@home")).unwrap();
     fs::create_dir(top.join("@usr-cand")).unwrap();
     fs::write(top.join("@etc-cand"), "x").unwrap();
-    symlink("@blank", top.join("@root-cand")).unwrap();
+    symlink("@home", top.join("@root-cand")).unwrap();
     symlink("missing", top.join("@dangling")).unwrap();
     let mut fake = FakeRunner::new();
     fake.emulate_subvolumes();
     for name in ["@usr-cand", "@etc-cand", "@root-cand", "@dangling"] {
         let dst = top.join(name);
-        let expected = format!("{} already exists", dst.display());
-        let err = btrfs::snapshot(&fake, &top.join("@blank"), &dst).unwrap_err();
-        assert_eq!(err.to_string(), expected);
         let err = btrfs::create(&fake, &dst).unwrap_err();
-        assert_eq!(err.to_string(), expected);
+        assert_eq!(err.to_string(), format!("{} already exists", dst.display()));
     }
     assert!(fake.calls().is_empty());
     assert_eq!(fs::read_dir(top.join("@usr-cand")).unwrap().count(), 0);
@@ -179,17 +174,4 @@ fn failures_propagate() {
             .ends_with("exited with status 1: injected failure"),
         "got {err}"
     );
-}
-
-#[test]
-fn list_names_is_sorted() {
-    let dir = tempfile::tempdir().unwrap();
-    for name in ["@usr-gen-0002", "@blank", "@etc-gen-0002"] {
-        fs::create_dir(dir.path().join(name)).unwrap();
-    }
-    assert_eq!(
-        btrfs::list_names(dir.path()).unwrap(),
-        ["@blank", "@etc-gen-0002", "@usr-gen-0002"]
-    );
-    assert!(btrfs::list_names(&dir.path().join("missing")).is_err());
 }

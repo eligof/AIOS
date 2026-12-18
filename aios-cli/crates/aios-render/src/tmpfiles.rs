@@ -51,7 +51,8 @@ pub fn home_tmpfiles(m: &Manifest) -> String {
 }
 
 /// A package-owned path outside the generation that the next boot's root (a fresh copy of
-/// `@blank`) lacks, as found in the candidate after the packages step.
+/// the root skeleton, `/usr/lib/aios/skeleton` in the generation's image; verified boot spec
+/// 2026-12-18 §4.1) lacks, as found in the candidate after the packages step.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PackagePath {
     Dir {

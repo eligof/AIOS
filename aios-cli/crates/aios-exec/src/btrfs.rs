@@ -23,14 +23,6 @@ pub fn create(runner: &dyn CommandRunner, path: &Path) -> Result<(), ExecError> 
     )
 }
 
-/// `btrfs subvolume snapshot SRC DST` (writable, even from a read-only source). Refused if
-/// anything is at DST: btrfs would put the snapshot inside an existing directory.
-pub fn snapshot(runner: &dyn CommandRunner, src: &Path, dst: &Path) -> Result<(), ExecError> {
-    vacant(dst)?;
-    let cmd = Cmd::new("btrfs").args(["subvolume", "snapshot"]);
-    run(runner, cmd.arg_path(src).arg_path(dst))
-}
-
 /// Nothing is at `path`, not even a dangling symlink (`lstat`).
 fn vacant(path: &Path) -> Result<(), ExecError> {
     match fs::symlink_metadata(path) {
@@ -152,16 +144,4 @@ pub fn umount(runner: &dyn CommandRunner, path: &Path) -> Result<(), ExecError> 
 /// `umount -R PATH`: `PATH` and everything mounted below it.
 pub fn umount_recursive(runner: &dyn CommandRunner, path: &Path) -> Result<(), ExecError> {
     run(runner, Cmd::new("umount").arg("-R").arg_path(path))
-}
-
-/// Names in the top level (subvolumes and anything else), sorted.
-pub fn list_names(top: &Path) -> Result<Vec<String>, ExecError> {
-    let entries = fs::read_dir(top).map_err(|e| ExecError::io(top, e))?;
-    let mut names = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|e| ExecError::io(top, e))?;
-        names.push(entry.file_name().to_string_lossy().into_owned());
-    }
-    names.sort();
-    Ok(names)
 }

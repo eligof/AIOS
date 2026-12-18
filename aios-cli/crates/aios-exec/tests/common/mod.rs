@@ -4,6 +4,7 @@
 
 use aios_exec::StepError;
 use aios_exec::{apply, ApplyCtx, ApplyOutcome, FakeRunner, Layout, MachineFacts, Mode, Output};
+use aios_exec::{generation_etc, skeleton};
 use aios_gen::GenId;
 use aios_manifest::{parse, Manifest};
 use std::fs;
@@ -80,6 +81,25 @@ pub const KERNELS: &str = "linux-cachyos 7.3.0-4\nlinux-cachyos-lts 6.18.55-2\n"
 /// What `pacman -Qq` prints in the candidate (deliberately unsorted).
 pub const ALL_PACKAGES: &str = "zsh\nbase\nlinux-cachyos\n";
 
+/// The root hash `veritysetup format` prints for the new image.
+pub const USRHASH: &str = "4392712c1a9e0f8d7b6a5c4e3d2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f";
+
+/// What `veritysetup format DATA HASH` prints, as cryptsetup 2.7 does.
+pub fn verity_format(hash: &str) -> String {
+    format!(
+        "VERITY header information for /run/aios/top/@gens/.0008.tmp/usr.verity\n\
+         UUID:            \t2b2c9e3a-4f2e-4b8e-9c71-0d4e5f6a7b8c\n\
+         Hash type:       \t1\n\
+         Data blocks:     \t262144\n\
+         Data block size: \t4096\n\
+         Hash blocks:     \t2065\n\
+         Hash block size: \t4096\n\
+         Hash algorithm:  \tsha256\n\
+         Salt:            \t9f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0\n\
+         Root hash:      \t{hash}\n"
+    )
+}
+
 /// What sentineld answers to a `LoadGeneration` it accepts.
 pub const SENTINEL_OK: &str = r#"{"parameters":{"ok":true,"changes":["+ exec-shm"]}}"#;
 
@@ -127,13 +147,16 @@ pub struct Fixture {
 }
 
 impl Fixture {
-    /// An installed machine that booted gen-7; gen-6 and gen-7 exist. Apply builds gen-8.
+    /// An installed machine that booted gen-7; gen-6 and gen-7 exist (`@gens/NNNN` with both
+    /// image files, and a main UKI each). `{usr}` is gen-7's verified image. Apply builds
+    /// gen-8.
     pub fn booted() -> Fixture {
         let fx = Fixture::machine(MANIFEST, Mode::Apply { booted: BOOTED }, GenId(8));
         let l = &fx.layout;
         for gen in ["0006", "0007"] {
-            mkdir(&l.subvol(&format!("@usr-gen-{gen}")));
-            mkdir(&l.subvol(&format!("@etc-gen-{gen}")));
+            for file in ["usr.erofs", "usr.verity"] {
+                write(&l.gens().join(gen).join(file), "image", 0o644);
+            }
             write(
                 &l.uki_dir().join(format!("aios-gen-{gen}-cachyos.efi")),
                 "old",
@@ -148,10 +171,17 @@ impl Fixture {
             0o644,
         );
         write(&l.cand.join("etc/old.conf"), "old\n", 0o644);
+        write(
+            &generation_etc(&l.usr).join("hostname"),
+            "nightcity\n",
+            0o644,
+        );
+        mkdir(&skeleton(&l.usr).join("var/lib"));
         fx
     }
 
-    /// An installer target: the top level holds only `@blank`. Bootstrap builds gen-1.
+    /// An installer target: the top level holds only an empty `@gens`. Bootstrap builds
+    /// gen-1.
     pub fn fresh() -> Fixture {
         let fx = Fixture::machine(MANIFEST, Mode::Bootstrap, GenId(1));
         write(
@@ -194,7 +224,7 @@ impl Fixture {
         write(&l.passwd_secret("eli"), &format!("{ELI_HASH}\n"), 0o600);
         fs::set_permissions(&l.config, fs::Permissions::from_mode(0o755)).unwrap();
         fs::set_permissions(&l.secrets, fs::Permissions::from_mode(0o700)).unwrap();
-        mkdir(&l.subvol("@blank"));
+        mkdir(&l.gens());
         mkdir(&l.home);
         mkdir(&l.esp);
         let etc = l.cand.join("etc");
@@ -218,6 +248,8 @@ impl Fixture {
             0o644,
         );
         mkdir(&modules.join("6.1.0-old/kernel"));
+        // The root skeleton aios-base ships, which the next boot starts from.
+        mkdir(&skeleton(&l.cand.join("usr")));
         write(
             &l.cand.join("usr/lib/systemd/system/bluetooth.service"),
             "[Unit]\n",
@@ -247,6 +279,10 @@ impl Fixture {
             .respond(
                 &["arch-chroot", &cand, "pacman", "-Qq"],
                 Output::ok(ALL_PACKAGES),
+            )
+            .respond(
+                &["veritysetup", "format"],
+                Output::ok(verity_format(USRHASH)),
             )
             .respond(&["df"], Output::ok("     Avail\n2000000000\n"))
             .respond(&["mountpoint"], Output::failed(32, ""));
@@ -322,7 +358,7 @@ impl Fixture {
         calls
     }
 
-    /// `{top}`, `{cand}`, `{config}`, `{persist}`, `{log}`, `{home}`, `{esp}`, `{ro}`
+    /// `{top}`, `{cand}`, `{config}`, `{persist}`, `{log}`, `{home}`, `{esp}`, `{usr}`, `{ro}`
     /// (where readers mount the top level) and `{run}` (the tempdir root) replaced by
     /// their paths; `{set}` by the package set. `{git}` stands for
     /// `<GIT_ENV> GIT_CEILING_DIRECTORIES=<parent of {config}> git -C {config} <GIT_OPTIONS>`.
@@ -354,6 +390,7 @@ impl Fixture {
             ("{log}", l.log.display().to_string()),
             ("{home}", l.home.display().to_string()),
             ("{esp}", l.esp.display().to_string()),
+            ("{usr}", l.usr.display().to_string()),
             ("{run}", self.dir.path().display().to_string()),
             ("{ro}", l.ro_top().display().to_string()),
             ("{keys}", l.keys.display().to_string()),
@@ -406,7 +443,8 @@ pub fn git<'a>(config: &'a Path, args: &[&'a str]) -> Vec<&'a str> {
     argv
 }
 
-/// The cleanup after a failure once the candidate tree is mounted (apply mode).
+/// The cleanup after a failure once the candidate tree is mounted, before the image step
+/// (apply mode).
 pub const CLEANUP_MOUNTED: &str = "
 umount -R {cand}
 btrfs subvolume show {top}/@usr-cand
@@ -415,5 +453,19 @@ btrfs subvolume show {top}/@etc-cand
 btrfs subvolume delete --recursive {top}/@etc-cand
 btrfs subvolume show {top}/@root-cand
 btrfs subvolume delete --recursive {top}/@root-cand
+umount {top}
+";
+
+/// The cleanup after a failure once the image step created gen-8's image (apply mode).
+pub const CLEANUP_IMAGE: &str = "
+umount -R {cand}
+btrfs subvolume show {top}/@usr-cand
+btrfs subvolume delete --recursive {top}/@usr-cand
+btrfs subvolume show {top}/@etc-cand
+btrfs subvolume delete --recursive {top}/@etc-cand
+btrfs subvolume show {top}/@root-cand
+btrfs subvolume delete --recursive {top}/@root-cand
+btrfs subvolume show {top}/@gens/.0008.tmp
+btrfs subvolume delete --recursive {top}/@gens/.0008.tmp
 umount {top}
 ";

@@ -7,8 +7,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 /// The real [`SystemProbe`]: a generation's `/etc` read from a directory (the booted
-/// `top/@etc-gen-N` snapshot, or the candidate's `cand/etc`), packages and units through
-/// the runner.
+/// generation's, `/usr/lib/aios/generation/etc` in its verified image, or the candidate's
+/// `cand/etc`), packages and units through the runner.
 pub struct DirProbe<'a> {
     /// The directory standing in for `/etc`.
     pub etc_root: PathBuf,

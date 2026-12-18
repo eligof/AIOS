@@ -85,9 +85,18 @@ fn package_set_is_core_plus_kernels_plus_install_sorted_dedup() {
 #[test]
 fn core_set_has_dosfstools_for_the_esp_fsck() {
     assert!(CORE_PACKAGES.contains(&"dosfstools"), "{CORE_PACKAGES:?}");
-    assert_eq!(CORE_PACKAGES.len(), 17);
+    assert_eq!(CORE_PACKAGES.len(), 18);
     let set = parse(VALID).unwrap().package_set();
     assert!(set.contains(&"dosfstools".to_string()), "{set:?}");
+}
+
+/// apply builds each generation's `/usr` image with `mkfs.erofs`, from the booted, verified
+/// `/usr` (verified boot spec 2026-12-18 §4.2).
+#[test]
+fn core_set_has_erofs_utils_for_the_generation_image() {
+    assert!(CORE_PACKAGES.contains(&"erofs-utils"), "{CORE_PACKAGES:?}");
+    let set = parse(VALID).unwrap().package_set();
+    assert!(set.contains(&"erofs-utils".to_string()), "{set:?}");
 }
 
 #[test]

@@ -4,6 +4,7 @@
 
 mod etc;
 mod finalize;
+mod image;
 mod packages;
 mod pkgdirs;
 mod prepare;
@@ -28,8 +29,8 @@ const CANDIDATES: [&str; 3] = [USR_CAND, ETC_CAND, ROOT_CAND];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    /// `aios apply`: snapshot the booted generation, `pacman -Syu`, then clear the
-    /// `bootctl set-default` override so the new generation boots next.
+    /// `aios apply`: copy the booted generation out of its verified image, `pacman -Syu`,
+    /// then clear the `bootctl set-default` override so the new generation boots next.
     Apply { booted: GenId },
     /// `aios bootstrap` (installer): the top level is already mounted at `layout.top`;
     /// empty candidates, `pacstrap`, a fresh keyring, gen-1. No `bootctl` call.
@@ -67,8 +68,8 @@ pub struct ApplyOutcome {
 }
 
 /// Build the next generation. On error or panic, the candidate tree is unmounted, every
-/// candidate subvolume is deleted and the top level is unmounted (best effort, logged to
-/// stderr; see `Run::cleanup`).
+/// candidate subvolume and the uncommitted image are deleted and the top level is unmounted
+/// (best effort, logged to stderr; see `Run::cleanup`).
 pub fn apply(ctx: &ApplyCtx) -> Result<ApplyOutcome, StepError> {
     let mut run = Run {
         ctx,
@@ -77,6 +78,9 @@ pub fn apply(ctx: &ApplyCtx) -> Result<ApplyOutcome, StepError> {
         top_mounted: false,
         cand_mounted: false,
         candidates: false,
+        image_tmp: false,
+        gen_dir: false,
+        usrhash: None,
         ukis: Vec::new(),
         esp_tmp: Vec::new(),
         pcr_bound: false,
@@ -113,6 +117,16 @@ struct Run<'a> {
     /// The candidate subvolumes are this run's to delete. Set by `prepare-candidate`, so a
     /// target that bootstrap refuses (it holds a system, maybe mid-apply) is never touched.
     candidates: bool,
+    /// `@gens/.NNNN.tmp` is this run's to delete: the `image` step created it, and finalize
+    /// has not renamed it into place.
+    image_tmp: bool,
+    /// `@gens/NNNN` is this run's to delete: finalize renamed the image into place, but the
+    /// main UKI is not installed, so it would never boot (verified boot spec 2026-12-18
+    /// §4.2).
+    gen_dir: bool,
+    /// The root hash of the image's dm-verity tree, from `image`, for the UKI cmdline
+    /// (`aios.usrhash=`; verified boot spec 2026-12-18 §4.2).
+    usrhash: Option<String>,
     /// UKIs built in the candidate.
     ukis: Vec<UkiName>,
     /// UKI copies on the ESP not yet renamed into place.
@@ -161,6 +175,7 @@ impl Run<'_> {
         }
         self.step(Step::RenderEtc, Run::render_etc)?;
         self.step(Step::Services, Run::services)?;
+        self.step(Step::Image, Run::image)?;
         self.step(Step::Uki, Run::uki)?;
         self.step(Step::Sign, Run::sign)?;
         self.step(Step::EspSpace, Run::esp_space)?;
@@ -191,7 +206,9 @@ impl Run<'_> {
 
     /// Undo everything that is not finalized. Errors are logged, not returned. While the
     /// candidate tree is still mounted (its unmount failed), its subvolumes are kept:
-    /// `aios-root.service` deletes them at the next boot.
+    /// `aios-root.service` deletes them at the next boot. The image is never mounted, so it
+    /// goes either way, whether still half-built (`.NNNN.tmp`) or renamed into place
+    /// without its main UKI.
     fn cleanup(&mut self) {
         eprintln!("aios: {}", Step::Cleanup);
         let (runner, l) = (self.ctx.runner, self.ctx.layout);
@@ -224,6 +241,14 @@ impl Run<'_> {
                 report(name, btrfs::delete_recursive(runner, &l.subvol(name)));
             }
         }
+        if self.image_tmp {
+            let tmp = l.image_tmp(self.gen);
+            report(&self.gen.image_tmp(), btrfs::delete_recursive(runner, &tmp));
+        }
+        if self.gen_dir {
+            let dir = l.gen_dir(self.gen);
+            report(&self.gen.gens_dir(), btrfs::delete_recursive(runner, &dir));
+        }
         for tmp in &self.esp_tmp {
             match fs::remove_file(tmp) {
                 Err(e) if e.kind() != ErrorKind::NotFound => {
@@ -241,6 +266,16 @@ impl Run<'_> {
 /// `mkdir -p`.
 fn mkdir(path: &Path) -> Result<(), ExecError> {
     fs::create_dir_all(path).map_err(|e| ExecError::io(path, e))
+}
+
+/// `cp -a -T SRC DST`: DST (an empty directory, or nothing) becomes a copy of the tree SRC,
+/// with owners, modes, links, timestamps and xattrs kept (verified boot spec 2026-12-18 §4.2).
+fn copy_tree(runner: &dyn CommandRunner, src: &Path, dst: &Path) -> Result<(), ExecError> {
+    let cmd = Cmd::new("cp")
+        .args(["-a", "-T"])
+        .arg_path(src)
+        .arg_path(dst);
+    run_ok(runner, &cmd).map(drop)
 }
 
 /// Non-empty, trimmed lines.

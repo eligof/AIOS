@@ -333,8 +333,9 @@ from the verified `/usr`). `cryptsetup` is already there.
    - The two files must be regular files.
    - Otherwise it stops with `generation N missing — pick another boot entry`.
 4. **Open verity:**
-   `veritysetup open --panic-on-corruption=no <usr.erofs> aios-usr <usr.verity> <hash>`.
-   The plain `open` returns EIO on a corrupted block. cryptsetup attaches read-only
+   `veritysetup open <usr.erofs> aios-usr <usr.verity> <hash>`.
+   The plain `open` returns EIO on a corrupted block (veritysetup has no
+   `--panic-on-corruption=no`; leaving out the corruption options is that behavior). cryptsetup attaches read-only
    loop devices for the files. A mismatching superblock or hash fails here.
 5. **Mount** `/dev/mapper/aios-usr` (erofs, ro) at `/run/aios/usr`.
 6. **Delete stale subvolumes:** `@root-live`, `@etc-live` and the candidates, as now.
@@ -396,10 +397,42 @@ The mkinitcpio hook adds the modules `dm-verity`, `loop` and `erofs`, plus the b
 - **e2e:**
   - Every boot runs from a verified image: `/usr` is erofs on `aios-usr`, and the root
     hash equals the cmdline's.
-  - A new test does what #59 describes. It flips one byte of an older generation's
-    `usr.erofs` on disk and rolls back to that generation. The boot must not come up on
-    it: verity rejects the image, and boot counting falls back to the newest good
-    generation.
+  - A new test does what #59 describes. It changes one byte of a new, still counted
+    generation's `usr.erofs` on disk (the first byte of the EROFS superblock). Each of
+    three boots must show dm-verity refusing the block and the initrd stopping; the next
+    boot comes up on the previous generation, and the tampered one is marked bad. (A
+    rollback to a tampered *blessed* generation has no boot counter left to fall back
+    with: that boot stops in the initrd every time, and the boot menu is the way out.)
+
+### 4.6 As built
+
+Where the implementation settled what §4.1–§4.5 left open or got wrong
+(`docs/superpowers/plans/2026-12-18-verified-boot-c-verified-generations.md`):
+
+- A generation is the btrfs **subvolume** `@gens/NNNN` (read-only once finalized), so the
+  existing subvolume checks and deletes apply. It is complete when it is a subvolume
+  root, not a symlink, holding `usr.erofs` and `usr.verity` as regular files. A symlinked
+  `@gens` is refused everywhere.
+- The image step also copies `generation.toml` next to the image, for `aios gen list`
+  (display only), and creates `/usr/lib/aios/generation` with mode 0700 (the copied `/etc`
+  holds `shadow`). No per-file fsync: finalize's `btrfs filesystem sync` after renaming the
+  image flushes it. A failure between that rename and the main UKI rename (the commit
+  point) deletes `@gens/NNNN` again.
+- `mount.usrflags=ro,x-systemd.device-timeout=0`: systemd-cryptsetup-generator gives only
+  `/dev/mapper/aios` an endless device timeout, so `sysusr-usr.mount` would otherwise give
+  up on `/dev/mapper/aios-usr` 90 s into the boot while the passphrase or PIN is typed.
+- The hook also links `aios-root.service` into `sysusr-usr.mount.requires/`. Coreutils
+  `cp` is installed as `/usr/lib/aios/initrd/cp`, where busybox's applet can't shadow it.
+  A failed erofs mount stops the boot like a failed `veritysetup open`; so does an image
+  without `/usr/lib/aios/generation/etc` or `/usr/lib/aios/skeleton`.
+- gc's "half a pair" means a complete generation without a **main** UKI. An in-flight
+  `.NNNN.tmp` is deleted only by `aios gc` and by the next apply's prepare-candidate, never
+  by the gc apply runs for ESP space.
+- `extra_cmdline` may not set `mount.usrfstype`, `aios.usrhash`, `usrhash`, `roothash`,
+  `systemd.verity` or `rd.systemd.verity`.
+- `erofs-utils` is a core package; `aios-base` depends on `cryptsetup` and
+  `device-mapper`, `aios-cli` on `erofs-utils` and `cryptsetup`; the installer's preflight
+  wants `mkfs.erofs` and `veritysetup`.
 
 ## 5. Order and PRs
 

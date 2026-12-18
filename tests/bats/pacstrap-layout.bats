@@ -1,9 +1,9 @@
 #!/usr/bin/env bats
 # Real pacman, without root, against the candidate roots bootstrap and apply install into
-# (spec §4.3 steps 2 and 4). @blank holds bin, sbin, lib, lib64 and var/lib/pacman as
+# (spec §4.3 steps 2 and 4). The root skeleton holds bin, sbin, lib, lib64 and var/lib/pacman as
 # symlinks, so pacstrap's empty database can't take `filesystem` and `pacman` over it.
 # Bootstrap therefore pacstraps an empty root with DBPath in its /usr, and apply, whose
-# database already owns those paths, keeps installing over a snapshot of @blank.
+# database already owns those paths, keeps installing over a copy of the skeleton.
 #
 # Offline: the packages come from the pacman cache (/var/cache/pacman/pkg, or
 # $AIOS_PKG_CACHE). Skips without pacman, an unprivileged user namespace or the packages.
@@ -34,7 +34,7 @@ newest() {
     [ -n "$file" ] && printf '%s\n' "$PKG_CACHE/$file"
 }
 
-# blank ROOT: the @blank skeleton (spec §2) plus the candidate's mount points (step 3).
+# blank ROOT: the root skeleton (spec §2) plus the candidate's mount points (step 3).
 blank() {
     mkdir -p "$1"
     (
@@ -82,7 +82,7 @@ installed() {
     compgen -G "$1/usr/lib/pacman/local/$2-[0-9]*" >/dev/null
 }
 
-@test "an empty database can't install filesystem and pacman over @blank's symlinks" {
+@test "an empty database can't install filesystem and pacman over the skeleton's symlinks" {
     blank "$SCRATCH/root"
     # The old pacstrap config: no DBPath, so the database went through var/lib/pacman.
     install_into "$SCRATCH/root"
@@ -102,18 +102,18 @@ installed() {
     [ "$(readlink "$SCRATCH/root/bin")" = usr/bin ]
 }
 
-@test "with the database owning them, @blank's symlinks are no conflict" {
+@test "with the database owning them, the skeleton's symlinks are no conflict" {
     empty "$SCRATCH/gen"
     install_into "$SCRATCH/gen" --dbpath "$SCRATCH/gen/usr/lib/pacman/"
     [ "$status" -eq 0 ]
-    # Apply: a snapshot of @blank as the root, the generation's /usr (here its database).
+    # Apply: a copy of the skeleton as the root, the generation's /usr (here its database).
     blank "$SCRATCH/root"
     cp -a "$SCRATCH/gen/usr/lib/pacman/." "$SCRATCH/root/usr/lib/pacman/"
     install_into "$SCRATCH/root" --dbpath "$SCRATCH/root/usr/lib/pacman/"
     [ "$status" -eq 0 ]
     [[ "$output" != *"exists in filesystem"* ]]
     # pacman may replace the root's var/lib/pacman link with a directory; harmless, since
-    # DBPath points into /usr and every boot starts from @blank's link again.
+    # DBPath points into /usr and every boot starts from the skeleton's link again.
     [ "$(readlink "$SCRATCH/root/bin")" = usr/bin ]
 }
 

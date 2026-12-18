@@ -1,6 +1,6 @@
 use super::{Mode, Run};
 use crate::runner::escape_unprintable;
-use crate::{etcfs, read_etc_entry, ExecError};
+use crate::{etcfs, generation_etc, read_etc_entry, skeleton, ExecError};
 use aios_plan::{EtcEntry, PKGDIRS_CONF};
 use aios_render::{parse_pkgdirs_tmpfiles, pkgdirs_tmpfiles, PackagePath};
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,7 +9,7 @@ use std::io::ErrorKind;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
-/// Trees the next boot has without `@root-cand`: the generation (`/usr`, `/etc`), the
+/// Trees the next boot has without its root skeleton: the generation (`/usr`, `/etc`), the
 /// persistent subvolumes (`/persist`, `/home`, and `/var/log`, which the candidate binds
 /// while packages install, so what they write there stays), `/boot` (read only while the
 /// UKIs are built), and the API file systems and tmpfs mounts that start out empty on any
@@ -28,21 +28,37 @@ enum Found {
 }
 
 impl Run<'_> {
-    /// Spec §4.3 step 5: every boot starts from a copy of `@blank`, so a package's
-    /// directories and symlinks outside the generation and the persistent trees would be
-    /// gone. `zz-aios-pkgdirs.conf` recreates them at boot, with the mode, owner and target
-    /// they have in the candidate. A package's regular file there can't be recreated: each
-    /// becomes a warning. Paths `@blank` provides (or leads elsewhere through its links) and
-    /// declared persistent files are left out.
+    /// Spec §4.3 step 5: every boot starts from a copy of the root skeleton in the
+    /// generation's image, `/usr/lib/aios/skeleton` (verified boot spec 2026-12-18 §4.1), so
+    /// a package's directories and symlinks outside the generation and the persistent trees
+    /// would be gone. `zz-aios-pkgdirs.conf` recreates them at boot, with the mode, owner and
+    /// target they have in the candidate. A package's regular file there can't be recreated:
+    /// each becomes a warning. Paths the skeleton provides (or leads elsewhere through its
+    /// links) and declared persistent files are left out. The skeleton is the candidate's,
+    /// the one the next boot starts from; aios-base ships it, so it must exist.
     ///
-    /// apply's candidate root is a fresh snapshot of `@blank`, holding only what this
+    /// apply's candidate root is a fresh copy of the booted skeleton, holding only what this
     /// transaction installed. A path some package still owns but the candidate lacks keeps
-    /// the booted generation's line (its package was installed by an earlier generation);
-    /// one below a symlink in the candidate lives wherever that points now, and is dropped.
+    /// the booted generation's line, read from its verified image (its package was installed
+    /// by an earlier generation); one below a symlink in the candidate lives wherever that
+    /// points now, and is dropped.
     pub(super) fn write_pkgdirs(&mut self, etc: &Path) -> Result<(), ExecError> {
+        let skeleton = skeleton(&self.ctx.layout.cand.join("usr"));
+        match fs::symlink_metadata(&skeleton) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(ExecError(format!(
+                    "{} is not a directory",
+                    skeleton.display()
+                )))
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Err(ExecError(format!("{} is missing", skeleton.display())))
+            }
+            Err(e) => return Err(ExecError::io(&skeleton, e)),
+        }
         let listed = self.chroot(&["pacman", "-Qlq"], &[])?.stdout;
         let previous = self.previous_pkgdirs()?;
-        let blank = self.ctx.layout.subvol("@blank");
         let persisted = &self.ctx.manifest.persist.files;
         let outside = |path: &str| !KEPT_TREES.iter().any(|tree| at_or_under(path, tree));
         let mut paths = Vec::new();
@@ -69,7 +85,7 @@ impl Run<'_> {
             let Some(rel) = relative(path) else { continue };
             if !outside(path)
                 || persisted.iter().any(|file| file == path)
-                || !matches!(find(&blank, rel)?, Found::Missing)
+                || !matches!(find(&skeleton, rel)?, Found::Missing)
             {
                 continue;
             }
@@ -115,12 +131,13 @@ impl Run<'_> {
         etcfs::write(etc, PKGDIRS_CONF, &entry)
     }
 
-    /// The booted generation's `zz-aios-pkgdirs.conf`, by path (apply only; none if absent).
+    /// The booted generation's `zz-aios-pkgdirs.conf`, by path, from the `/etc` in its
+    /// verified image (apply only; none if absent).
     fn previous_pkgdirs(&self) -> Result<BTreeMap<String, PackagePath>, ExecError> {
-        let Mode::Apply { booted } = self.ctx.mode else {
+        let Mode::Apply { .. } = self.ctx.mode else {
             return Ok(BTreeMap::new());
         };
-        let booted_etc = self.ctx.layout.subvol(&booted.etc_subvol());
+        let booted_etc = generation_etc(&self.ctx.layout.usr);
         Ok(
             match read_etc_entry(&booted_etc, PKGDIRS_CONF).map_err(|e| ExecError(e.0))? {
                 Some(EtcEntry::File { content, .. }) => {

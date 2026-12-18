@@ -24,14 +24,16 @@ INSTALLER_LIBS := installer/lib/common.sh installer/lib/config.sh installer/lib/
 INSTALLER_SCRIPTS := installer/aios-install installer/gen-keys.sh
 SH_SCRIPTS := initrd/aios-root.sh base/aios-health.sh
 BASH_SCRIPTS := initrd/install/aios tests/bats/fakes/btrfs tests/bats/fakes/record \
-	tests/bats/fakes/findmnt tests/bats/fakes/installer iso/profiledef.sh iso/build-profile.sh \
+	tests/bats/fakes/cp tests/bats/fakes/dmsetup tests/bats/fakes/findmnt \
+	tests/bats/fakes/installer iso/profiledef.sh iso/build-profile.sh \
 	tests/e2e/gauntlet/drivers/as_pid.sh tests/e2e/gauntlet/drivers/revshell_bash.sh \
 	tests/e2e/gauntlet/drivers/revshell_py.sh packaging/repo-key.sh $(INSTALLER_LIBS)
 BATS_FILES := tests/bats/aios-root.bats tests/bats/install-hook.bats tests/bats/aios-health.bats \
 	tests/bats/installer-config.bats tests/bats/installer-disk.bats \
 	tests/bats/installer-target.bats tests/bats/installer-keys.bats \
 	tests/bats/installer-dryrun.bats tests/bats/iso-profile.bats tests/bats/makefile.bats \
-	tests/bats/pacstrap-layout.bats tests/bats/sentinel-pkgbuild.bats tests/bats/repo-signing.bats
+	tests/bats/pacstrap-layout.bats tests/bats/sentinel-pkgbuild.bats tests/bats/repo-signing.bats \
+	tests/bats/base-pkgbuild.bats
 UNITS := initrd/aios-root.service initrd/sysroot-etc.mount base/aios-health.service \
 	packaging/aios-cli/aios-home.service \
 	packaging/aios-sentinel/aios-sentinel.service packaging/aios-sentinel/aios_sentinel.slice \

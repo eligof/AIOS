@@ -1,7 +1,10 @@
 //! The `aios` binary end to end, with `AIOS_FAKE_RUNNER` and every path in a tempdir.
 //! Needs the `test-hooks` feature (the binary reads no `AIOS_*` variable without it).
 
-use aios_exec::{days_since_epoch, etcfs, read_hashes, DirProbe, FakeRunner, Layout, MachineFacts};
+use aios_exec::{
+    days_since_epoch, etcfs, generation_etc, read_hashes, DirProbe, FakeRunner, Layout,
+    MachineFacts,
+};
 use aios_gen::{GenId, GenerationMeta};
 use aios_plan::{desired_etc, Inputs};
 use rustix::fs::{flock, FlockOperation};
@@ -15,6 +18,8 @@ use std::time::SystemTime;
 use tempfile::TempDir;
 
 const LUKS_UUID: &str = "0b6c2e7f-5d0a-4c2e-9a71-3f1d2c4b5a69";
+/// The root hash `veritysetup format` prints for a build's image.
+const USRHASH: &str = "4392712c1a9e0f8d7b6a5c4e3d2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f";
 
 const MANIFEST: &str = r#"[system]
 hostname = "nightcity"
@@ -85,17 +90,18 @@ impl Machine {
         let cmdline =
             format!("rd.luks.name={LUKS_UUID}=aios root=/dev/mapper/aios aios.gen=0001\n");
         m.write("cmdline", &cmdline, 0o644);
+        // gen-1's verified /usr, holding its /etc (verified boot spec 2026-12-18 §4.1).
         m.write(
-            "top/@etc-gen-0001/passwd",
+            "usr/lib/aios/generation/etc/passwd",
             "root:x:0:0::/root:/usr/bin/bash\n",
             0o644,
         );
         m.write(
-            "top/@etc-gen-0001/group",
+            "usr/lib/aios/generation/etc/group",
             "root:x:0:root\nwheel:x:998:\n",
             0o644,
         );
-        fs::create_dir_all(m.path("top/@usr-gen-0001")).unwrap();
+        fs::create_dir_all(m.path("top/@gens")).unwrap();
         fs::create_dir_all(m.path("esp/EFI/Linux")).unwrap();
         // What an unlocked keystore holds: the fake tar extracts nothing.
         for key in [
@@ -165,6 +171,7 @@ impl Machine {
             ("AIOS_HOME", "home"),
             ("AIOS_LOG", "log"),
             ("AIOS_LIVE_ETC", "live-etc"),
+            ("AIOS_USR", "usr"),
             ("AIOS_EFIVARS", "efivars"),
             ("AIOS_LOCK", "aios.lock"),
             ("AIOS_SENTINEL_SOCKET", "sentinel.sock"),
@@ -198,9 +205,9 @@ impl Machine {
         fs::read_to_string(self.path("fake.json.calls")).unwrap_or_default()
     }
 
-    /// Make `@etc-gen-0001` what the manifest renders for gen-1 and the running system's
-    /// packages and units match it, so `aios plan` shows no changes. `fail_on` as in
-    /// `script`.
+    /// Make gen-1's `/etc` (in its verified `/usr`) what the manifest renders for gen-1 and
+    /// the running system's packages and units match it, so `aios plan` shows no changes.
+    /// `fail_on` as in `script`.
     fn sync(&self, fail_on: &str) {
         let layout = Layout::under(self.dir.path());
         let manifest = aios_manifest::parse(MANIFEST).unwrap();
@@ -218,7 +225,7 @@ impl Machine {
             hashes: &hashes,
             today_days: days_since_epoch(SystemTime::now()),
         };
-        let snapshot = layout.subvol("@etc-gen-0001");
+        let snapshot = generation_etc(&layout.usr);
         let quiet = FakeRunner::new();
         let probe = DirProbe::new(&snapshot, &quiet, None);
         for (path, entry) in desired_etc(&inputs, &probe).unwrap() {
@@ -235,11 +242,22 @@ impl Machine {
         self.script(&respond, fail_on);
     }
 
-    /// Make a full build possible: `@blank`, the candidate tree the package manager would
-    /// leave (accounts, kernel modules, the UKI ukify builds for gen-2), and a script that
-    /// emulates subvolumes and answers the build's queries, with `fail_on` as in `script`.
+    /// Make a full build possible: gen-1 in `@gens` and its verified `/usr` (the generation's
+    /// `/etc` and the root skeleton), the candidate tree the package manager would leave
+    /// (accounts, kernel modules, the skeleton, the UKI ukify builds for gen-2), and a script
+    /// that emulates subvolumes and answers the build's queries, with `fail_on` as in
+    /// `script`.
     fn buildable(&self, fail_on: &str) {
-        fs::create_dir_all(self.path("top/@blank")).unwrap();
+        for file in ["usr.erofs", "usr.verity"] {
+            self.write(&format!("top/@gens/0001/{file}"), "image", 0o644);
+        }
+        for dir in [
+            "usr/lib/aios/generation/etc",
+            "usr/lib/aios/skeleton",
+            "cand/usr/lib/aios/skeleton",
+        ] {
+            fs::create_dir_all(self.path(dir)).unwrap();
+        }
         self.write(
             "cand/etc/passwd",
             "root:x:0:0::/root:/usr/bin/bash\n",
@@ -267,6 +285,7 @@ impl Machine {
                                "-c", "core.fsmonitor=false", "-c", "commit.gpgsign=false",
                                "rev-parse"], "stdout": "3f9c2a1\n"}},
                     {{"argv": ["mountpoint"], "status": 32}},
+                    {{"argv": ["veritysetup", "format"], "stdout": "Root hash: {USRHASH}\n"}},
                     {{"argv": ["df"], "stdout": "Avail\n2000000000\n"}}
                 ],
                 "fail_on": {fail_on},
@@ -372,21 +391,16 @@ fn plan_prints_the_plan() {
     assert!(stdout.contains("/etc:\n"), "{stdout}");
     assert!(stdout.contains("  + /etc/hostname\n"), "{stdout}");
     assert!(stdout.contains("  ~ /etc/passwd\n"), "{stdout}");
-    let ro = m.path(&format!("ro.{pid}"));
     let calls = m.calls();
     assert!(
         calls.starts_with(&format!(
-            "findmnt -no UUID {}\nmount -t btrfs -o subvolid=5,ro /dev/mapper/aios {}\n",
-            m.path("esp").display(),
-            ro.display()
+            "findmnt -no UUID {}\npacman -Qqe\n",
+            m.path("esp").display()
         )),
         "{calls}"
     );
-    assert!(
-        calls.ends_with(&format!("umount {}\n", ro.display())),
-        "{calls}"
-    );
-    assert!(!ro.exists(), "the reader's mount point is removed");
+    assert!(!calls.contains("mount"), "no top-level mount: {calls}");
+    assert!(!m.path(&format!("ro.{pid}")).exists());
 }
 
 #[test]
@@ -430,10 +444,11 @@ fn rollback_needs_a_boot_entry() {
     assert_eq!(text(&out.stderr), "aios: no boot entry for gen-0007\n");
 }
 
-/// gen-7: both subvolumes, and a main UKI named `uki`.
+/// gen-7: a complete `@gens/0007`, and a main UKI named `uki`.
 fn gen_7(m: &Machine, uki: &str) {
-    fs::create_dir_all(m.path("top/@usr-gen-0007")).unwrap();
-    fs::create_dir_all(m.path("top/@etc-gen-0007")).unwrap();
+    for file in ["usr.erofs", "usr.verity"] {
+        m.write(&format!("top/@gens/0007/{file}"), "image", 0o644);
+    }
     m.write(&format!("esp/EFI/Linux/{uki}"), "uki", 0o644);
 }
 
@@ -461,7 +476,7 @@ fn gc_refuses_without_a_booted_generation() {
         "aios: cannot determine the booted generation; refusing to garbage-collect\n"
     );
     assert!(!m.calls().contains("delete"), "{}", m.calls());
-    assert!(m.path("top/@usr-gen-0007").is_dir());
+    assert!(m.path("top/@gens/0007/usr.erofs").is_file());
 }
 
 #[test]
@@ -491,14 +506,14 @@ fn rollback_refuses_a_bad_generation_without_dash_dash_force() {
 }
 
 #[test]
-fn rollback_needs_the_generation_s_subvolumes() {
+fn rollback_needs_the_generation_s_image() {
     let m = Machine::new();
     m.write("esp/EFI/Linux/aios-gen-0007-cachyos+3.efi", "uki", 0o644);
     let out = m.aios(&["rollback", "7"]);
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(
         text(&out.stderr),
-        "aios: gen-0007 is not installed: @usr-gen-0007 is missing\n"
+        "aios: gen-0007 is not installed: @gens/0007 is missing\n"
     );
     assert!(!m.calls().contains("bootctl"));
 }
@@ -657,11 +672,19 @@ fn apply_builds_gen_2_and_reports_post_commit_failures_as_warnings() {
         "{}",
         text(&out.stdout)
     );
-    assert!(m.path("top/@usr-gen-0002").is_dir() && m.path("top/@etc-gen-0002").is_dir());
+    assert!(m.path("top/@gens/0002/generation.toml").is_file());
+    assert!(!m.path("top/@gens/.0002.tmp").exists());
     assert!(m
         .path("esp/EFI/Linux/aios-gen-0002-cachyos+3.efi")
         .is_file());
-    assert!(!m.path("top/@root-cand").exists());
+    let cmdline = fs::read_to_string(m.path("cand/var/tmp/aios/cmdline")).unwrap();
+    assert!(
+        cmdline.ends_with(&format!(" aios.usrhash={USRHASH}\n")),
+        "{cmdline}"
+    );
+    for name in ["@usr-cand", "@etc-cand", "@root-cand"] {
+        assert!(!m.path(&format!("top/{name}")).exists(), "{name}");
+    }
 }
 
 /// aios sets its own umask (022), so what it creates never inherits a caller's looser one.
@@ -720,11 +743,10 @@ fn gen_list_prints_one_row_per_generation() {
         kernels: vec!["linux-cachyos 7.3.0-4".to_string()],
         package_set_sha256: "ab".repeat(32),
     };
-    m.write(
-        "top/@etc-gen-0001/aios/generation.toml",
-        &meta.to_toml(),
-        0o644,
-    );
+    m.write("top/@gens/0001/generation.toml", &meta.to_toml(), 0o644);
+    for file in ["usr.erofs", "usr.verity"] {
+        m.write(&format!("top/@gens/0001/{file}"), "image", 0o644);
+    }
     m.write("esp/EFI/Linux/aios-gen-0001-cachyos.efi", "uki", 0o644);
     let out = m.aios(&["gen", "list"]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", text(&out.stderr));

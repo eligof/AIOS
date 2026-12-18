@@ -1,5 +1,10 @@
 #!/usr/bin/env bats
-# initrd/aios-root.sh against fake btrfs/mount/umount (spec §3 step 6, §9).
+# initrd/aios-root.sh against fake btrfs/mount/umount/veritysetup/cp (spec §3 step 6, §9;
+# verified boot spec 2026-12-18 §4.3). mount is a recorder, so the "mounted" image is the
+# directory $AIOS_USR_MNT the tests fill beforehand.
+
+HASH=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+OTHER=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
 
 setup() {
     SCRIPT="$BATS_TEST_DIRNAME/../../initrd/aios-root.sh"
@@ -9,31 +14,44 @@ setup() {
     ln -s "$FAKES/btrfs" "$BIN/btrfs"
     ln -s "$FAKES/record" "$BIN/mount"
     ln -s "$FAKES/record" "$BIN/umount"
+    ln -s "$FAKES/record" "$BIN/veritysetup"
     PATH="$BIN:$PATH"
 
     export AIOS_TOP="$BATS_TEST_TMPDIR/top"
+    export AIOS_USR_MNT="$BATS_TEST_TMPDIR/usr"
     export AIOS_CMDLINE_FILE="$BATS_TEST_TMPDIR/cmdline"
     export AIOS_DEVICE=/dev/mapper/fake-aios
+    export AIOS_CP="$FAKES/cp"
     export CALLS="$BATS_TEST_TMPDIR/calls"
     export FAILS="$BATS_TEST_TMPDIR/fails"
     : >"$CALLS"
 
     mkdir -p "$AIOS_TOP"
-    subvol @blank
-    mkdir -p "$AIOS_TOP/@blank/etc" "$AIOS_TOP/@blank/usr" "$AIOS_TOP/@blank/persist"
-    mkdir -p "$AIOS_TOP/@blank/var/tmp"
-    chmod 1777 "$AIOS_TOP/@blank/var/tmp"
-    subvol @usr-gen-0007
-    subvol @etc-gen-0007
-    mkdir -p "$AIOS_TOP/@etc-gen-0007/aios"
-    echo "id = 7" >"$AIOS_TOP/@etc-gen-0007/aios/generation.toml"
-    cmdline "root=/dev/mapper/aios rootflags=subvol=@root-live aios.gen=0007 quiet"
+    subvol @gens
+    generation 0007
+
+    # What the verified image of gen 7 holds, as mounted at $AIOS_USR_MNT.
+    GEN_ETC="$AIOS_USR_MNT/lib/aios/generation/etc"
+    SKELETON="$AIOS_USR_MNT/lib/aios/skeleton"
+    mkdir -p "$GEN_ETC/aios" "$SKELETON/etc" "$SKELETON/usr" "$SKELETON/persist" \
+        "$SKELETON/var/tmp"
+    echo "id = 7" >"$GEN_ETC/aios/generation.toml"
+    chmod 1777 "$SKELETON/var/tmp"
+
+    cmdline "root=/dev/mapper/aios rootflags=subvol=@root-live aios.gen=0007 aios.usrhash=$HASH quiet"
 }
 
 # subvol NAME: create a fake subvolume at $AIOS_TOP/NAME.
 subvol() {
     mkdir -p "$AIOS_TOP/$1"
     : >"$AIOS_TOP/$1/.subvol"
+}
+
+# generation NNNN: a complete @gens/NNNN with its image and hash tree.
+generation() {
+    subvol "@gens/$1"
+    echo "erofs $1" >"$AIOS_TOP/@gens/$1/usr.erofs"
+    echo "verity $1" >"$AIOS_TOP/@gens/$1/usr.verity"
 }
 
 cmdline() {
@@ -55,7 +73,30 @@ call_index() {
     grep -nxF -- "$1" "$CALLS" | cut -d: -f1
 }
 
-@test "normal boot recreates @root-live and @etc-live and deletes the stale ones" {
+# count WORD: calls whose second field is WORD (" delete ", " create ", ...).
+count() {
+    grep -c -- " $1 " "$CALLS" || true
+}
+
+verity_open() {
+    printf 'veritysetup open %s aios-usr %s %s' "$AIOS_TOP/@gens/$1/usr.erofs" \
+        "$AIOS_TOP/@gens/$1/usr.verity" "${2:-$HASH}"
+}
+
+mount_usr() {
+    printf 'mount -t erofs -o ro /dev/mapper/aios-usr %s' "$AIOS_USR_MNT"
+}
+
+# stops_before_work: nothing was deleted, created or copied, and the top level was
+# unmounted last.
+stops_before_work() {
+    [ "$(count delete)" -eq 0 ]
+    [ "$(count create)" -eq 0 ]
+    [ "$(grep -c '^cp ' "$CALLS")" -eq 0 ]
+    [ "$(tail -n 1 "$CALLS")" = "umount -l $AIOS_TOP" ]
+}
+
+@test "normal boot opens the verified image and rebuilds @root-live and @etc-live from it" {
     subvol @root-live
     touch "$AIOS_TOP/@root-live/runtime-junk"
     subvol @etc-live
@@ -65,23 +106,29 @@ call_index() {
 
     [ "$status" -eq 0 ]
     called "mount -t btrfs -o subvolid=5,compress=zstd /dev/mapper/fake-aios $AIOS_TOP"
-    called "btrfs subvolume show $AIOS_TOP/@blank"
-    called "btrfs subvolume show $AIOS_TOP/@root-live"
+    called "$(verity_open 0007)"
+    called "$(mount_usr)"
     called "btrfs subvolume delete --recursive $AIOS_TOP/@root-live"
-    called "btrfs subvolume show $AIOS_TOP/@etc-live"
     called "btrfs subvolume delete --recursive $AIOS_TOP/@etc-live"
-    [ "$(call_index "btrfs subvolume show $AIOS_TOP/@blank")" -lt \
+    called "btrfs subvolume create $AIOS_TOP/@etc-live"
+    called "cp -a -T $GEN_ETC $AIOS_TOP/@etc-live"
+    called "btrfs subvolume create $AIOS_TOP/@root-live"
+    called "cp -a -T $SKELETON $AIOS_TOP/@root-live"
+    [ "$(call_index "$(verity_open 0007)")" -lt "$(call_index "$(mount_usr)")" ]
+    [ "$(call_index "$(mount_usr)")" -lt \
         "$(call_index "btrfs subvolume delete --recursive $AIOS_TOP/@root-live")" ]
-    called "btrfs subvolume snapshot $AIOS_TOP/@blank $AIOS_TOP/@root-live"
-    called "btrfs subvolume snapshot $AIOS_TOP/@etc-gen-0007 $AIOS_TOP/@etc-live"
-    [ "$(tail -n 1 "$CALLS")" = "umount $AIOS_TOP" ]
-    [ "$(grep -c "^umount " "$CALLS")" -eq 1 ]
+    [ "$(call_index "btrfs subvolume create $AIOS_TOP/@etc-live")" -lt \
+        "$(call_index "cp -a -T $GEN_ETC $AIOS_TOP/@etc-live")" ]
+    [ "$(tail -n 2 "$CALLS")" = "umount $AIOS_USR_MNT
+umount -l $AIOS_TOP" ]
     [ -d "$AIOS_TOP/@root-live/etc" ]
+    [ -f "$AIOS_TOP/@root-live/.subvol" ]
     [ ! -e "$AIOS_TOP/@root-live/runtime-junk" ]
     [ -f "$AIOS_TOP/@etc-live/aios/generation.toml" ]
+    [ -f "$AIOS_TOP/@etc-live/.subvol" ]
     [ ! -e "$AIOS_TOP/@etc-live/runtime-edit" ]
-    [ -f "$AIOS_TOP/@usr-gen-0007/.subvol" ]
-    [ -f "$AIOS_TOP/@etc-gen-0007/.subvol" ]
+    [ "$(cat "$AIOS_TOP/@gens/0007/usr.erofs")" = "erofs 0007" ]
+    [ -f "$AIOS_TOP/@gens/.subvol" ]
     [[ "$output" == *"aios: generation 0007 ready"* ]]
 }
 
@@ -89,7 +136,7 @@ call_index() {
     run "$SCRIPT"
 
     [ "$status" -eq 0 ]
-    [ "$(grep -c ' delete ' "$CALLS")" -eq 0 ]
+    [ "$(count delete)" -eq 0 ]
     [ -f "$AIOS_TOP/@root-live/.subvol" ]
     [ -f "$AIOS_TOP/@etc-live/.subvol" ]
 }
@@ -119,7 +166,7 @@ call_index() {
     run "$SCRIPT"
 
     [ "$status" -eq 0 ]
-    [ "$(grep -c ' delete ' "$CALLS")" -eq 1 ]
+    [ "$(count delete)" -eq 1 ]
     called "btrfs subvolume delete --recursive $AIOS_TOP/@root-live"
     [ "$(call_index "btrfs subvolume show $AIOS_TOP/@root-live")" -lt \
         "$(call_index "btrfs subvolume delete --recursive $AIOS_TOP/@root-live")" ]
@@ -139,7 +186,7 @@ call_index() {
     run "$SCRIPT"
 
     [ "$status" -eq 0 ]
-    [ "$(grep -c ' delete ' "$CALLS")" -eq 1 ]
+    [ "$(count delete)" -eq 1 ]
     called "btrfs subvolume delete --recursive $AIOS_TOP/@root-live"
     [ -f "$AIOS_TOP/@home/.subvol" ]
     [ -f "$AIOS_TOP/@home/user-file" ]
@@ -160,12 +207,10 @@ call_index() {
 
     [ "$status" -eq 1 ]
     [[ "$output" == *"aios: @root-live exists but is not a subvolume"* ]]
-    [ "$(grep -c ' delete ' "$CALLS")" -eq 0 ]
-    [ "$(grep -c ' snapshot ' "$CALLS")" -eq 0 ]
+    stops_before_work
     [ -f "$AIOS_TOP/@root-live/var/data" ]
     [ -f "$AIOS_TOP/@etc-live/.subvol" ]
     [ -f "$AIOS_TOP/@usr-cand/.subvol" ]
-    [ "$(tail -n 1 "$CALLS")" = "umount $AIOS_TOP" ]
 }
 
 @test "a symlink at a live name fails without following it" {
@@ -177,12 +222,10 @@ call_index() {
 
     [ "$status" -eq 1 ]
     [[ "$output" == *"aios: @root-live is a symlink, not a subvolume"* ]]
-    [ "$(grep -c ' delete ' "$CALLS")" -eq 0 ]
-    [ "$(grep -c ' snapshot ' "$CALLS")" -eq 0 ]
+    stops_before_work
     [ -f "$AIOS_TOP/@home/.subvol" ]
     [ -f "$AIOS_TOP/@home/user-file" ]
     [ -L "$AIOS_TOP/@root-live" ]
-    [ "$(tail -n 1 "$CALLS")" = "umount $AIOS_TOP" ]
 }
 
 @test "a dangling symlink at a candidate name fails too" {
@@ -192,77 +235,151 @@ call_index() {
 
     [ "$status" -eq 1 ]
     [[ "$output" == *"aios: @etc-cand is a symlink, not a subvolume"* ]]
-    [ "$(grep -c ' snapshot ' "$CALLS")" -eq 0 ]
+    stops_before_work
     [ -L "$AIOS_TOP/@etc-cand" ]
 }
 
-# A symlink at a generation's name or at @blank would boot another subvolume's content
-# (btrfs resolves the path), so it stops the boot before anything is deleted.
-@test "a symlinked @usr-gen-N or @etc-gen-N fails before anything is deleted" {
-    for name in @usr-gen-0008 @etc-gen-0008; do
-        rm -rf "$AIOS_TOP/@usr-gen-0008" "$AIOS_TOP/@etc-gen-0008"
-        subvol @usr-gen-0008
-        subvol @etc-gen-0008
-        rm -r "${AIOS_TOP:?}/$name"
-        ln -s "${name%-0008}-0007" "$AIOS_TOP/$name"
+# Anything but the real files of @gens/NNNN would point the loop devices elsewhere, so a
+# symlink anywhere on the way stops the boot before verity is even tried.
+@test "a symlink at @gens, the generation or either file fails before verity" {
+    for target in @gens @gens/0007 @gens/0007/usr.erofs @gens/0007/usr.verity; do
+        rm -rf "$AIOS_TOP/@gens" "$AIOS_TOP/@elsewhere"
+        subvol @gens
+        generation 0006
+        generation 0007
+        mv "$AIOS_TOP/$target" "$AIOS_TOP/@elsewhere"
+        ln -s "$AIOS_TOP/@elsewhere" "$AIOS_TOP/$target"
         subvol @root-live
-        cmdline "aios.gen=0008"
         : >"$CALLS"
 
         run "$SCRIPT"
 
         [ "$status" -eq 1 ]
-        [[ "$output" == *"aios: $name is a symlink, not a subvolume"* ]]
-        [ "$(grep -c ' delete ' "$CALLS")" -eq 0 ]
-        [ "$(grep -c ' snapshot ' "$CALLS")" -eq 0 ]
+        [[ "$output" == *"aios: $target is a symlink"* ]]
+        [[ "$output" == *"aios: generation 0007 missing — pick another boot entry"* ]]
+        [ "$(grep -c '^veritysetup ' "$CALLS")" -eq 0 ]
+        stops_before_work
         [ -f "$AIOS_TOP/@root-live/.subvol" ]
-        [ "$(tail -n 1 "$CALLS")" = "umount $AIOS_TOP" ]
     done
 }
 
-@test "a dangling symlink at a generation name fails as a symlink, not as missing" {
-    ln -s /nonexistent "$AIOS_TOP/@etc-gen-0008"
-    subvol @usr-gen-0008
-    cmdline "aios.gen=0008"
+@test "a dangling symlink at an image file fails as a symlink, not as missing" {
+    rm "$AIOS_TOP/@gens/0007/usr.verity"
+    ln -s /nonexistent "$AIOS_TOP/@gens/0007/usr.verity"
 
     run "$SCRIPT"
 
     [ "$status" -eq 1 ]
-    [[ "$output" == *"aios: @etc-gen-0008 is a symlink, not a subvolume"* ]]
-    [ "$(grep -c ' snapshot ' "$CALLS")" -eq 0 ]
+    [[ "$output" == *"aios: @gens/0007/usr.verity is a symlink"* ]]
+    [ "$(grep -c '^veritysetup ' "$CALLS")" -eq 0 ]
 }
 
-@test "a symlinked @blank fails before anything is deleted" {
-    mv "$AIOS_TOP/@blank" "$AIOS_TOP/@other"
-    ln -s @other "$AIOS_TOP/@blank"
+@test "an image file that is not a regular file counts as missing" {
+    rm "$AIOS_TOP/@gens/0007/usr.erofs"
+    mkdir "$AIOS_TOP/@gens/0007/usr.erofs"
+
+    run "$SCRIPT"
+
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"aios: @gens/0007/usr.erofs is not a regular file"* ]]
+    [[ "$output" == *"aios: generation 0007 missing — pick another boot entry"* ]]
+    [ "$(grep -c '^veritysetup ' "$CALLS")" -eq 0 ]
+    stops_before_work
+}
+
+@test "missing generation fails with a clear message and still unmounts" {
     subvol @root-live
+    cmdline "root=/dev/mapper/aios aios.gen=0008 aios.usrhash=$HASH"
 
     run "$SCRIPT"
 
     [ "$status" -eq 1 ]
-    [[ "$output" == *"aios: @blank is a symlink, not a subvolume"* ]]
-    [ "$(grep -c ' delete ' "$CALLS")" -eq 0 ]
-    [ "$(grep -c ' snapshot ' "$CALLS")" -eq 0 ]
+    [[ "$output" == *"aios: generation 0008 missing — pick another boot entry"* ]]
+    [ "$(grep -c '^veritysetup ' "$CALLS")" -eq 0 ]
+    stops_before_work
     [ -f "$AIOS_TOP/@root-live/.subvol" ]
-    [ "$(tail -n 1 "$CALLS")" = "umount $AIOS_TOP" ]
 }
 
-@test "missing @blank fails before deleting anything" {
-    rm -r "$AIOS_TOP/@blank"
+@test "a generation without its hash tree counts as missing" {
+    rm "$AIOS_TOP/@gens/0007/usr.verity"
+
+    run "$SCRIPT"
+
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"aios: generation 0007 missing — pick another boot entry"* ]]
+    [ "$(grep -c '^veritysetup ' "$CALLS")" -eq 0 ]
+}
+
+@test "a missing @gens counts as a missing generation" {
+    rm -r "$AIOS_TOP/@gens"
+
+    run "$SCRIPT"
+
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"aios: generation 0007 missing — pick another boot entry"* ]]
+    stops_before_work
+}
+
+@test "an image that does not verify stops the boot before anything is deleted" {
     subvol @root-live
     subvol @etc-live
+    fail_call "$(verity_open 0007)"
 
     run "$SCRIPT"
 
     [ "$status" -eq 1 ]
-    [[ "$output" == *"aios: @blank missing — reinstall required"* ]]
-    [ "$(grep -c ' delete ' "$CALLS")" -eq 0 ]
+    [[ "$output" == *"aios: generation 0007 does not verify — pick another boot entry"* ]]
+    [ "$(grep -c '^mount -t erofs' "$CALLS")" -eq 0 ]
+    [ "$(grep -c "^umount $AIOS_USR_MNT" "$CALLS")" -eq 0 ]
+    stops_before_work
     [ -f "$AIOS_TOP/@root-live/.subvol" ]
     [ -f "$AIOS_TOP/@etc-live/.subvol" ]
-    [ "$(tail -n 1 "$CALLS")" = "umount $AIOS_TOP" ]
 }
 
-@test "a failed top-level mount touches no subvolume and unmounts nothing" {
+@test "an image that verity opens but erofs cannot mount stops the boot too" {
+    subvol @root-live
+    fail_call "$(mount_usr)"
+
+    run "$SCRIPT"
+
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"aios: generation 0007 does not verify — pick another boot entry"* ]]
+    [ "$(grep -c "^umount $AIOS_USR_MNT" "$CALLS")" -eq 0 ]
+    stops_before_work
+    [ -f "$AIOS_TOP/@root-live/.subvol" ]
+}
+
+@test "an image without the skeleton or the generation's /etc stops before deleting" {
+    for dir in lib/aios/skeleton lib/aios/generation/etc; do
+        rm -rf "$AIOS_USR_MNT"
+        mkdir -p "$AIOS_USR_MNT/lib/aios/skeleton" "$AIOS_USR_MNT/lib/aios/generation/etc"
+        rm -r "${AIOS_USR_MNT:?}/$dir"
+        subvol @root-live
+        : >"$CALLS"
+
+        run "$SCRIPT"
+
+        [ "$status" -eq 1 ]
+        [[ "$output" == *"aios: generation 0007 has no /usr/$dir — pick another boot entry"* ]]
+        stops_before_work
+        [ "$(tail -n 2 "$CALLS")" = "umount $AIOS_USR_MNT
+umount -l $AIOS_TOP" ]
+        [ -f "$AIOS_TOP/@root-live/.subvol" ]
+    done
+}
+
+@test "a failed copy fails the boot and still unmounts both" {
+    fail_call "cp -a -T $GEN_ETC $AIOS_TOP/@etc-live"
+
+    run "$SCRIPT"
+
+    [ "$status" -eq 1 ]
+    [ "$(grep -c '^cp ' "$CALLS")" -eq 1 ]
+    [ "$(tail -n 2 "$CALLS")" = "umount $AIOS_USR_MNT
+umount -l $AIOS_TOP" ]
+}
+
+@test "a failed top-level mount touches nothing and unmounts nothing" {
     subvol @root-live
     fail_call "mount -t btrfs -o subvolid=5,compress=zstd /dev/mapper/fake-aios $AIOS_TOP"
 
@@ -271,57 +388,31 @@ call_index() {
     [ "$status" -ne 0 ]
     [ "$(grep -c '^umount ' "$CALLS")" -eq 0 ]
     [ "$(grep -c '^btrfs ' "$CALLS")" -eq 0 ]
+    [ "$(grep -c '^veritysetup ' "$CALLS")" -eq 0 ]
     [ -f "$AIOS_TOP/@root-live/.subvol" ]
 }
 
-@test "a failed snapshot fails the boot and unmounts exactly once" {
-    fail_call "btrfs subvolume snapshot $AIOS_TOP/@blank $AIOS_TOP/@root-live"
-
-    run "$SCRIPT"
-
-    [ "$status" -eq 1 ]
-    [ "$(grep -c ' snapshot ' "$CALLS")" -eq 1 ]
-    [ "$(grep -c '^umount ' "$CALLS")" -eq 1 ]
-    [ "$(tail -n 1 "$CALLS")" = "umount $AIOS_TOP" ]
-}
-
-@test "a failed unmount of the top level is retried lazily" {
-    fail_call "umount $AIOS_TOP"
+@test "a failed unmount of the image is retried lazily" {
+    fail_call "umount $AIOS_USR_MNT"
 
     run "$SCRIPT"
 
     [ "$status" -eq 0 ]
-    [[ "$output" == *"aios: warning: could not unmount $AIOS_TOP, retrying with umount -l"* ]]
-    [ "$(tail -n 2 "$CALLS")" = "umount $AIOS_TOP
+    [[ "$output" == *"aios: warning: could not unmount $AIOS_USR_MNT, retrying with umount -l"* ]]
+    [ "$(tail -n 3 "$CALLS")" = "umount $AIOS_USR_MNT
+umount -l $AIOS_USR_MNT
 umount -l $AIOS_TOP" ]
 }
 
-@test "a failed unmount keeps the script's failure status" {
-    cmdline "aios.gen=0008"
-    fail_call "umount $AIOS_TOP"
+@test "a failed lazy unmount of the top level is a warning and keeps the status" {
+    fail_call "umount -l $AIOS_TOP"
 
     run "$SCRIPT"
 
-    [ "$status" -eq 1 ]
-    [[ "$output" == *"aios: generation 0008 missing — pick another boot entry"* ]]
-    [ "$(tail -n 1 "$CALLS")" = "umount -l $AIOS_TOP" ]
-}
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"aios: warning: umount -l $AIOS_TOP failed"* ]]
 
-@test "missing generation fails with a clear message and still unmounts" {
-    cmdline "root=/dev/mapper/aios aios.gen=0008"
-
-    run "$SCRIPT"
-
-    [ "$status" -eq 1 ]
-    [[ "$output" == *"aios: generation 0008 missing — pick another boot entry"* ]]
-    [ "$(grep -c ' snapshot ' "$CALLS")" -eq 0 ]
-    [ "$(tail -n 1 "$CALLS")" = "umount $AIOS_TOP" ]
-}
-
-@test "half a generation (no @etc-gen-N) counts as missing" {
-    subvol @usr-gen-0008
-    cmdline "aios.gen=0008"
-
+    cmdline "aios.gen=0008 aios.usrhash=$HASH"
     run "$SCRIPT"
 
     [ "$status" -eq 1 ]
@@ -329,7 +420,7 @@ umount -l $AIOS_TOP" ]
 }
 
 @test "no aios.gen on the cmdline fails before mounting" {
-    cmdline "root=/dev/mapper/aios quiet"
+    cmdline "root=/dev/mapper/aios aios.usrhash=$HASH quiet"
 
     run "$SCRIPT"
 
@@ -338,28 +429,20 @@ umount -l $AIOS_TOP" ]
     [ ! -s "$CALLS" ]
 }
 
-@test "aios.gen=42 (not 4 digits) fails" {
-    cmdline "aios.gen=42"
+@test "a malformed aios.gen fails before mounting" {
+    for gen in 42 0000 00007 '' 00a7; do
+        cmdline "aios.gen=$gen aios.usrhash=$HASH"
 
-    run "$SCRIPT"
+        run "$SCRIPT"
 
-    [ "$status" -eq 1 ]
-    [[ "$output" == *"aios: no generation on cmdline"* ]]
-    [ ! -s "$CALLS" ]
-}
-
-@test "aios.gen=0000 fails" {
-    cmdline "aios.gen=0000"
-
-    run "$SCRIPT"
-
-    [ "$status" -eq 1 ]
-    [[ "$output" == *"aios: no generation on cmdline"* ]]
-    [ ! -s "$CALLS" ]
+        [ "$status" -eq 1 ]
+        [[ "$output" == *"aios: no generation on cmdline"* ]]
+        [ ! -s "$CALLS" ]
+    done
 }
 
 @test "conflicting aios.gen values fail before mounting" {
-    cmdline "aios.gen=0007 quiet aios.gen=0008"
+    cmdline "aios.gen=0007 quiet aios.gen=0008 aios.usrhash=$HASH"
 
     run "$SCRIPT"
 
@@ -369,7 +452,7 @@ umount -l $AIOS_TOP" ]
 }
 
 @test "an empty aios.gen= fails even next to a valid one" {
-    cmdline "aios.gen= aios.gen=0007"
+    cmdline "aios.gen= aios.gen=0007 aios.usrhash=$HASH"
 
     run "$SCRIPT"
 
@@ -378,18 +461,71 @@ umount -l $AIOS_TOP" ]
     [ ! -s "$CALLS" ]
 }
 
+@test "no aios.usrhash on the cmdline fails before mounting, systemd's usrhash= is no stand-in" {
+    for line in "aios.gen=0007" "aios.gen=0007 usrhash=$HASH" "aios.gen=0007 roothash=$HASH"; do
+        cmdline "$line"
+
+        run "$SCRIPT"
+
+        [ "$status" -eq 1 ]
+        [[ "$output" == *"aios: no aios.usrhash on cmdline"* ]]
+        [ ! -s "$CALLS" ]
+    done
+}
+
+@test "a malformed aios.usrhash fails before mounting" {
+    upper=$(printf '%s' "$HASH" | tr a-f A-F)
+    for hash in "" "${HASH%?}" "${HASH}0" "$upper" "${HASH%?}g" "${HASH%?}-"; do
+        cmdline "aios.gen=0007 aios.usrhash=$hash"
+
+        run "$SCRIPT"
+
+        [ "$status" -eq 1 ]
+        [[ "$output" == *"aios: no aios.usrhash on cmdline"* ]]
+        [ ! -s "$CALLS" ]
+    done
+}
+
+@test "conflicting aios.usrhash values fail before mounting" {
+    cmdline "aios.gen=0007 aios.usrhash=$HASH aios.usrhash=$OTHER"
+
+    run "$SCRIPT"
+
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"aios: conflicting aios.usrhash= values on cmdline"* ]]
+    [ ! -s "$CALLS" ]
+}
+
+@test "a malformed aios.usrhash fails even next to a valid one" {
+    cmdline "aios.gen=0007 aios.usrhash=$HASH aios.usrhash=nope"
+
+    run "$SCRIPT"
+
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"aios: no aios.usrhash on cmdline"* ]]
+    [ ! -s "$CALLS" ]
+}
+
+@test "a repeated, agreeing aios.usrhash is the one verity gets" {
+    cmdline "aios.gen=0007 aios.usrhash=$OTHER quiet aios.usrhash=$OTHER"
+
+    run "$SCRIPT"
+
+    [ "$status" -eq 0 ]
+    called "$(verity_open 0007 "$OTHER")"
+}
+
 @test "the fresh root gets /var/tmp as a nested subvolume, mode 1777" {
     run "$SCRIPT"
 
     [ "$status" -eq 0 ]
     called "btrfs subvolume create $AIOS_TOP/@root-live/var/tmp"
-    [ "$(call_index "btrfs subvolume snapshot $AIOS_TOP/@blank $AIOS_TOP/@root-live")" -lt \
+    [ "$(call_index "cp -a -T $SKELETON $AIOS_TOP/@root-live")" -lt \
         "$(call_index "btrfs subvolume create $AIOS_TOP/@root-live/var/tmp")" ]
     [ -f "$AIOS_TOP/@root-live/var/tmp/.subvol" ]
     [ "$(stat -c %a "$AIOS_TOP/@root-live/var/tmp")" = 1777 ]
     [[ "$output" == *"aios: /var/tmp is a subvolume of its own"* ]]
-    [ ! -e "$AIOS_TOP/@blank/var/tmp/.subvol" ]
-    [ "$(tail -n 1 "$CALLS")" = "umount $AIOS_TOP" ]
+    [ ! -e "$SKELETON/var/tmp/.subvol" ]
 }
 
 @test "a failed /var/tmp subvolume leaves a plain 1777 directory and the boot goes on" {
@@ -405,14 +541,14 @@ umount -l $AIOS_TOP" ]
     [[ "$output" == *"aios: generation 0007 ready"* ]]
 }
 
-@test "a /var/tmp with content in @blank is left alone" {
-    touch "$AIOS_TOP/@blank/var/tmp/keep"
+@test "a /var/tmp with content in the skeleton is left alone" {
+    touch "$SKELETON/var/tmp/keep"
 
     run "$SCRIPT"
 
     [ "$status" -eq 0 ]
     [ -f "$AIOS_TOP/@root-live/var/tmp/keep" ]
-    [ "$(grep -c ' create ' "$CALLS")" -eq 0 ]
+    [ "$(grep -c "create $AIOS_TOP/@root-live/var/tmp" "$CALLS")" -eq 0 ]
     [[ "$output" == *"aios: warning: $AIOS_TOP/@root-live/var/tmp is not an empty directory"* ]]
 }
 
@@ -457,4 +593,20 @@ umount -l $AIOS_TOP" ]
     [ -f "$AIOS_TOP/new/.subvol" ]
     run btrfs subvolume create "$AIOS_TOP/new"
     [ "$status" -eq 1 ]
+}
+
+@test "fake cp: records the call, copies, and fails on request" {
+    mkdir -p "$BATS_TEST_TMPDIR/src/a"
+    touch "$BATS_TEST_TMPDIR/src/a/f"
+    mkdir "$BATS_TEST_TMPDIR/dst"
+
+    run "$AIOS_CP" -a -T "$BATS_TEST_TMPDIR/src" "$BATS_TEST_TMPDIR/dst"
+    [ "$status" -eq 0 ]
+    [ -f "$BATS_TEST_TMPDIR/dst/a/f" ]
+    called "cp -a -T $BATS_TEST_TMPDIR/src $BATS_TEST_TMPDIR/dst"
+
+    fail_call "cp -a -T $BATS_TEST_TMPDIR/src $BATS_TEST_TMPDIR/other"
+    run "$AIOS_CP" -a -T "$BATS_TEST_TMPDIR/src" "$BATS_TEST_TMPDIR/other"
+    [ "$status" -eq 1 ]
+    [ ! -e "$BATS_TEST_TMPDIR/other" ]
 }

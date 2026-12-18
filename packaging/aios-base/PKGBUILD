@@ -7,7 +7,9 @@ pkgrel=1
 pkgdesc="AIOS base payload: hardening config, initrd hook, boot health check, default manifest"
 arch=(any)
 license=(GPL-3.0-or-later)
-depends=(btrfs-progs systemd mkinitcpio)
+# cryptsetup: veritysetup in the initrd; device-mapper: dmsetup for the health check
+# (verified boot spec 2026-12-18 §4.3, §4.4).
+depends=(btrfs-progs systemd mkinitcpio cryptsetup device-mapper)
 
 # make repo builds in a copy under build/pkgbuild/ and passes the repository in AIOS_SRC_ROOT;
 # run in place, packaging/<pkg> is two levels below it.
@@ -57,6 +59,13 @@ package() {
   install -Dm644 "$_root/initrd/aios-root.service" "$lib/aios/initrd/aios-root.service"
   install -Dm644 "$_root/initrd/sysroot-etc.mount" "$lib/aios/initrd/sysroot-etc.mount"
   install -Dm644 "$_root/initrd/install/aios" "$lib/initcpio/install/aios"
+
+  # The root skeleton (verified boot spec 2026-12-18 §4.1): in every generation's verified
+  # image, copied to a fresh @root-live at every boot. skeleton_entries is the one list.
+  install -dm755 "$lib/aios/skeleton"
+  # shellcheck source=../../installer/lib/skeleton.sh
+  . "$_root/installer/lib/skeleton.sh"
+  make_skeleton "$lib/aios/skeleton"
 
   # Default manifest repo, copied by the installer. The whole tree is copied
   # recursively so dotfiles and the .keep files (which keep empty managed home

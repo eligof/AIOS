@@ -22,7 +22,8 @@ AIOS_FWCFG_NAME=opt/aios/install.conf
 
 # Kernel parameters AIOS sets itself. Keep in sync with RESERVED_CMDLINE_KEYS in
 # aios-cli/crates/aios-manifest/src/validate.rs (a bats test compares the two).
-AIOS_RESERVED_CMDLINE_KEYS=(root rootflags rw ro mount.usr mount.usrflags rd.luks.name aios.gen
+AIOS_RESERVED_CMDLINE_KEYS=(root rootflags rw ro mount.usr mount.usrfstype mount.usrflags
+    aios.usrhash usrhash roothash systemd.verity rd.systemd.verity rd.luks.name aios.gen
     lockdown lsm init rdinit systemd.debug_shell rd.systemd.debug_shell apparmor security)
 
 declare -gA CFG=()

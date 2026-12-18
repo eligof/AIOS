@@ -3,7 +3,7 @@
 # packaging/repo-key.sh makes or reuses the build key and exports it as a pacman keyring,
 # and the aios-base PKGBUILD ships that keyring and refuses to build without it.
 # The PKGBUILD is sourced at run time and uses error() and $startdir from in_pkgbuild.
-# shellcheck disable=SC1090,SC1091,SC2030,SC2031,SC2034,SC2317
+# shellcheck disable=SC1090,SC1091,SC2030,SC2031,SC2034,SC2317,SC2329
 
 setup() {
     ROOT=$(readlink -f "$BATS_TEST_DIRNAME/../..")

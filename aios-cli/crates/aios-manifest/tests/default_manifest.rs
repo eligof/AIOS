@@ -263,3 +263,15 @@ fn default_manifest_masks_the_exitrd_generator() {
         m.services.mask
     );
 }
+
+/// Code scanning alerts #57 and #67 (spec 2026-12-18 §3.3): the signing keys live only in
+/// the passphrase-locked keystore; a persisted /var/lib/sbctl would keep them in the clear.
+#[test]
+fn default_manifest_persists_no_signing_keys() {
+    let m = parse(&substitute(&template(), "")).unwrap();
+    assert!(
+        !m.persist.directories.iter().any(|d| d == "/var/lib/sbctl"),
+        "{:?}",
+        m.persist.directories
+    );
+}

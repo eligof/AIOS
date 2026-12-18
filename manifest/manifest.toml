@@ -60,11 +60,13 @@ mask    = ["systemd-soft-reboot.service", "mkinitcpio-generate-shutdown-ramfs.se
 "/etc/resolv.conf" = { symlink = "/run/systemd/resolve/stub-resolv.conf" }
 
 [persist]
-# Everything else outside /persist, /home and /var/log is gone after a reboot.
+# Everything else outside /persist, /home and /var/log is gone after a reboot. No
+# /var/lib/sbctl: the signing keys live only in the passphrase-locked keystore,
+# /persist/aios/keys/signing.luks (code scanning alerts #57 and #67).
 directories = [
   "/var/lib/NetworkManager", "/etc/NetworkManager/system-connections",
   "/var/lib/bluetooth", "/var/lib/flatpak", "/var/lib/systemd",
-  "/var/lib/sbctl", "/var/lib/fwupd", "/var/lib/usbguard",
+  "/var/lib/fwupd", "/var/lib/usbguard",
   "/var/lib/containers", "/var/cache/pacman/pkg",
 ]
 files = []

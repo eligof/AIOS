@@ -209,6 +209,126 @@ pub fn fs_root(path: &Path) -> io::Result<Option<FsId>> {
     Ok(is_root_of_identity(magic, sx.stx_ino, is_mount_root, shows.as_deref()).then(|| id.fs()))
 }
 
+/// Device and inode, as `statx` reports them.
+fn dev_ino(sx: &libc::statx) -> (u32, u32, u64) {
+    (sx.stx_dev_major, sx.stx_dev_minor, sx.stx_ino)
+}
+
+/// Is `path`, its last component not followed, the file `fd` refers to?
+/// Device and inode, as user space sees both: on overlayfs, the overlay's.
+pub fn same_file(fd: BorrowedFd<'_>, path: &Path) -> bool {
+    let Ok(c) = cpath(path) else {
+        return false;
+    };
+    let want = statx_at(fd.as_raw_fd(), c"", libc::AT_EMPTY_PATH, libc::STATX_INO);
+    let got = statx_at(
+        libc::AT_FDCWD,
+        &c,
+        libc::AT_SYMLINK_NOFOLLOW,
+        libc::STATX_INO,
+    );
+    matches!((want, got), (Ok(w), Ok(g)) if dev_ino(&w) == dev_ino(&g))
+}
+
+/// Every mount point in `mountinfo` (the text of `/proc/self/mountinfo`),
+/// unescaped, those of device `major:minor` first, each once.
+pub fn mount_points(mountinfo: &str, major: u32, minor: u32) -> Vec<String> {
+    let dev = format!("{major}:{minor}");
+    let (mut on_dev, mut rest) = (Vec::new(), Vec::new());
+    for l in mountinfo.lines() {
+        let f: Vec<&str> = l.split(' ').collect();
+        let (Some(d), Some(point)) = (f.get(2), f.get(4)) else {
+            continue;
+        };
+        let point = unescape_mountinfo(point);
+        if *d == dev {
+            on_dev.push(point);
+        } else {
+            rest.push(point);
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    on_dev
+        .into_iter()
+        .chain(rest)
+        .filter(|p| seen.insert(p.clone()))
+        .collect()
+}
+
+/// `struct file_handle` with room for `MAX_HANDLE_SZ` bytes.
+#[repr(C)]
+struct Handle {
+    bytes: libc::c_uint,
+    kind: libc::c_int,
+    f: [u8; libc::MAX_HANDLE_SZ as usize],
+}
+
+/// The name, in this process's mount namespace, of the file `fd` refers
+/// to, whichever mount `fd` reached it through (code scanning alert #87: in
+/// a mount namespace of its own, a bind mount gives a file any name, and
+/// `/proc/<pid>/exe` shows that one). The file's handle
+/// (`name_to_handle_at`) is opened again (`open_by_handle_at`) through each
+/// mount in `/proc/self/mountinfo`, those of its device first, until one
+/// leads to a canonical path that is the same file. `Ok(None)`: no mount
+/// here reaches it. An error: it has no handle (overlayfs without
+/// `nfs_export`), or opening one is not permitted (`CAP_DAC_READ_SEARCH`).
+pub fn own_name(fd: BorrowedFd<'_>) -> io::Result<Option<std::path::PathBuf>> {
+    let want = statx_at(fd.as_raw_fd(), c"", libc::AT_EMPTY_PATH, libc::STATX_INO)?;
+    let mut h = Handle {
+        bytes: libc::MAX_HANDLE_SZ as libc::c_uint,
+        kind: 0,
+        f: [0; libc::MAX_HANDLE_SZ as usize],
+    };
+    let mut mnt: libc::c_int = 0;
+    let hp = &mut h as *mut Handle as *mut libc::file_handle;
+    // SAFETY: `h` has room for the `MAX_HANDLE_SZ` bytes its `bytes` field
+    // offers; the path is an empty C string; `mnt` is a valid out-pointer.
+    let rc = unsafe {
+        libc::name_to_handle_at(
+            fd.as_raw_fd(),
+            c"".as_ptr(),
+            hp,
+            &mut mnt,
+            libc::AT_EMPTY_PATH,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let info = std::fs::read_to_string("/proc/self/mountinfo")?;
+    for point in mount_points(&info, want.stx_dev_major, want.stx_dev_minor) {
+        // Not `O_PATH`: `open_by_handle_at` refuses that (`EBADF`).
+        let Ok(m) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(&point)
+        else {
+            continue;
+        };
+        // SAFETY: `hp` is the handle the kernel filled above; `m` is a live fd.
+        let raw =
+            unsafe { libc::open_by_handle_at(m.as_raw_fd(), hp, libc::O_PATH | libc::O_CLOEXEC) };
+        if raw < 0 {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::EPERM) {
+                return Err(e); // no mount will do
+            }
+            continue;
+        }
+        // SAFETY: `raw` is a fresh fd nothing else owns.
+        let f = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw) };
+        let Ok(p) = std::fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())) else {
+            continue;
+        };
+        if let Ok(c) = std::fs::canonicalize(&p) {
+            if same_file(fd, &c) {
+                return Ok(Some(c));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// The `FileId` a home-bind target has while its bind is in place (S5
 /// §3.3): `path` itself, not followed, must be the root of a mount -- then
 /// its identity is the bind's source, which the kernel reads from the
@@ -378,5 +498,49 @@ mod tests {
         std::os::unix::fs::symlink("/proc", &l).unwrap();
         assert_eq!(bind_root(&l).unwrap(), None, "a planted symlink is no bind");
         assert!(bind_root(&d.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn same_file_does_not_follow_the_last_symlink() {
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().join("a");
+        std::fs::write(&a, "a").unwrap();
+        let l = d.path().join("l");
+        std::os::unix::fs::symlink(&a, &l).unwrap();
+        let fd = open_path(&a).unwrap();
+        assert!(same_file(fd.as_fd(), &a));
+        // Code scanning alert #87: a symlink to the image is a name of the
+        // attacker's, not the image's.
+        assert!(!same_file(fd.as_fd(), &l));
+        assert!(!same_file(fd.as_fd(), &d.path().join("missing")));
+    }
+
+    #[test]
+    fn mount_points_list_the_files_device_first_each_once() {
+        let info = "22 1 0:21 / /proc rw - proc proc rw\n\
+                    30 1 254:1 / / rw - erofs /dev/dm-1 ro\n\
+                    31 30 254:1 /bin /mnt/my\\040bin rw - erofs /dev/dm-1 ro\n\
+                    32 30 0:21 / /proc rw - proc proc rw\n";
+        assert_eq!(
+            mount_points(info, 254, 1),
+            vec!["/", "/mnt/my bin", "/proc"]
+        );
+    }
+
+    #[test]
+    fn own_name_names_a_file_through_a_mount_here() {
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().join("a");
+        std::fs::write(&a, "a").unwrap();
+        let fd = open_path(&a).unwrap();
+        match own_name(fd.as_fd()) {
+            Ok(p) => assert_eq!(p, Some(std::fs::canonicalize(&a).unwrap())),
+            // Unprivileged, or a filesystem without handles: the VM
+            // scenario exec_commit covers it as root.
+            Err(e) => assert!(
+                matches!(e.raw_os_error(), Some(libc::EPERM | libc::EOPNOTSUPP)),
+                "{e}"
+            ),
+        }
     }
 }

@@ -19,6 +19,10 @@
 #      fd and its own binary.) A kernel hit is resolved the same way: a
 #      denied fexecve from /dev/shm is named /dev/shm/... or, the process
 #      gone, kept as /dev/fd/N and marked -- never the daemon's fd N.
+#   4b. Code scanning alert #87: a bash on an EROFS image (as AIOS's /usr),
+#      bind-mounted under another name in a mount namespace of its own and
+#      run with stdio on TCP, is named by its own path here, found by its
+#      file handle, and matches the rule written for that path.
 #   5. A storm of commits with no daemon running fills COMMITS: the commits
 #      are dropped and counted, and every kernel-rule refusal made meanwhile
 #      is still on EVENTS for the restarted daemon.
@@ -60,6 +64,14 @@ action   = "alert"
 match    = { exe = ["/usr/bin/bash"], stdio_socket = true }
 
 [[rule]]
+id       = "ecm-alias"
+desc     = "the bash on the EROFS image, with stdio on a socket"
+on       = "exec"
+severity = "low"
+action   = "alert"
+match    = { exe = ["/tmp/ecm/ro/bash"], stdio_socket = true }
+
+[[rule]]
 id       = "ecm-self"
 desc     = "the self-exec, by the binary it re-runs"
 on       = "exec"
@@ -83,6 +95,13 @@ CC=$(command -v cc || command -v clang)
 cp $D/exec_chain $D/ecm-self
 cp /bin/true /dev/shm/ecm-t
 cp /bin/true /dev/shm/ecm-fd
+mkdir -p $D/ro-src $D/ro
+cp /usr/bin/bash $D/ro-src/bash
+# The VM's PATH lacks the build host's tools (make tools fetches erofs-utils).
+MKFS_EROFS=$(command -v mkfs.erofs || echo "$SENTINEL/../build/hosttools/root/usr/bin/mkfs.erofs")
+"$MKFS_EROFS" $D/ro.img $D/ro-src >/dev/null
+modprobe loop 2>/dev/null || true
+mount -t erofs -o loop,ro $D/ro.img $D/ro
 
 start() {
     ./target/debug/sentineld --no-selfguard --config $D/sentinel.toml --rules $D/rules \
@@ -168,6 +187,17 @@ expect '"/usr/bin/bash"' "a fexecve'd bash with stdio on TCP" "$(proc_exe ecm-re
 expect false "its exe_unresolved" "$(event ecm-revshell ecm-fexec exe_unresolved)"
 expect '"/tmp/ecm/ecm-self"' "an exec of /proc/self/exe" "$(proc_exe ecm-self 'exec_chain 0')"
 wait "$FEXEC" || true
+# 4b. Here, $D/alias is an empty file; in the namespace, the image's bash.
+: >$D/alias
+unshare -m --propagation private sh -c \
+    "mount --bind $D/ro/bash $D/alias && exec $D/stdio_exec tcp $D/alias -c 'sleep 3; :' ecm-alias" &
+ALIAS=$!
+sleep 1
+/usr/bin/true ecm-alias-done
+settle ecm-alias-done
+expect '"/tmp/ecm/ro/bash"' "a bind-mount alias is named by the image's own path" "$(proc_exe ecm-alias ecm-alias)"
+expect false "its exe_unresolved" "$(event ecm-alias ecm-alias exe_unresolved)"
+wait "$ALIAS" || true
 # The kernel hit (deny-shm) of a fexecve from /dev/shm.
 if $D/stdio_exec unix -f /dev/shm/ecm-fd 2>/dev/null; then
     echo "ASSERT FAIL: a fexecve from /dev/shm ran"; exit 1

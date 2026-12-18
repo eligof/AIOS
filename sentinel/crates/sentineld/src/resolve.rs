@@ -249,8 +249,10 @@ pub fn check_exe(x: &ExecPayload, h: &EventHeader, src: &dyn ProcSource) -> Opti
         "/proc/self/exe" | "/proc/thread-self/exe"
     );
     if h.kverdict != KVerdict::Denied as u8 || self_exe {
+        // The name, not the magic link, which is always the image (code
+        // scanning alert #87).
         if let Some(p) = src.exe_link(h.pid) {
-            if on_fs(&format!("/proc/{}/exe", h.pid)) {
+            if on_fs(&p) {
                 return Some((p, true));
             }
         }
@@ -265,8 +267,10 @@ pub fn check_exe(x: &ExecPayload, h: &EventHeader, src: &dyn ProcSource) -> Opti
 /// image the table holds for the pid: what `/proc/self/exe` re-runs. Every
 /// candidate is checked against the image's `FileId`, when the kernel read
 /// one:
-/// 1. `/proc/<pid>/exe`, while the process still runs that image -- the
-///    kernel's own name for it, from any mount namespace;
+/// 1. the name of the image the process runs (`ProcSource::exe_link`),
+///    when it is that image here: `/proc/<pid>/exe` always is, but the name
+///    it shows can be a bind mount's in a mount namespace of the process's
+///    own (code scanning alert #87);
 /// 2. the path as spelled, followed here, unless it names the reader's own
 ///    files (a symlink to one fails the check);
 /// 3. `prev`.
@@ -283,7 +287,7 @@ pub fn commit_exe(c: &ExecCommit, src: &dyn ProcSource, prev: Option<&str>) -> (
     let id = c.exe_id;
     let is_it = |path: &str| !id.is_set() || src.is_file(path, &id);
     if let Some(p) = src.exe_link(c.hdr.pid) {
-        if is_it(&format!("/proc/{}/exe", c.hdr.pid)) {
+        if is_it(&p) {
             return (p, true);
         }
     }
@@ -1174,7 +1178,30 @@ mod tests {
         src.canonical
             .insert("/dev/fd/7".to_string(), "/run/aios-sentinel".to_string());
         src.exes.insert(200, "/usr/bin/bash".to_string());
+        src.files.insert("/usr/bin/bash".to_string(), image(42));
+        let r = Resolved::from_commit(&c, &t, &src);
+        assert_eq!(r.exe, "/usr/bin/bash");
+        assert_eq!(r.detail["exe_unresolved"], false);
+    }
+
+    // Code scanning alert #87: in a mount namespace of its own, a bind
+    // mount gives /usr/bin/bash any name, and /proc/<pid>/exe shows that
+    // one. The magic link is always the image; the name must be, here.
+    #[test]
+    fn a_name_the_image_does_not_have_here_is_not_vouched_for() {
+        let (t, mut src) = fixture();
+        let mut c = test_commit(200, "/tmp/x", b"", true);
+        c.exe_id = image(42);
+        src.exes.insert(200, "/tmp/x".to_string());
         src.files.insert("/proc/200/exe".to_string(), image(42));
+        src.files.insert("/tmp/x".to_string(), image(5));
+        let r = Resolved::from_commit(&c, &t, &src);
+        assert_eq!(r.exe, "/tmp/x");
+        assert_eq!(r.detail["exe_unresolved"], true);
+        // The name the real source finds by the file's handle, the image's
+        // own here, is.
+        src.exes.insert(200, "/usr/bin/bash".to_string());
+        src.files.insert("/usr/bin/bash".to_string(), image(42));
         let r = Resolved::from_commit(&c, &t, &src);
         assert_eq!(r.exe, "/usr/bin/bash");
         assert_eq!(r.detail["exe_unresolved"], false);
@@ -1241,7 +1268,7 @@ mod tests {
         let (t, mut src) = fixture();
         // 200 has exec'd again since: /proc/200/exe is another file.
         src.exes.insert(200, "/usr/bin/python3".to_string());
-        src.files.insert("/proc/200/exe".to_string(), image(7));
+        src.files.insert("/usr/bin/python3".to_string(), image(7));
         src.canonical
             .insert("/bin/sh".to_string(), "/usr/bin/bash".to_string());
         src.files.insert("/usr/bin/bash".to_string(), image(42));
@@ -1289,7 +1316,7 @@ mod tests {
             .insert("/dev/fd/7".to_string(), "/run/aios-sentinel".to_string());
         src.exes.insert(200, "/dev/shm/caller".to_string());
         src.files
-            .insert("/proc/200/exe".to_string(), FileId::dev(0, 26, 10));
+            .insert("/dev/shm/caller".to_string(), FileId::dev(0, 26, 10));
         let ev = check(b"/dev/fd/7", shm.fs(), KVerdict::Denied);
         let r = Resolved::from_raw(&ev, &t, &src, &HomeBinds::default()).unwrap();
         assert_eq!(r.exe, "/dev/fd/7", "kept as spelled");

@@ -851,13 +851,21 @@ must come after its commit, or they are judged against the pre-exec image.
 `Daemon::on_commit` updates the table (`Table::on_commit`; fork, exit and commit are
 ordered by the kernel's stamps, review F4) and runs the user exec rules, which run on
 commits only (`RuleSet::decide`). A commit's executable is resolved in the process's
-context, not the daemon's (review F3): `/proc/<pid>/exe` while the process runs that
-image, else the path as spelled unless it names the reader's own files (`/dev/fd`,
+context, not the daemon's (review F3): the name of the image the process runs while it
+runs it (`proc::exe_name`), else the path as spelled unless it names the reader's own files (`/dev/fd`,
 `/proc/self`, `/proc/thread-self`, `/dev/std*`), else the image the table held (what
 `/proc/self/exe` re-runs), each checked against the record's `exe_id` (on overlayfs by
-inode); failing all, the spelling, with `exe_unresolved`. A check record (a kernel hit) is
+inode); failing all, the spelling, with `exe_unresolved`. `/proc/<pid>/exe` is always
+the image, but in a mount namespace of the process's own a bind mount gives the image any
+name, and the link shows that one (code scanning alert #87): `/usr/bin/bash` bound on
+`/tmp/x` and run with stdio on a socket dodged `reverse-shell`. So the name is what is
+checked, canonical here, its last component not followed; one that is not the image is
+replaced by the image's own name here, found by its file handle (`fileid::own_name`:
+`name_to_handle_at` on the link, `open_by_handle_at` through each mount of its device in
+the daemon's `mountinfo`). A filesystem without file handles (overlayfs without
+`nfs_export`) keeps the shown name, unresolved. A check record (a kernel hit) is
 resolved the same way (`resolve::check_exe`): such a spelling is read through the
-process's own `/proc` entries (its fd, while still open), `/proc/<pid>/exe` vouches once
+process's own `/proc` entries (its fd, while still open), the image's name vouches once
 the exec has run (never for a denied one, unless it re-ran the caller's own image), and
 each candidate is checked against the record's filesystem, the only identity it carries.
 

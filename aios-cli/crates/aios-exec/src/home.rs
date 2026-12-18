@@ -487,7 +487,7 @@ mod tests {
         std::fs::write(src.join(".ssh/authorized_keys"), "").unwrap();
         std::fs::write(src.join(".zshrc"), "# managed\n").unwrap();
         std::fs::create_dir_all(d.path().join("elsewhere")).unwrap();
-        std::fs::write(d.path().join("elsewhere/secret"), "secret\n").unwrap();
+        std::fs::write(d.path().join("elsewhere/victim"), "victim\n").unwrap();
         (d, roots)
     }
 
@@ -575,8 +575,8 @@ mod tests {
         let (d, roots) = tree();
         let h = home(&roots);
         std::fs::create_dir(h.join(".ssh")).unwrap();
-        let secret = d.path().join("elsewhere/secret");
-        std::os::unix::fs::symlink(&secret, h.join(".ssh/authorized_keys")).unwrap();
+        let victim = d.path().join("elsewhere/victim");
+        std::os::unix::fs::symlink(&victim, h.join(".ssh/authorized_keys")).unwrap();
         let m = Fake::default();
         let r = bind_all(&roots, &targets(), &m);
         assert!(r.failed.is_empty(), "{:?}", r.failed);
@@ -584,15 +584,15 @@ mod tests {
         let aside = h.join(".ssh/authorized_keys.aios-displaced-1");
         assert_eq!(
             std::fs::read_link(&aside).unwrap(),
-            secret,
+            victim,
             "kept as evidence"
         );
         assert!(std::fs::symlink_metadata(h.join(".ssh/authorized_keys"))
             .unwrap()
             .is_file());
-        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "secret\n");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "victim\n");
         assert!(
-            !m.binds.borrow().contains_key(&path_id(&secret)),
+            !m.binds.borrow().contains_key(&path_id(&victim)),
             "nothing bound where it pointed"
         );
     }
@@ -648,7 +648,7 @@ mod tests {
         let (d, roots) = tree();
         let h = home(&roots);
         std::fs::write(h.join(".zshrc.aios-displaced-1"), "old").unwrap();
-        std::os::unix::fs::symlink(d.path().join("elsewhere/secret"), h.join(".zshrc")).unwrap();
+        std::os::unix::fs::symlink(d.path().join("elsewhere/victim"), h.join(".zshrc")).unwrap();
         let r = bind_all(&roots, &targets(), &Fake::default());
         assert!(r.failed.is_empty(), "{:?}", r.failed);
         assert_eq!(
@@ -750,8 +750,8 @@ mod tests {
         mount_setattr(top.as_fd(), 0, MS_SHARED).unwrap();
         let h = home(&roots);
         std::fs::create_dir(h.join(".ssh")).unwrap();
-        let secret = d.path().join("elsewhere/secret");
-        std::os::unix::fs::symlink(&secret, h.join(".ssh/authorized_keys")).unwrap();
+        let victim = d.path().join("elsewhere/victim");
+        std::os::unix::fs::symlink(&victim, h.join(".ssh/authorized_keys")).unwrap();
         let m = RealMounter;
         let r = bind_all(&roots, &targets(), &m);
         assert!(r.failed.is_empty(), "{:?}", r.failed);
@@ -775,12 +775,12 @@ mod tests {
             Some(Errno::BUSY.raw_os_error()),
             "{busy}"
         );
-        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "secret\n");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "victim\n");
         let mounts = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
-        let secret_s = secret.to_str().unwrap();
+        let victim_s = victim.to_str().unwrap();
         assert!(
-            !mounts.contains(secret_s),
-            "a mount on {secret_s}:\n{mounts}"
+            !mounts.contains(victim_s),
+            "a mount on {victim_s}:\n{mounts}"
         );
         // Each target and pin is mounted once, the pins private (no `shared:` tag).
         for rel in [

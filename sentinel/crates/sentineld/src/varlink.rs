@@ -1584,7 +1584,11 @@ mod tests {
         reply: Vec<u8>,
         write: std::time::Duration,
     ) -> std::sync::mpsc::Receiver<()> {
-        let a = admit(server, slots).expect("a free slot");
+        let mut a = admit(server, slots).expect("a free slot");
+        // A wheel peer whatever the test's user is: these tests are about the
+        // write limit, and a user outside wheel (CI's runner) would get a short
+        // access-denied error instead of `reply` and never fill the socket.
+        a.peer.wheel = true;
         let limits = ConnLimits {
             write: Some(write),
             ..limits_for(&a.peer)

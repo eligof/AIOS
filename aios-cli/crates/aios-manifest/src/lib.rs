@@ -2,6 +2,7 @@
 
 mod locate;
 mod model;
+mod pacman_conf;
 mod sentinel;
 pub mod siglevel;
 mod validate;

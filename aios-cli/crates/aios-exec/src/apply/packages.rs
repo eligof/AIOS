@@ -4,6 +4,12 @@ use aios_plan::EtcEntry;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// The keyring that decides which signatures count: the one the keyring step rebuilds. Every
+/// `pacman-key` and signature-checking `pacman` gets it explicitly, so a `GPGDir` in a
+/// pacman.conf can't point either at another (code scanning alert #79; the manifest
+/// validator refuses one too).
+const GPGDIR: &str = "/etc/pacman.d/gnupg";
+
 /// Hooks pacstrap must not run, masked in the empty candidate's `/etc` while it does:
 /// mkinitcpio's, which would build throwaway initramfs images (aios builds its own for the
 /// UKIs), and sbctl's, whose `sbctl sign-all` finds no keys in the candidate and fails.
@@ -28,7 +34,16 @@ impl Run<'_> {
     /// Package names always follow `--`, so none can be read as an option (the manifest
     /// rejects a leading `-` too, but installed names come from `pacman -Qqe`/`-Qdtq`).
     fn upgrade(&self, set: &[String]) -> Result<(), ExecError> {
-        self.chroot(&["pacman", "-Syu", "--needed", "--noconfirm", "--"], set)?;
+        let syu = [
+            "pacman",
+            "-Syu",
+            "--needed",
+            "--noconfirm",
+            "--gpgdir",
+            GPGDIR,
+            "--",
+        ];
+        self.chroot(&syu, set)?;
         let explicit = lines(&self.chroot(&["pacman", "-Qqe"], &[])?.stdout_text());
         let removed: Vec<String> = explicit.into_iter().filter(|p| !set.contains(p)).collect();
         if !removed.is_empty() {
@@ -73,12 +88,15 @@ impl Run<'_> {
         // The manifest validator rejects package names with a leading `-` instead.
         // pacstrap runs `pacman -b ROOT/var/lib/pacman/` unless it copies the config (-P),
         // and that beats the config's DBPath. It passes what follows the root on to pacman
-        // after its own options, so this `--dbpath` wins.
+        // after its own options, so this `--dbpath` wins. pacman never looks for the keyring
+        // below the root, so `--gpgdir` names the live system's, which verifies pacstrap's
+        // packages (spec 2026-12-18 §2.5).
         let cmd = Cmd::new("pacstrap")
             .arg("-C")
             .arg_path(&conf)
             .arg_path(&l.cand)
-            .arg(format!("--dbpath={}/usr/lib/pacman/", l.cand.display()));
+            .arg(format!("--dbpath={}/usr/lib/pacman/", l.cand.display()))
+            .arg(format!("--gpgdir={GPGDIR}"));
         run_ok(self.ctx.runner, &cmd.args(set.iter().cloned()))?;
         // A mask the manifest doesn't declare was only for pacstrap.
         let files = &self.ctx.manifest.files;
@@ -110,11 +128,12 @@ impl Run<'_> {
     /// read from `/etc`; packages signed with it would verify against any keyring that
     /// inherits it. So the candidate's keyring is deleted and made again, trusting every
     /// keyring the packages in the candidate's `/usr` ship (no names, as the ISO's
-    /// pacman-init does): Arch, CachyOS and aios-local's.
+    /// pacman-init does): Arch, CachyOS and aios-local's. `--gpgdir` names the keyring the
+    /// step deletes, whatever pacman.conf says.
     pub(super) fn keyring(&mut self) -> Result<(), ExecError> {
-        self.chroot(&["rm", "-rf", "--", "/etc/pacman.d/gnupg"], &[])?;
-        self.chroot(&["pacman-key", "--init"], &[])?;
-        self.chroot(&["pacman-key", "--populate"], &[])?;
+        self.chroot(&["rm", "-rf", "--", GPGDIR], &[])?;
+        self.chroot(&["pacman-key", "--init", "--gpgdir", GPGDIR], &[])?;
+        self.chroot(&["pacman-key", "--populate", "--gpgdir", GPGDIR], &[])?;
         Ok(())
     }
 }

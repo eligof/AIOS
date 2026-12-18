@@ -13,7 +13,7 @@ mod status;
 pub use boot::{read_ukis, BootState, EspUki};
 pub use gc::{gc, gc_mounted, GcMode};
 pub use gens::{gen_list, gen_rows, render_gen_list, GenRow};
-pub use keys::{secureboot_enroll, tpm_enroll};
+pub use keys::{secureboot_enroll, secureboot_ready, tpm_enroll, tpm_target};
 pub use passwd::passwd;
 pub use plan::plan;
 pub use rollback::rollback;

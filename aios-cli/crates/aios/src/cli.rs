@@ -63,6 +63,12 @@ pub enum Command {
         #[command(subcommand)]
         command: EnrollCommand,
     },
+    /// The signing keystore: the Secure Boot and PCR signing keys, locked by the signing
+    /// passphrase
+    Keys {
+        #[command(subcommand)]
+        command: KeysCommand,
+    },
     /// Managed home paths (`[users.<u>.home]`)
     Home {
         #[command(subcommand)]
@@ -83,6 +89,10 @@ pub enum Command {
         /// UUID of the LUKS2 partition (`cryptsetup luksUUID <partition>`)
         #[arg(long)]
         luks_uuid: String,
+        /// The signing keys, unlocked: a directory holding `sbctl/` and `pcr/` (the
+        /// installer's tmpfs)
+        #[arg(long)]
+        keys: PathBuf,
     },
 }
 
@@ -100,6 +110,9 @@ impl Command {
                 | Command::Bootstrap { .. }
                 | Command::Gc { .. }
                 | Command::Rollback { .. }
+                | Command::Secureboot { .. }
+                | Command::Tpm { .. }
+                | Command::Keys { .. }
         )
     }
 }
@@ -108,6 +121,20 @@ impl Command {
 pub enum GenCommand {
     /// List generations: id, created, manifest commit, boot state, kernels
     List,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum KeysCommand {
+    /// Installer only: seal a directory holding `sbctl/` and `pcr/` into a new keystore;
+    /// the signing passphrase on stdin
+    Seal {
+        #[arg(long)]
+        from: PathBuf,
+        #[arg(long)]
+        store: PathBuf,
+    },
+    /// Change the signing passphrase
+    Passwd,
 }
 
 #[derive(Debug, Subcommand)]
@@ -155,14 +182,19 @@ mod tests {
                 "/mnt/m.toml",
                 "--luks-uuid",
                 "u",
+                "--keys",
+                "/run/k",
             ],
+            // The unlocked keys' tmpfs and binds stay in the command's namespace.
+            &["secureboot", "enroll"],
+            &["tpm", "enroll"],
+            &["keys", "passwd"],
+            &["keys", "seal", "--from", "/run/k", "--store", "/mnt/k.luks"],
         ] {
             assert!(needs_private_mounts(args), "{args:?}");
         }
         for args in [
             &["passwd", "eli"][..],
-            &["secureboot", "enroll"],
-            &["tpm", "enroll"],
             // Its binds are for the host's namespace (base ISO spec §4.4).
             &["home", "bind"],
         ] {

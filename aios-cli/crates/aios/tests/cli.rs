@@ -90,6 +90,15 @@ impl Machine {
         );
         fs::create_dir_all(m.path("top/@usr-gen-0001")).unwrap();
         fs::create_dir_all(m.path("esp/EFI/Linux")).unwrap();
+        // What an unlocked keystore holds: the fake tar extracts nothing.
+        for key in [
+            "sbctl/keys/db/db.key",
+            "sbctl/keys/db/db.pem",
+            "pcr/tpm2-pcr-private-key.pem",
+            "pcr/tpm2-pcr-public-key.pem",
+        ] {
+            m.write(&format!("keys/{key}"), "key\n", 0o600);
+        }
         m.script(RESPOND, "[]");
         m
     }
@@ -152,6 +161,9 @@ impl Machine {
             ("AIOS_EFIVARS", "efivars"),
             ("AIOS_LOCK", "aios.lock"),
             ("AIOS_SENTINEL_SOCKET", "sentinel.sock"),
+            ("AIOS_KEYSTORE", "persist/aios/keys/signing.luks"),
+            ("AIOS_KEYS", "keys"),
+            ("AIOS_SBCTL", "sbctl"),
         ] {
             cmd.env(var, self.path(rel));
         }
@@ -324,6 +336,7 @@ fn help_lists_every_command() {
         "passwd",
         "secureboot",
         "tpm",
+        "keys",
         "home",
         "bootstrap",
     ] {
@@ -535,14 +548,17 @@ fn apply_asks_first_and_anything_but_yes_aborts() {
 
 #[test]
 fn apply_builds_after_yes_or_with_dash_dash_yes() {
-    for (args, stdin) in [(&["apply"][..], "y\n"), (&["apply", "--yes"][..], "")] {
+    for (args, stdin) in [
+        (&["apply"][..], "y\nsigning pass\n"),
+        (&["apply", "--yes"][..], "signing pass\n"),
+    ] {
         let m = Machine::new();
         m.script(RESPOND, WRITER_MOUNT);
         let (out, _) = m.aios_with_stdin(args, stdin);
         let stdout = text(&out.stdout);
         assert_eq!(
             stdout.contains("Proceed?"),
-            stdin == "y\n",
+            stdin.starts_with("y\n"),
             "{args:?}: {stdout}"
         );
         assert!(
@@ -585,7 +601,7 @@ fn apply_prints_package_file_notices_before_the_summary_and_still_says_reboot() 
         let _ = s.read(&mut b);
         let _ = s.write_all(b"{\"parameters\":{\"ok\":true}}\0");
     });
-    let out = m.aios(&["apply", "--yes"]);
+    let (out, _) = m.aios_with_stdin(&["apply", "--yes"], "signing pass\n");
     let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
     assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
     assert!(
@@ -606,7 +622,7 @@ fn apply_prints_package_file_notices_before_the_summary_and_still_says_reboot() 
 fn apply_builds_gen_2_and_reports_post_commit_failures_as_warnings() {
     let m = Machine::new();
     m.buildable(r#"[["bootctl"]]"#);
-    let out = m.aios(&["apply", "--yes"]);
+    let (out, _) = m.aios_with_stdin(&["apply", "--yes"], "signing pass\n");
     let stderr = text(&out.stderr);
     assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
     let rev_parse = format!(
@@ -653,7 +669,7 @@ fn a_loose_umask_does_not_reach_what_apply_creates() {
             Ok(())
         });
     }
-    let (out, _) = m.spawn(cmd, "");
+    let (out, _) = m.spawn(cmd, "signing pass\n");
     assert_eq!(out.status.code(), Some(0), "stderr: {}", text(&out.stderr));
     let persist = m.path("persist/var/lib/NetworkManager");
     assert_eq!(
@@ -676,7 +692,7 @@ fn apply_without_changes_exits_0_and_builds_nothing() {
 fn apply_upgrade_builds_even_without_changes() {
     let m = Machine::new();
     m.sync(WRITER_MOUNT);
-    let (out, _) = m.aios_with_stdin(&["apply", "--upgrade", "--yes"], "");
+    let (out, _) = m.aios_with_stdin(&["apply", "--upgrade", "--yes"], "signing pass\n");
     assert_eq!(
         text(&out.stdout),
         "no changes\nupgrading: no manifest changes\n"
@@ -777,6 +793,8 @@ fn bootstrap_loads_the_manifest_it_is_given() {
         &custom.display().to_string(),
         "--luks-uuid",
         LUKS_UUID,
+        "--keys",
+        &m.path("keys").display().to_string(),
     ]);
     assert_eq!(out.status.code(), Some(2), "stderr: {}", text(&out.stderr));
     assert_eq!(
@@ -801,6 +819,8 @@ fn bootstrap_needs_the_manifest_s_directory() {
             manifest,
             "--luks-uuid",
             LUKS_UUID,
+            "--keys",
+            &m.path("keys").display().to_string(),
         ]);
         assert_eq!(out.status.code(), Some(1), "{manifest}");
         assert_eq!(
@@ -811,4 +831,109 @@ fn bootstrap_needs_the_manifest_s_directory() {
         );
     }
     assert!(!Path::new("manifest.toml").exists());
+}
+
+/// Code scanning alerts #57 and #67 (spec 2026-12-18 §3.2): apply asks for the signing
+/// passphrase after the plan is confirmed and unlocks the keystore before it mounts
+/// anything; the passphrase reaches cryptsetup only on stdin.
+#[test]
+fn apply_unlocks_the_keystore_before_building() {
+    let m = Machine::new();
+    m.script(RESPOND, WRITER_MOUNT);
+    let (out, _) = m.aios_with_stdin(&["apply"], "y\nsigning pass\n");
+    let calls = m.calls();
+    let open = format!(
+        "cryptsetup open --readonly --key-file=- {} aios-keys\n",
+        m.path("persist/aios/keys/signing.luks").display()
+    );
+    let (opened, mounted) = (calls.find(&open), calls.find(&writer_mount(&m)));
+    assert!(
+        opened.is_some() && mounted.is_some() && opened < mounted,
+        "{calls}"
+    );
+    assert!(!calls.contains("signing pass"), "{calls}");
+    assert!(
+        text(&out.stdout).contains("Proceed? [y/N] "),
+        "the confirmation read the first line: {}",
+        text(&out.stdout)
+    );
+}
+
+#[test]
+fn a_wrong_signing_passphrase_stops_apply_before_anything_is_mounted() {
+    let m = Machine::new();
+    m.script(RESPOND, r#"[["cryptsetup", "open"]]"#);
+    let (out, _) = m.aios_with_stdin(&["apply", "--yes"], "wrong\n");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out.stderr).starts_with("aios: wrong signing passphrase"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(!m.calls().contains(&writer_mount(&m)), "{}", m.calls());
+}
+
+#[test]
+fn apply_needs_a_signing_passphrase() {
+    let m = Machine::new();
+    let (out, _) = m.aios_with_stdin(&["apply", "--yes"], "");
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(text(&out.stderr), "aios: no signing passphrase\n");
+    assert!(!m.calls().contains("cryptsetup open"), "{}", m.calls());
+}
+
+#[test]
+fn keys_seal_and_passwd_drive_cryptsetup() {
+    let m = Machine::new();
+    let store = m.path("new/signing.luks");
+    let from = m.path("from");
+    let (out, _) = m.aios_with_stdin(
+        &[
+            "keys",
+            "seal",
+            "--from",
+            &from.display().to_string(),
+            "--store",
+            &store.display().to_string(),
+        ],
+        "signing pass\n",
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", text(&out.stderr));
+    let calls = m.calls();
+    assert!(
+        calls.contains(&format!(
+            "tar --create --file=/dev/mapper/aios-keys -C {} -- sbctl pcr\n",
+            from.display()
+        )),
+        "{calls}"
+    );
+    assert!(store.is_file());
+
+    let out = m.aios(&["keys", "passwd"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", text(&out.stderr));
+    assert!(m.calls().contains(&format!(
+        "cryptsetup luksChangeKey --pbkdf argon2id {}\n",
+        m.path("persist/aios/keys/signing.luks").display()
+    )));
+}
+
+#[test]
+fn tpm_enroll_unlocks_the_keystore_for_the_pcr_public_key() {
+    let m = Machine::new();
+    let respond = RESPOND.replacen(
+        "[",
+        r#"[{"argv": ["sbctl", "status", "--json"], "stdout": "{\"setup_mode\":false,\"secure_boot\":true}"},"#,
+        1,
+    );
+    m.script(&respond, "[]");
+    let (out, _) = m.aios_with_stdin(&["tpm", "enroll"], "signing pass\n");
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", text(&out.stderr));
+    assert!(
+        m.calls().contains(&format!(
+            "--tpm2-public-key={} --tpm2-public-key-pcrs=11",
+            m.path("keys/pcr/tpm2-pcr-public-key.pem").display()
+        )),
+        "{}",
+        m.calls()
+    );
 }

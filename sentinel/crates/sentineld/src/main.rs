@@ -630,6 +630,8 @@ fn main() -> Result<()> {
         trust_warning,
     });
 
+    // The hub the daemon publishes every alert to, and `WatchAlerts` reads.
+    let watchers = daemon.watch.clone();
     let daemon = Arc::new(Mutex::new(daemon));
     let stop = Arc::new(AtomicBool::new(false));
     let dns_connected = Arc::new(AtomicBool::new(false));
@@ -719,7 +721,7 @@ fn main() -> Result<()> {
         .with_context(|| format!("cannot bind {}", boot.socket.display()))?;
     let svc = Arc::new(sentineld::varlink::Service {
         daemon: daemon.clone(),
-        watchers: Arc::new(Mutex::new(Vec::new())),
+        watchers,
         kernel: kernel.clone(),
         handover: handover.clone(),
         rules_dir: boot.rules_path.clone(),

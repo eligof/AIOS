@@ -423,7 +423,6 @@ pub fn no_such_quarantine(id: &str) -> Vec<u8> {
 
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 /// Largest run of bytes a client may send without completing a frame. A
@@ -435,8 +434,8 @@ const MAX_PENDING: usize = 1 << 20;
 /// same mutex every other thread uses.
 pub struct Service {
     pub daemon: Arc<Mutex<crate::daemon::Daemon>>,
-    /// Hands each watcher a clone of every new alert.
-    pub watchers: Arc<Mutex<Vec<Sender<Alert>>>>,
+    /// The `WatchAlerts` subscribers; the daemon publishes to the same hub.
+    pub watchers: Arc<crate::watch::WatchHub>,
     /// The kernel handle, for `Release` and `Kill`.
     pub kernel: Arc<Mutex<Box<dyn crate::kernel::Kernel>>>,
     /// Registers this thread as a waiter the drain makes room for (S5 §2.6).
@@ -444,15 +443,6 @@ pub struct Service {
     /// The daemon's own rules directory: what `LoadGeneration` reads when the
     /// call names neither `files` nor `dir`.
     pub rules_dir: std::path::PathBuf,
-}
-
-/// Send one alert to every `WatchAlerts` subscriber, dropping the ones whose
-/// client has gone. Without the drop, every disconnected watcher would stay in
-/// the list for the life of the daemon.
-pub fn fan_out(watchers: &Arc<Mutex<Vec<Sender<Alert>>>>, a: &Alert) {
-    if let Ok(mut w) = watchers.lock() {
-        w.retain(|tx| tx.send(a.clone()).is_ok());
-    }
 }
 
 /// Bind the socket, replacing a stale one from a previous instance. Mode 0660
@@ -534,7 +524,7 @@ pub fn serve_conn(mut stream: UnixStream, svc: Arc<Service>) {
                     let _ = stream.write_all(&e);
                     continue;
                 }
-                stream_alerts(&mut stream, &svc);
+                stream_alerts(&mut stream, &svc.watchers, WATCH_IDLE, peer.uid == 0);
                 return;
             }
             let reply = handle(&method, &call.parameters, &svc);
@@ -545,17 +535,63 @@ pub fn serve_conn(mut stream: UnixStream, svc: Arc<Service>) {
     }
 }
 
-/// Register a watcher and forward alerts until the write fails.
-fn stream_alerts(stream: &mut UnixStream, svc: &Arc<Service>) {
-    let (tx, rx): (Sender<Alert>, Receiver<Alert>) = channel();
-    if let Ok(mut w) = svc.watchers.lock() {
-        w.push(tx);
-    }
-    while let Ok(a) = rx.recv() {
-        if stream.write_all(&encode_watch_item(&a)).is_err() {
-            return;
+/// How long a quiet `WatchAlerts` stream waits before checking that its
+/// client is still there.
+pub const WATCH_IDLE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long one alert may take to write before a client that stopped reading
+/// is given up on.
+const WATCH_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Register a watcher and forward alerts until the client goes (code scanning
+/// alert #50): a write that fails or times out, a hang-up noticed while no
+/// alert comes, or the hub dropping a subscriber that fell behind. The thread
+/// ends with it, and a client cannot hold one, or its queue, past that.
+pub fn stream_alerts(
+    stream: &mut UnixStream,
+    hub: &crate::watch::WatchHub,
+    idle: std::time::Duration,
+    root: bool,
+) {
+    use std::sync::mpsc::RecvTimeoutError;
+    let _ = stream.set_write_timeout(Some(WATCH_WRITE_TIMEOUT));
+    let Some(sub) = hub.subscribe(root) else {
+        let _ = stream.write_all(&encode_error(
+            "TooManyWatchers",
+            serde_json::json!({ "max": crate::watch::MAX_WATCHERS }),
+        ));
+        return;
+    };
+    loop {
+        match sub.rx.recv_timeout(idle) {
+            Ok(a) => {
+                if stream.write_all(&encode_watch_item(&a)).is_err() {
+                    return;
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if peer_gone(stream) {
+                    return;
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
         }
     }
+}
+
+/// The client has closed its end (or the socket failed), without reading
+/// anything it may have sent.
+fn peer_gone(stream: &UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut p = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLRDHUP,
+        revents: 0,
+    };
+    // SAFETY: one initialised pollfd for a descriptor this stream owns; a zero
+    // timeout never blocks.
+    let n = unsafe { libc::poll(&mut p, 1, 0) };
+    n > 0 && p.revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
 }
 
 /// Answer one non-streaming method against the live daemon.
@@ -988,18 +1024,61 @@ mod tests {
         assert!(dispatch_watch_precheck(true).is_none());
     }
 
+    /// Run `stream_alerts` on one end of a socket pair; the other end is the client.
+    fn watch_stream(
+        hub: &std::sync::Arc<crate::watch::WatchHub>,
+        idle: std::time::Duration,
+    ) -> (UnixStream, std::sync::mpsc::Receiver<()>) {
+        let (mut server, client) = UnixStream::pair().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let theirs = hub.clone();
+        std::thread::spawn(move || {
+            stream_alerts(&mut server, &theirs, idle, false);
+            let _ = done_tx.send(());
+        });
+        while hub.is_empty() {
+            std::thread::yield_now();
+        }
+        (client, done_rx)
+    }
+
     #[test]
-    fn fan_out_drops_a_watcher_that_went_away() {
-        let (live_tx, live_rx) = std::sync::mpsc::channel();
-        let (dead_tx, dead_rx) = std::sync::mpsc::channel();
-        drop(dead_rx);
-        let watchers = std::sync::Arc::new(std::sync::Mutex::new(vec![live_tx, dead_tx]));
-        fan_out(&watchers, &an_alert("A9"));
-        assert_eq!(live_rx.recv().unwrap().id, "A9");
-        assert_eq!(
-            watchers.lock().unwrap().len(),
-            1,
-            "a disconnected watcher is not kept forever"
+    fn a_watch_stream_forwards_each_published_alert() {
+        let hub = std::sync::Arc::new(crate::watch::WatchHub::new());
+        let (mut client, _done) = watch_stream(&hub, std::time::Duration::from_secs(5));
+        hub.publish(&an_alert("A7"));
+        let mut buf = vec![0u8; encode_watch_item(&an_alert("A7")).len()];
+        client.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, encode_watch_item(&an_alert("A7")));
+    }
+
+    /// Review of #50: once `wheel` peers hold every slot, another is refused
+    /// with an error frame instead of a stream.
+    #[test]
+    fn a_watch_stream_past_the_cap_is_refused() {
+        let hub = crate::watch::WatchHub::new();
+        let _held: Vec<_> = (0..crate::watch::MAX_WATCHERS)
+            .map(|_| hub.subscribe(false).unwrap())
+            .collect();
+        let (mut server, mut client) = UnixStream::pair().unwrap();
+        stream_alerts(&mut server, &hub, std::time::Duration::from_secs(5), false);
+        drop(server);
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).unwrap();
+        let text = String::from_utf8_lossy(&reply);
+        assert!(text.contains("io.aios.Sentinel.TooManyWatchers"), "{text}");
+    }
+
+    /// Code scanning alert #50: a client that hangs up on a quiet system does not
+    /// leave its thread waiting for the next alert, however long that takes.
+    #[test]
+    fn a_watch_stream_ends_when_its_client_hangs_up_while_no_alert_comes() {
+        let hub = std::sync::Arc::new(crate::watch::WatchHub::new());
+        let (client, done) = watch_stream(&hub, std::time::Duration::from_millis(20));
+        drop(client);
+        assert!(
+            done.recv_timeout(std::time::Duration::from_secs(5)).is_ok(),
+            "the stream thread is still waiting"
         );
     }
 

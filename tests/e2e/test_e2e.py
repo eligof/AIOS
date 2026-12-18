@@ -320,6 +320,14 @@ def test_03_runtime_state_is_ephemeral_and_declared_state_persists(machine: Mach
     assert "Read-only file system" in erofs.output
     # (g)'s positive control: the bind the symlink is about to dodge is in place.
     machine.assert_ro_bind(f"/home/{USER}/.ssh/authorized_keys")
+    # Code scanning alert #53: zsh would run a planted `<file>.zwc` in place of each
+    # managed startup file; each is an empty read-only bind (spec §4.4).
+    for rc in (".zshenv", ".zprofile", ".zshrc", ".zlogin", ".zlogout"):
+        machine.assert_ro_bind(f"/home/{USER}/{rc}.zwc")
+        assert shell.check(f"stat -c %s /home/{USER}/{rc}.zwc") == "0"
+    # zsh skips the empty files without a word, and starts.
+    started = machine.as_user(f"HOME=/home/{USER} zsh -ic \"echo started\" </dev/null 2>&1")
+    assert started == "started", started
     # Code scanning alert #4: every directory between the home and a managed path is a
     # mount point of its own, so the user can move none of them away (spec §4.4). Each is
     # renamed within its own directory, on one mount: across two (a nested pin's parent is

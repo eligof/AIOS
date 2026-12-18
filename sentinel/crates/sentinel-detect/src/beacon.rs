@@ -4,6 +4,10 @@
 
 use std::collections::{HashMap, VecDeque};
 
+/// The most connects one key keeps, unless `min_connects` asks for more: the
+/// statistics run over the latest ones (code scanning alert #52).
+pub const MAX_SAMPLES: usize = 64;
+
 #[derive(Debug, Clone)]
 pub struct BeaconConfig {
     pub min_connects: u32,
@@ -68,6 +72,12 @@ impl Beacon {
             .or_default();
         st.last_seen = now_ms;
         st.times.push_back(now_ms);
+        // Bounded twice over: by the window and by the sample cap, so one key
+        // flooded with connects costs O(cap) per event (code scanning alert #52).
+        let cap = MAX_SAMPLES.max(cfg.min_connects as usize);
+        while st.times.len() > cap {
+            st.times.pop_front();
+        }
         while let Some(&front) = st.times.front() {
             if now_ms.saturating_sub(front) > cfg.window_ms {
                 st.times.pop_front();
@@ -79,14 +89,16 @@ impl Beacon {
         if (st.times.len() as u32) < cfg.min_connects {
             return None;
         }
-        let cov = coefficient_of_variation(st.times.make_contiguous());
-        if cov > cfg.max_cov {
-            return None;
-        }
+        // The cooldown first: it is the cheap check, and it alone decides
+        // nothing fires.
         if let Some(last) = st.last_fired {
             if now_ms.saturating_sub(last) < cfg.refire_ms {
                 return None;
             }
+        }
+        let cov = coefficient_of_variation(st.times.make_contiguous());
+        if cov > cfg.max_cov {
+            return None;
         }
         st.last_fired = Some(now_ms);
         Some(BeaconHit {

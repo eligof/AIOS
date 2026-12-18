@@ -37,6 +37,7 @@ pub mod status;
 pub mod table;
 pub mod threads;
 pub mod varlink;
+pub mod watch;
 
 /// The most events one batch takes before the drain releases the daemon
 /// lock (S5 §2.6).

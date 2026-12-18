@@ -55,6 +55,8 @@ pub struct Daemon {
     last_commit_drops: u64,
     /// Alerts kept in memory for `WatchAlerts` subscribers (Task 17).
     pub recent: std::collections::VecDeque<Alert>,
+    /// The `WatchAlerts` subscribers: every raised alert goes to them.
+    pub watch: std::sync::Arc<crate::watch::WatchHub>,
     /// Set when the store is failing, for `Status` (spec §12).
     pub store_failing: Option<String>,
     /// The generation whose rules are loaded, for `Status` (spec §10.1).
@@ -205,6 +207,7 @@ impl Daemon {
             last_drops: 0,
             last_commit_drops: 0,
             recent: std::collections::VecDeque::new(),
+            watch: std::sync::Arc::new(crate::watch::WatchHub::new()),
             store_failing: None,
             generation: String::new(),
             status: None,
@@ -506,6 +509,8 @@ impl Daemon {
             let _ = self.store.append(note);
         }
         self.sink.emit(&a);
+        // Never blocks: a subscriber that has fallen behind is dropped.
+        self.watch.publish(&a);
         let id = a.id.clone();
         self.recent.push_back(a);
         while self.recent.len() > RECENT_CAP {
@@ -1374,11 +1379,12 @@ impl Daemon {
         }
     }
 
-    /// Take the tree, under the brake, naming the quarantine after `id`.
+    /// Take `r`'s process tree, under the brake, naming the quarantine after
+    /// `id`.
     fn act(
         &mut self,
         id: &str,
-        root_pid: u32,
+        r: &Resolved,
         kill: bool,
         now_ms: u64,
         k: &mut dyn Kernel,
@@ -1396,7 +1402,13 @@ impl Daemon {
             return (Outcome::Braked, String::new(), None);
         }
         let src = &*self.procs;
-        match action::freeze(k, &self.table, src, id, root_pid, kill) {
+        // The event's time on CLOCK_BOOTTIME, which a process's start is read
+        // on. The offset is today's, so a suspend since the event only makes
+        // this later: never a process of the event's tree left out.
+        let born_by_ns = r
+            .ts_ns
+            .saturating_add(k.boottime_ns().saturating_sub(k.monotonic_ns()));
+        match action::freeze(k, &self.table, src, id, r.pid, kill, born_by_ns) {
             Ok(q) => (
                 if kill {
                     Outcome::Killed
@@ -1419,7 +1431,7 @@ impl Daemon {
         let id = ulid::Ulid::generate().to_string();
 
         if d.acts() {
-            let (o, m, q) = self.act(&id, r.pid, d.outcome == Outcome::Killed, now_ms, k);
+            let (o, m, q) = self.act(&id, r, d.outcome == Outcome::Killed, now_ms, k);
             outcome = o;
             message = m;
             quarantine = q;
@@ -1464,7 +1476,7 @@ impl Daemon {
             if self.policy.is_protected_event(r) {
                 outcome = Outcome::Suppressed;
             } else {
-                let (o, m, q) = self.act(&id, r.pid, outcome == Outcome::Killed, now_ms, k);
+                let (o, m, q) = self.act(&id, r, outcome == Outcome::Killed, now_ms, k);
                 outcome = o;
                 message = m;
                 quarantine = q;
@@ -1582,6 +1594,19 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
         );
         d.seed_table();
         (d, Box::new(k))
+    }
+
+    /// Spec §10.1: `WatchAlerts` streams new alerts -- every alert raised reaches
+    /// a subscriber.
+    #[test]
+    fn a_raised_alert_reaches_a_watch_subscriber() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        let hub = d.watch.clone();
+        let sub = hub.subscribe(false).unwrap();
+        let a = d.blank_alert("store-recovered", "critical", "alerted");
+        let id = d.raise(a);
+        assert_eq!(sub.rx.try_recv().expect("the subscriber got it").id, id);
     }
 
     fn exec_event(pid: u32) -> RawEvent {
@@ -2909,6 +2934,37 @@ match = { dest = ["10.0.2.99/32"], port = [9] }
             assert_eq!(kept.hash, a.hash, "record {i}");
             assert_eq!(kept.prev_hash, a.prev_hash, "record {i}");
         }
+    }
+
+    /// Code scanning alert #54: by the time the rule's freeze runs, the pid it
+    /// judged may belong to a process started after the event. The freeze leaves
+    /// that one alone and says it found nothing to take.
+    #[test]
+    fn a_freeze_skips_a_pid_reused_after_the_triggering_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(dir.path());
+        let mut c = commit_event(200);
+        c.hdr.ts_ns = 4_000_000_000;
+        let mut src = FakeProc::default();
+        src.add(p(1, 0, "/usr/lib/systemd/systemd"));
+        src.add(p(200, 1, "/usr/bin/bash"));
+        src.starts.insert(200, c.hdr.ts_ns + 10_000_000);
+        d.procs = Box::new(src);
+        d.on_commit(&c, k.as_mut());
+
+        let hit = d
+            .store
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.rule == "reverse-shell")
+            .expect("reverse-shell alert");
+        assert_eq!(hit.outcome, "failed", "{}", hit.message);
+        assert!(
+            !k.calls.iter().any(|c| c.starts_with("cgroup_attach")),
+            "{:?}",
+            k.calls
+        );
     }
 
     #[test]

@@ -83,6 +83,13 @@ shell  = "/usr/bin/zsh"
 ".zprofile"                      = "home/@USERNAME@/zprofile"
 ".zlogin"                        = "home/@USERNAME@/zlogin"
 ".zlogout"                       = "home/@USERNAME@/zlogout"
+# zsh runs a compiled `<file>.zwc` in place of a startup file it is no older than, and
+# nothing turns that off: each is pinned to an empty file, which zsh skips as not compiled.
+".zshenv.zwc"                    = "home/@USERNAME@/zwc-empty"
+".zprofile.zwc"                  = "home/@USERNAME@/zwc-empty"
+".zshrc.zwc"                     = "home/@USERNAME@/zwc-empty"
+".zlogin.zwc"                    = "home/@USERNAME@/zwc-empty"
+".zlogout.zwc"                   = "home/@USERNAME@/zwc-empty"
 ".profile"                       = "home/@USERNAME@/profile"
 ".bashrc"                        = "home/@USERNAME@/bashrc"
 ".bash_profile"                  = "home/@USERNAME@/bash_profile"

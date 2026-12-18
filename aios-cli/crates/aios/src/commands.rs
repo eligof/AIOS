@@ -1,4 +1,4 @@
-use crate::cli::{Command, EnrollCommand, GenCommand};
+use crate::cli::{Command, EnrollCommand, GenCommand, HomeCommand};
 use crate::context::Context;
 use crate::failure::Failure;
 use aios_exec::{apply, ops, ApplyCtx, Mode};
@@ -37,12 +37,43 @@ pub fn run(command: Command) -> Result<(), Failure> {
             println!("{}", ops::tpm_enroll(cx.runner(), &cx.layout)?);
             Ok(())
         }
+        Command::Home {
+            command: HomeCommand::Bind,
+        } => home_bind(),
         Command::Bootstrap {
             target,
             esp,
             manifest,
             luks_uuid,
         } => bootstrap(cx, &target, esp, &manifest, luks_uuid),
+    }
+}
+
+/// `aios home bind` (base ISO spec §4.4): each displaced object is a warning, each target
+/// left unbound an error; the unit fails if any is, and the boot goes on.
+fn home_bind() -> Result<(), Failure> {
+    use aios_exec::home;
+    let text = std::fs::read_to_string(home::TARGETS_FILE)
+        .map_err(|e| Failure::op(format!("aios: cannot read {}: {e}", home::TARGETS_FILE)))?;
+    let targets = home::parse_targets(&text).map_err(|e| Failure::op(format!("aios: {e}")))?;
+    let r = home::bind_all(&home::Roots::system(), &targets, &home::RealMounter);
+    for line in &r.done {
+        println!("aios: home: {line}");
+    }
+    for line in &r.displaced {
+        eprintln!("aios: home: warning: displaced {line}");
+    }
+    for (target, why) in &r.failed {
+        eprintln!("aios: home: {target}: not bound: {why}");
+    }
+    if r.failed.is_empty() {
+        Ok(())
+    } else {
+        Err(Failure::op(format!(
+            "aios: home: {} of {} managed path(s) not bound",
+            r.failed.len(),
+            targets.len()
+        )))
     }
 }
 
@@ -137,8 +168,16 @@ fn confirm() -> Result<bool, Failure> {
 }
 
 fn status(cx: &Context) -> Result<(), Failure> {
+    use aios_exec::home;
     let _lock = cx.lock(false)?;
     print!("{}", ops::status(cx.runner(), &cx.layout)?);
+    // The managed home paths (base ISO spec §4.4). This namespace is a copy of the host's,
+    // so it holds the same mounts.
+    let check = std::fs::read_to_string(home::TARGETS_FILE)
+        .map_err(|e| format!("cannot read {}: {e}", home::TARGETS_FILE))
+        .and_then(|text| home::parse_targets(&text))
+        .map(|targets| home::check_all(&home::Roots::system(), &targets, &home::RealMounter));
+    print!("{}", home::render_check(&check));
     Ok(())
 }
 

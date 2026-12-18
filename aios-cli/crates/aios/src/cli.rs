@@ -63,6 +63,11 @@ pub enum Command {
         #[command(subcommand)]
         command: EnrollCommand,
     },
+    /// Managed home paths (`[users.<u>.home]`)
+    Home {
+        #[command(subcommand)]
+        command: HomeCommand,
+    },
     /// Installer only: build gen-1 in a mounted btrfs top level
     Bootstrap {
         /// Mount point of the new filesystem's top level (subvolid=5)
@@ -103,6 +108,13 @@ impl Command {
 pub enum GenCommand {
     /// List generations: id, created, manifest commit, boot state, kernels
     List,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HomeCommand {
+    /// At boot (aios-home.service): bind each managed home path read-only, renaming aside
+    /// whatever was planted in its way
+    Bind,
 }
 
 #[derive(Debug, Subcommand)]
@@ -151,6 +163,8 @@ mod tests {
             &["passwd", "eli"][..],
             &["secureboot", "enroll"],
             &["tpm", "enroll"],
+            // Its binds are for the host's namespace (base ISO spec §4.4).
+            &["home", "bind"],
         ] {
             assert!(!needs_private_mounts(args), "{args:?}");
         }

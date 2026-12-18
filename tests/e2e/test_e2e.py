@@ -307,8 +307,8 @@ def test_03_runtime_state_is_ephemeral_and_declared_state_persists(machine: Mach
     """(a) runtime writes to /etc, /var/tmp and /root vanish at reboot, /usr is read-only;
     (b) /persist and /home survive, and so does a USBGuard rule added at runtime (spec §5.5);
     (g, part 1) the user can move no parent of a managed home path away, each being a mount
-    point; with ~/.ssh's pin taken away, as before the boot that first pinned it, plant a
-    symlink where ~/.ssh/authorized_keys is bind-mounted, by moving ~/.ssh away (spec §4.4)."""
+    point; with ~/.ssh's pin taken away, as between two boots, plant a symlink where
+    ~/.ssh/authorized_keys is bind-mounted, by moving ~/.ssh away (spec §4.4)."""
     shell = machine.shell
     assert shell is not None
     shell.check("echo e2e | tee /etc/aios-e2e /var/tmp/aios-e2e /root/aios-e2e /persist/aios-e2e")
@@ -337,7 +337,7 @@ def test_03_runtime_state_is_ephemeral_and_declared_state_persists(machine: Mach
         moved = shell.run(f"runuser -u {USER} -- mv /home/{USER}/{parent} /home/{USER}/{parent}-moved")
         assert moved.rc != 0, f"{parent}: {moved.output}"
         assert "Device or resource busy" in moved.output, moved.output
-    # What a user could still do before the boot that first pinned them: root takes the
+    # What a user could still do between two boots (from another OS, say): root takes the
     # pin and its binds away, then the user moves ~/.ssh and plants the symlink.
     shell.check(f"umount -R /home/{USER}/.ssh")
     machine.as_user(
@@ -360,21 +360,28 @@ def test_03_runtime_state_is_ephemeral_and_declared_state_persists(machine: Mach
 
 
 def test_04_a_planted_symlink_does_not_redirect_the_home_bind(machine: Machine) -> None:
-    """(g) systemd refused to mount through the symlink: the bind's mount unit failed and the
-    journal says why. findmnt shows no mount on /etc/nftables.conf, and nftables loaded the
-    real ruleset. The other bind in the recreated ~/.ssh is in place, read-only."""
+    """(g) code scanning alert #56: `aios home bind` followed no symlink. It renamed the
+    planted one aside, kept as evidence and reported in the journal, made the file again and
+    bound it read-only; findmnt shows no mount on /etc/nftables.conf, and nftables loaded the
+    real ruleset. The other bind in the recreated ~/.ssh is in place, ~/.ssh is pinned again,
+    and `aios status` finds every managed path bound."""
     shell = machine.shell
     assert shell is not None
     keys = f"/home/{USER}/.ssh/authorized_keys"
 
     assert shell.run("findmnt -n /etc/nftables.conf").rc == 1
-    # systemd-escape spells the unit name; is-failed prints the state of a failed unit (and
-    # exits 0), so the output is what counts.
-    unit = f'"$(systemd-escape -p --suffix=mount {keys})"'
-    assert shell.run(f"systemctl is-failed {unit}").output == "failed"
-    # "<unit>: Mount path <path> is not canonical (contains a symlink)."
-    assert "authorized_keys" in shell.check("journalctl -b --no-pager | grep -F 'not canonical'")
+    assert shell.check("systemctl show -p Result --value aios-home.service") == "success"
+    assert shell.check(f"readlink {keys}.aios-displaced-1") == "/etc/nftables.conf"
+    displaced = shell.check("journalctl -b -u aios-home --no-pager | grep -F 'displaced'")
+    assert "authorized_keys" in displaced, displaced
+    machine.assert_ro_bind(keys)
+    assert shell.check(f"stat -c %s {keys}") == "0"
     machine.assert_ro_bind(f"{keys}2")
+    moved = shell.run(f"runuser -u {USER} -- mv /home/{USER}/.ssh /home/{USER}/.ssh-moved-again")
+    assert moved.rc != 0 and "Device or resource busy" in moved.output, moved.output
+    status = shell.run("aios status", 120)
+    assert status.rc == 0, status.output
+    assert "home:    every managed path is bound read-only" in status.output, status.output
     # A oneshot without RemainAfterExit: inactive once it has loaded the ruleset.
     assert shell.check("systemctl show -p Result --value nftables.service") == "success"
     assert "policy drop" in shell.check("nft list chain inet filter input")

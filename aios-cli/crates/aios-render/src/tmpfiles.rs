@@ -35,36 +35,16 @@ pub fn persist_tmpfiles(m: &Manifest) -> String {
     out
 }
 
-/// `/etc/tmpfiles.d/aios-home.conf` (spec §4.4): `d` lines, sorted and unique, owned by the
-/// user, for each declared user's home (`0700`) and every directory between the home and a
-/// `[users.<u>.home]` target (`0700` at or under `~/.ssh`, else `0755`).
-///
-/// Targets are never listed, not even as the parent of another target: systemd creates the
-/// mount points, before tmpfiles runs and as root, which is why the parents are listed here
-/// (`d` fixes their owner and mode). A `d` or `f` line for a target would hit the read-only
-/// bind on every later boot (EROFS).
+/// `/etc/tmpfiles.d/aios-home.conf` (spec §4.4): a `d` line for each declared user's home,
+/// `0700`, owned by the user, sorted. Nothing below it: `aios home bind` makes the
+/// directories between the home and a managed path, and the path itself, on descriptors
+/// that never follow a symlink (code scanning alert #56).
 pub fn home_tmpfiles(m: &Manifest) -> String {
-    let mut dirs: BTreeMap<String, (&str, &str)> = BTreeMap::new();
-    for (user, u) in &m.users {
-        let home = format!("/home/{user}");
-        let targets: BTreeSet<&str> = u.home.keys().map(|k| k.trim_end_matches('/')).collect();
-        for key in u.home.keys() {
-            let parts: Vec<&str> = key.trim_end_matches('/').split('/').collect();
-            let mode = if parts[0] == ".ssh" { "0700" } else { "0755" };
-            for depth in 1..parts.len() {
-                let rel = parts[..depth].join("/");
-                if !targets.contains(rel.as_str()) {
-                    dirs.insert(format!("{home}/{rel}"), (user.as_str(), mode));
-                }
-            }
-        }
-        dirs.insert(home, (user.as_str(), "0700"));
-    }
     let mut out = String::from(HEADER);
-    for (dir, (user, mode)) in dirs {
+    for user in m.users.keys() {
         out.push_str(&format!(
-            "d {} {mode} {user} {user} -\n",
-            tmpfiles_escape(&dir)
+            "d {} 0700 {user} {user} -\n",
+            tmpfiles_escape(&format!("/home/{user}"))
         ));
     }
     out

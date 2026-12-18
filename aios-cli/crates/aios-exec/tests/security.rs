@@ -68,7 +68,12 @@ fn tpm_enroll_binds_pcr7_with_a_pin() {
     let mut fx = Fixture::booted();
     sbctl_says(&mut fx, ENFORCING);
     let message = tpm_enroll(&fx.runner, &fx.layout).unwrap();
-    assert!(message.contains(LUKS_UUID), "{message}");
+    // Code scanning alert #70: what aios prints carries no identifier of the disk.
+    assert!(!message.contains(LUKS_UUID), "{message}");
+    assert!(
+        message.starts_with("TPM2 + PIN enrolled for the LUKS volume"),
+        "{message}"
+    );
     assert_eq!(
         fx.calls()[1],
         format!(

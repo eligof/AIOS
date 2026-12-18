@@ -78,7 +78,10 @@ reboot and retry",
         ])
         .interactive();
     run_ok(runner, &cmd)?;
-    Ok(format!(
-        "TPM2 + PIN enrolled for {device}; the passphrase and recovery key still work"
-    ))
+    // No disk identifier in what is printed (code scanning alert #70): there is one LUKS
+    // volume, and its UUID needs no echo.
+    Ok(
+        "TPM2 + PIN enrolled for the LUKS volume; the passphrase and recovery key still work"
+            .to_string(),
+    )
 }

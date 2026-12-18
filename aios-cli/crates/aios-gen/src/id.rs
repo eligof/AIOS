@@ -32,6 +32,18 @@ impl GenId {
     pub fn etc_subvol(self) -> String {
         format!("@etc-gen-{self}")
     }
+
+    /// `@gens/NNNN`, the generation's subvolume, relative to the top level (spec 2026-12-18
+    /// §4.1).
+    pub fn gens_dir(self) -> String {
+        format!("@gens/{self}")
+    }
+
+    /// `@gens/.NNNN.tmp`, where apply builds the generation's image before it renames it to
+    /// [`GenId::gens_dir`].
+    pub fn image_tmp(self) -> String {
+        format!("@gens/.{self}.tmp")
+    }
 }
 
 impl fmt::Display for GenId {
@@ -98,6 +110,17 @@ pub fn list_complete<S: AsRef<str>>(subvols: &[S]) -> Vec<GenId> {
     usr.intersection(&etc).copied().collect()
 }
 
+/// The generation an entry of `@gens` names: exactly `NNNN` (a name, not a path; spec
+/// 2026-12-18 §4.1).
+pub fn parse_gen_dir(name: &str) -> Option<GenId> {
+    name.parse().ok()
+}
+
+/// The generation an in-flight image in `@gens` belongs to: exactly `.NNNN.tmp`.
+pub fn parse_image_tmp(name: &str) -> Option<GenId> {
+    name.strip_prefix('.')?.strip_suffix(".tmp")?.parse().ok()
+}
+
 /// Next generation id (max + 1), or `None` once `MAX_GEN` is used.
 pub fn next_id(existing: &[GenId]) -> Option<GenId> {
     let max = existing.iter().map(|g| g.0).max().unwrap_or(0);
@@ -152,6 +175,65 @@ mod tests {
         assert!("0000".parse::<GenId>().is_err());
         assert!("00a7".parse::<GenId>().is_err());
         assert!("+007".parse::<GenId>().is_err());
+    }
+
+    #[test]
+    fn generation_paths_in_gens() {
+        assert_eq!(GenId(7).gens_dir(), "@gens/0007");
+        assert_eq!(GenId(1234).gens_dir(), "@gens/1234");
+        assert_eq!(GenId(7).image_tmp(), "@gens/.0007.tmp");
+    }
+
+    #[test]
+    fn parse_gen_dir_names() {
+        assert_eq!(parse_gen_dir("0007"), Some(GenId(7)));
+        assert_eq!(parse_gen_dir("9999"), Some(GenId(9999)));
+        for name in [
+            "007",
+            "00070",
+            "abcd",
+            ".0007.tmp",
+            "0007.tmp",
+            "0000",
+            "",
+            "+007",
+            "@gens/0007",
+        ] {
+            assert_eq!(parse_gen_dir(name), None, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn parse_image_tmp_names() {
+        assert_eq!(parse_image_tmp(".0007.tmp"), Some(GenId(7)));
+        for name in [
+            "0007.tmp",
+            ".007.tmp",
+            ".0000.tmp",
+            ".0007.tmp.x",
+            ".0007",
+            "0007",
+            "..0007.tmp",
+            ".tmp",
+            "@gens/.0007.tmp",
+        ] {
+            assert_eq!(parse_image_tmp(name), None, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn gens_entry_names_round_trip() {
+        let gen = GenId(42);
+        let dir = gen.gens_dir();
+        let tmp = gen.image_tmp();
+        assert_eq!(
+            parse_gen_dir(dir.strip_prefix("@gens/").unwrap()),
+            Some(gen)
+        );
+        assert_eq!(
+            parse_image_tmp(tmp.strip_prefix("@gens/").unwrap()),
+            Some(gen)
+        );
     }
 
     #[test]

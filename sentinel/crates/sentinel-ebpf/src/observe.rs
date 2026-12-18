@@ -343,6 +343,11 @@ unsafe fn try_listen(ctx: &LsmContext) -> Result<i32, i32> {
     // S5 §2.5: decide before the ring.
     let mut j = facts_kern::judge();
     j.facts.0[G_FLAGS] |= F_LISTEN_NON_LOOPBACK;
+    // The bound port, as the connect hook fills the destination's: a `port`
+    // predicate needs its bits, so without them a listen rule on a port --
+    // a deny, or a user-space rule reading these facts off the record --
+    // never matched (code scanning alert #75).
+    facts_kern::port_facts(&mut j.facts, j.set, port);
     let v = crate::engine::evaluate(EventKind::Listen as u8, &j.facts, j.set);
     let deny = crate::engine::deny_of(&v);
     if let Some(mut e) = emit::reserve() {

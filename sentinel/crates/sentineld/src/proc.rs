@@ -213,15 +213,29 @@ pub fn ld_outside_usr(env: &[u8]) -> bool {
     })
 }
 
+/// Most bytes of `/proc/<pid>/cmdline` an entry keeps (code scanning alert
+/// #76): a page, what the file itself returned before Linux 4.2. A process
+/// may rewrite its argument area to megabytes after its exec, and a fork
+/// copies its parent's entry, so an unread tail is what keeps the table's
+/// entries, tombstones among them, a few KiB each. An exec's own record
+/// carries 256 bytes.
+pub const MAX_PROC_ARGV: u64 = 4096;
+
+/// The first `cap` bytes of the file at `path`; `None` if it cannot be read.
+fn read_capped(path: &std::path::Path, cap: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(cap)
+        .read_to_end(&mut buf)
+        .ok()?;
+    Some(buf)
+}
+
 /// The real `/proc`.
 #[derive(Default)]
 pub struct RealProc;
-
-impl RealProc {
-    fn read_bytes(pid: u32, what: &str) -> Option<Vec<u8>> {
-        std::fs::read(format!("/proc/{pid}/{what}")).ok()
-    }
-}
 
 impl ProcSource for RealProc {
     fn start_boot_ns(&self, pid: u32) -> Option<u64> {
@@ -277,7 +291,13 @@ impl ProcSource for RealProc {
             exe: std::fs::read_link(format!("/proc/{pid}/exe"))
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default(),
-            argv: argv_from_cmdline(&Self::read_bytes(pid, "cmdline").unwrap_or_default()),
+            argv: argv_from_cmdline(
+                &read_capped(
+                    std::path::Path::new(&format!("/proc/{pid}/cmdline")),
+                    MAX_PROC_ARGV,
+                )
+                .unwrap_or_default(),
+            ),
             uid,
             unit,
             system_unit,
@@ -467,6 +487,20 @@ mod tests {
         ] {
             assert_eq!(system_unit_from_cgroup(path), want, "{path}");
         }
+    }
+
+    #[test]
+    fn a_long_cmdline_is_read_up_to_the_cap() {
+        // Code scanning alert #76: what one entry can hold bounds what the
+        // table's tombstones can.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cmdline");
+        std::fs::write(&path, vec![b'a'; 3 * MAX_PROC_ARGV as usize]).unwrap();
+        let got = read_capped(&path, MAX_PROC_ARGV).unwrap();
+        assert_eq!(got.len(), MAX_PROC_ARGV as usize);
+        std::fs::write(&path, b"bash\0-i\0").unwrap();
+        assert_eq!(read_capped(&path, MAX_PROC_ARGV).unwrap(), b"bash\0-i\0");
+        assert!(read_capped(&dir.path().join("gone"), MAX_PROC_ARGV).is_none());
     }
 
     #[test]

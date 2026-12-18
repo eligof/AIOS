@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Fake coreutils cp for tests/bats/aios-root.bats, used as $AIOS_CP (never on $PATH): records
+# "cp <args>" in $CALLS, then copies with the real cp, unless that line also appears verbatim
+# in the file $FAILS (then it exits 1 without copying).
+set -euo pipefail
+
+call="cp $*"
+echo "$call" >>"$CALLS"
+if [ -n "${FAILS:-}" ] && [ -f "$FAILS" ] && grep -qxF -- "$call" "$FAILS"; then
+    echo "cp: injected failure: $call" >&2
+    exit 1
+fi
+exec cp "$@"

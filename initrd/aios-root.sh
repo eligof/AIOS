@@ -1,19 +1,30 @@
 #!/bin/sh
-# aios-root.sh: runs in the initrd via aios-root.service, before sysroot.mount (spec §3 step 6).
-# Recreates @root-live from @blank and @etc-live from @etc-gen-N for the generation named by
-# aios.gen=N, after deleting stale live subvolumes and leftover apply candidates.
-# Needs only sh, cat, mkdir, rmdir and chmod (busybox from the base hook), mount and umount,
-# and btrfs.
+# aios-root.sh: runs in the initrd via aios-root.service, before sysroot.mount and
+# sysusr-usr.mount (spec §3 step 6; verified boot spec 2026-12-18 §4.3).
+# Opens the dm-verity image of the generation named by aios.gen=N, checked against the root
+# hash aios.usrhash= on the signed UKI cmdline, as /dev/mapper/aios-usr (mount.usr= mounts
+# it as /usr). Then, after deleting stale live subvolumes and leftover apply candidates,
+# rebuilds @etc-live and @root-live from that verified image: the generation's /etc
+# (/usr/lib/aios/generation/etc) and the root skeleton (/usr/lib/aios/skeleton).
+# Needs sh, cat, mkdir, rmdir and chmod (busybox from the base hook), mount and umount,
+# btrfs, veritysetup, and coreutils cp at /usr/lib/aios/initrd/cp (busybox's cp applet
+# would drop xattrs).
 #
 # Environment overrides (tests only):
-#   AIOS_CMDLINE_FILE  kernel cmdline        (default /proc/cmdline)
-#   AIOS_DEVICE        unlocked LUKS device  (default /dev/mapper/aios)
-#   AIOS_TOP           btrfs top-level mount (default /run/aios/top)
+#   AIOS_CMDLINE_FILE  kernel cmdline              (default /proc/cmdline)
+#   AIOS_DEVICE        unlocked LUKS device        (default /dev/mapper/aios)
+#   AIOS_TOP           btrfs top-level mount       (default /run/aios/top)
+#   AIOS_USR_MNT       where the image is mounted  (default /run/aios/usr)
+#   AIOS_CP            coreutils cp                (default /usr/lib/aios/initrd/cp)
 set -eu
 
 CMDLINE_FILE="${AIOS_CMDLINE_FILE:-/proc/cmdline}"
 DEVICE="${AIOS_DEVICE:-/dev/mapper/aios}"
 TOP="${AIOS_TOP:-/run/aios/top}"
+USR_MNT="${AIOS_USR_MNT:-/run/aios/usr}"
+CP="${AIOS_CP:-/usr/lib/aios/initrd/cp}"
+# The verity device: mount.usr= on the UKI cmdline names it.
+USR_DEVICE=/dev/mapper/aios-usr
 
 log() {
     printf 'aios: %s\n' "$*" >&2
@@ -33,27 +44,39 @@ is_gen() {
     esac
 }
 
-# Print the 4-digit generation from aios.gen=, or fail. Like gen_from_cmdline in aios-gen,
-# every aios.gen= value must be a valid generation and all of them must agree.
-generation_from_cmdline() {
+# is_usrhash VALUE: true if VALUE is a root hash as aios.usrhash= carries it: 64 lowercase
+# hex digits, as veritysetup format prints a sha256 root hash. The class is spelled out:
+# a range like a-f can take in other letters in some locales.
+is_usrhash() {
+    [ "${#1}" -eq 64 ] || return 1
+    case "$1" in
+        *[!0123456789abcdef]*) return 1 ;;
+    esac
+    return 0
+}
+
+# cmdline_value KEY CHECK WHAT: print the value of KEY=VALUE on the cmdline, or fail. Like
+# gen_from_cmdline in aios-gen, every KEY= value must pass CHECK and all of them must agree;
+# the kernel would otherwise act on the last one, which extra_cmdline may have added.
+cmdline_value() {
     [ -r "$CMDLINE_FILE" ] || die "cannot read $CMDLINE_FILE"
     cmdline=$(cat "$CMDLINE_FILE")
     found=""
     set -f
     for arg in $cmdline; do
         case "$arg" in
-            aios.gen=*)
-                value="${arg#aios.gen=}"
-                is_gen "$value" || die "no generation on cmdline"
+            "$1"=*)
+                value="${arg#"$1"=}"
+                "$2" "$value" || die "no $3 on cmdline"
                 if [ -n "$found" ] && [ "$found" != "$value" ]; then
-                    die "conflicting aios.gen= values on cmdline"
+                    die "conflicting $1= values on cmdline"
                 fi
                 found="$value"
                 ;;
         esac
     done
     set +f
-    [ -n "$found" ] || die "no generation on cmdline"
+    [ -n "$found" ] || die "no $3 on cmdline"
     printf '%s\n' "$found"
 }
 
@@ -75,57 +98,90 @@ delete_subvol() (
     btrfs subvolume delete --recursive "$target" >/dev/null
 )
 
-# On every exit once mounted. A failed unmount is retried lazily, so the top level does
-# not stay reachable under /run, which survives switch-root.
-unmount_top() {
-    if ! umount "$TOP"; then
-        log "warning: could not unmount $TOP, retrying with umount -l"
-        umount -l "$TOP" || log "warning: umount -l $TOP failed too"
+# check_image NAME: $TOP/NAME is there, as itself. A symlink (even a dangling one) at @gens,
+# the generation or either file would hand veritysetup another file, so it counts as a
+# missing generation just as an absent or non-regular file does. The body is a subshell so
+# its variables stay local.
+check_image() (
+    path="$TOP/$1"
+    if [ -L "$path" ]; then
+        log "$1 is a symlink"
+        exit 1
     fi
+    case "$1" in
+        */usr.erofs | */usr.verity)
+            if [ -e "$path" ] && [ ! -f "$path" ]; then
+                log "$1 is not a regular file"
+                exit 1
+            fi
+            [ -f "$path" ]
+            ;;
+        *) [ -d "$path" ] ;;
+    esac
+)
+
+# On every exit once the top level is mounted. The image comes off first, with a lazy retry
+# so nothing stays reachable under /run, which survives switch-root. The top level always
+# goes lazily: the loop devices under aios-usr keep files in @gens open, so a plain unmount
+# would fail with EBUSY.
+usr_mounted=""
+unmount_all() {
+    if [ -n "$usr_mounted" ] && ! umount "$USR_MNT"; then
+        log "warning: could not unmount $USR_MNT, retrying with umount -l"
+        umount -l "$USR_MNT" || log "warning: umount -l $USR_MNT failed too"
+    fi
+    umount -l "$TOP" || log "warning: umount -l $TOP failed"
 }
 
-gen=$(generation_from_cmdline)
+gen=$(cmdline_value aios.gen is_gen generation)
+usrhash=$(cmdline_value aios.usrhash is_usrhash aios.usrhash)
 log "preparing generation $gen"
 
 mkdir -p "$TOP"
-# compress=zstd as every other mount of this filesystem has it. Nothing orders this before
-# /sysusr/usr (mount.usr=, read-only). When /usr comes first, this rw mount turns the
-# superblock rw, and btrfs's internal reconfigure for that keeps the compress flag but
-# takes the type and level from this mount's options (fs/btrfs/super.c, btrfs_reconfigure).
-# Without compress here the whole filesystem then shows "compress=" with no type, and
-# systemd-shutdown's read-only remount of /, /usr and /etc, which passes those options
-# back, fails: "btrfs: Bad value for 'compress'".
+# compress=zstd as every other mount of this filesystem has it: the root and /etc mounts
+# pass their options back on systemd-shutdown's read-only remount, and btrfs's internal
+# reconfigure would otherwise leave the whole filesystem with "compress=" and no type
+# (fs/btrfs/super.c, btrfs_reconfigure), which that remount refuses.
 mount -t btrfs -o subvolid=5,compress=zstd "$DEVICE" "$TOP"
-trap unmount_top EXIT
+trap unmount_all EXIT
 
-# A symlink at a generation's name or at @blank (even a dangling one) stops the boot:
-# btrfs resolves the path, so it would boot or copy another subvolume's content.
-for name in "@usr-gen-$gen" "@etc-gen-$gen" @blank; do
-    if [ -L "$TOP/$name" ]; then
-        die "$name is a symlink, not a subvolume"
-    fi
+for name in @gens "@gens/$gen" "@gens/$gen/usr.erofs" "@gens/$gen/usr.verity"; do
+    check_image "$name" || die "generation $gen missing — pick another boot entry"
 done
-if [ ! -d "$TOP/@usr-gen-$gen" ] || [ ! -d "$TOP/@etc-gen-$gen" ]; then
-    die "generation $gen missing — pick another boot entry"
-fi
-# Checked before anything is deleted: without @blank there is no root to rebuild.
-btrfs subvolume show "$TOP/@blank" >/dev/null 2>&1 || die "@blank missing — reinstall required"
+
+# The plain open: a block that does not match its hash reads as EIO. A wrong superblock or
+# root hash fails right here; cryptsetup attaches read-only loop devices for the files.
+veritysetup open "$TOP/@gens/$gen/usr.erofs" aios-usr "$TOP/@gens/$gen/usr.verity" \
+    "$usrhash" || die "generation $gen does not verify — pick another boot entry"
+mkdir -p "$USR_MNT"
+mount -t erofs -o ro "$USR_DEVICE" "$USR_MNT" ||
+    die "generation $gen does not verify — pick another boot entry"
+usr_mounted=yes
+
+# Checked before anything is deleted: without them there is no /etc or root to rebuild.
+for dir in lib/aios/generation/etc lib/aios/skeleton; do
+    [ -d "$USR_MNT/$dir" ] || die "generation $gen has no /usr/$dir — pick another boot entry"
+done
 
 for stale in @root-live @etc-live @usr-cand @etc-cand @root-cand; do
     delete_subvol "$stale"
 done
 
-log "snapshot @blank -> @root-live"
-btrfs subvolume snapshot "$TOP/@blank" "$TOP/@root-live"
-log "snapshot @etc-gen-$gen -> @etc-live"
-btrfs subvolume snapshot "$TOP/@etc-gen-$gen" "$TOP/@etc-live"
+# Fresh subvolumes filled from the verified image; cp -a keeps owners, modes, times and
+# xattrs (file capabilities, SELinux labels).
+log "copy the generation's /etc -> @etc-live"
+btrfs subvolume create "$TOP/@etc-live" >/dev/null
+"$CP" -a -T "$USR_MNT/lib/aios/generation/etc" "$TOP/@etc-live"
+log "copy the root skeleton -> @root-live"
+btrfs subvolume create "$TOP/@root-live" >/dev/null
+"$CP" -a -T "$USR_MNT/lib/aios/skeleton" "$TOP/@root-live"
 
 # S5 §3.4: /var/tmp as a subvolume nested in the fresh root -- a filesystem
 # identity of its own for Sentinel's exe_on, disk backed (no RAM cap for
 # podman or buildah staging), deleted with @root-live at the next boot by
 # the recursive delete above. Best effort: a failure leaves the plain
-# directory @blank gave, mode 1777, and never stops the boot. No unit needs
-# it (no RequiresMountsFor=): it is a directory either way, never a mount.
+# directory the skeleton gave, mode 1777, and never stops the boot. No unit
+# needs it (no RequiresMountsFor=): it is a directory either way, never a mount.
 make_var_tmp() (
     vt="$TOP/@root-live/var/tmp"
     if ! rmdir "$vt" 2>/dev/null && [ -e "$vt" ]; then

@@ -129,7 +129,7 @@ pub fn unsigned_repos(text: &str) -> Vec<String> {
                     }
                 }
             }
-            ("Server", false, Some(repo)) => repo.local |= value.starts_with("file://"),
+            ("Server", false, Some(repo)) => repo.local |= is_file_url(value),
             _ => {}
         }
     }
@@ -162,6 +162,12 @@ pub fn unsigned_repos(text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// A `file:` URL, as curl reads one: the scheme in any case, with one slash or more.
+fn is_file_url(url: &str) -> bool {
+    url.split_once(':')
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("file"))
 }
 
 #[cfg(test)]
@@ -244,5 +250,18 @@ mod tests {
                 "[x]: a file:// repo needs DatabaseRequired".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn the_file_scheme_is_matched_without_regard_to_case() {
+        // curl reads URL schemes case-insensitively, and accepts `file:/path`.
+        for server in ["FILE:///r", "File:///r", "file:/r"] {
+            let text = conf(&format!("[x]\nServer = {server}\n"));
+            assert_eq!(
+                unsigned_repos(&text),
+                vec!["[x]: a file:// repo needs DatabaseRequired".to_string()],
+                "{server}"
+            );
+        }
     }
 }

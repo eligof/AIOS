@@ -25,16 +25,39 @@ pub(crate) enum Line<'a> {
 }
 
 pub(crate) fn line(raw: &str) -> Line<'_> {
-    let text = raw.split('#').next().unwrap_or("").trim();
+    let text = trim(raw.split('#').next().unwrap_or(""));
     if text.is_empty() {
         Line::Blank
     } else if let Some(name) = text.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
         Line::Section(name)
     } else if let Some((key, value)) = text.split_once('=') {
-        Line::Pair(key.trim(), value.trim())
+        Line::Pair(trim(key), trim(value))
     } else {
         Line::Flag
     }
+}
+
+/// `s` without the leading and trailing bytes pacman's `strtrim` drops: C's `isspace`, which
+/// leaves a no-break space and the other Unicode spaces alone.
+fn trim(s: &str) -> &str {
+    s.trim_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r'])
+}
+
+/// pacman reads a line at most `PATH_MAX - 1` (4095) bytes at a time and parses what is left
+/// as a line of its own; this parser reads whole lines. Longer lines are refused, with room
+/// to spare, so both see the same ones.
+const MAX_LINE: usize = 4000;
+
+/// Why pacman would read `text` as other lines than [`line`] does, if it would.
+fn split_differently(text: &str) -> Option<String> {
+    if text.contains('\0') {
+        return Some("contains a NUL byte, where pacman would end the line".to_string());
+    }
+    let long = text.split('\n').position(|l| l.len() > MAX_LINE)?;
+    Some(format!(
+        "line {} is longer than {MAX_LINE} bytes, which pacman would split",
+        long + 1
+    ))
 }
 
 /// What a [`PINNED`] option may be set to.
@@ -69,7 +92,7 @@ pub(crate) fn problems(
     text: &str,
     resolve: impl Fn(&str) -> Result<Included, String>,
 ) -> Vec<String> {
-    let mut out = Vec::new();
+    let mut out: Vec<String> = split_differently(text).into_iter().collect();
     let mut inlined = String::new();
     for raw in text.lines() {
         let Line::Pair("Include", path) = line(raw) else {
@@ -80,6 +103,9 @@ pub(crate) fn problems(
         match plain_path(path).and_then(|()| resolve(path)) {
             Ok(Included::Package) => {}
             Ok(Included::Fragment(fragment)) => {
+                if let Some(why) = split_differently(&fragment) {
+                    out.push(format!("Include {path:?}: {why}"));
+                }
                 for raw in fragment.lines() {
                     if let Line::Pair("Include", inner) = line(raw) {
                         out.push(format!(
@@ -192,5 +218,59 @@ mod tests {
         );
         let refused = problems("[x]\nInclude = /g\n", |_| Err("no".to_string()));
         assert_eq!(refused, vec!["Include \"/g\": no".to_string()]);
+    }
+
+    /// The local repo, signed; `tail` follows it.
+    fn signed_local(tail: &str) -> String {
+        format!(
+            "[options]\n[aios-local]\nSigLevel = Required DatabaseRequired\n\
+             Server = file:///persist/aios/repo\n{tail}"
+        )
+    }
+
+    #[test]
+    fn a_line_pacman_would_split_is_refused() {
+        // pacman reads 4095 bytes of a line at a time: past them, this comment is
+        // `SigLevel = Never` for [aios-local].
+        let text = signed_local(&format!("#{}SigLevel = Never\n", "a".repeat(4094)));
+        assert_eq!(
+            with_fragment(&text, ""),
+            vec!["line 5 is longer than 4000 bytes, which pacman would split".to_string()]
+        );
+        let text = signed_local("Include = /f\n");
+        let fragment = format!("#{}SigLevel = Never\n", "a".repeat(4094));
+        assert_eq!(
+            with_fragment(&text, &fragment),
+            vec![
+                "Include \"/f\": line 1 is longer than 4000 bytes, which pacman would split"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn a_nul_byte_is_refused() {
+        // pacman's strings end at the NUL, so it reads a section [y] here, with an unsigned
+        // database.
+        let text = signed_local("[y]\0\nServer = file:///persist/aios/other\n");
+        assert_eq!(
+            with_fragment(&text, ""),
+            vec!["contains a NUL byte, where pacman would end the line".to_string()]
+        );
+    }
+
+    #[test]
+    fn only_the_spaces_pacman_trims_are_trimmed() {
+        // pacman's isspace() leaves a no-break space alone: no section starts here, and the
+        // SigLevel below is [aios-local]'s.
+        let text = signed_local("\u{a0}[y]\nSigLevel = DatabaseOptional\n");
+        assert_eq!(
+            with_fragment(&text, ""),
+            vec!["[aios-local]: a file:// repo needs DatabaseRequired".to_string()]
+        );
+        assert!(matches!(
+            line("\t\x0b\x0cServer = x\r"),
+            Line::Pair("Server", "x")
+        ));
     }
 }

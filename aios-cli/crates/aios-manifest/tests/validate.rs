@@ -1174,3 +1174,60 @@ fn an_included_fragment_may_not_include_another() {
         "Include \"/etc/pacman.d/aios-extra.conf\": includes \"/etc/pacman.d/mirrorlist\"",
     );
 }
+
+/// `PACMAN_CONF` with `lines` added at the end of `[options]`.
+fn with_options(lines: &str) -> String {
+    PACMAN_CONF.replace("\n[core]\n", &format!("{lines}\n[core]\n"))
+}
+
+/// Code scanning alert #79: root pointed `GPGDir` at a keyring in the local repo, which
+/// trusts its own key; the keyring step rebuilt only /etc/pacman.d/gnupg. Refused in the
+/// file and in a fragment it includes.
+#[test]
+fn a_gpgdir_in_the_local_repo_is_refused() {
+    let gpgdir = "GPGDir = /persist/aios/repo/gnupg/";
+    let errs = pacman_errors(&with_options(gpgdir), "", &[]);
+    assert_pacman_error(
+        &errs,
+        "GPGDir must be /etc/pacman.d/gnupg/, not \"/persist/aios/repo/gnupg/\"",
+    );
+    let conf = with_options("Include = /etc/pacman.d/aios-extra.conf");
+    let errs = pacman_errors(&conf, EXTRA_ENTRY, &[("files/extra.conf", gpgdir)]);
+    assert_pacman_error(&errs, "GPGDir must be /etc/pacman.d/gnupg/");
+}
+
+/// The other options that move what pacman trusts or runs: hooks run as root in the build,
+/// the local database's install scriptlets run when apply removes a package, and an
+/// `XferCommand` runs for every download.
+#[test]
+fn options_that_move_pacmans_trust_or_code_are_refused() {
+    for (option, needle) in [
+        (
+            "HookDir = /persist/aios/repo/hooks/",
+            "HookDir must be /etc/pacman.d/hooks/, not \"/persist/aios/repo/hooks/\"",
+        ),
+        ("RootDir = /persist/aios/repo", "RootDir must be /, not"),
+        (
+            "DBPath = /persist/aios/repo/db/",
+            "DBPath must be /usr/lib/pacman/, not",
+        ),
+        (
+            "XferCommand = /persist/aios/repo/fetch %u %o",
+            "XferCommand is refused",
+        ),
+    ] {
+        let errs = pacman_errors(&with_options(option), "", &[]);
+        assert_pacman_error(&errs, needle);
+    }
+}
+
+/// Their defaults pass, spelled with or without the trailing `/`.
+#[test]
+fn the_default_trust_and_code_paths_are_accepted() {
+    let options = "GPGDir = /etc/pacman.d/gnupg\nHookDir = /etc/pacman.d/hooks\n\
+                   RootDir = /\nDBPath = /usr/lib/pacman";
+    assert_eq!(
+        pacman_errors(&with_options(options), "", &[]),
+        Vec::<String>::new()
+    );
+}

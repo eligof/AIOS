@@ -193,13 +193,15 @@ fails, so no `aios-base` ever ships without the key.
 - **New input:** `SIGNING_PASSPHRASE`, an interactive prompt and a config key. It must
   differ from `LUKS_PASSPHRASE`, and is unset after sealing.
 - **Step 8 (`secureboot-keys`):**
-  - Mount a fresh tmpfs (tracked) at `/var/lib/sbctl`, then `sbctl create-keys`.
+  - Mount a fresh tmpfs (tracked) at `/run/aios-install/keys`, bind its `sbctl/` at
+    `/var/lib/sbctl`, then `sbctl create-keys`.
   - `openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048` and
-    `openssl pkey -pubout` into a second tmpfs directory.
+    `openssl pkey -pubout` into its `pcr/`.
 - **Step 9:** `aios bootstrap ... --keys <dir>`.
 - **Steps 10 and 11:** unchanged. They use the tmpfs `/var/lib/sbctl`.
-- **New step after 11 (`seal-keys`):** `aios keys seal --from-sbctl /var/lib/sbctl --from-pcr <dir> --store $TOP/@persist/aios/keys/signing.luks`, passphrase on stdin. Then both
-  tmpfs mounts are unmounted.
+- **New step 12 (`seal-keys`):** `aios keys seal --from /run/aios-install/keys --store $TOP/@persist/aios/keys/signing.luks`, passphrase on stdin (the tmpfs holds `sbctl/`,
+  bound at `/var/lib/sbctl`, and `pcr/`). The installer's cleanup unmounts both tmpfs
+  mounts.
 - **`@persist/var/lib/sbctl`** is no longer created.
 
 ### 3.6 Tests

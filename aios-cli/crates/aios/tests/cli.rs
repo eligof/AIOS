@@ -91,6 +91,7 @@ impl Machine {
             0o644,
         );
         fs::create_dir_all(m.path("top/@usr-gen-0001")).unwrap();
+        fs::create_dir_all(m.path("top/@gens")).unwrap();
         fs::create_dir_all(m.path("esp/EFI/Linux")).unwrap();
         // What an unlocked keystore holds: the fake tar extracts nothing.
         for key in [
@@ -437,10 +438,11 @@ fn rollback_needs_a_boot_entry() {
     assert_eq!(text(&out.stderr), "aios: no boot entry for gen-0007\n");
 }
 
-/// gen-7: both subvolumes, and a main UKI named `uki`.
+/// gen-7: a complete `@gens/0007`, and a main UKI named `uki`.
 fn gen_7(m: &Machine, uki: &str) {
-    fs::create_dir_all(m.path("top/@usr-gen-0007")).unwrap();
-    fs::create_dir_all(m.path("top/@etc-gen-0007")).unwrap();
+    for file in ["usr.erofs", "usr.verity"] {
+        m.write(&format!("top/@gens/0007/{file}"), "image", 0o644);
+    }
     m.write(&format!("esp/EFI/Linux/{uki}"), "uki", 0o644);
 }
 
@@ -468,7 +470,7 @@ fn gc_refuses_without_a_booted_generation() {
         "aios: cannot determine the booted generation; refusing to garbage-collect\n"
     );
     assert!(!m.calls().contains("delete"), "{}", m.calls());
-    assert!(m.path("top/@usr-gen-0007").is_dir());
+    assert!(m.path("top/@gens/0007/usr.erofs").is_file());
 }
 
 #[test]
@@ -498,14 +500,14 @@ fn rollback_refuses_a_bad_generation_without_dash_dash_force() {
 }
 
 #[test]
-fn rollback_needs_the_generation_s_subvolumes() {
+fn rollback_needs_the_generation_s_image() {
     let m = Machine::new();
     m.write("esp/EFI/Linux/aios-gen-0007-cachyos+3.efi", "uki", 0o644);
     let out = m.aios(&["rollback", "7"]);
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(
         text(&out.stderr),
-        "aios: gen-0007 is not installed: @usr-gen-0007 is missing\n"
+        "aios: gen-0007 is not installed: @gens/0007 is missing\n"
     );
     assert!(!m.calls().contains("bootctl"));
 }

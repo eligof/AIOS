@@ -1,6 +1,7 @@
 use super::{with_top, BootState};
-use crate::{btrfs, CommandRunner, ExecError, Layout};
-use aios_gen::{gc_select, list_complete, parse_subvol, Flavor, GenId};
+use crate::{btrfs, gens_fs, CommandRunner, ExecError, Layout};
+use aios_gen::{gc_select, Flavor, GenId};
+use std::collections::BTreeSet;
 use std::fs;
 
 /// Where gc runs, which decides the generation it must spare as booted.
@@ -13,27 +14,39 @@ pub enum GcMode {
     Bootstrap,
 }
 
-/// `aios gc`: mount the top level, delete old generations, unmount.
+/// `aios gc`: mount the top level, delete old and unbootable generations
+/// ([`gc_mounted`]), then every in-flight image (`@gens/.NNNN.tmp`) a failed or interrupted
+/// apply left: `aios gc` holds the exclusive lock, so no apply is building one (verified
+/// boot spec 2026-12-18 §4.2). Those deletes are not synced: an image that comes back after
+/// a power loss is deleted again. Unmount. Returns the deleted generations, ascending.
 pub fn gc(
     runner: &dyn CommandRunner,
     layout: &Layout,
     keep: usize,
 ) -> Result<Vec<GenId>, ExecError> {
     with_top(runner, layout, false, |top| {
-        gc_mounted(runner, top, keep, GcMode::Running)
+        let deleted = gc_mounted(runner, top, keep, GcMode::Running)?;
+        for gen in gens_fs::list_image_tmps(top)? {
+            btrfs::delete_recursive(runner, &top.image_tmp(gen))?;
+        }
+        Ok(deleted)
     })
 }
 
-/// Delete generations beyond the newest `keep`, never the booted one, the default (the
-/// `bootctl` override and the newest good one) or gen-1. Also delete every incomplete
-/// generation except the booted one: an `@usr-gen-N` without its `@etc-gen-N` or the other
-/// way round, and UKIs without both. None of them can boot, so a UKI of one never counts as
-/// the newest good one either. A generation's UKIs go first, and the ESP directory is
-/// fsynced before its subvolumes are deleted, so no UKI outlives them even after a power
-/// loss; a `btrfs filesystem sync` makes the deletes durable. Needs the top level mounted.
-/// Returns every generation something was deleted of, ascending. In [`GcMode::Running`]
-/// it refuses when the booted generation is unknown, and in [`GcMode::Bootstrap`] there
-/// is none to spare.
+/// Delete generations (`@gens/NNNN`) beyond the newest `keep`, never the booted one, the
+/// default (the `bootctl` override and the newest good one) or gen-1. Also delete every
+/// generation that can't boot, except the booted one (verified boot spec 2026-12-18 §4.4):
+/// an incomplete `@gens/NNNN` ([`gens_fs::check_gen`]), a complete one without a main UKI
+/// on the ESP, and UKIs whose generation is not complete. A UKI of an incomplete generation
+/// never counts as the newest good one either. In-flight images (`@gens/.NNNN.tmp`) are
+/// never touched: apply's `esp-space` step runs this while its own image is one. A
+/// generation's UKIs go first, and the ESP directory is fsynced before `@gens/NNNN` is
+/// deleted, so no UKI outlives its generation even after a power loss; a `btrfs filesystem
+/// sync` makes the deletes durable. A symlink or anything else that is not a subvolume at a
+/// generation's name fails the delete ([`btrfs::delete_recursive`]). Needs the top level
+/// mounted. Returns every generation something was deleted of, ascending. In
+/// [`GcMode::Running`] it refuses when the booted generation is unknown, and in
+/// [`GcMode::Bootstrap`] there is none to spare.
 pub fn gc_mounted(
     runner: &dyn CommandRunner,
     layout: &Layout,
@@ -47,8 +60,14 @@ pub fn gc_mounted(
         })?),
         GcMode::Bootstrap => None,
     };
-    let names = btrfs::list_names(&layout.top)?;
-    let complete = list_complete(&names);
+    let names = gens_fs::list_gen_names(layout)?;
+    let complete = gens_fs::list_gens(runner, layout)?;
+    let mains: BTreeSet<GenId> = state
+        .ukis
+        .iter()
+        .filter(|u| u.name.flavor == Flavor::Main)
+        .map(|u| u.name.gen)
+        .collect();
     let newest = state
         .ukis
         .iter()
@@ -61,12 +80,13 @@ pub fn gc_mounted(
         .flatten()
         .collect();
     let mut doomed = gc_select(&complete, keep, &protected);
-    let incomplete = names
+    let unbootable = names
         .iter()
-        .filter_map(|name| parse_subvol(name).map(|(_, gen)| gen))
+        .copied()
         .chain(state.ukis.iter().map(|u| u.name.gen))
-        .filter(|gen| !complete.contains(gen) && Some(*gen) != booted);
-    doomed.extend(incomplete);
+        .filter(|gen| !(complete.contains(gen) && mains.contains(gen)))
+        .filter(|gen| Some(*gen) != booted);
+    doomed.extend(unbootable);
     doomed.sort();
     doomed.dedup();
     for gen in &doomed {
@@ -78,9 +98,7 @@ pub fn gc_mounted(
         if !ukis.is_empty() {
             runner.sync_dir(&layout.uki_dir())?;
         }
-        for subvol in [gen.usr_subvol(), gen.etc_subvol()] {
-            btrfs::delete_recursive(runner, &layout.subvol(&subvol))?;
-        }
+        btrfs::delete_recursive(runner, &layout.gen_dir(*gen))?;
     }
     if !doomed.is_empty() {
         btrfs::filesystem_sync(runner, &layout.top)?;

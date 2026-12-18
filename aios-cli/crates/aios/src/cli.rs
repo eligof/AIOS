@@ -33,7 +33,7 @@ pub enum Command {
         #[command(subcommand)]
         command: GenCommand,
     },
-    /// Boot generation N at the next reboot (no snapshot is touched)
+    /// Boot generation N at the next reboot (no generation is touched)
     Rollback {
         /// Generation number, e.g. 7 or 0007
         #[arg(value_parser = clap::value_parser!(u32).range(1..=9999))]

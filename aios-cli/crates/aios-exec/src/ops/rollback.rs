@@ -1,14 +1,13 @@
 use super::{read_ukis, with_top};
-use crate::{run_ok, Cmd, CommandRunner, ExecError, Layout};
+use crate::{gens_fs, run_ok, Cmd, CommandRunner, ExecError, Layout};
 use aios_gen::{Flavor, GenId, UkiName};
-use std::fs;
-use std::io::ErrorKind;
 
 /// Make generation `gen` the default boot entry (`bootctl set-default`, spec §4.2). Needs
 /// its main-kernel UKI on the ESP, not marked bad (its boot counter ran out) unless
-/// `force`, and both of its subvolumes, which are checked with the top level mounted
-/// read-only: each must be a subvolume itself, not a symlink to one or a plain directory.
-/// Returns the entry id. No subvolume is touched.
+/// `force`, and a complete `@gens/NNNN`, checked with the top level mounted read-only
+/// ([`gens_fs::check_gen`]; verified boot spec 2026-12-18 §4.4): no symlink and nothing but
+/// a subvolume holding both image files as regular files, as the initrd requires. Returns
+/// the entry id. Nothing in `@gens` is touched.
 pub fn rollback(
     runner: &dyn CommandRunner,
     layout: &Layout,
@@ -30,20 +29,8 @@ pub fn rollback(
         )));
     }
     with_top(runner, layout, true, |top| {
-        for name in [gen.usr_subvol(), gen.etc_subvol()] {
-            let path = top.subvol(&name);
-            let problem = match fs::symlink_metadata(&path) {
-                Ok(meta) if meta.file_type().is_symlink() => "is a symlink, not a subvolume",
-                Ok(meta) if !runner.is_subvolume_root(&meta) => "is not a subvolume",
-                Ok(_) => continue,
-                Err(e) if e.kind() == ErrorKind::NotFound => "is missing",
-                Err(e) => return Err(ExecError::io(&path, e)),
-            };
-            return Err(ExecError(format!(
-                "gen-{gen} is not installed: {name} {problem}"
-            )));
-        }
-        Ok(())
+        gens_fs::check_gen(runner, top, gen)
+            .map_err(|problem| ExecError(format!("gen-{gen} is not installed: {problem}")))
     })?;
     run_ok(runner, &Cmd::new("bootctl").args(["set-default", &entry]))?;
     Ok(entry)

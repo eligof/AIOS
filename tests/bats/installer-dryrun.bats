@@ -97,7 +97,7 @@ keyring() {
     printf 'pub:f:3072:1:%s:1628554460:::m:::scSC::::::23::0:\nfpr:::::::::%s:\nuid:f::::1691645607::05DE::CachyOS <admin@cachyos.org>::::::::::0:\n' \
         "${1: -16}" "$1" >"$FAKE_SYS/gpg.out"
     # The aios-local key, which the live ISO's aios-base ships (spec 2026-12-18 §2.3).
-    printf 'pub:f:255:22:%s:1765000000:::u:::scSC::::::ed25519:::0:\nfpr:::::::::%s:\nuid:u::::1765000000::11AA::AIOS local repository <repo@aios.invalid>::::::::::0:\n' \
+    printf 'pub:f:384:19:%s:1765000000:::u:::scSC::::::nistp384:::0:\nfpr:::::::::%s:\nuid:u::::1765000000::11AA::AIOS local repository <repo@aios.invalid>::::::::::0:\n' \
         "${REPO: -16}" "$REPO" >"$FAKE_SYS/gpg.repo@aios.invalid.out"
 }
 

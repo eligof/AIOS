@@ -33,6 +33,7 @@ install = ["zsh"]
 enable = ["NetworkManager"]
 
 [files]
+"/etc/pacman.conf" = { source = "files/pacman.conf" }
 "/etc/nftables.conf" = { source = "files/nftables.conf", mode = "0600" }
 
 [persist]
@@ -46,6 +47,11 @@ shell = "/usr/bin/zsh"
 [users.eli.home]
 ".zshrc" = "home/eli/zshrc"
 "#;
+
+/// The manifest's `files/pacman.conf`: every repo signed, the local one's database too.
+const PACMAN_CONF: &str = "[options]\nDBPath = /usr/lib/pacman/\n\
+                           [aios-local]\nSigLevel = Required DatabaseRequired\n\
+                           Server = file:///persist/aios/repo\n";
 
 /// Answers for the commands `aios plan` and `aios passwd` run.
 const RESPOND: &str = r#"[
@@ -68,6 +74,7 @@ impl Machine {
         m.write("config/manifest.toml", MANIFEST, 0o644);
         // Sentinel is on by default, and the manifest then needs its rule directory.
         fs::create_dir_all(m.path("config/sentinel/rules")).unwrap();
+        m.write("config/files/pacman.conf", PACMAN_CONF, 0o644);
         m.write("config/files/nftables.conf", "flush ruleset\n", 0o644);
         m.write("config/home/eli/zshrc", "# zshrc\n", 0o644);
         m.write("secrets/passwd/eli", "$y$j9T$salt$hash\n", 0o600);
@@ -284,6 +291,7 @@ impl Machine {
         self.write(&format!("{config}/manifest.toml"), MANIFEST, 0o644);
         fs::create_dir_all(self.path(&format!("{config}/sentinel/rules"))).unwrap();
         self.write(&format!("{config}/custom.toml"), custom, 0o644);
+        self.write(&format!("{config}/files/pacman.conf"), PACMAN_CONF, 0o644);
         self.write(
             &format!("{config}/files/nftables.conf"),
             "flush ruleset\n",

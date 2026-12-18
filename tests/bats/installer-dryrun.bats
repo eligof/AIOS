@@ -52,6 +52,7 @@ HOSTNAME=aios-e2e
 USERNAME=tester
 USER_PASSWORD=e2e-user-pass
 LUKS_PASSPHRASE=e2e-luks-passphrase
+SIGNING_PASSPHRASE=e2e-signing-passphrase
 TIMEZONE=UTC
 WIPE=yes
 EXTRA_CMDLINE=console=ttyS0,115200
@@ -172,19 +173,26 @@ write /mnt/aios-top/@persist/aios/secrets/passwd/tester 0600
 cp -a $(quote_cmd "$LIVE_REPO") /mnt/aios-top/@persist/aios/repo
 mkdir -p /efi
 mount -o umask=0077 $p1 /efi
-install -d -m 0700 /mnt/aios-top/@persist/var/lib/sbctl
+mkdir -p /run/aios-install/keys
+mount -t tmpfs -o mode=0700,size=16m tmpfs /run/aios-install/keys
+install -d -m 0700 /run/aios-install/keys/sbctl /run/aios-install/keys/pcr
 mkdir -p /var/lib/sbctl
-mount --bind /mnt/aios-top/@persist/var/lib/sbctl /var/lib/sbctl
+mount --bind /run/aios-install/keys/sbctl /var/lib/sbctl
 sbctl create-keys
-aios bootstrap --target /mnt/aios-top --esp /efi --manifest /mnt/aios-top/@persist/aios/config/manifest.toml --luks-uuid 00000000-0000-0000-0000-000000000000
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out /run/aios-install/keys/pcr/tpm2-pcr-private-key.pem
+openssl pkey -in /run/aios-install/keys/pcr/tpm2-pcr-private-key.pem -pubout -out /run/aios-install/keys/pcr/tpm2-pcr-public-key.pem
+aios bootstrap --target /mnt/aios-top --esp /efi --manifest /mnt/aios-top/@persist/aios/config/manifest.toml --luks-uuid 00000000-0000-0000-0000-000000000000 --keys /run/aios-install/keys
 bootctl install --esp-path=/efi
 write /efi/loader/loader.conf
 sbctl sign -s /efi/EFI/systemd/systemd-bootx64.efi
 sbctl sign -s /efi/EFI/BOOT/BOOTX64.EFI
 sbctl enroll-keys --microsoft
+install -d -m 0700 /mnt/aios-top/@persist/aios/keys
+aios keys seal --from /run/aios-install/keys --store /mnt/aios-top/@persist/aios/keys/signing.luks <secret
 install -d -m 0700 /mnt/aios-top/@persist/var/lib/usbguard
 write /mnt/aios-top/@persist/var/lib/usbguard/rules.conf 0600
 umount -R /var/lib/sbctl
+umount -R /run/aios-install/keys
 umount -R /efi
 umount -R /mnt/aios-top
 cryptsetup close aios
@@ -196,7 +204,7 @@ golden_auto() {
     echo systemctl reboot
 }
 
-@test "an unattended install runs the 13 steps' commands in order" {
+@test "an unattended install runs the 14 steps' commands in order" {
     install_dry --config "$T/install.conf"
 
     [ "$status" -eq 0 ]
@@ -265,6 +273,7 @@ golden_auto() {
 mountpoint -q -- /mnt/aios-top
 mountpoint -q -- /efi
 mountpoint -q -- /var/lib/sbctl
+mountpoint -q -- /run/aios-install/keys
 lsblk -ndro TYPE /dev/vda
 findmnt -nro SOURCE /run/archiso/bootmnt
 lsblk -nrso NAME,TYPE /dev/sr0
@@ -289,13 +298,16 @@ EOF
 @test "the log names each step, ends with the summary and never shows a secret" {
     install_dry --config "$T/install.conf"
 
-    for n in $(seq 1 13); do
-        grep -q "^aios-install: step $n/13: " <<<"$LOG" || { echo "no step $n"; return 1; }
+    for n in $(seq 1 14); do
+        grep -q "^aios-install: step $n/14: " <<<"$LOG" || { echo "no step $n"; return 1; }
     done
+    grep -q "^aios-install: step 12/14: seal-keys$" <<<"$LOG"
     [[ "$LOG" == *"installation complete: /dev/vda holds AIOS generation 1 for tester@aios-e2e"* ]]
     [[ "$LOG" == *"Secure Boot keys are enrolled"* ]]
     [[ "$LOG$output" != *e2e-user-pass* ]]
     [[ "$LOG$output" != *e2e-luks-passphrase* ]]
+    [[ "$LOG$output" != *e2e-signing-passphrase* ]]
+    [[ "$LOG" == *"keep the signing passphrase"* ]]
 }
 
 @test "on a CPU without x86-64-v3 the stripped pacman.conf is written too" {
@@ -332,7 +344,8 @@ EOF
     [ "$status" -eq 1 ]
     [[ "$LOG" == *"step 9 (bootstrap) failed (exit 1)"* ]]
     [ "$(sed -n '/^aios bootstrap /,$p' <<<"$DRY" | tail -n +2)" = "$(printf '%s\n' \
-        'umount -R /var/lib/sbctl' 'umount -R /efi' 'umount -R /mnt/aios-top' 'cryptsetup close aios')" ]
+        'umount -R /var/lib/sbctl' 'umount -R /run/aios-install/keys' 'umount -R /efi' \
+        'umount -R /mnt/aios-top' 'cryptsetup close aios')" ]
 }
 
 @test "the cleanup also unmounts what else is mounted from the mapping, deepest first" {
@@ -344,7 +357,7 @@ EOF
     install_dry --config "$T/install.conf"
 
     [ "$status" -eq 1 ]
-    [ "$(sed -n '/^aios bootstrap /,$p' <<<"$DRY" | tail -n +5)" = "$(printf '%s\n' \
+    [ "$(sed -n '/^aios bootstrap /,$p' <<<"$DRY" | tail -n +6)" = "$(printf '%s\n' \
         'umount -R /run/aios/top/@persist/x' 'umount -R /mnt/aios-top/@home' 'umount -R /mnt/aios-top' \
         'cryptsetup close aios')" ]
 }
@@ -516,7 +529,7 @@ EOF
     install_dry --auto
 
     [ "$status" -eq 1 ]
-    [[ "$LOG" == *"AIOS is installed on the disk; only the end of step 13 failed: reboot by hand"* ]]
+    [[ "$LOG" == *"AIOS is installed on the disk; only the end of step 14 failed: reboot by hand"* ]]
     [[ "$LOG" != *"undefined state"* ]]
 }
 
@@ -541,6 +554,9 @@ EOF
     # The LUKS passphrase is gone once step 4 used it.
     grep -q '\[LUKS_PASSPHRASE\]="e2e-luks-passphrase"' "$PROBE.4"
     run ! grep -q -e LUKS_PASSPHRASE -e e2e-luks-passphrase "$PROBE.5"
+    # The signing passphrase is gone once step 12 sealed the keys with it.
+    grep -q '\[SIGNING_PASSPHRASE\]="e2e-signing-passphrase"' "$PROBE.12"
+    run ! grep -q -e SIGNING_PASSPHRASE -e e2e-signing-passphrase "$PROBE.13"
 }
 
 @test "aios-install refuses to run under xtrace, which would print the passwords" {
@@ -610,7 +626,8 @@ EOF
 }
 
 @test "interactive mode asks for each value and needs the disk path typed back" {
-    answers=$'/dev/vda\naios-e2e\ntester\ne2e-user-pass\ne2e-user-pass\ne2e-luks-passphrase\ne2e-luks-passphrase\nUTC\n'
+    answers=$'/dev/vda\naios-e2e\ntester\ne2e-user-pass\ne2e-user-pass\ne2e-luks-passphrase\ne2e-luks-passphrase\n'
+    answers+=$'e2e-signing-passphrase\ne2e-signing-passphrase\nUTC\n'
 
     run --separate-stderr "$SCRIPT" <<<"${answers}/dev/vda"
     [ "$status" -eq 0 ]

@@ -60,11 +60,15 @@ DEFAULTS=${AIOS_DEFAULTS:-/usr/share/aios/defaults/manifest}
 LIVE_REPO=${AIOS_LIVE_REPO:-/opt/aios-repo}
 TOP=/mnt/aios-top
 # The ESP is mounted where the installed system mounts it, so the paths `sbctl sign -s` saves
-# in the sbctl database (kept in @persist) are also right on the installed system.
+# in the sbctl database (sealed into the keystore in step 12) are also right on the installed
+# system.
 ESP=/efi
+# The signing keys while the install makes and uses them: a tmpfs, sealed into the keystore in
+# step 12 (spec 2026-12-18 §3.5); never on a disk in the clear.
+KEYS=/run/aios-install/keys
 TOOLS=(wipefs sgdisk blockdev udevadm mkfs.fat cryptsetup systemd-cryptenroll mkfs.btrfs btrfs
     mount umount mountpoint lsblk findmnt env git mkpasswd gpg sbctl aios bootctl usbguard curl install
-    cp mv chown chmod)
+    cp mv chown chmod openssl)
 
 usage() {
     sed -n '2,8s/^# \{0,1\}//p' "$0"
@@ -107,6 +111,8 @@ prompt_config() {
     ask USERNAME "User name"
     ask_secret USER_PASSWORD "Password for ${CFG[USERNAME]}"
     ask_secret LUKS_PASSPHRASE "Disk encryption passphrase (at least 8 characters)"
+    ask_secret SIGNING_PASSPHRASE \
+        "Signing passphrase for the Secure Boot keys (at least 8 characters, not the disk passphrase)"
     ask TIMEZONE "Time zone [UTC]"
 }
 
@@ -136,6 +142,7 @@ summary() {
         log "Secure Boot keys are NOT enrolled: put the firmware in Setup Mode, boot AIOS, then run: run0 aios secureboot enroll"
     fi
     log "once Secure Boot is on, bind the disk to the TPM: run0 aios tpm enroll"
+    log "keep the signing passphrase: aios apply, aios secureboot enroll and aios tpm enroll ask for it"
 }
 
 main() {
@@ -184,7 +191,7 @@ main() {
     ! luks_is_open || die "the LUKS mapping aios is already open (cryptsetup close aios)"
     dry_run || ((EUID == 0)) || die "aios-install must run as root"
     require_tools
-    require_unmounted "$TOP" "$ESP" /var/lib/sbctl
+    require_unmounted "$TOP" "$ESP" /var/lib/sbctl "$KEYS"
     DISK=$(readlink -f -- "${CFG[DISK]}")
     validate_disk "$DISK" || die "unusable disk $DISK"
     ESP_PART=$(part_path "$DISK" 1)
@@ -303,14 +310,23 @@ main() {
     mount_tracked -o umask=0077 "$ESP_PART" "$ESP"
 
     step 8 secureboot-keys
-    run_cmd install -d -m 0700 "$TOP/@persist/var/lib/sbctl"
+    # The Secure Boot keys and the PCR policy key (spec 2026-12-18 §3.5, code scanning alert
+    # #67) are made in a tmpfs; step 12 seals them into the keystore, and the cleanup
+    # unmounts the tmpfs. sbctl finds its keys through the bind at /var/lib/sbctl.
+    run_cmd mkdir -p "$KEYS"
+    mount_tracked -t tmpfs -o mode=0700,size=16m tmpfs "$KEYS"
+    run_cmd install -d -m 0700 "$KEYS/sbctl" "$KEYS/pcr"
     run_cmd mkdir -p /var/lib/sbctl
-    mount_tracked --bind "$TOP/@persist/var/lib/sbctl" /var/lib/sbctl
+    mount_tracked --bind "$KEYS/sbctl" /var/lib/sbctl
     run_cmd sbctl create-keys
+    run_cmd openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 \
+        -out "$KEYS/pcr/tpm2-pcr-private-key.pem"
+    run_cmd openssl pkey -in "$KEYS/pcr/tpm2-pcr-private-key.pem" -pubout \
+        -out "$KEYS/pcr/tpm2-pcr-public-key.pem"
 
     step 9 bootstrap
     run_cmd aios bootstrap --target "$TOP" --esp "$ESP" --manifest "$config_dir/manifest.toml" \
-        --luks-uuid "$LUKS_UUID"
+        --luks-uuid "$LUKS_UUID" --keys "$KEYS"
 
     step 10 bootloader
     run_cmd bootctl install --esp-path="$ESP"
@@ -332,11 +348,19 @@ main() {
         log "the firmware is not in Secure Boot Setup Mode; keys are not enrolled"
     fi
 
-    step 12 usbguard
+    step 12 seal-keys
+    # Seal the keys (with the systemd-boot paths sbctl saved in step 10) into the keystore:
+    # from here on they exist only locked by the signing passphrase.
+    run_cmd install -d -m 0700 "$TOP/@persist/aios/keys"
+    run_stdin "${CFG[SIGNING_PASSPHRASE]}" aios keys seal --from "$KEYS" \
+        --store "$TOP/@persist/aios/keys/signing.luks"
+    unset 'CFG[SIGNING_PASSPHRASE]'
+
+    step 13 usbguard
     run_cmd install -d -m 0700 "$TOP/@persist/var/lib/usbguard"
     printf '%s\n' "$USBGUARD_RULES" | run_write "$TOP/@persist/var/lib/usbguard/rules.conf" 0600
 
-    step 13 finish
+    step 14 finish
     cleanup
     AIOS_INSTALLED=1
     summary

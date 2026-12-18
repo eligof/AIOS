@@ -68,7 +68,7 @@ pub struct ApplyOutcome {
 }
 
 /// Build the next generation. On error or panic, the candidate tree is unmounted, every
-/// candidate subvolume and the half-built image are deleted and the top level is unmounted
+/// candidate subvolume and the uncommitted image are deleted and the top level is unmounted
 /// (best effort, logged to stderr; see `Run::cleanup`).
 pub fn apply(ctx: &ApplyCtx) -> Result<ApplyOutcome, StepError> {
     let mut run = Run {
@@ -79,6 +79,7 @@ pub fn apply(ctx: &ApplyCtx) -> Result<ApplyOutcome, StepError> {
         cand_mounted: false,
         candidates: false,
         image_tmp: false,
+        gen_dir: false,
         usrhash: None,
         ukis: Vec::new(),
         esp_tmp: Vec::new(),
@@ -119,6 +120,10 @@ struct Run<'a> {
     /// `@gens/.NNNN.tmp` is this run's to delete: the `image` step created it, and finalize
     /// has not renamed it into place.
     image_tmp: bool,
+    /// `@gens/NNNN` is this run's to delete: finalize renamed the image into place, but the
+    /// main UKI is not installed, so it would never boot (verified boot spec 2026-12-18
+    /// §4.2).
+    gen_dir: bool,
     /// The root hash of the image's dm-verity tree, from `image`, for the UKI cmdline
     /// (`aios.usrhash=`; verified boot spec 2026-12-18 §4.2).
     usrhash: Option<String>,
@@ -201,8 +206,9 @@ impl Run<'_> {
 
     /// Undo everything that is not finalized. Errors are logged, not returned. While the
     /// candidate tree is still mounted (its unmount failed), its subvolumes are kept:
-    /// `aios-root.service` deletes them at the next boot. The half-built image is never
-    /// mounted, so it goes either way.
+    /// `aios-root.service` deletes them at the next boot. The image is never mounted, so it
+    /// goes either way, whether still half-built (`.NNNN.tmp`) or renamed into place
+    /// without its main UKI.
     fn cleanup(&mut self) {
         eprintln!("aios: {}", Step::Cleanup);
         let (runner, l) = (self.ctx.runner, self.ctx.layout);
@@ -238,6 +244,10 @@ impl Run<'_> {
         if self.image_tmp {
             let tmp = l.image_tmp(self.gen);
             report(&self.gen.image_tmp(), btrfs::delete_recursive(runner, &tmp));
+        }
+        if self.gen_dir {
+            let dir = l.gen_dir(self.gen);
+            report(&self.gen.gens_dir(), btrfs::delete_recursive(runner, &dir));
         }
         for tmp in &self.esp_tmp {
             match fs::remove_file(tmp) {

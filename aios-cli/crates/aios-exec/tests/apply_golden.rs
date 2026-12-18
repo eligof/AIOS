@@ -58,11 +58,14 @@ sbctl sign {cand}/var/tmp/aios/aios-gen-0008-lts.efi
 umount {sbctl}
 df --output=avail -B1 {esp}
 umount -R {cand}
-btrfs property set -ts {top}/@usr-cand ro true
-btrfs property set -ts {top}/@etc-cand ro true
+btrfs property set -ts {top}/@gens/.0008.tmp ro true
 btrfs filesystem sync {top}
 fsync {esp}/EFI/Linux
 bootctl set-default ''
+btrfs subvolume show {top}/@usr-cand
+btrfs subvolume delete --recursive {top}/@usr-cand
+btrfs subvolume show {top}/@etc-cand
+btrfs subvolume delete --recursive {top}/@etc-cand
 btrfs subvolume show {top}/@root-cand
 btrfs subvolume delete --recursive {top}/@root-cand
 umount {top}
@@ -112,10 +115,13 @@ sbctl sign {cand}/var/tmp/aios/aios-gen-0001-lts.efi
 umount {sbctl}
 df --output=avail -B1 {esp}
 umount -R {cand}
-btrfs property set -ts {top}/@usr-cand ro true
-btrfs property set -ts {top}/@etc-cand ro true
+btrfs property set -ts {top}/@gens/.0001.tmp ro true
 btrfs filesystem sync {top}
 fsync {esp}/EFI/Linux
+btrfs subvolume show {top}/@usr-cand
+btrfs subvolume delete --recursive {top}/@usr-cand
+btrfs subvolume show {top}/@etc-cand
+btrfs subvolume delete --recursive {top}/@etc-cand
 btrfs subvolume show {top}/@root-cand
 btrfs subvolume delete --recursive {top}/@root-cand
 ";
@@ -159,11 +165,21 @@ fn names(dir: &Path) -> Vec<String> {
     names
 }
 
-/// At `btrfs filesystem sync TOP`: the subvolumes have their generation names, and the
-/// UKIs are still `.tmp` copies.
+/// At `btrfs property set -ts {top}/@gens/.0008.tmp ro true`: the image is still under its
+/// `.tmp` name, so it is read-only before it is a generation.
+fn at_set_readonly(argv: &[&str]) {
+    let tmp = Path::new(argv[4]);
+    assert!(tmp.ends_with("@gens/.0008.tmp"), "{argv:?}");
+    assert!(tmp.is_dir());
+    assert!(!tmp.with_file_name("0008").exists());
+}
+
+/// At `btrfs filesystem sync TOP`: the image has its generation name, and the UKIs are
+/// still `.tmp` copies.
 fn at_btrfs_sync(argv: &[&str]) {
     let top = Path::new(argv[3]);
-    assert!(top.join("@usr-gen-0008").is_dir() && top.join("@etc-gen-0008").is_dir());
+    assert!(top.join("@gens/0008/generation.toml").is_file());
+    assert!(!top.join("@gens/.0008.tmp").exists());
     let esp = names(&top.with_file_name("esp/EFI/Linux"));
     assert!(
         esp.contains(&"aios-gen-0008-cachyos+3.efi.tmp".to_string()),
@@ -185,21 +201,23 @@ fn at_esp_fsync(argv: &[&str]) {
 }
 
 #[test]
-fn subvolumes_are_synced_before_ukis_get_their_names_and_those_before_bootctl() {
+fn the_generation_is_synced_before_ukis_get_their_names_and_those_before_bootctl() {
     let mut fx = Fixture::booted();
     fx.runner
+        .on_success(&["btrfs", "property", "set"], at_set_readonly)
         .on_success(&["btrfs", "filesystem", "sync"], at_btrfs_sync)
         .on_success(&["fsync"], at_esp_fsync);
     fx.run().unwrap();
     let tail: Vec<String> = fx
-        .calls_after("btrfs property set -ts {top}/@etc-cand")
+        .calls_after("umount -R {cand}")
         .into_iter()
-        .take(3)
+        .take(4)
         .collect();
     assert_eq!(
         tail,
         fx.expand(
             "
+            btrfs property set -ts {top}/@gens/.0008.tmp ro true
             btrfs filesystem sync {top}
             fsync {esp}/EFI/Linux
             bootctl set-default ''
@@ -208,16 +226,64 @@ fn subvolumes_are_synced_before_ukis_get_their_names_and_those_before_bootctl() 
     );
 }
 
+/// What cleanup does once finalize renamed the image to `@gens/0008` but before the main
+/// UKI is installed: that generation would never boot, so it goes with the candidates.
+const CLEANUP_RENAMED: &str = "
+btrfs subvolume show {top}/@usr-cand
+btrfs subvolume delete --recursive {top}/@usr-cand
+btrfs subvolume show {top}/@etc-cand
+btrfs subvolume delete --recursive {top}/@etc-cand
+btrfs subvolume show {top}/@root-cand
+btrfs subvolume delete --recursive {top}/@root-cand
+btrfs subvolume show {top}/@gens/0008
+btrfs subvolume delete --recursive {top}/@gens/0008
+umount {top}
+";
+
 #[test]
-fn a_failed_btrfs_sync_installs_no_uki() {
+fn a_failed_btrfs_sync_installs_no_uki_and_deletes_the_generation() {
     let mut fx = Fixture::booted();
     fx.runner.fail_on(&["btrfs", "filesystem", "sync"]);
     let err = fx.run().unwrap_err();
     assert_eq!(err.step, Step::Finalize);
     assert_eq!(
+        fx.calls_after("btrfs filesystem sync"),
+        fx.expand(CLEANUP_RENAMED)
+    );
+    assert_eq!(
         esp(&fx),
         ["aios-gen-0006-cachyos.efi", "aios-gen-0007-cachyos.efi"]
     );
+    let l = &fx.layout;
+    assert!(!l.gen_dir(aios_gen::GenId(8)).exists());
+    assert!(!l.image_tmp(aios_gen::GenId(8)).exists());
+    assert!(l.gen_dir(aios_gen::GenId(7)).is_dir());
+    fx.assert_no_candidates();
+}
+
+/// At `btrfs property set`, put a non-empty directory where the generation goes.
+fn take_the_generation_name(argv: &[&str]) {
+    let tmp = Path::new(argv[4]);
+    fs::create_dir_all(tmp.with_file_name("0008/x")).unwrap();
+}
+
+/// A rename that fails leaves the image under its `.tmp` name, and what is at `@gens/0008`
+/// was never this apply's.
+#[test]
+fn an_image_that_cannot_be_renamed_is_deleted_and_the_name_is_left_alone() {
+    let mut fx = Fixture::booted();
+    fx.runner
+        .on_success(&["btrfs", "property", "set"], take_the_generation_name);
+    let err = fx.run().unwrap_err();
+    assert_eq!(err.step, Step::Finalize);
+    assert!(err.detail.starts_with("rename "), "{}", err.detail);
+    let mut expected = fx.expand(CLEANUP_IMAGE);
+    expected.remove(0);
+    assert_eq!(fx.calls_after("btrfs property set"), expected);
+    let l = &fx.layout;
+    assert!(!l.image_tmp(aios_gen::GenId(8)).exists());
+    assert!(l.gen_dir(aios_gen::GenId(8)).join("x").is_dir());
+    assert!(!fx.calls().iter().any(|c| c.starts_with("btrfs filesystem")));
 }
 
 #[test]
@@ -225,8 +291,9 @@ fn the_new_generation_lands_on_disk_and_on_the_esp() {
     let fx = Fixture::booted();
     fx.run().unwrap();
     let l = &fx.layout;
-    assert!(l.subvol("@usr-gen-0008").is_dir());
-    assert!(l.subvol("@etc-gen-0008").is_dir());
+    let gen = aios_gen::GenId(8);
+    assert!(l.gen_dir(gen).join("generation.toml").is_file());
+    assert!(!l.image_tmp(gen).exists());
     fx.assert_no_candidates();
     assert_eq!(
         esp(&fx),
@@ -453,26 +520,31 @@ fn failures_after_the_main_uki_is_installed_are_warnings() {
         .fail_on(&["umount", &top]);
     let _daemon = fx.sentinel_daemon(common::SENTINEL_OK);
     let outcome = fx.run().unwrap();
-    let root_cand = fx.layout.subvol("@root-cand");
-    assert_eq!(
-        outcome.warnings,
-        [
-            "`bootctl set-default ''` exited with status 1: injected failure; \
+    let mut expected = vec![
+        "`bootctl set-default ''` exited with status 1: injected failure; \
              `bootctl set-default ''` makes gen-0008 the default"
-                .to_string(),
-            format!(
-                "`btrfs subvolume delete --recursive {}` exited with status 1: injected \
-                 failure; the next boot deletes @root-cand",
-                root_cand.display()
-            ),
-            format!("`umount {top}` exited with status 1: injected failure"),
-        ]
-    );
+            .to_string(),
+    ];
+    for name in ["@usr-cand", "@etc-cand", "@root-cand"] {
+        expected.push(format!(
+            "`btrfs subvolume delete --recursive {}` exited with status 1: injected \
+             failure; the next boot deletes {name}",
+            fx.layout.subvol(name).display()
+        ));
+    }
+    expected.push(format!(
+        "`umount {top}` exited with status 1: injected failure"
+    ));
+    assert_eq!(outcome.warnings, expected);
     assert_eq!(
         fx.calls_after("fsync"),
         fx.expand(
             "
             bootctl set-default ''
+            btrfs subvolume show {top}/@usr-cand
+            btrfs subvolume delete --recursive {top}/@usr-cand
+            btrfs subvolume show {top}/@etc-cand
+            btrfs subvolume delete --recursive {top}/@etc-cand
             btrfs subvolume show {top}/@root-cand
             btrfs subvolume delete --recursive {top}/@root-cand
             umount {top}
@@ -480,7 +552,7 @@ fn failures_after_the_main_uki_is_installed_are_warnings() {
         ),
         "no cleanup: gen-8 is installed"
     );
-    assert!(fx.layout.subvol("@usr-gen-0008").is_dir());
+    assert!(fx.layout.gen_dir(aios_gen::GenId(8)).is_dir());
     assert!(esp(&fx).contains(&"aios-gen-0008-cachyos+3.efi".to_string()));
 }
 
@@ -549,6 +621,12 @@ fn a_main_uki_that_cannot_be_installed_fails_finalize() {
     assert!(err.detail.starts_with("rename "), "{}", err.detail);
     assert!(!esp(&fx).iter().any(|name| name.ends_with(".tmp")));
     assert!(!fx.calls().iter().any(|c| c.starts_with("bootctl")));
+    assert_eq!(
+        fx.calls_after("btrfs filesystem sync"),
+        fx.expand(CLEANUP_RENAMED),
+        "gen-8 has no main UKI, so it would never boot"
+    );
+    assert!(!fx.layout.gen_dir(aios_gen::GenId(8)).exists());
 }
 
 #[test]
@@ -565,5 +643,7 @@ fn a_failed_finalize_deletes_the_candidates_and_esp_copies() {
         esp(&fx),
         ["aios-gen-0006-cachyos.efi", "aios-gen-0007-cachyos.efi"]
     );
-    assert!(!fx.layout.subvol("@usr-gen-0008").exists());
+    let l = &fx.layout;
+    assert!(!l.image_tmp(aios_gen::GenId(8)).exists());
+    assert!(!l.gen_dir(aios_gen::GenId(8)).exists());
 }

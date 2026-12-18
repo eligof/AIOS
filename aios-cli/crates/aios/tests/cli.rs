@@ -664,7 +664,8 @@ fn apply_builds_gen_2_and_reports_post_commit_failures_as_warnings() {
         "{}",
         text(&out.stdout)
     );
-    assert!(m.path("top/@usr-gen-0002").is_dir() && m.path("top/@etc-gen-0002").is_dir());
+    assert!(m.path("top/@gens/0002/generation.toml").is_file());
+    assert!(!m.path("top/@gens/.0002.tmp").exists());
     assert!(m
         .path("esp/EFI/Linux/aios-gen-0002-cachyos+3.efi")
         .is_file());
@@ -673,7 +674,9 @@ fn apply_builds_gen_2_and_reports_post_commit_failures_as_warnings() {
         cmdline.ends_with(&format!(" aios.usrhash={USRHASH}\n")),
         "{cmdline}"
     );
-    assert!(!m.path("top/@root-cand").exists());
+    for name in ["@usr-cand", "@etc-cand", "@root-cand"] {
+        assert!(!m.path(&format!("top/{name}")).exists(), "{name}");
+    }
 }
 
 /// aios sets its own umask (022), so what it creates never inherits a caller's looser one.

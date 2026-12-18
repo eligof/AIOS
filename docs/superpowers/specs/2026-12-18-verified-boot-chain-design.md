@@ -44,11 +44,19 @@ an apply that root watches.
 ### 2.1 The build key
 
 - **Where:** `make repo-key` creates the repo signing key on the build host. It is an
-  ed25519 GPG key with uid `AIOS local repository <repo@aios.invalid>` and no passphrase,
+  ECDSA P-384 GPG key (signing with SHA-384) with uid `AIOS local repository
+  <repo@aios.invalid>` and no passphrase,
   kept in its own GnuPG home: `AIOS_REPO_GNUPGHOME`, default
   `~/.local/share/aios/repo-gnupg`, mode 0700.
 - **Reuse:** if the home holds exactly one secret key, `make repo-key` reuses it. If it
-  holds more than one, that is an error.
+  holds more than one, or its key is not ECDSA P-384, that is an error: the key is never
+  rotated behind the developer's back.
+- **Algorithm** (code scanning alert #72): NSA advisory PP-26-4956 (December 2026) flags
+  EdDSA and the elliptic curves other than P-384 and P-521, so the key is P-384, not
+  ed25519. Like every classical signature it would fall to a quantum computer running
+  Shor's algorithm. pacman verifies through GnuPG, which has no post-quantum OpenPGP
+  signature yet (RFC 9980's ML-DSA composites; GnuPG plans them for 2027). The move to
+  ML-DSA is a follow-up for when pacman's GnuPG can verify it.
 - **Why not under `build/`:** installed systems trust its fingerprint, so a clean build
   must not rotate it.
 - **Never on an installed system:** only the public key ships.

@@ -176,32 +176,141 @@ impl StoreRead {
     }
 }
 
+/// The most records one `ListAlerts` reply carries: the newest that match
+/// (code scanning alert #71). A bigger or missing `limit` gets this many.
+pub const MAX_LIST_ALERTS: usize = 1000;
+
+/// `ListAlerts`' filter, from its parameters.
+struct ListQuery<'a> {
+    min: u8,
+    since: &'a str,
+    /// How many of the newest matches to keep, at most [`MAX_LIST_ALERTS`].
+    limit: usize,
+}
+
+impl ListQuery<'_> {
+    fn of(params: &serde_json::Value) -> ListQuery<'_> {
+        ListQuery {
+            min: params
+                .get("minSeverity")
+                .and_then(|s| s.as_str())
+                .map(severity_rank)
+                .unwrap_or(0),
+            since: params.get("since").and_then(|s| s.as_str()).unwrap_or(""),
+            limit: params
+                .get("limit")
+                .and_then(|l| l.as_u64())
+                .map_or(MAX_LIST_ALERTS, |l| {
+                    usize::try_from(l).map_or(MAX_LIST_ALERTS, |l| l.min(MAX_LIST_ALERTS))
+                }),
+        }
+    }
+
+    fn keeps(&self, a: &Alert) -> bool {
+        severity_rank(&a.severity) >= self.min
+            && (self.since.is_empty() || a.ts.as_str() >= self.since)
+    }
+}
+
+/// Held while a read method walks the store (code scanning alert #71): one
+/// walk at a time, whatever the number of connections, so what the read
+/// methods hold in memory is that of one walk -- [`MAX_LIST_ALERTS`]
+/// records at most.
+static STORE_WALK: Mutex<()> = Mutex::new(());
+
 /// What a read method needs, copied under the daemon lock; the store is
-/// read and verified by [`ReadSource::view`], after it is released.
+/// read and verified by [`ReadSource::view_for`], after it is released.
 pub struct ReadSource {
     pub status: Option<crate::status::Status>,
     pub quarantines: Vec<serde_json::Value>,
     pub store: Option<Result<crate::alert::Snapshot, String>>,
-    pub verify: bool,
 }
 
 impl ReadSource {
-    /// Read (and walk) the store's snapshot: the slow part, lock-free.
-    pub fn view(self) -> ReadView {
-        let pruned = matches!(&self.store, Some(Ok(s)) if s.pruned);
-        let read = self
-            .store
-            .map(|s| s.and_then(|s| s.read_all().map_err(|e| e.to_string())));
-        let chain = match (&read, self.verify) {
-            (Some(Ok(all)), true) => {
-                crate::alert::verify_chain(all, pruned).map_err(|e| e.to_string())
+    /// Walk the store's snapshot for `method`: the slow part, lock-free. The
+    /// walk hands over one record at a time and keeps only what the method
+    /// answers with (code scanning alert #71): `ListAlerts` the newest
+    /// matches, `GetAlert` its record, `VerifyChain` a count.
+    pub fn view_for(self, method: &str, params: &serde_json::Value) -> ReadView {
+        use std::ops::ControlFlow::{Break, Continue};
+        let mut view = ReadView {
+            status: self.status,
+            quarantines: self.quarantines,
+            ..ReadView::default()
+        };
+        let snap = match self.store {
+            None => return view,
+            Some(Err(e)) => {
+                if method == "VerifyChain" {
+                    view.chain = Err(e);
+                }
+                return view;
             }
-            (Some(Err(e)), true) => Err(e.clone()),
-            _ => Ok(0),
+            Some(Ok(snap)) => snap,
+        };
+        let _walk = STORE_WALK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match method {
+            "ListAlerts" => {
+                let q = ListQuery::of(params);
+                let mut newest = std::collections::VecDeque::with_capacity(q.limit);
+                let read = snap.walk(|a| {
+                    if q.limit > 0 && q.keeps(&a) {
+                        if newest.len() == q.limit {
+                            newest.pop_front();
+                        }
+                        newest.push_back(a);
+                    }
+                    Continue(())
+                });
+                if read.is_ok() {
+                    view.alerts = newest.into();
+                }
+            }
+            "GetAlert" => {
+                let id = params.get("id").and_then(|i| i.as_str()).unwrap_or("");
+                let mut found = None;
+                let read = snap.walk(|a| {
+                    if a.id == id {
+                        found = Some(a);
+                        Break(())
+                    } else {
+                        Continue(())
+                    }
+                });
+                if read.is_ok() {
+                    view.alerts.extend(found);
+                }
+            }
+            "VerifyChain" => {
+                view.chain = crate::alert::verify_snapshot(snap).map_err(|e| e.to_string());
+            }
+            _ => {}
+        }
+        view
+    }
+
+    /// Every record and the chain walk, the way the daemon's tests look at
+    /// the store.
+    #[cfg(test)]
+    pub fn view_all(self) -> ReadView {
+        let (read, chain) = match self.store {
+            Some(Ok(snap)) => {
+                let pruned = snap.pruned;
+                let read = snap.read_all().map_err(|e| e.to_string());
+                let chain = match &read {
+                    Ok(all) => crate::alert::verify_chain(all, pruned).map_err(|e| e.to_string()),
+                    Err(e) => Err(e.clone()),
+                };
+                (read.unwrap_or_default(), chain)
+            }
+            Some(Err(e)) => (Vec::new(), Err(e)),
+            None => (Vec::new(), Ok(0)),
         };
         ReadView {
             status: self.status,
-            alerts: read.and_then(Result::ok).unwrap_or_default(),
+            alerts: read,
             quarantines: self.quarantines,
             chain,
         }
@@ -225,7 +334,7 @@ pub fn read_reply(
         };
         d.read_source(StoreRead::of(method))
     };
-    dispatch_read(method, params, &source.view())
+    dispatch_read(method, params, &source.view_for(method, params))
 }
 
 impl Default for ReadView {
@@ -261,24 +370,11 @@ pub fn dispatch_read(method: &str, params: &serde_json::Value, v: &ReadView) -> 
             None => encode_error("NotReady", serde_json::json!({})),
         },
         "ListAlerts" => {
-            let min = params
-                .get("minSeverity")
-                .and_then(|s| s.as_str())
-                .map(severity_rank)
-                .unwrap_or(0);
-            let since = params.get("since").and_then(|s| s.as_str()).unwrap_or("");
-            let mut out: Vec<&Alert> = v
-                .alerts
-                .iter()
-                .filter(|a| severity_rank(&a.severity) >= min)
-                .filter(|a| since.is_empty() || a.ts.as_str() >= since)
-                .collect();
-            if let Some(limit) = params.get("limit").and_then(|l| l.as_u64()) {
-                let limit = limit as usize;
-                if out.len() > limit {
-                    // Keep the newest.
-                    out.drain(..out.len() - limit);
-                }
+            let q = ListQuery::of(params);
+            let mut out: Vec<&Alert> = v.alerts.iter().filter(|a| q.keeps(a)).collect();
+            if out.len() > q.limit {
+                // Keep the newest.
+                out.drain(..out.len() - q.limit);
             }
             encode_reply(&serde_json::json!({ "alerts": out }), false)
         }
@@ -910,6 +1006,113 @@ mod tests {
 
     fn decode(out: &[u8]) -> serde_json::Value {
         serde_json::from_slice(&out[..out.len() - 1]).unwrap()
+    }
+
+    /// A store holding `n` alerts with ids `A00000`, `A00001`, ... (oldest first).
+    fn stored(n: usize) -> (tempfile::TempDir, crate::alert::Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = crate::alert::Store::open(dir.path()).unwrap();
+        for i in 0..n {
+            s.append(crate::alert::Alert {
+                id: format!("A{i:05}"),
+                ts: "2026-11-12T10:00:00.000Z".to_string(),
+                rule: "r".to_string(),
+                severity: "high".to_string(),
+                action: "alert".to_string(),
+                mode: "enforce".to_string(),
+                outcome: "alerted".to_string(),
+                message: String::new(),
+                process: None,
+                ancestors: vec![],
+                event: serde_json::json!({}),
+                context: vec![],
+                prev_hash: String::new(),
+                hash: String::new(),
+            })
+            .unwrap();
+        }
+        (dir, s)
+    }
+
+    fn source(s: &crate::alert::Store) -> ReadSource {
+        ReadSource {
+            status: None,
+            quarantines: Vec::new(),
+            store: Some(s.snapshot().map_err(|e| e.to_string())),
+        }
+    }
+
+    fn ids(v: &ReadView) -> Vec<&str> {
+        v.alerts.iter().map(|a| a.id.as_str()).collect()
+    }
+
+    /// Code scanning alert #71: a wheel user could have each of the read methods parse the
+    /// whole store (up to ~320 MiB of JSON) into memory, on 32 connections at once. Each
+    /// method now walks the store a record at a time and keeps only what it answers with,
+    /// and a list holds at most MAX_LIST_ALERTS records, the newest.
+    #[test]
+    fn the_read_methods_keep_only_what_they_answer_with() {
+        let (_dir, s) = stored(MAX_LIST_ALERTS + 5);
+        let v = source(&s).view_for("ListAlerts", &serde_json::json!({}));
+        assert_eq!(v.alerts.len(), MAX_LIST_ALERTS);
+        assert_eq!(v.alerts[0].id, "A00005", "the newest are kept");
+        let v = source(&s).view_for("ListAlerts", &serde_json::json!({"limit": 3}));
+        assert_eq!(ids(&v), ["A01002", "A01003", "A01004"]);
+        let v = source(&s).view_for("ListAlerts", &serde_json::json!({"limit": 1_000_000}));
+        assert_eq!(v.alerts.len(), MAX_LIST_ALERTS);
+        let v = source(&s).view_for("ListAlerts", &serde_json::json!({"limit": 0}));
+        assert!(v.alerts.is_empty());
+        let v = source(&s).view_for(
+            "ListAlerts",
+            &serde_json::json!({"minSeverity": "critical"}),
+        );
+        assert!(v.alerts.is_empty());
+
+        let v = source(&s).view_for("GetAlert", &serde_json::json!({"id": "A00000"}));
+        assert_eq!(ids(&v), ["A00000"]);
+        let v = source(&s).view_for("GetAlert", &serde_json::json!({"id": "nope"}));
+        assert!(v.alerts.is_empty());
+
+        let v = source(&s).view_for("VerifyChain", &serde_json::json!({}));
+        assert_eq!(v.chain, Ok(MAX_LIST_ALERTS + 5));
+        assert!(v.alerts.is_empty(), "the chain walk keeps no record");
+    }
+
+    /// Code scanning alert #71: however many connections ask, one store walk runs at a
+    /// time, so the memory the read methods hold is that of one walk.
+    #[test]
+    fn store_walks_run_one_at_a_time() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let (_dir, s) = stored(3);
+        let (first, second) = (source(&s), source(&s));
+        let (inside_tx, inside_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let a = std::thread::spawn(move || {
+            crate::alert::READ_HOOK.set(Some(Box::new(move || {
+                inside_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+            })));
+            first.view_for("VerifyChain", &serde_json::json!({})).chain
+        });
+        inside_rx.recv().unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let b = std::thread::spawn(move || {
+            done_tx
+                .send(second.view_for("VerifyChain", &serde_json::json!({})).chain)
+                .unwrap();
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "a second walk ran beside the first"
+        );
+        go_tx.send(()).unwrap();
+        assert_eq!(a.join().unwrap(), Ok(3));
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            Ok(3)
+        );
+        b.join().unwrap();
     }
 
     fn view_with_alerts() -> ReadView {

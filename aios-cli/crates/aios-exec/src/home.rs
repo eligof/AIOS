@@ -4,8 +4,9 @@
 //! Every step works on a file descriptor reached with `openat2(RESOLVE_BENEATH |
 //! RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)`, never on a path that could be swapped
 //! under it. Whatever stands where a directory or a target should be, but is not one (a
-//! symlink, a file, a FIFO), is renamed aside as `<name>.aios-displaced-<n>`, kept as
-//! evidence and reported, and the path is made again. Each directory between the home and
+//! symlink, a file, a FIFO), is renamed aside as `<name>.aios-displaced-<n>` (a random
+//! suffix once every `<n>` is taken), kept as evidence and reported, and the path is made
+//! again. Each directory between the home and
 //! a target is pinned (bound onto itself, private) so it can be neither renamed nor
 //! removed while the system runs (code scanning alert #4); each target gets a read-only
 //! bind of its source, read-only before it is visible.
@@ -22,6 +23,9 @@ pub use aios_render::HOME_BINDS as TARGETS_FILE;
 
 /// Copies of one name a directory may already hold before displacing gives up.
 const MAX_DISPLACED: u32 = 99;
+/// Random names tried once the numbered ones are taken: a collision of 128 random bits
+/// means something is wrong, not bad luck.
+const RANDOM_TRIES: u32 = 4;
 
 /// The lookups every path below the home is resolved with.
 const RESOLVE: ResolveFlags = ResolveFlags::BENEATH
@@ -343,7 +347,11 @@ fn ensure_target(
 }
 
 /// Rename `parent/name` aside to the first free `<name>.aios-displaced-<n>`, never over
-/// anything (`RENAME_NOREPLACE`), and report it.
+/// anything (`RENAME_NOREPLACE`), and report it. Once every numbered name is taken, which
+/// only someone blocking the displacement does, the name gets 128 random bits instead
+/// (`<name>.aios-displaced-<32 hex digits>`): the user owns the directory, but can't
+/// create a name nobody knows yet, so a planted path can't stay in place (code scanning
+/// alert #80).
 fn displace(
     parent: &OwnedFd,
     name: &str,
@@ -351,8 +359,11 @@ fn displace(
     was: FileType,
     r: &mut Report,
 ) -> io::Result<()> {
-    for n in 1..=MAX_DISPLACED {
-        let to = format!("{name}.aios-displaced-{n}");
+    let numbered = (1..=MAX_DISPLACED).map(|n| Ok(format!("{name}.aios-displaced-{n}")));
+    let random =
+        (0..RANDOM_TRIES).map(|_| random_suffix().map(|x| format!("{name}.aios-displaced-{x}")));
+    for to in numbered.chain(random) {
+        let to = to?;
         match fs::renameat_with(parent, name, parent, &to, RenameFlags::NOREPLACE) {
             Ok(()) => {
                 r.displaced
@@ -364,8 +375,22 @@ fn displace(
         }
     }
     Err(io::Error::other(format!(
-        "{MAX_DISPLACED} displaced copies of it exist already"
+        "{MAX_DISPLACED} numbered and {RANDOM_TRIES} random displaced names are all taken"
     )))
+}
+
+/// 128 bits from the kernel's random pool, as 32 lowercase hex digits.
+fn random_suffix() -> io::Result<String> {
+    let mut bytes = [0u8; 16];
+    let mut filled = 0;
+    while filled < bytes.len() {
+        match rustix::rand::getrandom(&mut bytes[filled..], rustix::rand::GetRandomFlags::empty()) {
+            Ok(n) => filled += n,
+            Err(Errno::INTR) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn kind(t: FileType) -> &'static str {
@@ -656,6 +681,44 @@ mod tests {
             "old"
         );
         assert!(std::fs::read_link(h.join(".zshrc.aios-displaced-2")).is_ok());
+    }
+
+    /// Code scanning alert #80: a user who pre-creates every numbered name can't keep a
+    /// planted symlink at a target. It goes to an unguessable name instead, and the bind
+    /// is made.
+    #[test]
+    fn every_numbered_name_taken_still_displaces_and_binds() {
+        let (d, roots) = tree();
+        let h = home(&roots);
+        for n in 1..=MAX_DISPLACED {
+            std::fs::write(h.join(format!(".zshrc.aios-displaced-{n}")), "taken").unwrap();
+        }
+        std::os::unix::fs::symlink(d.path().join("elsewhere/victim"), h.join(".zshrc")).unwrap();
+        let m = Fake::default();
+        let r = bind_all(&roots, &targets(), &m);
+        assert!(r.failed.is_empty(), "{:?}", r.failed);
+        assert!(
+            h.join(".zshrc").is_file(),
+            "the target is a plain file again"
+        );
+        assert!(m.binds.borrow().contains_key(&path_id(&h.join(".zshrc"))));
+        let random: Vec<_> = std::fs::read_dir(&h)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| {
+                n.strip_prefix(".zshrc.aios-displaced-")
+                    .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            })
+            .collect();
+        assert_eq!(random.len(), 1, "{random:?}");
+        assert!(
+            std::fs::read_link(h.join(&random[0])).is_ok(),
+            "the symlink, kept"
+        );
+        for n in 1..=MAX_DISPLACED {
+            let taken = h.join(format!(".zshrc.aios-displaced-{n}"));
+            assert_eq!(std::fs::read_to_string(taken).unwrap(), "taken");
+        }
     }
 
     #[test]

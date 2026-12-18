@@ -7,6 +7,7 @@ mod error;
 pub mod etcfs;
 mod facts;
 pub mod home;
+pub mod keystore;
 mod layout;
 pub mod ops;
 mod probe;

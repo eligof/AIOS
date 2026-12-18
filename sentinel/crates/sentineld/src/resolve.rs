@@ -566,9 +566,13 @@ impl Resolved {
         let unit = me.map(|p| p.unit.clone()).unwrap_or_default();
         let system_unit = me.is_some_and(|p| p.system_unit);
         let chain = table.ancestors(h.pid);
+        // The window holds every `LD_*` entry the kernel found. One it could
+        // not keep may be the preload: that fails closed (code scanning alert
+        // #85).
         let env = &c.env[..(c.env_len as usize).min(ENV_WINDOW)];
         let libs = crate::proc::ld_libraries(env);
-        if crate::proc::ld_outside_usr(env) {
+        let incomplete = c.env_incomplete != 0;
+        if incomplete || crate::proc::ld_outside_usr(env) {
             facts.set(G_FLAGS, F_ENV_LD);
         }
         let fds: Vec<u32> = (0..3).filter(|i| c.stdio_inet & (1 << i) != 0).collect();
@@ -584,7 +588,7 @@ impl Resolved {
             "userns_fs": facts.has(G_FLAGS, F_USERNS_FS),
             "env_ld": facts.has(G_FLAGS, F_ENV_LD),
             "ld_libraries": libs,
-            "env_truncated": c.env_total > u64::from(c.env_len),
+            "env_truncated": incomplete,
             "env_bytes": c.env_total,
             "stdio_socket": facts.has(G_FLAGS, F_STDIO_SOCKET),
             "stdio_inet_fds": fds,
@@ -1088,14 +1092,33 @@ mod tests {
     }
 
     #[test]
-    fn an_environment_past_the_window_is_truncated_and_its_tail_unseen() {
+    fn a_long_environment_the_kernel_walked_whole_is_judged_by_its_ld_entries() {
+        // The window holds only the `LD_*` entries: the rest of a 5000-byte
+        // environment is not in it, and nothing is missing.
+        let (t, src) = fixture();
+        let mut c = test_commit(200, "/usr/bin/true", b"LD_LIBRARY_PATH=/tmp\0", false);
+        c.env_total = 5000;
+        let r = Resolved::from_commit(&c, &t, &src);
+        assert_eq!(r.detail["env_truncated"], false);
+        assert_eq!(r.detail["env_bytes"], 5000);
+        assert!(
+            !r.facts.has(G_FLAGS, F_ENV_LD),
+            "LD_LIBRARY_PATH alone loads nothing"
+        );
+    }
+
+    #[test]
+    fn an_environment_the_kernel_could_not_walk_whole_fails_closed() {
+        // Code scanning alert #85: an `LD_*` entry the window lacks may be
+        // the preload.
         let (t, src) = fixture();
         let mut c = test_commit(200, "/usr/bin/true", b"PATH=/usr/bin\0", false);
         c.env_total = 5000;
+        c.env_incomplete = 1;
         let r = Resolved::from_commit(&c, &t, &src);
         assert_eq!(r.detail["env_truncated"], true);
-        assert_eq!(r.detail["env_bytes"], 5000);
-        assert!(!r.facts.has(G_FLAGS, F_ENV_LD));
+        assert!(r.facts.has(G_FLAGS, F_ENV_LD));
+        assert_eq!(r.detail["env_ld"], true);
     }
 
     #[test]

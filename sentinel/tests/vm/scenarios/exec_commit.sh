@@ -7,8 +7,10 @@
 #   2. LD_PRELOAD and LD_AUDIT, each the only entry of its environment
 #      (env -i: the Critic's short environment), raise ld-preload; a library
 #      under /usr, and LD_LIBRARY_PATH alone, do not (S5 §3.2's narrowing).
-#   3. An environment padded past the window reports env_truncated and hides
-#      what follows the padding (the documented limit).
+#   3. Code scanning alert #85: an LD_PRELOAD after 5000 bytes of padding
+#      still raises ld-preload (the kernel walks the whole environment for
+#      its LD_* entries), and one hidden among more LD_* entries than the
+#      window keeps fails closed: env_truncated, and env_ld.
 #   4. Review F3: a commit's executable is resolved in the process's
 #      context, never the daemon's. A fexecve'd bash (the kernel names it
 #      /dev/fd/N) with stdio on TCP is /usr/bin/bash while it runs, and
@@ -144,13 +146,16 @@ expect true "LD_AUDIT outside /usr raises ld-preload" "$(event ld-preload ecm-au
 expect none "a preload under /usr is quiet" "$(event ld-preload ecm-usr env_ld)"
 expect none "LD_LIBRARY_PATH alone is quiet" "$(event ld-preload ecm-llp env_ld)"
 
-# 3. 5000 bytes of padding first: the window ends inside it.
+# 3. 5000 bytes of padding first, then nine LD_* entries.
 PAD=$(head -c 5000 /dev/zero | tr '\0' A)
 env -i "PAD=$PAD" LD_PRELOAD=/nonexistent/ecm.so /usr/bin/true ecm-padded 2>/dev/null
-settle ecm-padded
-expect true "a padded environment is env_truncated" "$(event commit-marker ecm-padded env_truncated)"
-expect false "the variable past the window is not seen" "$(event commit-marker ecm-padded env_ld)"
-expect none "no ld-preload for the padded exec" "$(event ld-preload ecm-padded env_ld)"
+env -i LD_A=1 LD_B=1 LD_C=1 LD_D=1 LD_E=1 LD_F=1 LD_G=1 LD_H=1 \
+    LD_PRELOAD=/nonexistent/ecm.so /usr/bin/true ecm-many 2>/dev/null
+settle ecm-many
+expect false "a padded environment is walked whole" "$(event commit-marker ecm-padded env_truncated)"
+expect true "the LD_PRELOAD past the padding raises ld-preload" "$(event ld-preload ecm-padded env_ld)"
+expect true "nine LD_ entries are env_truncated" "$(event commit-marker ecm-many env_truncated)"
+expect true "and fail closed" "$(event ld-preload ecm-many env_ld)"
 
 # 4. A fexecve'd bash, alive while the daemon reads its commit (a reverse
 #    shell stays connected), and an exec of /proc/self/exe.

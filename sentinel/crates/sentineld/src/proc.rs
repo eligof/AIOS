@@ -195,7 +195,7 @@ fn under_usr(p: &str) -> bool {
 /// `/usr`.
 /// `LD_LIBRARY_PATH` alone loads nothing. fakeroot, gamemode and MangoHud
 /// preload from `/usr`: quiet. The input is any NUL-separated environment
-/// block: the exec-commit record's 4 KiB window (S5 §3.2).
+/// block: the exec-commit record's window of `LD_*` entries (S5 §3.2).
 pub fn ld_outside_usr(env: &[u8]) -> bool {
     let libs = ld_libraries(env);
     if libs.is_empty() {

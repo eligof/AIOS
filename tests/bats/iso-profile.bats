@@ -109,11 +109,14 @@ unit_key() {
     [ "$(find "$AIR" -type l | wc -l)" -eq 15 ]
 }
 
-@test "pacman.conf.in: core, extra, cachyos, then the unsigned aios-local repo last" {
+# The build host signed build/repo moments before, with a key its own pacman keyring does not
+# know (spec 2026-12-18 §2.4), so the ISO build reads aios-local without checking; the
+# installed system requires the signatures.
+@test "pacman.conf.in: core, extra, cachyos, then the build's own aios-local repo last, unchecked" {
     [ "$(grep -c '@AIOS_REPO@' "$ISO/pacman.conf.in")" -eq 1 ]
     grep -qx 'Server = file://@AIOS_REPO@' "$ISO/pacman.conf.in"
     [ "$(grep '^\[' "$ISO/pacman.conf.in" | paste -sd' ')" = "[options] [core] [extra] [cachyos] [aios-local]" ]
-    [ "$(sed -n '/^\[aios-local\]/,$p' "$ISO/pacman.conf.in" | grep -c '^SigLevel = Optional TrustAll$')" -eq 1 ]
+    [ "$(sed -n '/^\[aios-local\]/,$p' "$ISO/pacman.conf.in" | grep -c '^SigLevel = Never$')" -eq 1 ]
     grep -qx 'Architecture = x86_64' "$ISO/pacman.conf.in"
     # A private package cache: a CachyOS host's /var/cache/pacman/pkg holds CachyOS builds
     # under the same file names as Arch's, which then fail Arch's signature check.

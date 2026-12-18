@@ -94,6 +94,90 @@ impl Heads {
     }
 }
 
+/// The most `EVENTS` records one look-ahead holds (code scanning alert
+/// #81): what the 8 MiB ring takes, about 13 600, and a little more.
+pub const MAX_LOOK_AHEAD: usize = 16_384;
+
+/// The rings as the drain reads them: [`Heads`], behind the `EVENTS`
+/// records an action has looked ahead at (code scanning alert #81). Those
+/// were taken out of the ring and are handed out first, in their order, so
+/// a look-ahead loses and reorders nothing.
+pub struct Feed<E, C> {
+    heads: Heads,
+    ahead: std::collections::VecDeque<sentinel_common::wire::RawEvent>,
+    event: E,
+    commit: C,
+}
+
+impl<E, C> Feed<E, C>
+where
+    E: FnMut() -> Option<sentinel_common::wire::RawEvent>,
+    C: FnMut() -> Option<sentinel_common::wire::ExecCommit>,
+{
+    /// A feed over the `EVENTS` ring's `event` and the `COMMITS` ring's
+    /// `commit`.
+    pub fn new(event: E, commit: C) -> Feed<E, C> {
+        Feed {
+            heads: Heads::default(),
+            ahead: std::collections::VecDeque::new(),
+            event,
+            commit,
+        }
+    }
+
+    /// The next record, in the kernel's stamp order.
+    pub fn next_record(&mut self) -> Option<Record> {
+        let (ahead, event) = (&mut self.ahead, &mut self.event);
+        let r = self
+            .heads
+            .next(|| ahead.pop_front().or_else(event), &mut self.commit);
+        if self.ahead.is_empty() && self.ahead.capacity() > 64 {
+            // A look-ahead in a flood held thousands; give them back.
+            self.ahead = std::collections::VecDeque::new();
+        }
+        r
+    }
+
+    /// Every fork queued behind the record being handled, oldest first. The
+    /// `EVENTS` records stamped up to `until_ns` (`CLOCK_MONOTONIC`, the
+    /// kernel's stamp) are taken out of the ring -- at most
+    /// [`MAX_LOOK_AHEAD`] -- and kept to be handed out next.
+    pub fn forks_ahead(&mut self, until_ns: u64) -> Vec<action::Fork> {
+        while self.ahead.len() < MAX_LOOK_AHEAD
+            && !self.ahead.back().is_some_and(|e| e.hdr.ts_ns > until_ns)
+        {
+            match (self.event)() {
+                Some(e) => self.ahead.push_back(e),
+                None => break,
+            }
+        }
+        self.heads
+            .event
+            .iter()
+            .chain(self.ahead.iter())
+            .filter_map(fork_of)
+            .collect()
+    }
+}
+
+/// The fork an `EVENTS` record reports, if it is one.
+fn fork_of(ev: &sentinel_common::wire::RawEvent) -> Option<action::Fork> {
+    if ev.hdr.kind != sentinel_common::event::EventKind::Fork as u8 {
+        return None;
+    }
+    // SAFETY: the kernel writes the proc_ variant for a fork.
+    let p = unsafe { ev.payload.proc_ };
+    if p.child_pid == 0 {
+        // The child's tgid could not be read: no pid to take.
+        return None;
+    }
+    Some(action::Fork {
+        parent: ev.hdr.pid,
+        child: p.child_pid,
+        ts_ns: ev.hdr.ts_ns,
+    })
+}
+
 /// Take one batch: records from `next` until it has none, [`BATCH_EVENTS`]
 /// were taken, or `elapsed_ns` reached [`BATCH_NS`]; each goes to `each`.
 /// Returns how many it took.
@@ -205,7 +289,11 @@ pub fn drain(
 
     const POISONED: &str = "the daemon's state is poisoned";
     let fd = ring.as_raw_fd();
-    let mut heads = Heads::default();
+    let commits_fd = commits.as_ref().map_or(-1, |c| c.as_raw_fd());
+    let feed = std::cell::RefCell::new(Feed::new(
+        || next_event(ring),
+        || commits.as_deref_mut().and_then(next_commit),
+    ));
     let mut quiet_rounds = 0u32;
     while !stop.load(Ordering::Relaxed) {
         wedge_if(wedge_on.as_deref());
@@ -216,7 +304,7 @@ pub fn drain(
                 revents: 0,
             },
             libc::pollfd {
-                fd: commits.as_ref().map_or(-1, |c| c.as_raw_fd()),
+                fd: commits_fd,
                 events: libc::POLLIN,
                 revents: 0,
             },
@@ -240,15 +328,17 @@ pub fn drain(
                     threads::fatal(POISONED);
                 };
                 let t0 = std::time::Instant::now();
+                // An action looks at the forks queued behind its record
+                // (code scanning alert #81); `next_record` hands them out
+                // after.
                 take_batch(
-                    || {
-                        heads.next(
-                            || next_event(ring),
-                            || commits.as_deref_mut().and_then(next_commit),
-                        )
-                    },
+                    || feed.borrow_mut().next_record(),
                     || t0.elapsed().as_nanos() as u64,
-                    |r| d.on_record(r, k.as_mut()),
+                    |r| {
+                        d.on_record_with(r, k.as_mut(), &mut || {
+                            feed.borrow_mut().forks_ahead(heartbeat::monotonic_ns())
+                        })
+                    },
                 )
             };
             progress.fetch_add(1, Ordering::Relaxed);
@@ -406,6 +496,131 @@ mod tests {
         assert_eq!(order, vec![('e', 1), ('c', 2), ('c', 3)]);
         let order = merged(vec![event_at(9)], vec![]);
         assert_eq!(order, vec![('e', 9)]);
+    }
+
+    fn fork_at(ts_ns: u64, parent: u32, child: u32) -> RawEvent {
+        let mut e = event_at(ts_ns);
+        e.hdr.kind = sentinel_common::event::EventKind::Fork as u8;
+        e.hdr.pid = parent;
+        e.payload = sentinel_common::wire::EventPayload {
+            proc_: sentinel_common::wire::ProcPayload {
+                child_pid: child,
+                exit_code: 0,
+            },
+        };
+        e
+    }
+
+    /// A feed over `events` and `commits`, with a count of the events taken
+    /// out of the `EVENTS` ring so far.
+    #[allow(clippy::type_complexity)]
+    fn feed(
+        events: Vec<RawEvent>,
+        commits: Vec<sentinel_common::wire::ExecCommit>,
+        taken: &Cell<usize>,
+    ) -> Feed<
+        impl FnMut() -> Option<RawEvent> + '_,
+        impl FnMut() -> Option<sentinel_common::wire::ExecCommit>,
+    > {
+        let mut events = std::collections::VecDeque::from(events);
+        let mut commits = std::collections::VecDeque::from(commits);
+        Feed::new(
+            move || {
+                let e = events.pop_front();
+                taken.set(taken.get() + e.is_some() as usize);
+                e
+            },
+            move || commits.pop_front(),
+        )
+    }
+
+    fn stamp(r: Record) -> (char, u64) {
+        match r {
+            Record::Event(e) => ('e', e.hdr.ts_ns),
+            Record::Commit(c) => ('c', c.hdr.ts_ns),
+        }
+    }
+
+    /// Code scanning alert #81: an action sees the forks queued behind its
+    /// record, and the records it looked at still come out next, in the
+    /// kernel's order, commits merged in as before: nothing lost, nothing
+    /// handled twice.
+    #[test]
+    fn a_look_ahead_shows_the_queued_forks_and_loses_nothing() {
+        let taken = Cell::new(0);
+        let mut f = feed(
+            vec![
+                event_at(1),
+                fork_at(2, 200, 300),
+                event_at(4),
+                fork_at(5, 300, 301),
+            ],
+            vec![commit_at(3)],
+            &taken,
+        );
+        assert_eq!(f.next_record().map(stamp), Some(('e', 1)));
+        let forks = f.forks_ahead(u64::MAX);
+        assert_eq!(
+            forks,
+            vec![
+                action::Fork {
+                    parent: 200,
+                    child: 300,
+                    ts_ns: 2
+                },
+                action::Fork {
+                    parent: 300,
+                    child: 301,
+                    ts_ns: 5
+                },
+            ]
+        );
+        assert_eq!(
+            f.forks_ahead(u64::MAX),
+            forks,
+            "a second look sees the same"
+        );
+        let rest: Vec<_> = std::iter::from_fn(|| f.next_record()).map(stamp).collect();
+        assert_eq!(rest, vec![('e', 2), ('c', 3), ('e', 4), ('e', 5)]);
+    }
+
+    /// A look-ahead takes the records stamped up to its moment, not a
+    /// flood that keeps coming after it.
+    #[test]
+    fn a_look_ahead_stops_past_its_moment() {
+        let taken = Cell::new(0);
+        let mut f = feed(
+            vec![
+                fork_at(2, 1, 2),
+                fork_at(3, 1, 3),
+                fork_at(9, 1, 9),
+                event_at(10),
+            ],
+            vec![],
+            &taken,
+        );
+        let forks = f.forks_ahead(3);
+        assert_eq!(
+            forks.iter().map(|f| f.child).collect::<Vec<_>>(),
+            vec![2, 3, 9]
+        );
+        assert_eq!(taken.get(), 3, "the first record past the moment ends it");
+        let rest: Vec<_> = std::iter::from_fn(|| f.next_record()).map(stamp).collect();
+        assert_eq!(rest.len(), 4);
+    }
+
+    /// A look-ahead holds at most `MAX_LOOK_AHEAD` records.
+    #[test]
+    fn a_look_ahead_is_bounded() {
+        let taken = Cell::new(0);
+        let many = (0..MAX_LOOK_AHEAD as u64 + 10).map(event_at).collect();
+        let mut f = feed(many, vec![], &taken);
+        f.forks_ahead(u64::MAX);
+        assert_eq!(taken.get(), MAX_LOOK_AHEAD);
+        assert_eq!(
+            std::iter::from_fn(|| f.next_record()).count(),
+            MAX_LOOK_AHEAD + 10
+        );
     }
 
     #[test]

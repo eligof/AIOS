@@ -44,11 +44,19 @@ an apply that root watches.
 ### 2.1 The build key
 
 - **Where:** `make repo-key` creates the repo signing key on the build host. It is an
-  ed25519 GPG key with uid `AIOS local repository <repo@aios.invalid>` and no passphrase,
+  ECDSA P-384 GPG key (signing with SHA-384) with uid `AIOS local repository
+  <repo@aios.invalid>` and no passphrase,
   kept in its own GnuPG home: `AIOS_REPO_GNUPGHOME`, default
   `~/.local/share/aios/repo-gnupg`, mode 0700.
 - **Reuse:** if the home holds exactly one secret key, `make repo-key` reuses it. If it
-  holds more than one, that is an error.
+  holds more than one, or its key is not ECDSA P-384, that is an error: the key is never
+  rotated behind the developer's back.
+- **Algorithm** (code scanning alert #72): NSA advisory PP-26-4956 (December 2026) flags
+  EdDSA and the elliptic curves other than P-384 and P-521, so the key is P-384, not
+  ed25519. Like every classical signature it would fall to a quantum computer running
+  Shor's algorithm. pacman verifies through GnuPG, which has no post-quantum OpenPGP
+  signature yet (RFC 9980's ML-DSA composites; GnuPG plans them for 2027). The move to
+  ML-DSA is a follow-up for when pacman's GnuPG can verify it.
 - **Why not under `build/`:** installed systems trust its fingerprint, so a clean build
   must not rotate it.
 - **Never on an installed system:** only the public key ships.
@@ -90,6 +98,20 @@ fails, so no `aios-base` ever ships without the key.
 - **Why the check:** root can edit the manifest, and `commit-manifest` commits a dirty
   tree. Without the check, root would turn the check off and swap the packages in one
   step. The `aios` binary runs from a verified `/usr` (Part C), so the check holds.
+- **What the check reads** (code scanning alerts #73, #78, #79):
+  - `[files]` must declare `/etc/pacman.conf`, as a file with a source, not a symlink.
+  - Each `Include` is read as pacman reads it: its lines count as if they stood at the
+    `Include` line, so a `SigLevel` there counts for the including section. A `[files]`
+    file with a source is read from that source, and may not include another file. A path
+    `[files]` doesn't declare is a package's file, allowed only under `/etc/pacman.d/` (the
+    mirrorlists). Refused: a `[files]` symlink at the path or at a directory above it, a
+    glob (`*`, `?`, `[`, `\`), a relative path or `..`.
+  - `GPGDir`, `HookDir`, `RootDir` and `DBPath` may only be `/etc/pacman.d/gnupg/`,
+    `/etc/pacman.d/hooks/`, `/` and `/usr/lib/pacman/`; `XferCommand` is refused. The
+    keyring step and pacman also get `--gpgdir /etc/pacman.d/gnupg` explicitly (§2.5).
+  - Lines are split as pacman splits them: a NUL or a line over 4000 bytes (pacman reads
+    4095 at a time) is refused, only C's spaces are trimmed, and a `file:` URL is matched
+    in any case.
 - The ISO build's `iso/pacman.conf.in` reads its own `build/repo` with `SigLevel = Never`.
   The build host built and signed the repo itself, and its keyring does not know the repo
   key; even `Optional` checks a signature that is there. The threat is the installed
@@ -103,8 +125,9 @@ fails, so no `aios-base` ever ships without the key.
 - **Apply:** a new `keyring` step runs right after `assemble`, before `packages`. In the
   candidate:
   1. `rm -rf /etc/pacman.d/gnupg`
-  2. `pacman-key --init`
-  3. `pacman-key --populate`: all keyrings the candidate's `/usr` ships, which are those
+  2. `pacman-key --init --gpgdir /etc/pacman.d/gnupg`
+  3. `pacman-key --populate --gpgdir /etc/pacman.d/gnupg`: all keyrings the candidate's
+     `/usr` ships, which are those
      of the reviewed package set.
 - **Bootstrap:** keeps its step after `pacstrap`, which now runs the same commands.
   - Its `--populate` names no keyring either, so the repo key is included.
@@ -118,6 +141,10 @@ fails, so no `aios-base` ever ships without the key.
     Package/Database prefixes, `TrustAll`, a repo with no `SigLevel`, a non-`file://`
     repo ignored.
   - `validate` refuses `Optional TrustAll` for `[aios-local]`.
+  - `validate` refuses each attack of alerts #73, #78 and #79 as reported: a fragment with
+    `SigLevel = Never` and a `file://` server, `/etc/pacman.conf` as a symlink into the
+    local repo or missing, and `GPGDir` in the local repo; and the includes, options and
+    lines §2.4 lists.
   - The golden apply runs gain the keyring step.
 - **bats:**
   - `gen-keys.sh` pins the repo key, and rejects a missing or malformed `aios-trusted`.

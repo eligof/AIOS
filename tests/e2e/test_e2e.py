@@ -591,7 +591,9 @@ def test_11_the_signing_keys_are_locked_and_ukis_carry_a_pcr_signature(machine: 
     assert shell.check("find /var/lib/sbctl -mindepth 1 2>/dev/null | head -1; true") == ""
     shell.check("cryptsetup isLuks --type luks2 /persist/aios/keys/signing.luks")
     for uki in shell.check("ls /efi/EFI/Linux/").split():
-        sections = shell.check(f"ukify inspect --json=short /efi/EFI/Linux/{uki}")
+        # The file goes right after the verb: ukify's verb and files are one argparse
+        # positional, which an option in between cuts short ("unrecognized arguments").
+        sections = shell.check(f"ukify inspect /efi/EFI/Linux/{uki} --json=short")
         assert ".pcrsig" in sections and ".pcrpkey" in sections, f"{uki}: {sections}"
     result = shell.run(apply("--yes --upgrade", "wrong-passphrase"), APPLY_TIMEOUT)
     assert result.rc != 0, result.output

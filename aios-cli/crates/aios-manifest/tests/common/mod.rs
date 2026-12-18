@@ -1,3 +1,6 @@
+//! Shared fixtures. Each test binary uses a different subset, hence the `allow`.
+#![allow(dead_code)]
+
 /// A manifest that passes every validation rule given the tempdir layout built in `validate.rs`.
 pub const VALID: &str = r#"[system]
 hostname = "nightcity"
@@ -18,6 +21,7 @@ install = ["base", "zsh", "git"]
 enable = ["NetworkManager"]
 
 [files]
+"/etc/pacman.conf" = { source = "files/pacman.conf" }
 "/etc/nftables.conf" = { source = "files/nftables.conf", mode = "0600" }
 "/etc/pacman.d/hooks/90-mkinitcpio-install.hook" = { symlink = "/dev/null" }
 
@@ -34,3 +38,18 @@ shell = "/usr/bin/zsh"
 ".zshrc" = "home/eli/zshrc"
 ".config/autostart/" = "home/eli/autostart/"
 "#;
+
+/// The `files/pacman.conf` that `VALID` declares: every repo signed, the local one's
+/// database too, the mirrorlist a package file.
+pub const PACMAN_CONF: &str = "[options]
+DBPath   = /usr/lib/pacman/
+HookDir  = /etc/pacman.d/hooks/
+SigLevel = Required DatabaseOptional
+
+[core]
+Include = /etc/pacman.d/mirrorlist
+
+[aios-local]
+SigLevel = Required DatabaseRequired
+Server = file:///persist/aios/repo
+";

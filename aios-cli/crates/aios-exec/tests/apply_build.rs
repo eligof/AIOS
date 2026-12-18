@@ -37,7 +37,7 @@ fn apply_upgrades_removes_marks_and_drops_orphans() {
         ),
         fx.expand(
             "
-            arch-chroot {cand} pacman -Syu --needed --noconfirm -- {set}
+            arch-chroot {cand} pacman -Syu --needed --noconfirm --gpgdir /etc/pacman.d/gnupg -- {set}
             arch-chroot {cand} pacman -Qqe
             arch-chroot {cand} pacman -Rns --noconfirm -- nano
             arch-chroot {cand} pacman -D --asexplicit -- {set}
@@ -573,10 +573,10 @@ fn bootstrap_pacstraps_with_a_rewritten_conf_and_inits_the_keyring() {
         span(&fx, "pacstrap", "arch-chroot {cand} pacman-key --populate"),
         fx.expand(
             "
-            pacstrap -C {run}/aios-pacstrap.conf {cand} --dbpath={cand}/usr/lib/pacman/ {set}
+            pacstrap -C {run}/aios-pacstrap.conf {cand} --dbpath={cand}/usr/lib/pacman/ --gpgdir=/etc/pacman.d/gnupg {set}
             arch-chroot {cand} rm -rf -- /etc/pacman.d/gnupg
-            arch-chroot {cand} pacman-key --init
-            arch-chroot {cand} pacman-key --populate
+            arch-chroot {cand} pacman-key --init --gpgdir /etc/pacman.d/gnupg
+            arch-chroot {cand} pacman-key --populate --gpgdir /etc/pacman.d/gnupg
             "
         )
     );

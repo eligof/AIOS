@@ -1,12 +1,18 @@
 #!/usr/bin/env bats
-# base/aios-health.sh against a fake findmnt (spec §3 step 11, §9).
+# base/aios-health.sh against fake findmnt and dmsetup (spec §3 step 11, §9; verified boot
+# spec 2026-12-18 §4.4).
 
 BTRFS_OPTS="relatime,compress=zstd:3,ssd,discard=async,space_cache=v2"
+HASH=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+OTHER=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
+USR_DEV=/dev/mapper/aios-usr
 
 setup() {
     SCRIPT="$BATS_TEST_DIRNAME/../../base/aios-health.sh"
     export AIOS_FINDMNT="$BATS_TEST_DIRNAME/fakes/findmnt"
+    export AIOS_DMSETUP="$BATS_TEST_DIRNAME/fakes/dmsetup"
     export FAKE_MOUNTS="$BATS_TEST_TMPDIR/mounts"
+    export FAKE_DM="$BATS_TEST_TMPDIR/dm"
     export AIOS_CMDLINE_FILE="$BATS_TEST_TMPDIR/cmdline"
     export AIOS_GEN_FILE="$BATS_TEST_TMPDIR/generation.toml"
     # No Sentinel config unless a test writes one: the host's own must never leak in.
@@ -14,19 +20,28 @@ setup() {
     export AIOS_SENTINEL_STATE="$BATS_TEST_TMPDIR/sentinel-state"
     export AIOS_SYSTEMCTL="$BATS_TEST_TMPDIR/systemctl"
 
-    mkdir -p "$FAKE_MOUNTS/var"
-    mnt /usr "ro,$BTRFS_OPTS,subvolid=261,subvol=/@usr-gen-0007"
+    mkdir -p "$FAKE_MOUNTS/var" "$FAKE_DM"
+    mnt /usr ro,relatime "$USR_DEV" erofs
+    verity_table "$HASH"
     mnt /etc "rw,$BTRFS_OPTS,subvolid=263,subvol=/@etc-live"
     mnt /persist "rw,$BTRFS_OPTS,subvolid=257,subvol=/@persist"
     mnt /home "rw,$BTRFS_OPTS,subvolid=258,subvol=/@home"
     mnt /var/log "rw,$BTRFS_OPTS,subvolid=259,subvol=/@log"
-    cmdline "root=/dev/mapper/aios mount.usrflags=subvol=@usr-gen-0007,ro,compress=zstd aios.gen=0007 quiet"
+    cmdline "root=/dev/mapper/aios mount.usr=$USR_DEV mount.usrfstype=erofs aios.gen=0007 aios.usrhash=$HASH quiet"
     gen_file 7
 }
 
-# mnt MOUNTPOINT OPTIONS: make the fake findmnt report MOUNTPOINT as mounted.
+# mnt MOUNTPOINT OPTIONS [SOURCE [FSTYPE]]: make the fake findmnt report MOUNTPOINT as
+# mounted (SOURCE /dev/mapper/aios and FSTYPE btrfs unless given).
 mnt() {
-    printf '%s\n' "$2" >"$FAKE_MOUNTS$1"
+    printf '%s\n' "${*:2}" >"$FAKE_MOUNTS$1"
+}
+
+# verity_table HASH: aios-usr is a dm-verity device with root hash HASH, as dmsetup table
+# prints it (the digest is field 12).
+verity_table() {
+    printf '0 4194304 verity 1 7:0 7:1 4096 4096 524288 1 sha256 %s %s\n' "$1" \
+        aaaabbbbccccddddaaaabbbbccccddddaaaabbbbccccddddaaaabbbbccccdddd >"$FAKE_DM/aios-usr"
 }
 
 unmnt() {
@@ -71,7 +86,7 @@ sentinel() {
 }
 
 @test "/usr mounted read-write fails" {
-    mnt /usr "rw,$BTRFS_OPTS,subvolid=261,subvol=/@usr-gen-0007"
+    mnt /usr rw,relatime "$USR_DEV" erofs
 
     run "$SCRIPT"
 
@@ -79,26 +94,74 @@ sentinel() {
     [[ "$output" == "aios-health: /usr is not mounted read-only"* ]]
 }
 
-@test "/usr from another generation fails" {
-    mnt /usr "ro,$BTRFS_OPTS,subvolid=260,subvol=/@usr-gen-0006"
+@test "/usr from a btrfs subvolume (no verified image) fails" {
+    mnt /usr "ro,$BTRFS_OPTS,subvolid=261,subvol=/@usr-gen-0007"
 
     run "$SCRIPT"
 
     [ "$status" -eq 1 ]
-    [[ "$output" == "aios-health: /usr is not subvolume @usr-gen-0007"* ]]
+    [ "$output" = "aios-health: /usr is btrfs, not erofs" ]
 }
 
-@test "/usr subvolume match is exact, not a prefix" {
-    mnt /usr "ro,$BTRFS_OPTS,subvolid=262,subvol=/@usr-gen-00070"
+@test "/usr as erofs from another device than aios-usr fails" {
+    mnt /usr ro,relatime /dev/loop3 erofs
 
     run "$SCRIPT"
 
     [ "$status" -eq 1 ]
-    [[ "$output" == "aios-health: /usr is not subvolume @usr-gen-0007"* ]]
+    [ "$output" = "aios-health: /usr is mounted from /dev/loop3, not $USR_DEV" ]
+}
+
+@test "aios-usr with another root hash than the cmdline's fails" {
+    verity_table "$OTHER"
+
+    run "$SCRIPT"
+
+    [ "$status" -eq 1 ]
+    [ "$output" = "aios-health: aios-usr has root hash $OTHER, but the cmdline says aios.usrhash=$HASH" ]
+}
+
+@test "aios-usr that is not a dm-verity device fails" {
+    printf '0 4194304 linear 7:0 0\n' >"$FAKE_DM/aios-usr"
+
+    run "$SCRIPT"
+
+    [ "$status" -eq 1 ]
+    [[ "$output" == "aios-health: aios-usr is not a dm-verity device"* ]]
+}
+
+@test "no aios-usr device fails" {
+    rm "$FAKE_DM/aios-usr"
+
+    run "$SCRIPT"
+
+    [ "$status" -eq 1 ]
+    [ "$output" = "aios-health: no device-mapper table for aios-usr" ]
+}
+
+@test "no aios.usrhash on the cmdline fails" {
+    for line in "aios.gen=0007" "aios.gen=0007 usrhash=$HASH" "aios.gen=0007 aios.usrhash=${HASH%?}" \
+        "aios.gen=0007 aios.usrhash=$HASH aios.usrhash=nope"; do
+        cmdline "$line"
+
+        run "$SCRIPT"
+
+        [ "$status" -eq 1 ]
+        [ "$output" = "aios-health: no aios.usrhash on cmdline" ]
+    done
+}
+
+@test "conflicting aios.usrhash values fail" {
+    cmdline "aios.gen=0007 aios.usrhash=$HASH aios.usrhash=$OTHER"
+
+    run "$SCRIPT"
+
+    [ "$status" -eq 1 ]
+    [ "$output" = "aios-health: conflicting aios.usrhash= values on cmdline" ]
 }
 
 @test "/etc not from @etc-live fails" {
-    mnt /etc "rw,$BTRFS_OPTS,subvolid=262,subvol=/@etc-gen-0007"
+    mnt /etc "rw,$BTRFS_OPTS,subvolid=262,subvol=/@etc-cand"
 
     run "$SCRIPT"
 
@@ -134,7 +197,7 @@ sentinel() {
 }
 
 @test "aios.test.fail_health=1 forces failure" {
-    cmdline "root=/dev/mapper/aios aios.gen=0007 aios.test.fail_health=1"
+    cmdline "root=/dev/mapper/aios aios.gen=0007 aios.usrhash=$HASH aios.test.fail_health=1"
 
     run "$SCRIPT"
 
@@ -143,7 +206,7 @@ sentinel() {
 }
 
 @test "no aios.gen on the cmdline fails" {
-    cmdline "root=/dev/mapper/aios quiet"
+    cmdline "root=/dev/mapper/aios aios.usrhash=$HASH quiet"
 
     run "$SCRIPT"
 
@@ -152,7 +215,7 @@ sentinel() {
 }
 
 @test "conflicting aios.gen values fail" {
-    cmdline "aios.gen=0007 aios.gen=0008"
+    cmdline "aios.gen=0007 aios.gen=0008 aios.usrhash=$HASH"
 
     run "$SCRIPT"
 
@@ -161,7 +224,7 @@ sentinel() {
 }
 
 @test "an empty aios.gen= fails even next to a valid one" {
-    cmdline "aios.gen= aios.gen=0007"
+    cmdline "aios.gen= aios.gen=0007 aios.usrhash=$HASH"
 
     run "$SCRIPT"
 
@@ -188,8 +251,7 @@ sentinel() {
 }
 
 @test "aios.gen=0100 matches id = 100" {
-    cmdline "root=/dev/mapper/aios aios.gen=0100 quiet"
-    mnt /usr "ro,$BTRFS_OPTS,subvolid=361,subvol=/@usr-gen-0100"
+    cmdline "root=/dev/mapper/aios aios.gen=0100 aios.usrhash=$HASH quiet"
     gen_file 100
 
     run "$SCRIPT"

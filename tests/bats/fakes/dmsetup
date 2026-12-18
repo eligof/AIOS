@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Fake dmsetup for tests/bats/aios-health.bats ($AIOS_DMSETUP).
+# Device NAME exists when the file $FAKE_DM/NAME exists; its content is the device's table.
+# Supported: dmsetup table NAME, which prints that table or, like the real one, fails.
+set -euo pipefail
+
+if [ "$#" -eq 2 ] && [ "$1" = table ]; then
+    file="$FAKE_DM/$2"
+    if [ ! -f "$file" ]; then
+        echo "device-mapper: table ioctl on $2  failed: No such device or address" >&2
+        exit 1
+    fi
+    cat "$file"
+else
+    echo "fake dmsetup: unsupported: $*" >&2
+    exit 2
+fi

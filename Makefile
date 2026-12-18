@@ -23,8 +23,9 @@ INSTALLER_LIBS := installer/lib/common.sh installer/lib/config.sh installer/lib/
 # Scripts that source the installer libraries; shellcheck follows the sources (-x).
 INSTALLER_SCRIPTS := installer/aios-install installer/gen-keys.sh
 SH_SCRIPTS := initrd/aios-root.sh base/aios-health.sh
-BASH_SCRIPTS := initrd/install/aios tests/bats/fakes/btrfs tests/bats/fakes/record tests/bats/fakes/cp \
-	tests/bats/fakes/findmnt tests/bats/fakes/installer iso/profiledef.sh iso/build-profile.sh \
+BASH_SCRIPTS := initrd/install/aios tests/bats/fakes/btrfs tests/bats/fakes/record \
+	tests/bats/fakes/cp tests/bats/fakes/dmsetup tests/bats/fakes/findmnt \
+	tests/bats/fakes/installer iso/profiledef.sh iso/build-profile.sh \
 	tests/e2e/gauntlet/drivers/as_pid.sh tests/e2e/gauntlet/drivers/revshell_bash.sh \
 	tests/e2e/gauntlet/drivers/revshell_py.sh packaging/repo-key.sh $(INSTALLER_LIBS)
 BATS_FILES := tests/bats/aios-root.bats tests/bats/install-hook.bats tests/bats/aios-health.bats \

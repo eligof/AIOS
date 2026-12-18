@@ -198,6 +198,7 @@ main() {
         log "the CPU lacks x86-64-v3: the CachyOS v3 repos are removed from pacman.conf"
     fi
     check_cachyos_keys "${AIOS_CACHYOS_KEYS:-}" || die "untrusted package keyring"
+    check_repo_key "${AIOS_REPO_KEY:-}" || die "untrusted package keyring"
     [[ -f $DEFAULTS/manifest.toml ]] || die "no default manifest in $DEFAULTS (aios-base)"
     [[ -d $DEFAULTS/home/@USERNAME@ ]] || die "no home/@USERNAME@ template in $DEFAULTS"
     MANIFEST_TEXT=$(render_manifest "${CFG[HOSTNAME]}" "${CFG[USERNAME]}" "${CFG[TIMEZONE]}" \

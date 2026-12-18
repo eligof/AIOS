@@ -13,11 +13,12 @@ setup() {
     SCRIPT="$ROOT/installer/aios-install"
     T="$BATS_TEST_TMPDIR"
     FPR=882DCFE48E2051D48E2562ABF3B607488DB35A47
+    REPO=FEDCBA9876543210FEDCBA9876543210FEDCBA98
 
     # The libraries, plus a keys.sh like `make keys` writes.
     mkdir -p "$T/lib"
     cp "$ROOT"/installer/lib/*.sh "$T/lib/"
-    printf 'AIOS_CACHYOS_KEYS="%s"\n' "$FPR" >"$T/lib/keys.sh"
+    printf 'AIOS_CACHYOS_KEYS="%s"\nAIOS_REPO_KEY="%s"\n' "$FPR" "$REPO" >"$T/lib/keys.sh"
 
     # The fake machine: a 20 GiB /dev/vda, the live medium on /dev/sr0, a CachyOS-trusting
     # keyring, firmware in Setup Mode, one USB controller, a v3 CPU.
@@ -94,6 +95,9 @@ blk() {
 keyring() {
     printf 'pub:f:3072:1:%s:1628554460:::m:::scSC::::::23::0:\nfpr:::::::::%s:\nuid:f::::1691645607::05DE::CachyOS <admin@cachyos.org>::::::::::0:\n' \
         "${1: -16}" "$1" >"$FAKE_SYS/gpg.out"
+    # The aios-local key, which the live ISO's aios-base ships (spec 2026-12-18 §2.3).
+    printf 'pub:f:255:22:%s:1765000000:::u:::scSC::::::ed25519:::0:\nfpr:::::::::%s:\nuid:u::::1765000000::11AA::AIOS local repository <repo@aios.invalid>::::::::::0:\n' \
+        "${REPO: -16}" "$REPO" >"$FAKE_SYS/gpg.repo@aios.invalid.out"
 }
 
 setup_mode() {
@@ -273,6 +277,7 @@ lsblk -ndo SERIAL /dev/vda
 curl -fsI --max-time 20 --retry 3 --retry-connrefused https://geo.mirror.pkgbuild.com
 curl -fsI --max-time 20 --retry 3 --retry-connrefused https://cdn77.cachyos.org/repo/x86_64/cachyos/cachyos.db
 gpg --homedir /etc/pacman.d/gnupg --batch --no-permission-warning --with-colons --list-keys -- admin@cachyos.org
+gpg --homedir /etc/pacman.d/gnupg --batch --no-permission-warning --with-colons --list-keys -- repo@aios.invalid
 mkpasswd -m yescrypt -s
 usbguard generate-policy
 lsblk -o NAME,SIZE,FSTYPE,LABEL,MODEL /dev/vda

@@ -2,7 +2,8 @@
 # The aios-local signing key (spec 2026-12-18 §2.1, §2.2; code scanning alert #58):
 # packaging/repo-key.sh makes or reuses the build key and exports it as a pacman keyring,
 # and the aios-base PKGBUILD ships that keyring and refuses to build without it.
-# shellcheck disable=SC1090,SC2030,SC2031
+# The PKGBUILD is sourced at run time and uses error() and $startdir from in_pkgbuild.
+# shellcheck disable=SC1090,SC1091,SC2030,SC2031,SC2034,SC2317
 
 setup() {
     ROOT=$(readlink -f "$BATS_TEST_DIRNAME/../..")

@@ -10,7 +10,8 @@
 #                                  point for its SOURCE, or with -S a source for its TARGETs),
 #                                  else exit 1
 #   mountpoint -q -- PATH          exit 0 if PATH is a line of $FAKE_SYS/mounted, else 32
-#   gpg        ...                 prints $FAKE_SYS/gpg.out (a --with-colons listing)
+#   gpg        ... UID             prints $FAKE_SYS/gpg.<UID>.out if that exists, else
+#                                  $FAKE_SYS/gpg.out (a --with-colons listing)
 #   mkpasswd   ...                 reads the password from stdin, appends it to
 #                                  $FAKE_SYS/mkpasswd.stdin, prints a fixed yescrypt hash
 #                                  (or exits with $FAKE_SYS/mkpasswd.rc if that exists)
@@ -54,8 +55,12 @@ case "$name" in
         [ -f "$FAKE_SYS/mounted" ] && grep -qxF -- "${!#}" "$FAKE_SYS/mounted" || exit 32
         ;;
     gpg)
-        [ -f "$FAKE_SYS/gpg.out" ] || exit 2
-        cat "$FAKE_SYS/gpg.out"
+        if [ -f "$FAKE_SYS/gpg.${!#}.out" ]; then
+            cat "$FAKE_SYS/gpg.${!#}.out"
+        else
+            [ -f "$FAKE_SYS/gpg.out" ] || exit 2
+            cat "$FAKE_SYS/gpg.out"
+        fi
         ;;
     mkpasswd)
         cat >>"$FAKE_SYS/mkpasswd.stdin"

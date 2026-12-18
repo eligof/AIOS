@@ -6,6 +6,7 @@
 
 FPR=882DCFE48E2051D48E2562ABF3B607488DB35A47
 OTHER=0123456789ABCDEF0123456789ABCDEF01234567
+REPO=FEDCBA9876543210FEDCBA9876543210FEDCBA98
 
 setup() {
     ROOT="$BATS_TEST_DIRNAME/../.."
@@ -28,6 +29,8 @@ setup() {
     mkdir -p "$FAKE_SYS" "$AIOS_MAPPER_DIR"
     : >"$CALLS"
     unset AIOS_INSTALL_DRYRUN FAILS
+    TRUSTED=$BATS_TEST_TMPDIR/aios-trusted
+    echo "$REPO:4:" >"$TRUSTED"
 }
 
 # mounted PATH...: the fake mountpoint reports each PATH as a mount point.
@@ -68,26 +71,27 @@ key() {
 @test "gen-keys.sh pins the trusted key into a sourceable keys.sh" {
     { key u "$FPR"; key f "$OTHER"; } >"$FAKE_SYS/gpg.out"
 
-    run "$ROOT/installer/gen-keys.sh" "$BATS_TEST_TMPDIR/keys.sh"
+    run "$ROOT/installer/gen-keys.sh" "$BATS_TEST_TMPDIR/keys.sh" "$TRUSTED"
 
     [ "$status" -eq 0 ]
-    [ "$output" = "gen-keys.sh: pinned $OTHER $FPR in $BATS_TEST_TMPDIR/keys.sh" ]
+    [ "$output" = "gen-keys.sh: pinned $OTHER $FPR and repo key $REPO in $BATS_TEST_TMPDIR/keys.sh" ]
     # shellcheck source=/dev/null
     source "$BATS_TEST_TMPDIR/keys.sh"
     [ "$AIOS_CACHYOS_KEYS" = "$OTHER $FPR" ]
+    [ "$AIOS_REPO_KEY" = "$REPO" ]
     [ ! -e "$BATS_TEST_TMPDIR/keys.sh.tmp" ]
 }
 
 @test "gen-keys.sh fails without a trusted key and keeps no partial file" {
     key r "$FPR" >"$FAKE_SYS/gpg.out"
 
-    run "$ROOT/installer/gen-keys.sh" "$BATS_TEST_TMPDIR/keys.sh"
+    run "$ROOT/installer/gen-keys.sh" "$BATS_TEST_TMPDIR/keys.sh" "$TRUSTED"
     [ "$status" -eq 1 ]
     [[ "$output" == *"trusts no key for admin@cachyos.org"* ]]
     [ ! -e "$BATS_TEST_TMPDIR/keys.sh" ]
 
     rm "$FAKE_SYS/gpg.out"
-    run "$ROOT/installer/gen-keys.sh" "$BATS_TEST_TMPDIR/keys.sh"
+    run "$ROOT/installer/gen-keys.sh" "$BATS_TEST_TMPDIR/keys.sh" "$TRUSTED"
     [ "$status" -eq 1 ]
 }
 
@@ -96,7 +100,7 @@ key() {
     command -v gpg >/dev/null || skip "gpg not installed"
     trusted_key_fprs admin@cachyos.org | grep -q . || skip "this host's pacman keyring has no CachyOS key"
 
-    run "$ROOT/installer/gen-keys.sh" "$BATS_TEST_TMPDIR/keys.sh"
+    run "$ROOT/installer/gen-keys.sh" "$BATS_TEST_TMPDIR/keys.sh" "$TRUSTED"
 
     [ "$status" -eq 0 ]
     grep -Eqx 'AIOS_CACHYOS_KEYS="[0-9A-F]{40}( [0-9A-F]{40})*"' "$BATS_TEST_TMPDIR/keys.sh"
@@ -117,6 +121,43 @@ key() {
     run check_cachyos_keys ""
     [ "$status" -eq 1 ]
     [[ "$output" == *"no pinned CachyOS key"* ]]
+}
+
+# Code scanning alert #58 (spec 2026-12-18 §2.3): make keys pins the aios-local key from
+# build/keyring/aios-trusted, which holds exactly one "<fingerprint>:4:" line.
+@test "gen-keys.sh refuses a missing, empty or malformed repo key file" {
+    key f "$FPR" >"$FAKE_SYS/gpg.out"
+    for content in "" "$REPO:4:\n$OTHER:4:" "${REPO,,}:4:" "$REPO:3:" "$REPO"; do
+        printf '%b' "$content" >"$TRUSTED"
+        run "$ROOT/installer/gen-keys.sh" "$BATS_TEST_TMPDIR/keys.sh" "$TRUSTED"
+        [ "$status" -eq 1 ] || { echo "accepted: $content"; return 1; }
+        [[ "$output" == *"must hold exactly one <fingerprint>:4: line"* ]]
+        [ ! -e "$BATS_TEST_TMPDIR/keys.sh" ] && [ ! -e "$BATS_TEST_TMPDIR/keys.sh.tmp" ]
+    done
+    run "$ROOT/installer/gen-keys.sh" "$BATS_TEST_TMPDIR/keys.sh" "$BATS_TEST_TMPDIR/none"
+    [ "$status" -eq 1 ]
+    run "$ROOT/installer/gen-keys.sh" "$BATS_TEST_TMPDIR/keys.sh"
+    [ "$status" -ne 0 ]
+}
+
+# pacstrap verifies the aios-local packages with the live keyring, so it must trust exactly
+# the repo key this ISO pinned.
+@test "the live keyring must trust exactly the pinned repo key" {
+    key f "$REPO" >"$FAKE_SYS/gpg.out"
+    check_repo_key "$REPO"
+    grep -q -- '--list-keys -- repo@aios.invalid$' "$CALLS"
+
+    run check_repo_key "$OTHER"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"trusts the aios-local keys [$REPO], but this ISO pinned [$OTHER]"* ]]
+
+    { key f "$REPO"; key f "$OTHER"; } >"$FAKE_SYS/gpg.out"
+    run check_repo_key "$REPO"
+    [ "$status" -eq 1 ]
+
+    run check_repo_key ""
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"no pinned aios-local key"* ]]
 }
 
 @test "cleanup unmounts newest first, then the mapping's other mounts deepest first, then closes LUKS" {

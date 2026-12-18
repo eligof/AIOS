@@ -1,7 +1,10 @@
 //! The `aios` binary end to end, with `AIOS_FAKE_RUNNER` and every path in a tempdir.
 //! Needs the `test-hooks` feature (the binary reads no `AIOS_*` variable without it).
 
-use aios_exec::{days_since_epoch, etcfs, read_hashes, DirProbe, FakeRunner, Layout, MachineFacts};
+use aios_exec::{
+    days_since_epoch, etcfs, generation_etc, read_hashes, DirProbe, FakeRunner, Layout,
+    MachineFacts,
+};
 use aios_gen::{GenId, GenerationMeta};
 use aios_plan::{desired_etc, Inputs};
 use rustix::fs::{flock, FlockOperation};
@@ -80,17 +83,17 @@ impl Machine {
         let cmdline =
             format!("rd.luks.name={LUKS_UUID}=aios root=/dev/mapper/aios aios.gen=0001\n");
         m.write("cmdline", &cmdline, 0o644);
+        // gen-1's verified /usr, holding its /etc (verified boot spec 2026-12-18 §4.1).
         m.write(
-            "top/@etc-gen-0001/passwd",
+            "usr/lib/aios/generation/etc/passwd",
             "root:x:0:0::/root:/usr/bin/bash\n",
             0o644,
         );
         m.write(
-            "top/@etc-gen-0001/group",
+            "usr/lib/aios/generation/etc/group",
             "root:x:0:root\nwheel:x:998:\n",
             0o644,
         );
-        fs::create_dir_all(m.path("top/@usr-gen-0001")).unwrap();
         fs::create_dir_all(m.path("top/@gens")).unwrap();
         fs::create_dir_all(m.path("esp/EFI/Linux")).unwrap();
         // What an unlocked keystore holds: the fake tar extracts nothing.
@@ -195,9 +198,9 @@ impl Machine {
         fs::read_to_string(self.path("fake.json.calls")).unwrap_or_default()
     }
 
-    /// Make `@etc-gen-0001` what the manifest renders for gen-1 and the running system's
-    /// packages and units match it, so `aios plan` shows no changes. `fail_on` as in
-    /// `script`.
+    /// Make gen-1's `/etc` (in its verified `/usr`) what the manifest renders for gen-1 and
+    /// the running system's packages and units match it, so `aios plan` shows no changes.
+    /// `fail_on` as in `script`.
     fn sync(&self, fail_on: &str) {
         let layout = Layout::under(self.dir.path());
         let manifest = aios_manifest::parse(MANIFEST).unwrap();
@@ -215,7 +218,7 @@ impl Machine {
             hashes: &hashes,
             today_days: days_since_epoch(SystemTime::now()),
         };
-        let snapshot = layout.subvol("@etc-gen-0001");
+        let snapshot = generation_etc(&layout.usr);
         let quiet = FakeRunner::new();
         let probe = DirProbe::new(&snapshot, &quiet, None);
         for (path, entry) in desired_etc(&inputs, &probe).unwrap() {
@@ -380,21 +383,16 @@ fn plan_prints_the_plan() {
     assert!(stdout.contains("/etc:\n"), "{stdout}");
     assert!(stdout.contains("  + /etc/hostname\n"), "{stdout}");
     assert!(stdout.contains("  ~ /etc/passwd\n"), "{stdout}");
-    let ro = m.path(&format!("ro.{pid}"));
     let calls = m.calls();
     assert!(
         calls.starts_with(&format!(
-            "findmnt -no UUID {}\nmount -t btrfs -o subvolid=5,ro /dev/mapper/aios {}\n",
-            m.path("esp").display(),
-            ro.display()
+            "findmnt -no UUID {}\npacman -Qqe\n",
+            m.path("esp").display()
         )),
         "{calls}"
     );
-    assert!(
-        calls.ends_with(&format!("umount {}\n", ro.display())),
-        "{calls}"
-    );
-    assert!(!ro.exists(), "the reader's mount point is removed");
+    assert!(!calls.contains("mount"), "no top-level mount: {calls}");
+    assert!(!m.path(&format!("ro.{pid}")).exists());
 }
 
 #[test]
@@ -737,11 +735,10 @@ fn gen_list_prints_one_row_per_generation() {
         kernels: vec!["linux-cachyos 7.3.0-4".to_string()],
         package_set_sha256: "ab".repeat(32),
     };
-    m.write(
-        "top/@etc-gen-0001/aios/generation.toml",
-        &meta.to_toml(),
-        0o644,
-    );
+    m.write("top/@gens/0001/generation.toml", &meta.to_toml(), 0o644);
+    for file in ["usr.erofs", "usr.verity"] {
+        m.write(&format!("top/@gens/0001/{file}"), "image", 0o644);
+    }
     m.write("esp/EFI/Linux/aios-gen-0001-cachyos.efi", "uki", 0o644);
     let out = m.aios(&["gen", "list"]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", text(&out.stderr));

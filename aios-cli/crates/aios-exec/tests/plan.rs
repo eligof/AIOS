@@ -1,15 +1,16 @@
 mod common;
 
 use aios_exec::ops::plan;
-use aios_exec::{etcfs, read_hashes, DirProbe, FakeRunner, Output};
+use aios_exec::{etcfs, generation_etc, read_hashes, DirProbe, FakeRunner, Output};
 use aios_plan::{desired_etc, Inputs};
 use common::{facts, now, write, Fixture, BOOTED, MANIFEST};
 
-/// Make `@etc-gen-0007` exactly what this manifest renders for gen-7, and the running
-/// system's packages and units match it.
+/// Make the booted generation's `/etc` (in its verified image, `{usr}/lib/aios/generation/etc`)
+/// exactly what this manifest renders for gen-7, and the running system's packages and
+/// units match it.
 fn synced() -> Fixture {
     let mut fx = Fixture::booted();
-    let snapshot = fx.layout.subvol("@etc-gen-0007");
+    let snapshot = generation_etc(&fx.layout.usr);
     write(
         &snapshot.join("passwd"),
         "root:x:0:0::/root:/usr/bin/bash\n",
@@ -71,24 +72,32 @@ fn a_generation_built_from_this_manifest_has_no_changes() {
     assert_eq!(p.to_string(), "no changes\n");
 }
 
+/// Verified boot spec 2026-12-18 §4.4: the booted `/etc` comes from the verified image at
+/// `/usr`, so nothing is mounted.
 #[test]
-fn plan_mounts_read_only_and_asks_the_running_system() {
+fn plan_asks_the_running_system_without_mounting() {
     let fx = synced();
     run_plan(&fx).unwrap();
     assert_eq!(
         fx.calls(),
         fx.expand(
             "
-            mount -t btrfs -o subvolid=5,ro /dev/mapper/aios {ro}
             pacman -Qqe
             systemctl is-enabled -- NetworkManager.service
             systemctl is-enabled -- bluetooth.service
             systemctl is-enabled -- fwupd-refresh.timer
             systemctl is-enabled -- sshd.socket
-            umount {ro}
             "
         )
     );
+}
+
+/// The runtime-writable live `/etc` is not what the booted generation holds.
+#[test]
+fn the_live_etc_is_never_read() {
+    let fx = synced();
+    write(&fx.layout.live_etc.join("hostname"), "evil\n", 0o644);
+    assert!(run_plan(&fx).unwrap().is_empty());
 }
 
 #[test]
@@ -114,14 +123,11 @@ fn plan_needs_the_booted_generation() {
 }
 
 #[test]
-fn a_missing_snapshot_still_unmounts() {
+fn a_missing_generation_etc_is_an_error() {
     let fx = synced();
-    std::fs::remove_dir_all(fx.layout.subvol("@etc-gen-0007")).unwrap();
+    let etc = generation_etc(&fx.layout.usr);
+    std::fs::remove_dir_all(&etc).unwrap();
     let err = run_plan(&fx).unwrap_err();
-    assert!(
-        err.to_string().ends_with("@etc-gen-0007 is missing"),
-        "{err}"
-    );
-    assert_eq!(fx.calls().last().unwrap(), "umount {ro}");
-    assert!(!fx.layout.ro_top().exists());
+    assert_eq!(err.to_string(), format!("{} is missing", etc.display()));
+    assert!(fx.calls().is_empty());
 }

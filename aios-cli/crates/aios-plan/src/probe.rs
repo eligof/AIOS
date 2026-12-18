@@ -56,7 +56,8 @@ impl std::error::Error for ProbeError {}
 pub trait SystemProbe {
     /// `pacman -Qqe` of the booted generation.
     fn explicit_packages(&self) -> Result<BTreeSet<String>, ProbeError>;
-    /// An entry of the booted `@etc-gen-N` snapshot (not the live `/etc`). `None` if absent.
+    /// An entry of the booted generation's `/etc`, as its verified image holds it (not the
+    /// live `/etc`). `None` if absent.
     fn etc_entry(&self, path: &str) -> Result<Option<EtcEntry>, ProbeError>;
     /// Enablement state of a unit in the booted generation.
     fn unit_state(&self, unit: &str) -> Result<UnitState, ProbeError>;

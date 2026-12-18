@@ -722,6 +722,7 @@ fn main() -> Result<()> {
     let svc = Arc::new(sentineld::varlink::Service {
         daemon: daemon.clone(),
         watchers,
+        conns: Arc::new(sentineld::varlink::ConnSlots::default()),
         kernel: kernel.clone(),
         handover: handover.clone(),
         rules_dir: boot.rules_path.clone(),

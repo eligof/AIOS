@@ -244,7 +244,7 @@ Every refusal is a critical alert with the actor's process tree. The unit adds `
 
 ### 10.1 varlink `io.aios.Sentinel`
 
-Socket `/run/aios-sentinel/io.aios.Sentinel`. The peer's credentials (`SO_PEERCRED`) decide access: root and the `wheel` group may read, only root may change anything.
+Socket `/run/aios-sentinel/io.aios.Sentinel`. The peer's credentials (`SO_PEERCRED`) decide access: root and the `wheel` group may read, only root may change anything. `wheel` peers together hold at most 32 connections (the next gets `TooManyConnections`), each closed after 60 s without a call and limited to 64 KiB of unfinished frame; root's connections are not counted or timed, so the operator is never shut out (code scanning alert #60). A client that keeps a connection open between calls (the Cockpit) reconnects when it is closed.
 
 | Method | Access | |
 |---|---|---|

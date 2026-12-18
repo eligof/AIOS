@@ -1,7 +1,7 @@
 mod common;
 
 use aios_manifest::{load, parse, validate, ValidationEnv};
-use common::VALID;
+use common::{PACMAN_CONF, VALID};
 use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
@@ -10,13 +10,15 @@ use tempfile::TempDir;
 const GOOD_RULE: &str = "[[rule]]\nid = \"x\"\non = \"exec\"\nseverity = \"low\"\n\
                          action = \"alert\"\nmatch = { exe_memfd = true }\n";
 
-/// Temp layout: repo/sentinel/rules/pack.toml (the default rule directory), repo/{files/nftables.conf, home/eli/zshrc, home/eli/autostart/},
+/// Temp layout: repo/sentinel/rules/pack.toml (the default rule directory),
+/// repo/{files/pacman.conf, files/nftables.conf, home/eli/zshrc, home/eli/autostart/},
 /// secrets/passwd/eli, zoneinfo/Asia/Jerusalem.
 fn env() -> (TempDir, ValidationEnv) {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
     let repo = root.join("repo");
     fs::create_dir_all(repo.join("files")).unwrap();
+    fs::write(repo.join("files/pacman.conf"), PACMAN_CONF).unwrap();
     fs::write(repo.join("files/nftables.conf"), "flush ruleset\n").unwrap();
     fs::create_dir_all(repo.join("home/eli/autostart")).unwrap();
     fs::write(repo.join("home/eli/zshrc"), "# zshrc\n").unwrap();
@@ -974,12 +976,8 @@ fn an_unsigned_local_repo_in_pacman_conf_is_refused() {
             ),
         )
         .unwrap();
-        let raw = VALID.replace(
-            "[files]\n",
-            "[files]\n\"/etc/pacman.conf\" = { source = \"files/pacman.conf\" }\n",
-        );
-        let m = parse(&raw).expect("fixture must parse");
-        validate(&m, &raw, &env)
+        let m = parse(VALID).expect("fixture must parse");
+        validate(&m, VALID, &env)
             .into_iter()
             .map(|e| e.to_string())
             .collect::<Vec<_>>()
@@ -994,5 +992,42 @@ fn an_unsigned_local_repo_in_pacman_conf_is_refused() {
     assert_eq!(
         conf_errors("Required DatabaseRequired"),
         Vec::<String>::new()
+    );
+}
+
+/// The `VALID` manifest with its `/etc/pacman.conf` entry replaced by `entry` (empty:
+/// none).
+fn with_pacman_conf_entry(entry: &str) -> String {
+    VALID.replace(
+        "\"/etc/pacman.conf\" = { source = \"files/pacman.conf\" }\n",
+        entry,
+    )
+}
+
+/// Code scanning alert #78: the signature check only ran on a pacman.conf with a source.
+/// Root made `/etc/pacman.conf` a symlink into the local repo it can write, where a
+/// pacman.conf with `SigLevel = Never` waited for the next apply.
+#[test]
+fn pacman_conf_as_a_symlink_into_the_local_repo_is_refused() {
+    let raw = with_pacman_conf_entry(
+        "\"/etc/pacman.conf\" = { symlink = \"/persist/aios/repo/pacman.conf\" }\n",
+    );
+    assert_error(
+        &raw,
+        "file \"/etc/pacman.conf\": must be a file with a source, not a symlink",
+    );
+}
+
+/// Code scanning alert #78: without the entry nothing checks pacman's configuration at all.
+#[test]
+fn a_manifest_without_pacman_conf_is_refused() {
+    let raw = with_pacman_conf_entry("");
+    let errs = errors(&raw);
+    let line = raw.lines().position(|l| l == "[files]").unwrap() + 1;
+    assert!(
+        errs.iter()
+            .any(|e| e.starts_with(&format!("manifest.toml:{line}:1:"))
+                && e.contains("[files] must declare \"/etc/pacman.conf\" with a source")),
+        "{errs:#?}"
     );
 }

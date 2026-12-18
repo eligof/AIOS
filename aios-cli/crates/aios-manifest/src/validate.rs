@@ -62,6 +62,10 @@ const RESERVED_CMDLINE_KEYS: &[&str] = &[
     "security",
 ];
 
+/// pacman's configuration: which package and database signatures count (spec 2026-12-18
+/// §2.4).
+const PACMAN_CONF: &str = "/etc/pacman.conf";
+
 /// Where validation looks for files the manifest refers to.
 #[derive(Debug, Clone)]
 pub struct ValidationEnv {
@@ -245,6 +249,17 @@ impl Validator<'_> {
     }
 
     fn files(&mut self, m: &Manifest, env: &ValidationEnv) {
+        // Code scanning alert #78: the signature checks below need pacman.conf's text, so
+        // the manifest must declare it, as a file with a source (a symlink is refused below).
+        if !m.files.keys().any(|p| is_pacman_conf(p)) {
+            self.err(
+                locate_section(self.raw, &["files"]),
+                format!(
+                    "[files] must declare {PACMAN_CONF:?} with a source: its signature \
+                     settings decide what apply installs"
+                ),
+            );
+        }
         for (path, entry) in &m.files {
             let pos = locate_key(self.raw, "files", &format!("\"{path}\""));
             if has_forbidden_path_char(path) {
@@ -286,7 +301,7 @@ impl Validator<'_> {
                                 "file {path:?}: source {src:?} resolves outside the manifest repo"
                             ),
                         );
-                    } else if path == "/etc/pacman.conf" {
+                    } else if is_pacman_conf(path) {
                         // Spec 2026-12-18 §2.4 (code scanning alert #58): root can edit the
                         // manifest, so the setting that makes the local repo's signatures
                         // count is not left to it.
@@ -302,6 +317,13 @@ impl Validator<'_> {
                         }
                     }
                 }
+                (None, Some(_)) if is_pacman_conf(path) => self.err(
+                    pos,
+                    format!(
+                        "file {path:?}: must be a file with a source, not a symlink: aios \
+                         reads it to check which signatures pacman accepts"
+                    ),
+                ),
                 (None, Some(_)) => {}
             }
             if let Some(mode) = &entry.mode {
@@ -481,6 +503,11 @@ impl Validator<'_> {
             }
         }
     }
+}
+
+/// `path` names pacman.conf, compared component by component.
+fn is_pacman_conf(path: &str) -> bool {
+    Path::new(path) == Path::new(PACMAN_CONF)
 }
 
 /// True if `repo_root/src` resolves (through symlinks) to somewhere outside `repo_root`.

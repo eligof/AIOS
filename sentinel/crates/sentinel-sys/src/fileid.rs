@@ -230,29 +230,40 @@ pub fn same_file(fd: BorrowedFd<'_>, path: &Path) -> bool {
     matches!((want, got), (Ok(w), Ok(g)) if dev_ino(&w) == dev_ino(&g))
 }
 
-/// Every mount point in `mountinfo` (the text of `/proc/self/mountinfo`),
-/// unescaped, those of device `major:minor` first, each once.
+/// The mount points in `mountinfo` (the text of `/proc/self/mountinfo`)
+/// that may hold a file of device `major:minor`, unescaped, each once:
+/// those of that device, then every btrfs mount, whose subvolumes have
+/// devices of their own that `mountinfo` does not list.
 pub fn mount_points(mountinfo: &str, major: u32, minor: u32) -> Vec<String> {
     let dev = format!("{major}:{minor}");
-    let (mut on_dev, mut rest) = (Vec::new(), Vec::new());
+    let (mut on_dev, mut btrfs) = (Vec::new(), Vec::new());
     for l in mountinfo.lines() {
         let f: Vec<&str> = l.split(' ').collect();
         let (Some(d), Some(point)) = (f.get(2), f.get(4)) else {
             continue;
         };
-        let point = unescape_mountinfo(point);
+        let fstype = f.iter().position(|x| *x == "-").and_then(|i| f.get(i + 1));
         if *d == dev {
-            on_dev.push(point);
-        } else {
-            rest.push(point);
+            on_dev.push(unescape_mountinfo(point));
+        } else if fstype == Some(&"btrfs") {
+            btrfs.push(unescape_mountinfo(point));
         }
     }
     let mut seen = std::collections::HashSet::new();
     on_dev
         .into_iter()
-        .chain(rest)
+        .chain(btrfs)
         .filter(|p| seen.insert(p.clone()))
         .collect()
+}
+
+/// The device a mount point shows, read without triggering an automount
+/// or asking a network filesystem's server.
+fn point_dev(point: &str) -> Option<(u32, u32)> {
+    let c = CString::new(point).ok()?;
+    let flags = libc::AT_NO_AUTOMOUNT | libc::AT_STATX_DONT_SYNC | libc::AT_SYMLINK_NOFOLLOW;
+    let sx = statx_at(libc::AT_FDCWD, &c, flags, libc::STATX_INO).ok()?;
+    Some((sx.stx_dev_major, sx.stx_dev_minor))
 }
 
 /// `struct file_handle` with room for `MAX_HANDLE_SZ` bytes.
@@ -268,8 +279,8 @@ struct Handle {
 /// a mount namespace of its own, a bind mount gives a file any name, and
 /// `/proc/<pid>/exe` shows that one). The file's handle
 /// (`name_to_handle_at`) is opened again (`open_by_handle_at`) through each
-/// mount in `/proc/self/mountinfo`, those of its device first, until one
-/// leads to a canonical path that is the same file. `Ok(None)`: no mount
+/// mount of its device in `/proc/self/mountinfo` (`mount_points`), until
+/// one leads to a canonical path that is the same file. `Ok(None)`: no mount
 /// here reaches it. An error: it has no handle (overlayfs without
 /// `nfs_export`), or opening one is not permitted (`CAP_DAC_READ_SEARCH`).
 pub fn own_name(fd: BorrowedFd<'_>) -> io::Result<Option<std::path::PathBuf>> {
@@ -296,7 +307,13 @@ pub fn own_name(fd: BorrowedFd<'_>) -> io::Result<Option<std::path::PathBuf>> {
         return Err(io::Error::last_os_error());
     }
     let info = std::fs::read_to_string("/proc/self/mountinfo")?;
-    for point in mount_points(&info, want.stx_dev_major, want.stx_dev_minor) {
+    let dev = (want.stx_dev_major, want.stx_dev_minor);
+    for point in mount_points(&info, dev.0, dev.1) {
+        // Only a mount of the file's device is opened: never an automount
+        // trigger or another filesystem's mount.
+        if point_dev(&point) != Some(dev) {
+            continue;
+        }
         // Not `O_PATH`: `open_by_handle_at` refuses that (`EBADF`).
         let Ok(m) = std::fs::OpenOptions::new()
             .read(true)
@@ -516,15 +533,14 @@ mod tests {
     }
 
     #[test]
-    fn mount_points_list_the_files_device_first_each_once() {
+    fn mount_points_are_the_devices_then_btrfs_each_once() {
         let info = "22 1 0:21 / /proc rw - proc proc rw\n\
-                    30 1 254:1 / / rw - erofs /dev/dm-1 ro\n\
+                    30 1 254:1 / /usr ro - erofs /dev/dm-1 ro\n\
                     31 30 254:1 /bin /mnt/my\\040bin rw - erofs /dev/dm-1 ro\n\
-                    32 30 0:21 / /proc rw - proc proc rw\n";
-        assert_eq!(
-            mount_points(info, 254, 1),
-            vec!["/", "/mnt/my bin", "/proc"]
-        );
+                    33 1 0:38 /@ / rw shared:1 - btrfs /dev/mapper/aios rw\n\
+                    34 1 0:44 / /net rw - autofs systemd-1 rw\n\
+                    35 30 254:1 / /usr ro - erofs /dev/dm-1 ro\n";
+        assert_eq!(mount_points(info, 254, 1), vec!["/usr", "/mnt/my bin", "/"]);
     }
 
     #[test]

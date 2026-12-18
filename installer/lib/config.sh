@@ -16,7 +16,8 @@
 #   AIOS_ZONEINFO     time zone database     (default /usr/share/zoneinfo)
 #   AIOS_PASSWD_FILE  accounts the live system already has (default /etc/passwd)
 
-AIOS_CONFIG_KEYS=(DISK HOSTNAME USERNAME USER_PASSWORD LUKS_PASSPHRASE TIMEZONE WIPE EXTRA_CMDLINE)
+AIOS_CONFIG_KEYS=(DISK HOSTNAME USERNAME USER_PASSWORD LUKS_PASSPHRASE SIGNING_PASSPHRASE TIMEZONE WIPE
+    EXTRA_CMDLINE)
 AIOS_FWCFG_NAME=opt/aios/install.conf
 
 # Kernel parameters AIOS sets itself. Keep in sync with RESERVED_CMDLINE_KEYS in
@@ -156,7 +157,7 @@ validate_config() {
     : "${CFG[TIMEZONE]:=UTC}"
     : "${CFG[EXTRA_CMDLINE]:=}"
     : "${CFG[WIPE]:=}"
-    for key in DISK HOSTNAME USERNAME USER_PASSWORD LUKS_PASSPHRASE; do
+    for key in DISK HOSTNAME USERNAME USER_PASSWORD LUKS_PASSPHRASE SIGNING_PASSPHRASE; do
         if [[ -z ${CFG[$key]:-} ]]; then
             log "error: $key is missing"
             errors=$((errors + 1))
@@ -170,6 +171,13 @@ validate_config() {
     valid_extra_cmdline "${CFG[EXTRA_CMDLINE]}" || errors=$((errors + 1))
     valid_secret USER_PASSWORD "${CFG[USER_PASSWORD]}" 1 || errors=$((errors + 1))
     valid_secret LUKS_PASSPHRASE "${CFG[LUKS_PASSPHRASE]}" 8 || errors=$((errors + 1))
+    # The signing passphrase locks the Secure Boot and PCR keys (spec 2026-12-18 §3.5); one
+    # equal to the disk passphrase would fall with it.
+    valid_secret SIGNING_PASSPHRASE "${CFG[SIGNING_PASSPHRASE]}" 8 || errors=$((errors + 1))
+    if [[ ${CFG[SIGNING_PASSPHRASE]} == "${CFG[LUKS_PASSPHRASE]}" ]]; then
+        log "error: SIGNING_PASSPHRASE must differ from LUKS_PASSPHRASE"
+        errors=$((errors + 1))
+    fi
     if [[ $unattended == 1 && ${CFG[WIPE]} != yes ]]; then
         log "error: an unattended install erases DISK only with WIPE=yes"
         errors=$((errors + 1))

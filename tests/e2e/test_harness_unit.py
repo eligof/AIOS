@@ -3,6 +3,7 @@ console on a unix socket. Part of `make check` (make e2e-unit)."""
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -743,6 +744,35 @@ def test_shell_runs_numbered_commands_and_returns_status_and_output(sock_path: P
     console.join()
 
 
+def test_shell_answers_a_commands_prompts_in_order(sock_path: Path) -> None:
+    """aios tpm enroll asks on the terminal: the signing passphrase, then cryptenroll's
+    passphrase and PIN. Each answer goes out only after its prompt shows."""
+    steps = iter([
+        b"Signing passphrase: ",
+        b"\r\nPlease enter TPM2 PIN: ",
+        b"\r\nenrolled\r\n__AIOS_E2E_END_1_0__\r\n",
+    ])
+
+    def reply(line: str) -> bytes:
+        match = SENTINEL_LINE.match(line)
+        if match:
+            return b"__AIOS_E2E_BEGIN_1__\r\n" + next(steps)
+        return next(steps)
+
+    console = FakeConsole(sock_path, on_line=reply)
+    shell = Shell(connect(sock_path))
+
+    result = shell.run_answering(
+        "aios tpm enroll", [(r"Signing passphrase: ", "sign-pass"), (r"TPM2 PIN: ", "4242")], 5
+    )
+
+    assert result.rc == 0
+    assert result.output.endswith("enrolled")
+    assert console.lines[1:] == ["sign-pass", "4242"]
+    shell.serial.close()
+    console.join()
+
+
 def test_boot_menu_luks_and_login_are_answered_in_order(sock_path: Path) -> None:
     # dmesg -n 1: kernel messages on the console would land inside command output.
     setup = "stty -echo; dmesg -n 1; PS1=; PS2=; export SYSTEMD_PAGER= SYSTEMD_COLORS=0 PAGER=cat"
@@ -788,6 +818,7 @@ from .serial import SerialFailure  # noqa: E402
 from .test_e2e import (  # noqa: E402
     ADD_FAIL_HEALTH,
     ADD_TREE,
+    BOOT_PIN_PROMPT,
     ISO_SERIAL_KEY,
     GEN3_BAD_UKI,
     ISO_SERIAL_TITLE,
@@ -1019,3 +1050,34 @@ def test_bad_gens_reads_the_bad_line_of_aios_status() -> None:
 def test_the_fallback_check_names_gen3s_exhausted_uki() -> None:
     # UkiName::file_name: aios-gen-NNNN-<flavor>+LEFT-DONE.efi; three tries, none left.
     assert GEN3_BAD_UKI == "aios-gen-0003-cachyos+0-3.efi"
+
+
+def raw_apply_lines(source: str) -> list[int]:
+    """Lines where a string starts an `aios apply` with nothing on its stdin: such an apply
+    waits at "Signing passphrase: " until the e2e timeout (spec 2026-12-18 §3.2)."""
+    return [
+        node.lineno
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and re.match(r"aios apply\b", node.value)
+    ]
+
+
+def test_every_e2e_apply_carries_the_signing_passphrase() -> None:
+    for name in ("test_e2e.py", "test_sentinel.py"):
+        source = (Path(__file__).parent / name).read_text()
+        assert raw_apply_lines(source) == [], f"{name}: use apply(), it pipes the passphrase"
+
+
+def test_the_raw_apply_check_finds_a_bare_apply() -> None:
+    assert raw_apply_lines('shell.check("aios apply --yes")\n') == [1]
+    assert raw_apply_lines("shell.check(apply())\n") == []
+
+
+def test_the_boot_pin_prompt_matches_what_the_initrd_prints() -> None:
+    # The boot of e2e run 5 (systemd 262): the token plugin's wording, which a bare
+    # "TPM2 PIN" never matched, so the boot waited at a prompt nobody answered.
+    assert re.search(BOOT_PIN_PROMPT, "\x1b[0;1;39mPlease enter LUKS2 token PIN: (press TAB for no echo) ")
+    assert re.search(BOOT_PIN_PROMPT, "Please enter TPM2 PIN: ")
+    assert not re.search(BOOT_PIN_PROMPT, "Please enter passphrase or recovery key for disk aios: ")

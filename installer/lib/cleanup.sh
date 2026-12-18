@@ -15,7 +15,7 @@ AIOS_MOUNTS=()
 AIOS_LUKS_OPEN=0
 # 1 once step 3 starts changing the disk; before that a failure changed nothing on it.
 AIOS_DISK_CHANGED=0
-# 1 once step 13 has unmounted the finished install; a failure after that leaves AIOS installed.
+# 1 once step 14 has unmounted the finished install; a failure after that leaves AIOS installed.
 AIOS_INSTALLED=0
 AIOS_LUKS_DEV=/dev/mapper/aios
 
@@ -89,7 +89,7 @@ on_exit() {
         log "step $AIOS_STEP ($AIOS_STEP_NAME) failed (exit $rc)"
         cleanup
         if ((AIOS_INSTALLED)); then
-            log "AIOS is installed on the disk; only the end of step 13 failed: reboot by hand"
+            log "AIOS is installed on the disk; only the end of step 14 failed: reboot by hand"
         elif ((AIOS_DISK_CHANGED)); then
             log "the disk is left in an undefined state: fix the problem and run aios-install again"
         else

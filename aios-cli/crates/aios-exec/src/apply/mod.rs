@@ -47,6 +47,9 @@ pub struct ApplyCtx<'a> {
     /// Required owner of the manifest repo and secrets directory: 0 in production.
     pub trusted_uid: u32,
     pub mode: Mode,
+    /// The unlocked signing keys (spec 2026-12-18 §3.3): `sbctl/` and `pcr/`, from the
+    /// keystore (apply) or the installer's tmpfs (bootstrap).
+    pub keys: &'a Path,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +79,8 @@ pub fn apply(ctx: &ApplyCtx) -> Result<ApplyOutcome, StepError> {
         candidates: false,
         ukis: Vec::new(),
         esp_tmp: Vec::new(),
+        pcr_bound: false,
+        sbctl_bound: false,
         sentinel_rules: BTreeMap::new(),
         sentinel_config: None,
         notices: Vec::new(),
@@ -112,6 +117,10 @@ struct Run<'a> {
     ukis: Vec<UkiName>,
     /// UKI copies on the ESP not yet renamed into place.
     esp_tmp: Vec<PathBuf>,
+    /// The PCR key is bound into the candidate for ukify (`uki`).
+    pcr_bound: bool,
+    /// The Secure Boot keys are bound over `layout.sbctl` for sbctl (`sign`).
+    sbctl_bound: bool,
     /// The rule files `render_etc` wrote (file name -> TOML text), kept to send to the
     /// daemon: sentineld lives in another mount namespace and cannot read a path of ours.
     sentinel_rules: BTreeMap<String, String>,
@@ -191,6 +200,13 @@ impl Run<'_> {
                 eprintln!("aios: cleanup: {what}: {e}");
             }
         };
+        // The keys first: out of reach before anything else is undone.
+        if self.pcr_bound {
+            report("unbind the PCR key", self.unbind_pcr_key());
+        }
+        if self.sbctl_bound {
+            report("unbind the Secure Boot keys", self.unbind_sbctl());
+        }
         if self.cand_mounted {
             match btrfs::umount_recursive(runner, &l.cand) {
                 Ok(()) => self.cand_mounted = false,

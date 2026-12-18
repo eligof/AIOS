@@ -306,7 +306,7 @@ EOF
     ' _ "$LIB"
 
     [ "$status" -eq 1 ]
-    [[ "$output" == *"AIOS is installed on the disk; only the end of step 13 failed: reboot by hand"* ]]
+    [[ "$output" == *"AIOS is installed on the disk; only the end of step 14 failed: reboot by hand"* ]]
     [[ "$output" != *"undefined state"* ]]
 }
 

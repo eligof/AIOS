@@ -38,12 +38,17 @@ arch-chroot {cand} chown -h -- root:wheel /etc/usbguard/usbguard-daemon.conf
 systemctl --root={cand} enable -- NetworkManager.service aios-health.service aios-home.service aios-sentinel.service fwupd-refresh.timer
 systemctl --root={cand} disable -- bluetooth.service
 systemctl --root={cand} mask -- sshd.socket
+mount --bind {keys}/pcr {cand}/var/tmp/aios/keys
+mount -o remount,bind,ro {cand}/var/tmp/aios/keys
 arch-chroot {cand} mkinitcpio -k 7.3.0-4-cachyos -g /var/tmp/aios/initramfs-cachyos.img
-arch-chroot {cand} ukify build --linux=/usr/lib/modules/7.3.0-4-cachyos/vmlinuz --initrd=/var/tmp/aios/initramfs-cachyos.img --cmdline=@/etc/kernel/cmdline --os-release=@/usr/lib/os-release --output=/var/tmp/aios/aios-gen-0008-cachyos.efi
+arch-chroot {cand} ukify build --linux=/usr/lib/modules/7.3.0-4-cachyos/vmlinuz --initrd=/var/tmp/aios/initramfs-cachyos.img --cmdline=@/etc/kernel/cmdline --os-release=@/usr/lib/os-release --pcr-private-key=/var/tmp/aios/keys/tpm2-pcr-private-key.pem --pcr-public-key=/var/tmp/aios/keys/tpm2-pcr-public-key.pem --phases=enter-initrd --output=/var/tmp/aios/aios-gen-0008-cachyos.efi
 arch-chroot {cand} mkinitcpio -k 6.18.55-2-cachyos-lts -g /var/tmp/aios/initramfs-lts.img
-arch-chroot {cand} ukify build --linux=/usr/lib/modules/6.18.55-2-cachyos-lts/vmlinuz --initrd=/var/tmp/aios/initramfs-lts.img --cmdline=@/etc/kernel/cmdline --os-release=@/usr/lib/os-release --output=/var/tmp/aios/aios-gen-0008-lts.efi
+arch-chroot {cand} ukify build --linux=/usr/lib/modules/6.18.55-2-cachyos-lts/vmlinuz --initrd=/var/tmp/aios/initramfs-lts.img --cmdline=@/etc/kernel/cmdline --os-release=@/usr/lib/os-release --pcr-private-key=/var/tmp/aios/keys/tpm2-pcr-private-key.pem --pcr-public-key=/var/tmp/aios/keys/tpm2-pcr-public-key.pem --phases=enter-initrd --output=/var/tmp/aios/aios-gen-0008-lts.efi
+umount {cand}/var/tmp/aios/keys
+mount --bind {keys}/sbctl {sbctl}
 sbctl sign {cand}/var/tmp/aios/aios-gen-0008-cachyos.efi
 sbctl sign {cand}/var/tmp/aios/aios-gen-0008-lts.efi
+umount {sbctl}
 df --output=avail -B1 {esp}
 umount -R {cand}
 btrfs property set -ts {top}/@usr-cand ro true
@@ -83,12 +88,17 @@ chown -- 1000:1000 {home}/eli
 systemctl --root={cand} enable -- NetworkManager.service aios-health.service aios-home.service aios-sentinel.service fwupd-refresh.timer
 systemctl --root={cand} disable -- bluetooth.service
 systemctl --root={cand} mask -- sshd.socket
+mount --bind {keys}/pcr {cand}/var/tmp/aios/keys
+mount -o remount,bind,ro {cand}/var/tmp/aios/keys
 arch-chroot {cand} mkinitcpio -k 7.3.0-4-cachyos -g /var/tmp/aios/initramfs-cachyos.img
-arch-chroot {cand} ukify build --linux=/usr/lib/modules/7.3.0-4-cachyos/vmlinuz --initrd=/var/tmp/aios/initramfs-cachyos.img --cmdline=@/etc/kernel/cmdline --os-release=@/usr/lib/os-release --output=/var/tmp/aios/aios-gen-0001-cachyos.efi
+arch-chroot {cand} ukify build --linux=/usr/lib/modules/7.3.0-4-cachyos/vmlinuz --initrd=/var/tmp/aios/initramfs-cachyos.img --cmdline=@/etc/kernel/cmdline --os-release=@/usr/lib/os-release --pcr-private-key=/var/tmp/aios/keys/tpm2-pcr-private-key.pem --pcr-public-key=/var/tmp/aios/keys/tpm2-pcr-public-key.pem --phases=enter-initrd --output=/var/tmp/aios/aios-gen-0001-cachyos.efi
 arch-chroot {cand} mkinitcpio -k 6.18.55-2-cachyos-lts -g /var/tmp/aios/initramfs-lts.img
-arch-chroot {cand} ukify build --linux=/usr/lib/modules/6.18.55-2-cachyos-lts/vmlinuz --initrd=/var/tmp/aios/initramfs-lts.img --cmdline=@/etc/kernel/cmdline --os-release=@/usr/lib/os-release --output=/var/tmp/aios/aios-gen-0001-lts.efi
+arch-chroot {cand} ukify build --linux=/usr/lib/modules/6.18.55-2-cachyos-lts/vmlinuz --initrd=/var/tmp/aios/initramfs-lts.img --cmdline=@/etc/kernel/cmdline --os-release=@/usr/lib/os-release --pcr-private-key=/var/tmp/aios/keys/tpm2-pcr-private-key.pem --pcr-public-key=/var/tmp/aios/keys/tpm2-pcr-public-key.pem --phases=enter-initrd --output=/var/tmp/aios/aios-gen-0001-lts.efi
+umount {cand}/var/tmp/aios/keys
+mount --bind {keys}/sbctl {sbctl}
 sbctl sign {cand}/var/tmp/aios/aios-gen-0001-cachyos.efi
 sbctl sign {cand}/var/tmp/aios/aios-gen-0001-lts.efi
+umount {sbctl}
 df --output=avail -B1 {esp}
 umount -R {cand}
 btrfs property set -ts {top}/@usr-cand ro true
@@ -310,9 +320,12 @@ fn a_failed_initramfs_cleans_up() {
     fx.runner.fail_on(&["arch-chroot", &cand, "mkinitcpio"]);
     let err = fx.run().unwrap_err();
     assert_eq!(err.step, Step::Uki);
+    // The PCR key's bind goes first, so the key is out of reach before anything else.
     assert_eq!(
         fx.calls_after("arch-chroot {cand} mkinitcpio"),
-        fx.expand(CLEANUP_MOUNTED)
+        fx.expand(&format!(
+            "umount {{cand}}/var/tmp/aios/keys{CLEANUP_MOUNTED}"
+        ))
     );
     fx.assert_no_candidates();
 }
@@ -323,7 +336,10 @@ fn a_failed_signature_cleans_up_and_leaves_the_esp_alone() {
     fx.runner.fail_on(&["sbctl"]);
     let err = fx.run().unwrap_err();
     assert_eq!(err.step, Step::Sign);
-    assert_eq!(fx.calls_after("sbctl"), fx.expand(CLEANUP_MOUNTED));
+    assert_eq!(
+        fx.calls_after("sbctl"),
+        fx.expand(&format!("umount {{sbctl}}{CLEANUP_MOUNTED}"))
+    );
     assert_eq!(
         esp(&fx),
         ["aios-gen-0006-cachyos.efi", "aios-gen-0007-cachyos.efi"]
@@ -340,7 +356,11 @@ fn a_panicking_step_still_cleans_up() {
     fx.runner.on_success(&["sbctl"], panic_now);
     let caught = catch_unwind(AssertUnwindSafe(|| fx.run()));
     assert!(caught.is_err());
-    assert_eq!(fx.calls_after("sbctl"), fx.expand(CLEANUP_MOUNTED));
+    // The Secure Boot keys are unbound first, even after a panic.
+    assert_eq!(
+        fx.calls_after("sbctl"),
+        fx.expand(&format!("umount {{sbctl}}{CLEANUP_MOUNTED}"))
+    );
     fx.assert_no_candidates();
 }
 
@@ -352,7 +372,7 @@ fn a_candidate_tree_that_will_not_unmount_keeps_its_subvolumes() {
     assert_eq!(err.step, Step::Sign);
     assert_eq!(
         fx.calls_after("sbctl"),
-        fx.expand("umount -R {cand}\numount {top}"),
+        fx.expand("umount {sbctl}\numount -R {cand}\numount {top}"),
         "no subvolume is deleted while it is mounted"
     );
     for name in ["@usr-cand", "@etc-cand", "@root-cand"] {

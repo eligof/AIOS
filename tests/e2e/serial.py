@@ -271,6 +271,21 @@ class Shell:
             raise AssertionError(f"`{cmd}` exited {result.rc}:\n{result.output}")
         return result.output
 
+    def run_answering(self, cmd: str, answers: list[tuple[str, str]], timeout: float = 120) -> Result:
+        """Run `cmd` and answer the prompts it shows on the terminal: each `(regex, line)`
+        in order, the line sent only once its prompt is there. Then wait for the result as
+        `run` does; the output holds the prompts."""
+        self.count += 1
+        n = self.count
+        self.serial.sendline(wrap_command(cmd, n))
+        begin = self.serial.expect(rf"__AIOS_E2E_BEGIN_{n}__\n", timeout)
+        for prompt, answer in answers:
+            self.serial.expect(prompt, timeout)
+            time.sleep(0.3)
+            self.serial.sendline(answer)
+        end = self.serial.expect(rf"__AIOS_E2E_END_{n}_(\d+)__", timeout)
+        return Result(int(end.group(1)), self.serial.text[begin.end() : end.start()].rstrip("\n"))
+
     def send_only(self, cmd: str) -> None:
         """Type `cmd` without waiting for a result (reboot)."""
         self.serial.sendline(cmd)

@@ -39,6 +39,16 @@ pub struct Layout {
     /// The sentineld varlink socket. `AIOS_SENTINEL_SOCKET`, default
     /// `/run/aios-sentinel/io.aios.Sentinel`.
     pub sentinel_socket: PathBuf,
+    /// The signing keystore: a LUKS2 file holding the Secure Boot and PCR signing keys,
+    /// locked by the signing passphrase (spec 2026-12-18 §3.1). `AIOS_KEYSTORE`, default
+    /// `/persist/aios/keys/signing.luks`.
+    pub keystore: PathBuf,
+    /// Where an unlocked keystore is extracted: a tmpfs mounted in the command's private
+    /// mount namespace. `AIOS_KEYS`, default `/run/aios/keys`.
+    pub keys: PathBuf,
+    /// sbctl's directory, where the unlocked keys are bound for `sbctl sign` and
+    /// `sbctl enroll-keys`. `AIOS_SBCTL`, default `/var/lib/sbctl`.
+    pub sbctl: PathBuf,
 }
 
 impl Layout {
@@ -61,6 +71,9 @@ impl Layout {
             lock: path("AIOS_LOCK", "/run/aios.lock"),
             device: path("AIOS_DEVICE", "/dev/mapper/aios"),
             sentinel_socket: path("AIOS_SENTINEL_SOCKET", sentinel_client::SOCKET_PATH),
+            keystore: path("AIOS_KEYSTORE", "/persist/aios/keys/signing.luks"),
+            keys: path("AIOS_KEYS", "/run/aios/keys"),
+            sbctl: path("AIOS_SBCTL", "/var/lib/sbctl"),
         }
     }
 
@@ -82,6 +95,9 @@ impl Layout {
             lock: root.join("aios.lock"),
             device: PathBuf::from("/dev/mapper/aios"),
             sentinel_socket: root.join("sentinel.sock"),
+            keystore: root.join("keystore"),
+            keys: root.join("keys"),
+            sbctl: root.join("sbctl"),
         }
     }
 

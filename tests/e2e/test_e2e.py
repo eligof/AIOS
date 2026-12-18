@@ -10,6 +10,7 @@ The steps share one VM and run in order; after a failure the rest xfail.
 from __future__ import annotations
 
 import re
+import shlex
 import shutil
 import time
 
@@ -30,6 +31,18 @@ USER = E2E_INSTALL["USERNAME"]
 HOST = E2E_INSTALL["HOSTNAME"]
 PASSWORD = E2E_INSTALL["USER_PASSWORD"]
 LUKS = E2E_INSTALL["LUKS_PASSPHRASE"]
+SIGNING = E2E_INSTALL["SIGNING_PASSPHRASE"]
+# The TPM2 PIN test_12 enrolls.
+PIN = "4242"
+# How the initrd asks for that PIN at boot. systemd-cryptsetup unlocks through the LUKS2
+# token plugin and says "Please enter LUKS2 token PIN:" (systemd 262); its TPM2 path, and
+# systemd-cryptenroll at enrollment, say "TPM2 PIN".
+BOOT_PIN_PROMPT = r"Please enter (?:LUKS2 token|TPM2) PIN"
+
+
+def apply(args: str = "--yes", passphrase: str = SIGNING) -> str:
+    """`aios apply ARGS` with the signing passphrase on its stdin (spec 2026-12-18 §3.2)."""
+    return f"printf '%s\\n' {shlex.quote(passphrase)} | aios apply {args}"
 
 # The ISO's serial-console boot entry: its title, and its position in the systemd-boot menu
 # (a unit test checks both against iso/efiboot/loader/entries).
@@ -108,7 +121,8 @@ def run_install(serial: Serial) -> None:
     """The ISO's serial boot entry, then aios-install from the fw_cfg config, up to its
     reboot."""
     choose_boot_entry(serial, ISO_SERIAL_TITLE, ISO_SERIAL_KEY, BOOT_TIMEOUT)
-    expect_install(serial, r"aios-install: step 1/13: preflight", BOOT_TIMEOUT)
+    # Any step count: the installer's dry-run golden (tests/bats) pins it.
+    expect_install(serial, r"aios-install: step 1/\d+: preflight", BOOT_TIMEOUT)
     expect_install(serial, r"gen-0001 built in /mnt/aios-top", INSTALL_TIMEOUT)
     expect_install(serial, r"aios-install: installation complete", 10 * 60)
     expect_install(serial, r"aios-install: rebooting into AIOS", 60)
@@ -429,7 +443,7 @@ def test_06_apply_builds_gen2_with_a_new_package(machine: Machine) -> None:
     shell = machine.shell
     assert shell is not None
     shell.check(ADD_TREE)
-    applied = shell.check("aios apply --yes", APPLY_TIMEOUT)
+    applied = shell.check(apply(), APPLY_TIMEOUT)
     assert "reboot to activate gen-0002" in applied, applied
     assert "aios: sentinel: persistence-write: severity medium \u2192 low" in applied, applied
     assert_no_aios_mounts(shell, "apply leaked mounts under /run/aios")
@@ -462,7 +476,7 @@ def test_08_a_failing_generation_falls_back_after_three_boots(machine: Machine) 
     shell = machine.shell
     assert shell is not None
     shell.check(ADD_FAIL_HEALTH)
-    assert "reboot to activate gen-0003" in shell.check("aios apply --yes", APPLY_TIMEOUT)
+    assert "reboot to activate gen-0003" in shell.check(apply(), APPLY_TIMEOUT)
 
     for attempt in range(1, 4):
         shell = machine.reboot()
@@ -483,7 +497,7 @@ def test_09_a_second_apply_without_rebooting_succeeds_and_leaks_no_mounts(machin
     shell = machine.shell
     assert shell is not None
     assert_no_aios_mounts(shell, "mounts left in the host namespace")
-    assert "reboot to activate gen-" in shell.check("aios apply --yes --upgrade", APPLY_TIMEOUT)
+    assert "reboot to activate gen-" in shell.check(apply("--yes --upgrade"), APPLY_TIMEOUT)
     assert_no_aios_mounts(shell, "the second apply leaked mounts")
 
 
@@ -503,9 +517,62 @@ def test_10_a_repo_signed_with_the_runtime_keyring_is_refused(machine: Machine) 
     # A real attacker changes the database too; a newer mtime makes pacman -Sy fetch it (and
     # its signature) instead of keeping the copy it already verified.
     shell.check(f"touch {repo}/aios-local.db.tar.gz")
-    result = shell.run("aios apply --yes --upgrade", APPLY_TIMEOUT)
+    result = shell.run(apply("--yes --upgrade"), APPLY_TIMEOUT)
     shell.check(f"cp -a /root/db.sig.orig {repo}/aios-local.db.tar.gz.sig")
     assert result.rc != 0, result.output
     assert "step packages failed" in result.output, result.output
     assert shell.check("aios gen list") == before
     assert_no_aios_mounts(shell, "the refused apply leaked mounts")
+
+
+def test_11_the_signing_keys_are_locked_and_ukis_carry_a_pcr_signature(machine: Machine) -> None:
+    """(j) Code scanning alerts #57 and #67: no signing key lies in the clear anywhere on the
+    system; they are in the LUKS2 keystore, which a wrong passphrase does not open, and every
+    UKI carries a PCR 11 signature."""
+    shell = machine.shell
+    assert shell is not None
+    assert shell.check("find / /persist /efi -xdev -name db.key 2>/dev/null; true") == ""
+    assert shell.check("find /var/lib/sbctl -mindepth 1 2>/dev/null | head -1; true") == ""
+    shell.check("cryptsetup isLuks --type luks2 /persist/aios/keys/signing.luks")
+    for uki in shell.check("ls /efi/EFI/Linux/").split():
+        # The file goes right after the verb: ukify's verb and files are one argparse
+        # positional, which an option in between cuts short ("unrecognized arguments").
+        sections = shell.check(f"ukify inspect /efi/EFI/Linux/{uki} --json=short")
+        assert ".pcrsig" in sections and ".pcrpkey" in sections, f"{uki}: {sections}"
+    result = shell.run(apply("--yes --upgrade", "wrong-passphrase"), APPLY_TIMEOUT)
+    assert result.rc != 0, result.output
+    assert "wrong signing passphrase" in result.output, result.output
+    assert "mount-top" not in result.output, "a wrong passphrase stops before any work"
+    assert shell.run("findmnt /run/aios/top").rc != 0
+
+
+def test_12_the_tpm_unlocks_the_disk_with_the_signed_pcr_policy(machine: Machine) -> None:
+    """(k) Code scanning alerts #57 and #67: aios tpm enroll binds the disk to PCR 7 and to
+    the PCR 11 policy of the keystore's key, with a PIN. The next boot unlocks with the PIN
+    alone: the UKI's PCR signature matches in the initrd. Last: from here every boot asks
+    for the PIN."""
+    shell = machine.shell
+    assert shell is not None
+    result = shell.run_answering(
+        "aios tpm enroll",
+        [
+            (r"Signing passphrase: ", SIGNING),
+            (r"[Pp]assphrase for disk", LUKS),
+            (r"TPM2 PIN", PIN),
+            (r"TPM2 PIN", PIN),
+        ],
+        180,
+    )
+    assert result.rc == 0, result.output
+    assert "TPM2 + PIN enrolled" in result.output, result.output
+    uuid = shell.check("tr ' ' '\\n' </proc/cmdline | sed -n 's/^rd.luks.name=\\([^=]*\\)=aios$/\\1/p'")
+    tokens = shell.check(f"cryptsetup luksDump --dump-json-metadata /dev/disk/by-uuid/{uuid}")
+    assert re.search(r'"tpm2-pcrs"\s*:\s*\[\s*7\s*\]', tokens), tokens
+    assert re.search(r'"tpm2_pubkey_pcrs"\s*:\s*\[\s*11\s*\]', tokens), tokens
+
+    shell.send_only("systemctl reboot")
+    machine.serial.expect(BOOT_PIN_PROMPT, BOOT_TIMEOUT)
+    time.sleep(0.5)
+    machine.serial.sendline(PIN)
+    # A PIN the policy refused would end at the passphrase prompt, and no login would come.
+    machine.shell = login_root_shell(machine.serial, USER, PASSWORD, HOST, BOOT_TIMEOUT)

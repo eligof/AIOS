@@ -303,6 +303,7 @@ impl Fixture {
             now: now(),
             mode: self.mode,
             trusted_uid: self.trusted_uid,
+            keys: &self.layout.keys,
         }
     }
 
@@ -355,6 +356,8 @@ impl Fixture {
             ("{esp}", l.esp.display().to_string()),
             ("{run}", self.dir.path().display().to_string()),
             ("{ro}", l.ro_top().display().to_string()),
+            ("{keys}", l.keys.display().to_string()),
+            ("{sbctl}", l.sbctl.display().to_string()),
         ];
         pairs.sort_by_key(|(_, path)| std::cmp::Reverse(path.len()));
         pairs

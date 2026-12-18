@@ -7,6 +7,7 @@ mod commands;
 mod context;
 mod failure;
 mod lock;
+mod passphrase;
 
 use clap::Parser;
 use rustix::fs::Mode;

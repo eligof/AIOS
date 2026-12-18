@@ -29,6 +29,7 @@ HOSTNAME=aios-e2e
 USERNAME=tester
 USER_PASSWORD=pa ss$;&|`x`
 LUKS_PASSPHRASE=correct horse battery
+SIGNING_PASSPHRASE=staple signing key
 TIMEZONE=Asia/Jerusalem
 WIPE=yes
 EXTRA_CMDLINE=console=ttyS0,115200 aios.test.fail_health=1
@@ -96,7 +97,8 @@ EOF
     [ "${CFG[USER_PASSWORD]}" = 'pa ss$;&|`x`' ]
     [ "${CFG[LUKS_PASSPHRASE]}" = "correct horse battery" ]
     [ "${CFG[EXTRA_CMDLINE]}" = "console=ttyS0,115200 aios.test.fail_health=1" ]
-    [ "${#CFG[@]}" -eq 8 ]
+    [ "${CFG[SIGNING_PASSPHRASE]}" = "staple signing key" ]
+    [ "${#CFG[@]}" -eq 9 ]
 }
 
 @test "comments, blank lines and CRLF line ends are accepted" {
@@ -156,6 +158,7 @@ EOF
     [[ "$output" == *"USERNAME is missing"* ]]
     [[ "$output" == *"USER_PASSWORD is missing"* ]]
     [[ "$output" == *"LUKS_PASSPHRASE is missing"* ]]
+    [[ "$output" == *"SIGNING_PASSPHRASE is missing"* ]]
 }
 
 @test "shell metacharacters and whitespace are rejected in every non-secret value" {
@@ -210,6 +213,25 @@ EOF
     run valid_secret LUKS_PASSPHRASE 1234567 8
     [ "$status" -eq 1 ]
     [[ "$output" == *"LUKS_PASSPHRASE must be at least 8 characters"* ]]
+}
+
+# Code scanning alerts #57 and #67 (spec 2026-12-18 §3.5): the signing passphrase locks the
+# Secure Boot keys; one equal to the disk passphrase would fall with it.
+@test "the signing passphrase needs 8 characters and must differ from the LUKS passphrase" {
+    good_config
+    parse_config "$CONF"
+    validate_config 1
+    [ "${CFG[SIGNING_PASSPHRASE]}" = "staple signing key" ]
+
+    CFG[SIGNING_PASSPHRASE]=short
+    run validate_config 1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"SIGNING_PASSPHRASE must be at least 8 characters"* ]]
+
+    CFG[SIGNING_PASSPHRASE]="correct horse battery"
+    run validate_config 1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"SIGNING_PASSPHRASE must differ from LUKS_PASSPHRASE"* ]]
 }
 
 @test "EXTRA_CMDLINE refuses parameters AIOS sets itself" {

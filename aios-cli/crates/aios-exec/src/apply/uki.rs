@@ -1,5 +1,5 @@
 use super::{mkdir, Mode, Run};
-use crate::{ops, parse_df_avail, run_ok, Cmd, ExecError};
+use crate::{btrfs, ops, parse_df_avail, run_ok, Cmd, ExecError};
 use aios_gen::{Flavor, UkiName};
 use std::collections::BTreeMap;
 use std::fs;
@@ -12,10 +12,45 @@ const BUILD_DIR: &str = "/var/tmp/aios";
 impl Run<'_> {
     /// Spec §4.3 step 8, for the default kernel (`cachyos`) and the fallback (`lts`): an
     /// initramfs (microcode comes from mkinitcpio's `microcode` hook) and a UKI.
+    /// Build the UKIs with the PCR key bound read-only into the candidate, unbound again
+    /// right after, also when a build fails (spec 2026-12-18 §3.3).
     pub(super) fn uki(&mut self) -> Result<(), ExecError> {
+        mkdir(&self.build_dir())?;
+        self.bind_pcr_key()?;
+        let built = self.build_ukis();
+        let unbound = self.unbind_pcr_key();
+        built.and(unbound)
+    }
+
+    /// Where ukify finds the PCR key in the candidate: a bind of the unlocked keys' `pcr/`,
+    /// a tmpfs, over the candidate's on-disk directory, so the key never reaches a disk.
+    fn pcr_key_mount(&self) -> PathBuf {
+        self.build_dir().join("keys")
+    }
+
+    fn bind_pcr_key(&mut self) -> Result<(), ExecError> {
+        let target = self.pcr_key_mount();
+        mkdir(&target)?;
+        btrfs::bind(self.ctx.runner, &self.ctx.keys.join("pcr"), &target)?;
+        self.pcr_bound = true;
+        let ro = Cmd::new("mount")
+            .args(["-o", "remount,bind,ro"])
+            .arg_path(&target);
+        run_ok(self.ctx.runner, &ro).map(drop)
+    }
+
+    pub(super) fn unbind_pcr_key(&mut self) -> Result<(), ExecError> {
+        btrfs::umount(self.ctx.runner, &self.pcr_key_mount())?;
+        self.pcr_bound = false;
+        Ok(())
+    }
+
+    /// The UKIs carry a PCR 11 signature for the `enter-initrd` phase only (spec
+    /// 2026-12-18 §3.3, code scanning alerts #57 and #67): a TPM policy bound to the key
+    /// unseals only before switch-root, never for the running system.
+    fn build_ukis(&mut self) -> Result<(), ExecError> {
         let (l, m) = (self.ctx.layout, self.ctx.manifest);
         let versions = module_versions(&l.cand.join("usr/lib/modules"))?;
-        mkdir(&self.build_dir())?;
         let kernels = std::iter::once((&m.kernel.default, Flavor::Main))
             .chain(m.kernel.fallback.iter().map(|k| (k, Flavor::Fallback)));
         for (kernel, flavor) in kernels {
@@ -44,6 +79,9 @@ impl Run<'_> {
                     &format!("--initrd={initrd}"),
                     "--cmdline=@/etc/kernel/cmdline",
                     "--os-release=@/usr/lib/os-release",
+                    &format!("--pcr-private-key={BUILD_DIR}/keys/tpm2-pcr-private-key.pem"),
+                    &format!("--pcr-public-key={BUILD_DIR}/keys/tpm2-pcr-public-key.pem"),
+                    "--phases=enter-initrd",
                     &format!("--output={BUILD_DIR}/{}", name.entry_id()),
                 ],
                 &[],
@@ -63,11 +101,24 @@ impl Run<'_> {
     }
 
     /// Sign each UKI on the host with the sbctl keys (spec §4.3 step 9).
+    /// Sign the UKIs with the unlocked Secure Boot keys, bound over `layout.sbctl` for the
+    /// duration only (spec 2026-12-18 §3.3).
     pub(super) fn sign(&mut self) -> Result<(), ExecError> {
-        for name in &self.ukis {
+        let l = self.ctx.layout;
+        mkdir(&l.sbctl)?;
+        btrfs::bind(self.ctx.runner, &self.ctx.keys.join("sbctl"), &l.sbctl)?;
+        self.sbctl_bound = true;
+        let signed = self.ukis.iter().try_for_each(|name| {
             let cmd = Cmd::new("sbctl").arg("sign").arg_path(self.built_uki(name));
-            run_ok(self.ctx.runner, &cmd)?;
-        }
+            run_ok(self.ctx.runner, &cmd).map(drop)
+        });
+        let unbound = self.unbind_sbctl();
+        signed.and(unbound)
+    }
+
+    pub(super) fn unbind_sbctl(&mut self) -> Result<(), ExecError> {
+        btrfs::umount(self.ctx.runner, &self.ctx.layout.sbctl)?;
+        self.sbctl_bound = false;
         Ok(())
     }
 

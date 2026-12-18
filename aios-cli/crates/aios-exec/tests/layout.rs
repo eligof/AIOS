@@ -21,6 +21,9 @@ fn defaults_follow_the_spec() {
         (&l.lock, "/run/aios.lock"),
         (&l.device, "/dev/mapper/aios"),
         (&l.sentinel_socket, "/run/aios-sentinel/io.aios.Sentinel"),
+        (&l.keystore, "/persist/aios/keys/signing.luks"),
+        (&l.keys, "/run/aios/keys"),
+        (&l.sbctl, "/var/lib/sbctl"),
     ];
     for (field, path) in expected {
         assert_eq!(field, Path::new(path));
@@ -44,6 +47,9 @@ fn every_path_has_an_env_override() {
         "AIOS_LOCK",
         "AIOS_DEVICE",
         "AIOS_SENTINEL_SOCKET",
+        "AIOS_KEYSTORE",
+        "AIOS_KEYS",
+        "AIOS_SBCTL",
     ];
     let vars: BTreeMap<&str, OsString> = names
         .iter()
@@ -65,6 +71,9 @@ fn every_path_has_an_env_override() {
         &l.lock,
         &l.device,
         &l.sentinel_socket,
+        &l.keystore,
+        &l.keys,
+        &l.sbctl,
     ];
     for (name, field) in names.iter().zip(fields) {
         assert_eq!(field, &PathBuf::from(format!("/t/{name}")));
@@ -79,6 +88,9 @@ fn under_puts_everything_below_one_root() {
     assert_eq!(l.proc_cmdline, Path::new("/tmp/x/cmdline"));
     assert_eq!(l.lock, Path::new("/tmp/x/aios.lock"));
     assert_eq!(l.device, Path::new("/dev/mapper/aios"));
+    assert_eq!(l.keystore, Path::new("/tmp/x/keystore"));
+    assert_eq!(l.keys, Path::new("/tmp/x/keys"));
+    assert_eq!(l.sbctl, Path::new("/tmp/x/sbctl"));
 }
 
 #[test]

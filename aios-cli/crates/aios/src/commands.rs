@@ -1,9 +1,10 @@
-use crate::cli::{Command, EnrollCommand, GenCommand, HomeCommand};
+use crate::cli::{Command, EnrollCommand, GenCommand, HomeCommand, KeysCommand};
 use crate::context::Context;
 use crate::failure::Failure;
-use aios_exec::{apply, ops, ApplyCtx, Mode};
+use crate::passphrase;
+use aios_exec::{apply, keystore, ops, ApplyCtx, Mode};
 use aios_gen::GenId;
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -25,16 +26,25 @@ pub fn run(command: Command) -> Result<(), Failure> {
         Command::Passwd { user } => passwd(&cx, &user),
         Command::Secureboot {
             command: EnrollCommand::Enroll,
-        } => {
-            let _lock = cx.lock(true)?;
-            println!("{}", ops::secureboot_enroll(cx.runner())?);
-            Ok(())
-        }
+        } => secureboot_enroll(&cx),
         Command::Tpm {
             command: EnrollCommand::Enroll,
+        } => tpm_enroll(&cx),
+        Command::Keys {
+            command: KeysCommand::Seal { from, store },
         } => {
             let _lock = cx.lock(true)?;
-            println!("{}", ops::tpm_enroll(cx.runner(), &cx.layout)?);
+            let pass = passphrase::read("Signing passphrase: ")?;
+            keystore::seal(cx.runner(), &store, &pass, &from)?;
+            println!("signing keys sealed in {}", store.display());
+            Ok(())
+        }
+        Command::Keys {
+            command: KeysCommand::Passwd,
+        } => {
+            let _lock = cx.lock(true)?;
+            keystore::change_passphrase(cx.runner(), &cx.layout.keystore)?;
+            println!("signing passphrase changed");
             Ok(())
         }
         Command::Home {
@@ -45,7 +55,8 @@ pub fn run(command: Command) -> Result<(), Failure> {
             esp,
             manifest,
             luks_uuid,
-        } => bootstrap(cx, &target, esp, &manifest, luks_uuid),
+            keys,
+        } => bootstrap(cx, &target, esp, &manifest, luks_uuid, &keys),
     }
 }
 
@@ -116,6 +127,9 @@ fn apply_cmd(cx: &Context, yes: bool, upgrade: bool) -> Result<(), Failure> {
     if !yes && !confirm()? {
         return Err(Failure::op("aios: aborted"));
     }
+    // The signing keys (spec 2026-12-18 §3.2): unlocked before anything is mounted, so a
+    // wrong passphrase costs nothing; the tmpfs goes when `keys` is dropped.
+    let keys = unlock(cx)?;
     let outcome = apply(&ApplyCtx {
         runner: cx.runner(),
         layout: &cx.layout,
@@ -124,6 +138,7 @@ fn apply_cmd(cx: &Context, yes: bool, upgrade: bool) -> Result<(), Failure> {
         now: SystemTime::now(),
         mode: Mode::Apply { booted },
         trusted_uid: cx.trusted_uid(),
+        keys: keys.dir(),
     })?;
     note(&outcome.notices);
     warn(&outcome.warnings);
@@ -152,14 +167,45 @@ fn warn(warnings: &[String]) {
     }
 }
 
+/// Ask for the signing passphrase and unlock the keystore into this command's private
+/// mount namespace (spec 2026-12-18 §3.1, code scanning alerts #57 and #67).
+fn unlock(cx: &Context) -> Result<keystore::Unlocked<'_>, Failure> {
+    let pass = passphrase::read("Signing passphrase: ")?;
+    Ok(keystore::unlock(cx.runner(), &cx.layout, &pass)?)
+}
+
+/// `aios secureboot enroll`: the passphrase is asked only when there is work to do.
+fn secureboot_enroll(cx: &Context) -> Result<(), Failure> {
+    let _lock = cx.lock(true)?;
+    if let Some(message) = ops::secureboot_ready(cx.runner())? {
+        println!("{message}");
+        return Ok(());
+    }
+    let keys = unlock(cx)?;
+    println!(
+        "{}",
+        ops::secureboot_enroll(cx.runner(), &cx.layout, keys.dir())?
+    );
+    Ok(())
+}
+
+/// `aios tpm enroll`: bound to PCR 7 and the PCR 11 policy of the keystore's PCR key.
+fn tpm_enroll(cx: &Context) -> Result<(), Failure> {
+    let _lock = cx.lock(true)?;
+    let device = ops::tpm_target(cx.runner(), &cx.layout)?;
+    let keys = unlock(cx)?;
+    println!(
+        "{}",
+        ops::tpm_enroll(cx.runner(), &device, &keys.pcr_public())?
+    );
+    Ok(())
+}
+
 /// `Proceed? [y/N]` on stdout; anything but y/yes declines.
 fn confirm() -> Result<bool, Failure> {
     print!("Proceed? [y/N] ");
     io::stdout().flush().ok();
-    let mut answer = String::new();
-    io::stdin()
-        .lock()
-        .read_line(&mut answer)
+    let answer = passphrase::stdin_line()
         .map_err(|e| Failure::op(format!("aios: reading the answer: {e}")))?;
     Ok(matches!(
         answer.trim().to_ascii_lowercase().as_str(),
@@ -241,6 +287,7 @@ fn bootstrap(
     esp: PathBuf,
     manifest: &Path,
     luks_uuid: String,
+    keys: &Path,
 ) -> Result<(), Failure> {
     let config = manifest
         .parent()
@@ -270,6 +317,7 @@ fn bootstrap(
         now: SystemTime::now(),
         mode: Mode::Bootstrap,
         trusted_uid: cx.trusted_uid(),
+        keys,
     })?;
     note(&outcome.notices);
     warn(&outcome.warnings);

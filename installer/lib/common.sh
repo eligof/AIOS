@@ -32,7 +32,7 @@ step() {
     AIOS_STEP=$1
     # shellcheck disable=SC2034
     AIOS_STEP_NAME=$2
-    log "step $1/13: $2"
+    log "step $1/14: $2"
 }
 
 dry_run() {

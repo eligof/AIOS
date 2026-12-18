@@ -818,6 +818,7 @@ from .serial import SerialFailure  # noqa: E402
 from .test_e2e import (  # noqa: E402
     ADD_FAIL_HEALTH,
     ADD_TREE,
+    BOOT_PIN_PROMPT,
     ISO_SERIAL_KEY,
     GEN3_BAD_UKI,
     ISO_SERIAL_TITLE,
@@ -1072,3 +1073,11 @@ def test_every_e2e_apply_carries_the_signing_passphrase() -> None:
 def test_the_raw_apply_check_finds_a_bare_apply() -> None:
     assert raw_apply_lines('shell.check("aios apply --yes")\n') == [1]
     assert raw_apply_lines("shell.check(apply())\n") == []
+
+
+def test_the_boot_pin_prompt_matches_what_the_initrd_prints() -> None:
+    # The boot of e2e run 5 (systemd 262): the token plugin's wording, which a bare
+    # "TPM2 PIN" never matched, so the boot waited at a prompt nobody answered.
+    assert re.search(BOOT_PIN_PROMPT, "\x1b[0;1;39mPlease enter LUKS2 token PIN: (press TAB for no echo) ")
+    assert re.search(BOOT_PIN_PROMPT, "Please enter TPM2 PIN: ")
+    assert not re.search(BOOT_PIN_PROMPT, "Please enter passphrase or recovery key for disk aios: ")

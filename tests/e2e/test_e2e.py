@@ -34,6 +34,10 @@ LUKS = E2E_INSTALL["LUKS_PASSPHRASE"]
 SIGNING = E2E_INSTALL["SIGNING_PASSPHRASE"]
 # The TPM2 PIN test_12 enrolls.
 PIN = "4242"
+# How the initrd asks for that PIN at boot. systemd-cryptsetup unlocks through the LUKS2
+# token plugin and says "Please enter LUKS2 token PIN:" (systemd 262); its TPM2 path, and
+# systemd-cryptenroll at enrollment, say "TPM2 PIN".
+BOOT_PIN_PROMPT = r"Please enter (?:LUKS2 token|TPM2) PIN"
 
 
 def apply(args: str = "--yes", passphrase: str = SIGNING) -> str:
@@ -567,7 +571,7 @@ def test_12_the_tpm_unlocks_the_disk_with_the_signed_pcr_policy(machine: Machine
     assert re.search(r'"tpm2_pubkey_pcrs"\s*:\s*\[\s*11\s*\]', tokens), tokens
 
     shell.send_only("systemctl reboot")
-    machine.serial.expect(r"TPM2 PIN", BOOT_TIMEOUT)
+    machine.serial.expect(BOOT_PIN_PROMPT, BOOT_TIMEOUT)
     time.sleep(0.5)
     machine.serial.sendline(PIN)
     # A PIN the policy refused would end at the passphrase prompt, and no login would come.

@@ -3219,6 +3219,41 @@ match = { dest = ["10.0.2.99/32"], port = [9] }
         );
     }
 
+    /// Code scanning alert #77: the orphan execs once its parent is gone, so
+    /// `/proc` and the commit record name pid 1 as its parent. The exec's
+    /// alert still names the parent that forked it.
+    #[test]
+    fn an_orphan_that_execs_keeps_its_dead_parent_in_the_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(dir.path());
+        d.table.on_fork(200, 201);
+        d.table.on_exit(200);
+        let mut src = FakeProc::default();
+        src.add(p(1, 0, "/usr/lib/systemd/systemd"));
+        src.add(p(201, 1, "/usr/bin/bash"));
+        d.procs = Box::new(src);
+        let mut c = commit_event(201);
+        c.hdr.ppid = 1;
+        d.on_commit(&c, k.as_mut());
+        let a = d
+            .store
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.rule == "reverse-shell")
+            .expect("the orphan's exec matches");
+        let chain: Vec<(u32, &str)> = a
+            .ancestors
+            .iter()
+            .map(|x| (x.pid, x.exe.as_str()))
+            .collect();
+        assert_eq!(
+            chain,
+            vec![(200, "/usr/bin/bash"), (1, "/usr/lib/systemd/systemd")],
+            "the reaper does not replace the dead parent"
+        );
+    }
+
     #[test]
     fn a_connect_feeds_the_beacon_detector() {
         let dir = tempfile::tempdir().unwrap();

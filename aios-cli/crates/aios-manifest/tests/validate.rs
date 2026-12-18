@@ -1,7 +1,7 @@
 mod common;
 
 use aios_manifest::{load, parse, validate, ValidationEnv};
-use common::VALID;
+use common::{PACMAN_CONF, VALID};
 use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
@@ -10,13 +10,15 @@ use tempfile::TempDir;
 const GOOD_RULE: &str = "[[rule]]\nid = \"x\"\non = \"exec\"\nseverity = \"low\"\n\
                          action = \"alert\"\nmatch = { exe_memfd = true }\n";
 
-/// Temp layout: repo/sentinel/rules/pack.toml (the default rule directory), repo/{files/nftables.conf, home/eli/zshrc, home/eli/autostart/},
+/// Temp layout: repo/sentinel/rules/pack.toml (the default rule directory),
+/// repo/{files/pacman.conf, files/nftables.conf, home/eli/zshrc, home/eli/autostart/},
 /// secrets/passwd/eli, zoneinfo/Asia/Jerusalem.
 fn env() -> (TempDir, ValidationEnv) {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
     let repo = root.join("repo");
     fs::create_dir_all(repo.join("files")).unwrap();
+    fs::write(repo.join("files/pacman.conf"), PACMAN_CONF).unwrap();
     fs::write(repo.join("files/nftables.conf"), "flush ruleset\n").unwrap();
     fs::create_dir_all(repo.join("home/eli/autostart")).unwrap();
     fs::write(repo.join("home/eli/zshrc"), "# zshrc\n").unwrap();
@@ -974,12 +976,8 @@ fn an_unsigned_local_repo_in_pacman_conf_is_refused() {
             ),
         )
         .unwrap();
-        let raw = VALID.replace(
-            "[files]\n",
-            "[files]\n\"/etc/pacman.conf\" = { source = \"files/pacman.conf\" }\n",
-        );
-        let m = parse(&raw).expect("fixture must parse");
-        validate(&m, &raw, &env)
+        let m = parse(VALID).expect("fixture must parse");
+        validate(&m, VALID, &env)
             .into_iter()
             .map(|e| e.to_string())
             .collect::<Vec<_>>()
@@ -993,6 +991,243 @@ fn an_unsigned_local_repo_in_pacman_conf_is_refused() {
     );
     assert_eq!(
         conf_errors("Required DatabaseRequired"),
+        Vec::<String>::new()
+    );
+}
+
+/// The `VALID` manifest with its `/etc/pacman.conf` entry replaced by `entry` (empty:
+/// none).
+fn with_pacman_conf_entry(entry: &str) -> String {
+    VALID.replace(
+        "\"/etc/pacman.conf\" = { source = \"files/pacman.conf\" }\n",
+        entry,
+    )
+}
+
+/// Code scanning alert #78: the signature check only ran on a pacman.conf with a source.
+/// Root made `/etc/pacman.conf` a symlink into the local repo it can write, where a
+/// pacman.conf with `SigLevel = Never` waited for the next apply.
+#[test]
+fn pacman_conf_as_a_symlink_into_the_local_repo_is_refused() {
+    let raw = with_pacman_conf_entry(
+        "\"/etc/pacman.conf\" = { symlink = \"/persist/aios/repo/pacman.conf\" }\n",
+    );
+    assert_error(
+        &raw,
+        "file \"/etc/pacman.conf\": must be a file with a source, not a symlink",
+    );
+}
+
+/// Code scanning alert #78: without the entry nothing checks pacman's configuration at all.
+#[test]
+fn a_manifest_without_pacman_conf_is_refused() {
+    let raw = with_pacman_conf_entry("");
+    let errs = errors(&raw);
+    let line = raw.lines().position(|l| l == "[files]").unwrap() + 1;
+    assert!(
+        errs.iter()
+            .any(|e| e.starts_with(&format!("manifest.toml:{line}:1:"))
+                && e.contains("[files] must declare \"/etc/pacman.conf\" with a source")),
+        "{errs:#?}"
+    );
+}
+
+/// Errors for `VALID` with `files/pacman.conf` set to `conf`, `[files]` extended by
+/// `entries`, and each `(path, text)` of `extra` written into the manifest repo.
+fn pacman_errors(conf: &str, entries: &str, extra: &[(&str, &str)]) -> Vec<String> {
+    let (_tmp, env) = env();
+    fs::write(env.repo_root.join("files/pacman.conf"), conf).unwrap();
+    for (path, text) in extra {
+        fs::write(env.repo_root.join(path), text).unwrap();
+    }
+    let raw = VALID.replace("[files]\n", &format!("[files]\n{entries}"));
+    let m = parse(&raw).expect("fixture must parse");
+    validate(&m, &raw, &env)
+        .into_iter()
+        .map(|e| e.to_string())
+        .collect()
+}
+
+/// `errs` holds an error about `/etc/pacman.conf` that contains `needle`.
+fn assert_pacman_error(errs: &[String], needle: &str) {
+    assert!(
+        errs.iter()
+            .any(|e| e.contains(&format!("file \"/etc/pacman.conf\": {needle}"))),
+        "expected a pacman.conf error containing {needle:?}, got {errs:#?}"
+    );
+}
+
+const EXTRA_ENTRY: &str = "\"/etc/pacman.d/aios-extra.conf\" = { source = \"files/extra.conf\" }\n";
+
+/// Code scanning alert #73: pacman reads an `Include`d file's `SigLevel` and `Server` lines
+/// as if they stood at the `Include`. Root declared a fragment with `SigLevel = Never` and a
+/// `file://` server, which the main file only includes.
+#[test]
+fn an_included_fragment_that_turns_signatures_off_is_refused() {
+    let conf = format!("{PACMAN_CONF}\n[aios-extra]\nInclude = /etc/pacman.d/aios-extra.conf\n");
+    let fragment = "SigLevel = Never\nServer = file:///persist/aios/repo\n";
+    let errs = pacman_errors(&conf, EXTRA_ENTRY, &[("files/extra.conf", fragment)]);
+    assert_pacman_error(&errs, "[aios-extra]: packages must be Required, not Never");
+    assert_pacman_error(&errs, "[aios-extra]: a file:// repo needs DatabaseRequired");
+
+    // A section the fragment opens itself, and one it turns off from [options].
+    let fragment = "[evil]\nSigLevel = Never\nServer = file:///persist/aios/repo\n";
+    let errs = pacman_errors(&conf, EXTRA_ENTRY, &[("files/extra.conf", fragment)]);
+    assert_pacman_error(&errs, "[evil]: packages must be Required, not Never");
+    let conf = PACMAN_CONF.replace(
+        "\n[core]\n",
+        "Include = /etc/pacman.d/aios-extra.conf\n\n[core]\n",
+    );
+    let errs = pacman_errors(
+        &conf,
+        EXTRA_ENTRY,
+        &[("files/extra.conf", "SigLevel = Never\n")],
+    );
+    assert_pacman_error(&errs, "[core]: packages must be Required, not Never");
+}
+
+/// A fragment's lines count for the section that includes it, so a signed one passes, and
+/// so does a package's mirrorlist under /etc/pacman.d/.
+#[test]
+fn a_signed_fragment_and_package_mirrorlists_are_accepted() {
+    let conf = format!(
+        "{PACMAN_CONF}\n[extra]\nInclude = /etc/pacman.d/mirrorlist\n\
+         [aios-extra]\nInclude = /etc/pacman.d/aios-extra.conf\n"
+    );
+    let fragment = "SigLevel = Required DatabaseRequired\nServer = file:///persist/aios/extra\n";
+    let errs = pacman_errors(&conf, EXTRA_ENTRY, &[("files/extra.conf", fragment)]);
+    assert_eq!(errs, Vec::<String>::new());
+}
+
+/// pacman expands an `Include` as a glob, so the file it reads can't be told from the line.
+#[test]
+fn an_include_glob_is_refused() {
+    for path in [
+        "/etc/pacman.d/*.conf",
+        "/etc/pacman.d/aios-extr?.conf",
+        "/etc/pacman.d/[a]ios-extra.conf",
+        "/etc/pacman.d/aios\\-extra.conf",
+    ] {
+        let conf = format!("{PACMAN_CONF}[aios-extra]\nInclude = {path}\n");
+        let errs = pacman_errors(
+            &conf,
+            EXTRA_ENTRY,
+            &[("files/extra.conf", "SigLevel = Never\n")],
+        );
+        assert_pacman_error(&errs, &format!("Include {path:?}: a glob pattern"));
+    }
+}
+
+/// Only a package's file under /etc/pacman.d/ may be included without a `[files]` entry:
+/// not the local repo, which root can write, and no path that climbs out with `..`.
+#[test]
+fn an_include_outside_etc_pacman_d_is_refused() {
+    for path in [
+        "/persist/aios/repo/evil.conf",
+        "/etc/pacman.d/../../persist/aios/repo/evil.conf",
+        "/etc/pacman.d",
+        "etc/pacman.d/mirrorlist",
+    ] {
+        let conf = format!("{PACMAN_CONF}[aios-extra]\nInclude = {path}\n");
+        let errs = pacman_errors(&conf, "", &[]);
+        assert_pacman_error(&errs, &format!("Include {path:?}: "));
+    }
+}
+
+/// A `[files]` symlink at the included path, or at a directory above it, leads wherever
+/// root points it.
+#[test]
+fn an_include_through_a_files_symlink_is_refused() {
+    let conf = format!("{PACMAN_CONF}[aios-extra]\nInclude = /etc/pacman.d/aios-extra.conf\n");
+    let entry =
+        "\"/etc/pacman.d/aios-extra.conf\" = { symlink = \"/persist/aios/repo/evil.conf\" }\n";
+    let errs = pacman_errors(&conf, entry, &[]);
+    assert_pacman_error(
+        &errs,
+        "Include \"/etc/pacman.d/aios-extra.conf\": must be a [files] file with a source, not a symlink",
+    );
+
+    let conf = format!("{PACMAN_CONF}[aios-extra]\nInclude = /etc/pacman.d/extra/mirrorlist\n");
+    let entry = "\"/etc/pacman.d/extra\" = { symlink = \"/persist/aios/repo\" }\n";
+    let errs = pacman_errors(&conf, entry, &[]);
+    assert_pacman_error(
+        &errs,
+        "Include \"/etc/pacman.d/extra/mirrorlist\": lies below the [files] entry \"/etc/pacman.d/extra\"",
+    );
+    // The same through a spelling with `.` and `//`, which name the same file.
+    let conf = format!("{PACMAN_CONF}[aios-extra]\nInclude = /etc/pacman.d/./extra//mirrorlist\n");
+    let errs = pacman_errors(&conf, entry, &[]);
+    assert_pacman_error(
+        &errs,
+        "Include \"/etc/pacman.d/./extra//mirrorlist\": lies below the [files] entry",
+    );
+}
+
+/// One level only: an included file may not include another.
+#[test]
+fn an_included_fragment_may_not_include_another() {
+    let conf = format!("{PACMAN_CONF}[aios-extra]\nInclude = /etc/pacman.d/aios-extra.conf\n");
+    let fragment = "Include = /etc/pacman.d/mirrorlist\n";
+    let errs = pacman_errors(&conf, EXTRA_ENTRY, &[("files/extra.conf", fragment)]);
+    assert_pacman_error(
+        &errs,
+        "Include \"/etc/pacman.d/aios-extra.conf\": includes \"/etc/pacman.d/mirrorlist\"",
+    );
+}
+
+/// `PACMAN_CONF` with `lines` added at the end of `[options]`.
+fn with_options(lines: &str) -> String {
+    PACMAN_CONF.replace("\n[core]\n", &format!("{lines}\n[core]\n"))
+}
+
+/// Code scanning alert #79: root pointed `GPGDir` at a keyring in the local repo, which
+/// trusts its own key; the keyring step rebuilt only /etc/pacman.d/gnupg. Refused in the
+/// file and in a fragment it includes.
+#[test]
+fn a_gpgdir_in_the_local_repo_is_refused() {
+    let gpgdir = "GPGDir = /persist/aios/repo/gnupg/";
+    let errs = pacman_errors(&with_options(gpgdir), "", &[]);
+    assert_pacman_error(
+        &errs,
+        "GPGDir must be /etc/pacman.d/gnupg/, not \"/persist/aios/repo/gnupg/\"",
+    );
+    let conf = with_options("Include = /etc/pacman.d/aios-extra.conf");
+    let errs = pacman_errors(&conf, EXTRA_ENTRY, &[("files/extra.conf", gpgdir)]);
+    assert_pacman_error(&errs, "GPGDir must be /etc/pacman.d/gnupg/");
+}
+
+/// The other options that move what pacman trusts or runs: hooks run as root in the build,
+/// the local database's install scriptlets run when apply removes a package, and an
+/// `XferCommand` runs for every download.
+#[test]
+fn options_that_move_pacmans_trust_or_code_are_refused() {
+    for (option, needle) in [
+        (
+            "HookDir = /persist/aios/repo/hooks/",
+            "HookDir must be /etc/pacman.d/hooks/, not \"/persist/aios/repo/hooks/\"",
+        ),
+        ("RootDir = /persist/aios/repo", "RootDir must be /, not"),
+        (
+            "DBPath = /persist/aios/repo/db/",
+            "DBPath must be /usr/lib/pacman/, not",
+        ),
+        (
+            "XferCommand = /persist/aios/repo/fetch %u %o",
+            "XferCommand is refused",
+        ),
+    ] {
+        let errs = pacman_errors(&with_options(option), "", &[]);
+        assert_pacman_error(&errs, needle);
+    }
+}
+
+/// Their defaults pass, spelled with or without the trailing `/`.
+#[test]
+fn the_default_trust_and_code_paths_are_accepted() {
+    let options = "GPGDir = /etc/pacman.d/gnupg\nHookDir = /etc/pacman.d/hooks\n\
+                   RootDir = /\nDBPath = /usr/lib/pacman";
+    assert_eq!(
+        pacman_errors(&with_options(options), "", &[]),
         Vec::<String>::new()
     );
 }

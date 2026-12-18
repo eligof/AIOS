@@ -1,0 +1,20 @@
+# The managed home paths' read-only binds (base ISO spec §4.4, code scanning alert #56).
+# `aios apply` enables it in every generation, as a core unit. Before
+# systemd-user-sessions.service, so before any login and any lingering user manager
+# (user@.service is ordered after it): no user code runs before the binds are made.
+#
+# A failure is reported (journal, `systemctl --failed`, `aios status`) and never blocks
+# the boot or a login: the health check does not count it.
+
+[Unit]
+Description=AIOS: managed home paths
+After=local-fs.target systemd-tmpfiles-setup.service
+Before=systemd-user-sessions.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/aios home bind
+
+[Install]
+WantedBy=multi-user.target

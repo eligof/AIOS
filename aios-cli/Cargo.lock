@@ -33,6 +33,7 @@ dependencies = [
  "aios-manifest",
  "aios-plan",
  "aios-render",
+ "libc",
  "rustix",
  "sentinel-client",
  "sentinel-rules",

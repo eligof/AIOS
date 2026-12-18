@@ -50,4 +50,6 @@ build() {
 
 package() {
   install -Dm755 "$srcdir/target/release/aios" "$pkgdir/usr/bin/aios"
+  install -Dm644 "$_root/packaging/aios-cli/aios-home.service" \
+    "$pkgdir/usr/lib/systemd/system/aios-home.service"
 }

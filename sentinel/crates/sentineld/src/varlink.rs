@@ -188,11 +188,14 @@ pub struct ReadSource {
 impl ReadSource {
     /// Read (and walk) the store's snapshot: the slow part, lock-free.
     pub fn view(self) -> ReadView {
+        let pruned = matches!(&self.store, Some(Ok(s)) if s.pruned);
         let read = self
             .store
             .map(|s| s.and_then(|s| s.read_all().map_err(|e| e.to_string())));
         let chain = match (&read, self.verify) {
-            (Some(Ok(all)), true) => crate::alert::verify_chain(all).map_err(|e| e.to_string()),
+            (Some(Ok(all)), true) => {
+                crate::alert::verify_chain(all, pruned).map_err(|e| e.to_string())
+            }
             (Some(Err(e)), true) => Err(e.clone()),
             _ => Ok(0),
         };
@@ -430,12 +433,93 @@ use std::sync::{Arc, Mutex};
 /// would otherwise grow this buffer without limit (spec §13).
 const MAX_PENDING: usize = 1 << 20;
 
+/// Connections `wheel` peers may hold open at once, all of them together
+/// (code scanning alert #60). Root's are not counted, so it is never shut out.
+pub const MAX_WHEEL_CONNS: usize = 32;
+
+/// A `wheel` connection that sends nothing for this long is closed.
+pub const WHEEL_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Largest unfinished frame a `wheel` peer may send: what it may call is
+/// reads, with small parameters. Root's `LoadGeneration` carries rule files.
+const MAX_PENDING_WHEEL: usize = 64 << 10;
+
+/// What one connection may hold: how long it may sit idle between calls, and
+/// how many bytes of an unfinished frame.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ConnLimits {
+    pub idle: Option<std::time::Duration>,
+    pub max_pending: usize,
+}
+
+/// The limits for `peer`'s connection.
+pub fn limits_for(peer: &Peer) -> ConnLimits {
+    if peer.uid == 0 {
+        ConnLimits {
+            idle: None,
+            max_pending: MAX_PENDING,
+        }
+    } else {
+        ConnLimits {
+            idle: Some(WHEEL_IDLE),
+            max_pending: MAX_PENDING_WHEEL,
+        }
+    }
+}
+
+/// The open connections of `wheel` peers.
+#[derive(Default)]
+pub struct ConnSlots {
+    wheel: std::sync::atomic::AtomicUsize,
+}
+
+/// One connection's place; giving it back is dropping it.
+pub struct ConnSlot {
+    slots: Option<Arc<ConnSlots>>,
+}
+
+impl ConnSlots {
+    /// A place for a new connection, or `None` when `wheel` peers hold every
+    /// one. Root always gets one.
+    pub fn take(self: &Arc<Self>, root: bool) -> Option<ConnSlot> {
+        use std::sync::atomic::Ordering;
+        if root {
+            return Some(ConnSlot { slots: None });
+        }
+        self.wheel
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < MAX_WHEEL_CONNS).then_some(n + 1)
+            })
+            .ok()?;
+        Some(ConnSlot {
+            slots: Some(self.clone()),
+        })
+    }
+
+    /// How many `wheel` connections are open.
+    pub fn wheel_in_use(&self) -> usize {
+        self.wheel.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl Drop for ConnSlot {
+    fn drop(&mut self) {
+        if let Some(slots) = &self.slots {
+            slots
+                .wheel
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+}
+
 /// What a connection thread needs to answer a call. The daemon is behind the
 /// same mutex every other thread uses.
 pub struct Service {
     pub daemon: Arc<Mutex<crate::daemon::Daemon>>,
     /// The `WatchAlerts` subscribers; the daemon publishes to the same hub.
     pub watchers: Arc<crate::watch::WatchHub>,
+    /// The open connections of `wheel` peers, capped (code scanning alert #60).
+    pub conns: Arc<ConnSlots>,
     /// The kernel handle, for `Release` and `Kill`.
     pub kernel: Arc<Mutex<Box<dyn crate::kernel::Kernel>>>,
     /// Registers this thread as a waiter the drain makes room for (S5 §2.6).
@@ -481,8 +565,54 @@ fn set_socket_group(path: &std::path::Path) {
 }
 
 /// Serve one connection until the peer goes away.
-pub fn serve_conn(mut stream: UnixStream, svc: Arc<Service>) {
-    let Ok(peer) = peer_of(&stream) else { return };
+pub fn serve_conn(stream: UnixStream, svc: Arc<Service>) {
+    if let Some(a) = admit(stream, &svc.conns) {
+        serve_admitted(a, svc);
+    }
+}
+
+/// A connection let in: its peer, and the slot it holds until it closes.
+pub struct Admitted {
+    stream: UnixStream,
+    peer: Peer,
+    _slot: ConnSlot,
+}
+
+/// Let a new connection in, on the accepting thread, before any thread is
+/// made for it (code scanning alerts #60, #61, #65): a connection past
+/// [`MAX_WHEEL_CONNS`] is sent an error frame and closed, costing no thread.
+/// The frame is written without blocking -- a fresh socket's buffer takes it
+/// -- so a client cannot hold up the accepting thread.
+pub fn admit(stream: UnixStream, conns: &Arc<ConnSlots>) -> Option<Admitted> {
+    let peer = peer_of(&stream).ok()?;
+    let Some(slot) = conns.take(peer.uid == 0) else {
+        if stream.set_nonblocking(true).is_ok() {
+            let _ = (&stream).write_all(&encode_error(
+                "TooManyConnections",
+                serde_json::json!({ "max": MAX_WHEEL_CONNS }),
+            ));
+        }
+        return None;
+    };
+    Some(Admitted {
+        stream,
+        peer,
+        _slot: slot,
+    })
+}
+
+/// Serve an admitted connection until it closes, times out or errs.
+pub fn serve_admitted(a: Admitted, svc: Arc<Service>) {
+    let Admitted {
+        mut stream,
+        peer,
+        _slot,
+    } = a;
+    let limits = limits_for(&peer);
+    // A timed-out read ends the connection like a hang-up does.
+    if stream.set_read_timeout(limits.idle).is_err() {
+        return;
+    }
     let mut pending: Vec<u8> = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
@@ -493,7 +623,7 @@ pub fn serve_conn(mut stream: UnixStream, svc: Arc<Service>) {
         pending.extend_from_slice(&buf[..n]);
         let (frames, rest) = split_frames(&pending);
         pending = rest;
-        if pending.len() > MAX_PENDING {
+        if pending.len() > limits.max_pending {
             let _ = stream.write_all(&encode_error(
                 "InvalidParameter",
                 serde_json::json!({"error": "frame too long"}),
@@ -1050,6 +1180,90 @@ mod tests {
         let mut buf = vec![0u8; encode_watch_item(&an_alert("A7")).len()];
         client.read_exact(&mut buf).unwrap();
         assert_eq!(buf, encode_watch_item(&an_alert("A7")));
+    }
+
+    fn wheel() -> Peer {
+        Peer {
+            uid: 1000,
+            gid: 1000,
+            wheel: true,
+        }
+    }
+
+    fn root() -> Peer {
+        Peer {
+            uid: 0,
+            gid: 0,
+            wheel: false,
+        }
+    }
+
+    /// Code scanning alert #60: `wheel` peers together hold at most
+    /// `MAX_WHEEL_CONNS` connections; root still gets one; a closed one is
+    /// given back at once.
+    #[test]
+    fn wheel_connections_are_capped_and_root_is_never_shut_out() {
+        let slots = std::sync::Arc::new(ConnSlots::default());
+        let held: Vec<_> = (0..MAX_WHEEL_CONNS)
+            .map(|_| slots.take(false).expect("a free slot"))
+            .collect();
+        assert!(slots.take(false).is_none(), "every slot is taken");
+        let r = slots.take(true).expect("root is not counted");
+        assert_eq!(slots.wheel_in_use(), MAX_WHEEL_CONNS);
+        drop(held);
+        assert_eq!(slots.wheel_in_use(), 0);
+        assert!(slots.take(false).is_some());
+        drop(r);
+    }
+
+    /// Code scanning alerts #61, #65: the cap is checked on the accepting
+    /// thread, before any thread is made: a connection past it is refused
+    /// with an error frame and closed, and holds nothing.
+    #[test]
+    fn a_connection_past_the_cap_is_refused_before_a_thread_is_made() {
+        let slots = std::sync::Arc::new(ConnSlots::default());
+        // The test runs as an unprivileged user: a `wheel`-class peer.
+        let (server, client) = UnixStream::pair().unwrap();
+        let admitted = admit(server, &slots).expect("a free slot");
+        assert_eq!(slots.wheel_in_use(), 1);
+        drop(admitted);
+        assert_eq!(slots.wheel_in_use(), 0, "the slot goes with the connection");
+        drop(client);
+
+        let held: Vec<_> = (0..MAX_WHEEL_CONNS)
+            .map(|_| slots.take(false).unwrap())
+            .collect();
+        let (server, mut client) = UnixStream::pair().unwrap();
+        assert!(admit(server, &slots).is_none());
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).unwrap();
+        let text = String::from_utf8_lossy(&reply);
+        assert!(
+            text.contains("io.aios.Sentinel.TooManyConnections"),
+            "{text}"
+        );
+        assert_eq!(slots.wheel_in_use(), MAX_WHEEL_CONNS);
+        drop(held);
+    }
+
+    /// Code scanning alert #60: a `wheel` connection cannot sit idle forever or
+    /// park a megabyte of unfinished frame; root's keep what they had.
+    #[test]
+    fn a_wheel_connection_has_an_idle_timeout_and_a_small_frame_limit() {
+        assert_eq!(
+            limits_for(&wheel()),
+            ConnLimits {
+                idle: Some(WHEEL_IDLE),
+                max_pending: 64 << 10,
+            }
+        );
+        assert_eq!(
+            limits_for(&root()),
+            ConnLimits {
+                idle: None,
+                max_pending: MAX_PENDING,
+            }
+        );
     }
 
     /// Review of #50: once `wheel` peers hold every slot, another is refused

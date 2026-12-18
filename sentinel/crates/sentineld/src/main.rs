@@ -722,6 +722,7 @@ fn main() -> Result<()> {
     let svc = Arc::new(sentineld::varlink::Service {
         daemon: daemon.clone(),
         watchers,
+        conns: Arc::new(sentineld::varlink::ConnSlots::default()),
         kernel: kernel.clone(),
         handover: handover.clone(),
         rules_dir: boot.rules_path.clone(),
@@ -752,11 +753,16 @@ fn main() -> Result<()> {
         }
         match conn {
             Ok(c) => {
+                // The connection cap first, here: one past it costs no
+                // thread (code scanning alerts #60, #61, #65).
+                let Some(a) = sentineld::varlink::admit(c, &svc.conns) else {
+                    continue;
+                };
                 // A thread per client; none to be had (a pids.max reached)
                 // drops this client, never the daemon (S5 §1.5, review).
                 let svc = svc.clone();
                 sentineld::threads::serve_or_drop(
-                    Box::new(move || sentineld::varlink::serve_conn(c, svc)),
+                    Box::new(move || sentineld::varlink::serve_admitted(a, svc)),
                     sentineld::threads::connection_thread,
                 );
             }

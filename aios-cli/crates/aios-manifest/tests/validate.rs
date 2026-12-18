@@ -905,6 +905,8 @@ fn core_units_cannot_be_disabled_or_masked() {
         ("mask", "aios-sentinel.service"),
         ("mask", "aios-health"),
         ("disable", "aios-health.service"),
+        ("mask", "aios-home"),
+        ("disable", "aios-home.service"),
     ] {
         let raw = VALID.replace(
             "enable = [\"NetworkManager\"]",

@@ -11,9 +11,6 @@ const GOLDEN: &str = "\
 UUID=7A1B-2C3D /efi vfat noauto,x-systemd.automount,umask=0077 0 2
 /persist/var/lib/NetworkManager /var/lib/NetworkManager none bind,x-systemd.requires-mounts-for=/persist 0 0
 /persist/var/cache/pacman/pkg /var/cache/pacman/pkg none bind,x-systemd.requires-mounts-for=/persist 0 0
-/home/eli/.config /home/eli/.config none bind,private,nofail,x-systemd.requires-mounts-for=/home 0 0
-/etc/aios/home/eli/.config/autostart /home/eli/.config/autostart none bind,ro,nofail,x-systemd.requires-mounts-for=/home 0 0
-/etc/aios/home/eli/.zshrc /home/eli/.zshrc none bind,ro,nofail,x-systemd.requires-mounts-for=/home 0 0
 ";
 
 #[test]
@@ -27,57 +24,24 @@ fn escape_rules() {
     assert_eq!(fstab_escape("/plain/path"), "/plain/path");
 }
 
+/// Code scanning alert #56: the managed home paths are bound by `aios home bind` (base
+/// ISO spec §4.4), which never follows a symlink planted in their way; systemd, mounting
+/// them from fstab, refused one and `nofail` hid it. No fstab line mounts anything in a
+/// home, neither a managed path nor a pin of its parent.
 #[test]
-fn paths_with_spaces_are_escaped_in_lines() {
-    let m = manifest_from(&MANIFEST.replace(
-        "\".zshrc\" = \"home/eli/zshrc\"",
-        "\"Notes/My File.txt\" = \"home/eli/notes.txt\"",
-    ));
-    let text = fstab(&m, &ctx());
-    let line = "/etc/aios/home/eli/Notes/My\\040File.txt /home/eli/Notes/My\\040File.txt none bind,ro,nofail,x-systemd.requires-mounts-for=/home 0 0\n";
-    assert!(text.contains(line), "got:\n{text}");
-}
-
-/// Code scanning alert #4: every user-owned directory between the home and a managed
-/// path is bound onto itself, so it is a mount point -- the user can neither rename it
-/// (moving the bind away) nor replace it with one holding a symlink, which systemd
-/// would refuse to mount over and `nofail` would let boot past. A parent that is itself
-/// managed is bound read-only already, and a direct child of the home has no parent to
-/// pin.
-#[test]
-fn every_parent_of_a_nested_managed_path_is_pinned_by_a_self_bind() {
+fn no_line_mounts_anything_in_a_home() {
     let m = manifest_from(&MANIFEST.replace(
         "\".zshrc\" = \"home/eli/zshrc\"",
         "\".zshrc\" = \"home/eli/zshrc\"\n\
          \".ssh/authorized_keys\" = \"home/eli/keys\"\n\
-         \".config/systemd/user/\" = \"home/eli/units/\"\n\
-         \".config/systemd/user.control/\" = \"home/eli/units/\"\n\
-         \".local/share/dbus-1/services/\" = \"home/eli/dbus/\"",
+         \".config/systemd/user/\" = \"home/eli/units/\"",
     ));
     let text = fstab(&m, &ctx());
-    let pins: Vec<&str> = text
-        .lines()
-        .filter(|l| l.starts_with("/home/"))
-        .map(|l| l.split(' ').next().unwrap())
-        .collect();
-    assert_eq!(
-        pins,
-        [
-            "/home/eli/.config",
-            "/home/eli/.config/systemd",
-            "/home/eli/.local",
-            "/home/eli/.local/share",
-            "/home/eli/.local/share/dbus-1",
-            "/home/eli/.ssh",
-        ],
-        "got:\n{text}"
-    );
-    let ssh =
-        "/home/eli/.ssh /home/eli/.ssh none bind,private,nofail,x-systemd.requires-mounts-for=/home 0 0";
-    assert!(text.contains(ssh), "got:\n{text}");
-    // Each pin comes before the managed paths below it.
-    let at = |p: &str| text.find(p).unwrap();
-    assert!(at(ssh) < at("/etc/aios/home/eli/.ssh/authorized_keys"));
+    for line in text.lines() {
+        let target = line.split(' ').nth(1).unwrap_or("");
+        assert!(!target.starts_with("/home/"), "{line}");
+        assert!(!line.contains("/etc/aios/home"), "{line}");
+    }
 }
 
 #[test]

@@ -63,7 +63,10 @@ on a **trust mark in BPF task storage** (`BPF_MAP_TYPE_TASK_STORAGE`), never on
 - `bprm_committed_creds` (after the exec is committed, so a failed exec leaves no mark)
   sets the mark when the new executable is the recorded identity and clears it
   otherwise. A restarted daemon is therefore trusted from its first instruction, and
-  can reopen its pins.
+  can reopen its pins. The exec must also be by real uid 0 (in the initial user
+  namespace): the daemon runs as root, and an unprivileged user's run of the binary,
+  held at a FIFO given as its config, would otherwise be a process no one may signal
+  (code scanning alert #66).
 - The mark is copied from parent to child on fork and thread creation, so the daemon's
   threads and short-lived helpers inherit it until they exec something else. Task
   storage dies with the task: no tgid reuse.

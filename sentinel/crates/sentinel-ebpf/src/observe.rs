@@ -372,7 +372,20 @@ pub fn exit(ctx: BtfTracePointContext) -> i32 {
 }
 
 /// fork: arg0 parent task, arg1 child task. exit: arg0 task. Observe only.
+///
+/// Both tracepoints fire per thread, and these events are about processes
+/// (code scanning alert #63): a thread's creation is no fork, and the end of
+/// a thread that leaves others running is no exit -- reported, either would
+/// break or retire the live process's entry in the daemon's table. A task
+/// the check cannot read is reported as before.
 unsafe fn proc_event(ctx: &BtfTracePointContext, kind: EventKind) -> i32 {
+    let process = match kind {
+        EventKind::Fork => shim::task_is_leader(ctx.arg(1)),
+        _ => shim::task_group_dead(ctx.arg(0)),
+    };
+    if process == Some(false) {
+        return 0;
+    }
     let Some(mut e) = emit::reserve() else {
         return 0;
     };

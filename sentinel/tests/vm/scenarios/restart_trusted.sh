@@ -13,7 +13,8 @@
 #      started with --no-selfguard it is stopped by the single-instance lock;
 #  (d) nothing else earns the mark or reaches the daemon around task_kill:
 #      a copy of the binary, the same subvolume and inode on another btrfs,
-#      a traced exec (whose tracer would drive it), an exec under seccomp;
+#      a traced exec (whose tracer would drive it), an exec under seccomp,
+#      an exec by an unprivileged user;
 #      SIGKILL through F_SETOWN/F_SETSIG, a lowered RLIMIT_CPU, and a perf
 #      event with sigtrap on each of its threads (S5 §1.2); and no
 #      code runs in a clean, marked exec of the binary before its own: it is
@@ -246,8 +247,10 @@ echo "(b) the restarted daemon reused the pins, is ok, and refused root's SIGSTO
 #  - the trusted binary, with --no-selfguard: already guarded;
 #  - a reflink copy on the same btrfs (another inode): not trusted;
 #  - the same subvolume and inode on the second btrfs: not trusted;
-#  - the trusted binary exec'd under a seccomp filter: not trusted.
-mkfifo $D/cfg3 $D/cfgcopy $D/cfgb $D/cfgsc
+#  - the trusted binary exec'd under a seccomp filter: not trusted;
+#  - the trusted binary exec'd by an unprivileged user, who could otherwise
+#    park a process no one may signal (code scanning alert #66): not trusted.
+mkfifo $D/cfg3 $D/cfgcopy $D/cfgb $D/cfgsc $D/cfgn
 $BIN --no-selfguard --config $D/cfg3 --rules $D/rules \
     --alerts $D/alerts --socket $D/sock3 --state $D/state3 >$D/out3 2>$D/err3 &
 D3=$!
@@ -260,15 +263,19 @@ DB=$!
 $D/seccomp_exec $BIN --config $D/cfgsc --rules $D/rules --alerts $D/alerts \
     --socket $D/socks --state $D/states >/dev/null 2>$D/errsc &
 DS=$!
+setpriv --reuid=65534 --regid=65534 --clear-groups $BIN --config $D/cfgn --rules $D/rules \
+    --alerts $D/alertsn --socket $D/sockn --state $D/staten >/dev/null 2>&1 &
+DN=$!
 started "$D3" sentineld
 started "$DC" sentineld-copy
 started "$DB" sentineld
 started "$DS" sentineld
+started "$DN" sentineld
 rc=0
 kill -STOP "$D3" 2>/dev/null || rc=$?
 [ "$rc" -ne 0 ] || { echo "ASSERT FAIL: root stopped a sentineld that had not marked itself yet"; exit 1; }
 echo "(b) the exec mark: the trusted binary is guarded before its first read"
-for p in "copy:$DC" "other-btrfs:$DB" "seccomp:$DS"; do
+for p in "copy:$DC" "other-btrfs:$DB" "seccomp:$DS" "unprivileged:$DN"; do
     what=${p%%:*}
     pid=${p#*:}
     kill -KILL "$pid" 2>/dev/null || { echo "ASSERT FAIL: root could not kill the $what exec of sentineld"; exit 1; }

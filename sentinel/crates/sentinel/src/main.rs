@@ -6,7 +6,7 @@ mod client;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 
-use client::{alert_line, since_to_ts, Client, SOCKET_PATH};
+use client::{alert_line, json_text, since_to_ts, Client, SOCKET_PATH};
 
 #[derive(Parser)]
 #[command(about = "AIOS Sentinel control and inspection")]
@@ -100,7 +100,7 @@ fn main() -> Result<()> {
             let p = c.call("Status", serde_json::json!({}))?;
             let s = p.get("status").cloned().unwrap_or_default();
             if json {
-                println!("{}", serde_json::to_string_pretty(&s)?);
+                println!("{}", json_text(&s)?);
             } else {
                 print_status(&s);
             }
@@ -137,7 +137,7 @@ fn main() -> Result<()> {
                 .cloned()
                 .unwrap_or_default();
             if json {
-                println!("{}", serde_json::to_string_pretty(&alerts)?);
+                println!("{}", json_text(&serde_json::Value::Array(alerts))?);
             } else if alerts.is_empty() {
                 println!("no alerts");
             } else {
@@ -150,7 +150,7 @@ fn main() -> Result<()> {
             let p = c.call("GetAlert", serde_json::json!({ "id": id }))?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&p.get("alert").cloned().unwrap_or_default())?
+                json_text(&p.get("alert").cloned().unwrap_or_default())?
             );
         }
         Cmd::Watch => {

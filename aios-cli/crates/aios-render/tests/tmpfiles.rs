@@ -18,17 +18,16 @@ fn persist_tmpfiles_links_each_file_into_persist() {
     assert_eq!(persist_tmpfiles(&manifest()), expected);
 }
 
+/// Base ISO spec §4.4: `aios home bind` makes the directories between a home and its
+/// managed paths, owned by the user (code scanning alert #56); tmpfiles makes only the home.
 #[test]
-fn home_tmpfiles_creates_the_home_and_bind_parents_only() {
-    let expected = format!(
-        "{HEADER}d /home/eli 0700 eli eli -\n\
-         d /home/eli/.config 0755 eli eli -\n"
-    );
+fn home_tmpfiles_creates_the_home_only() {
+    let expected = format!("{HEADER}d /home/eli 0700 eli eli -\n");
     assert_eq!(home_tmpfiles(&manifest()), expected);
 }
 
 #[test]
-fn home_tmpfiles_parents_are_sorted_unique_and_ssh_is_private() {
+fn home_tmpfiles_makes_each_declared_home_sorted_and_nothing_below_it() {
     let raw = MANIFEST
         .replace(
             "\".zshrc\" = \"home/eli/zshrc\"",
@@ -48,14 +47,7 @@ fn home_tmpfiles_parents_are_sorted_unique_and_ssh_is_private() {
         "{HEADER}\
          d /home/ada 0700 ada ada -\n\
          d /home/bob 0700 bob bob -\n\
-         d /home/bob/.local 0755 bob bob -\n\
-         d /home/bob/.local/share 0755 bob bob -\n\
-         d /home/bob/.local/share/a 0755 bob bob -\n\
-         d /home/eli 0700 eli eli -\n\
-         d /home/eli/.config 0755 eli eli -\n\
-         d /home/eli/.config/systemd 0755 eli eli -\n\
-         d /home/eli/.local 0755 eli eli -\n\
-         d /home/eli/.ssh 0700 eli eli -\n"
+         d /home/eli 0700 eli eli -\n"
     );
     assert_eq!(home_tmpfiles(&manifest_from(&raw)), expected);
 }
@@ -97,27 +89,6 @@ fn persist_tmpfiles_escapes_each_path_into_one_line() {
         let text = persist_tmpfiles(&m);
         assert_eq!(text, expected, "path {toml}");
         assert_eq!(text.lines().count(), 2, "got {text:?}");
-    }
-}
-
-#[test]
-fn home_tmpfiles_escapes_each_path_into_one_line() {
-    let cases = [
-        (r"a\nb", r"a\x0ab"),
-        (r"a b", r"a\x20b"),
-        (r"%h", r"%%h"),
-        (r"a\\b", r"a\\b"),
-    ];
-    for (toml, escaped) in cases {
-        let m = manifest_from(&MANIFEST.replace(
-            "\".config/autostart/\" =",
-            &format!("\"{toml}/autostart/\" ="),
-        ));
-        let expected =
-            format!("{HEADER}d /home/eli 0700 eli eli -\nd /home/eli/{escaped} 0755 eli eli -\n");
-        let text = home_tmpfiles(&m);
-        assert_eq!(text, expected, "key {toml}");
-        assert_eq!(text.lines().count(), 3, "got {text:?}");
     }
 }
 

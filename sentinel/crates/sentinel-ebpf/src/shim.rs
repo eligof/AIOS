@@ -95,6 +95,8 @@ unsafe extern "C" {
     fn shim_task_tgid(task: *const c_void, out: *mut u32) -> i32;
     fn shim_task_cgroup_id(task: *const c_void, out: *mut u64) -> i32;
     fn shim_task_exit_code(task: *const c_void, out: *mut i32) -> i32;
+    fn shim_task_is_leader(task: *const c_void) -> i32;
+    fn shim_task_group_dead(task: *const c_void) -> i32;
     fn shim_exec_file_id(bprm: *const c_void, out: *mut FileId) -> i32;
     fn shim_file_id(file: *const c_void, out: *mut FileId) -> i32;
     fn shim_inode_file_id(inode: *const c_void, out: *mut FileId) -> i32;
@@ -176,6 +178,24 @@ pub unsafe fn task_tgid(task: *const c_void) -> Option<u32> {
         Some(v)
     } else {
         None
+    }
+}
+
+/// Whether `task` leads its thread group (a process), not a thread
+/// (code scanning alert #63); `None` when unread.
+pub unsafe fn task_is_leader(task: *const c_void) -> Option<bool> {
+    match shim_task_is_leader(task) {
+        r if r < 0 => None,
+        r => Some(r == 1),
+    }
+}
+
+/// Whether the exiting `task` was its group's last live thread: the process
+/// is gone (code scanning alert #63); `None` when unread.
+pub unsafe fn task_group_dead(task: *const c_void) -> Option<bool> {
+    match shim_task_group_dead(task) {
+        r if r < 0 => None,
+        r => Some(r == 1),
     }
 }
 

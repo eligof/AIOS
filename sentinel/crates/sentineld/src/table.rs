@@ -130,7 +130,13 @@ impl Table {
     /// (review F4: a fork record still being written on another CPU holds
     /// `EVENTS` back, and the commit overtakes it). That entry is newer than
     /// anything the fork knows, so it stays.
+    ///
+    /// A child that is the parent itself is a new thread, not a process
+    /// (code scanning alert #63): nothing changes.
     pub fn on_fork_at(&mut self, parent: u32, child: u32, ts_ns: u64) {
+        if child == parent {
+            return;
+        }
         if self.procs.contains_key(&child)
             && self.committed_at.get(&child).is_some_and(|c| *c > ts_ns)
         {

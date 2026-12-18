@@ -324,6 +324,7 @@ fn help_lists_every_command() {
         "passwd",
         "secureboot",
         "tpm",
+        "home",
         "bootstrap",
     ] {
         assert!(

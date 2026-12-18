@@ -25,8 +25,9 @@ from typing import Callable
 
 # OSC (title etc.), CSI (colors, cursor), charset designation, then any other 2-byte escape.
 _ESCAPE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[()*+][0-9A-Za-z]|\x1b[0-~]")
-# An escape sequence cut off at the end of a chunk.
-_PARTIAL = re.compile(r"\x1b(?:\][^\x07\x1b]*|\[[0-?]*[ -/]*|[()*+])?$")
+# An escape sequence cut off at the end of a chunk: an OSC may be cut inside its string
+# terminator too, after the ESC of ESC \ (pam_systemd's OSC 3008 context sequences).
+_PARTIAL = re.compile(r"\x1b(?:\][^\x07\x1b]*\x1b?|\[[0-?]*[ -/]*|[()*+])?$")
 # Control characters except tab and newline (this drops CR and stray ESC).
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 # Once output arrives, keep reading until it pauses for _QUIET seconds (for at most _BATCH):

@@ -527,6 +527,23 @@ def test_escapes_and_utf8_split_across_reads_are_reassembled(sock_path: Path) ->
     console.join()
 
 
+def test_an_osc_split_inside_its_string_terminator_is_stripped_whole(sock_path: Path) -> None:
+    """runuser's pam_systemd prints an OSC 3008 context sequence ended by ST (ESC \\); a read
+    that ends between those two bytes must not leave the sequence's text behind."""
+    console = FakeConsole(
+        sock_path,
+        [b"\x1b]3008;start=ab;user=root;type=session\x1b", b"\\started\r\n"],
+        gap=0.05,
+    )
+    serial = connect(sock_path)
+
+    serial.expect(r"started", 5)
+
+    assert serial.text == "started\n"
+    serial.close()
+    console.join()
+
+
 def test_expect_matches_across_chunks_and_moves_past_each_match(sock_path: Path) -> None:
     console = FakeConsole(sock_path, [b"aios-e2e lo", b"gin: \n", b"aios-e2e login: \n"], gap=0.05)
     serial = connect(sock_path)

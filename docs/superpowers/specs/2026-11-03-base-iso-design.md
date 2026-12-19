@@ -178,7 +178,7 @@ files = []
 
 [users.eli]
 uid    = 1000
-groups = ["wheel", "video", "audio", "input"]
+groups = ["wheel", "video", "audio"]   # no `input` (code scanning alert #90): logind gives the session its devices
 shell  = "/usr/bin/zsh"
 
 [users.eli.home]
@@ -200,6 +200,8 @@ shell  = "/usr/bin/zsh"
 ".config/systemd/user/"          = "home/eli/systemd-user/"
 ".config/systemd/user.control/"  = "home/eli/systemd-user-control/"
 ".local/share/systemd/user/"     = "home/eli/local-share-systemd-user/"
+".config/systemd/user-generators/"       = "home/eli/systemd-user-generators/"
+".local/share/systemd/user-generators/"  = "home/eli/local-share-systemd-user-generators/"
 ".config/environment.d/"         = "home/eli/environment.d/"
 ".local/bin/"                    = "home/eli/bin/"
 ".local/share/dbus-1/services/"  = "home/eli/local-share-dbus-services/"
@@ -321,6 +323,7 @@ Each step aborts on failure (or panic). Abort unmounts and deletes the candidate
   - SSH: `.ssh/authorized_keys`, `.ssh/authorized_keys2` (both empty) and `.ssh/rc` (comment only; sshd runs it at every login).
   - XDG autostart: `.config/autostart/`.
   - systemd user units: `.config/systemd/user/`, `.config/systemd/user.control/` and `.local/share/systemd/user/`, the per-user unit directories in `~` on the user manager's search path.
+  - systemd user generators: `.config/systemd/user-generators/` and `.local/share/systemd/user-generators/`, empty (code scanning alert #89). systemd 262 runs user generators only from system directories; pinned so that a manager that also searched these could not run an executable planted there at every login.
   - User session environment: `.config/environment.d/`.
   - PATH shims: `.local/bin/`.
   - D-Bus activation: `.local/share/dbus-1/services/`. The session bus reads service files there and starts one whenever a client calls its name, so a file planted there would survive a reboot and run on demand.

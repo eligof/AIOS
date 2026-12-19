@@ -90,8 +90,9 @@ fails, so no `aios-base` ever ships without the key.
 - The default manifest's `[aios-local]` becomes `SigLevel = Required DatabaseRequired`
   (trust level `TrustedOnly`, pacman's default).
 - `aios validate` (and with it `plan`, `apply` and `bootstrap`) refuses a manifest whose
-  `/etc/pacman.conf` lets a repo with a `file://` server through without a trusted
-  signature. Both the package and the database level must be `Required`, and `TrustAll`
+  `/etc/pacman.conf` lets a repo with a `file://` server (or any other server that is not
+  http, https or ftp, see below) through without a trusted signature. Both the package
+  and the database level must be `Required`, and `TrustAll`
   is refused. pacman's own merge rules decide the levels: the per-repo `SigLevel` beats
   `[options]` for each of package and database separately, and an unset level takes
   pacman's default.
@@ -112,6 +113,18 @@ fails, so no `aios-base` ever ships without the key.
   - Lines are split as pacman splits them: a NUL or a line over 4000 bytes (pacman reads
     4095 at a time) is refused, only C's spaces are trimmed, and a `file:` URL is matched
     in any case.
+  - A `Server` is classified as pacman uses it, after its variables are expanded (code
+    scanning alert #91). pacman replaces `$arch` with the first word of the first
+    `Architecture` (split at spaces only, `auto` being the machine's, a later `[options]`
+    counting too), then `$repo` with the section name. So in a section named `file`,
+    `Server = $repo:///persist/aios/repo` is a `file://` server, and so is
+    `Server = $arch:///persist/aios/repo` with `Architecture = file x86_64`. Only an
+    `http://`, `https://` or `ftp://` URL, the scheme in any case, counts as remote. Every
+    other server counts as local and needs `DatabaseRequired`: a `file:` URL, and anything
+    that is still none of those after expansion, such as another variable (pacman leaves
+    `${repo}` and `$REPO` as they are), a space in the scheme, or no scheme at all. The
+    same holds for a server in an included `[files]` fragment, whose `$repo` is the section
+    that includes it.
 - The ISO build's `iso/pacman.conf.in` reads its own `build/repo` with `SigLevel = Never`.
   The build host built and signed the repo itself, and its keyring does not know the repo
   key; even `Optional` checks a signature that is there. The threat is the installed
@@ -138,8 +151,10 @@ fails, so no `aios-base` ever ships without the key.
 
 - **Unit:**
   - The SigLevel evaluator: pacman's defaults, a per-repo override, the
-    Package/Database prefixes, `TrustAll`, a repo with no `SigLevel`, a non-`file://`
-    repo ignored.
+    Package/Database prefixes, `TrustAll`, a repo with no `SigLevel`, an http, https or
+    ftp repo's database left alone, and the server expansions of alert #91 (`$repo` in a
+    section `file`, also from a fragment; `$arch`; an upper-case scheme; a server that is
+    still not a network URL).
   - `validate` refuses `Optional TrustAll` for `[aios-local]`.
   - `validate` refuses each attack of alerts #73, #78 and #79 as reported: a fragment with
     `SigLevel = Never` and a `file://` server, `/etc/pacman.conf` as a symlink into the
@@ -167,8 +182,9 @@ fails, so no `aios-base` ever ships without the key.
 - **Payload:** a tar stream written straight to the mapped device, with no filesystem:
   - `sbctl/`: what `/var/lib/sbctl` holds (keys, GUID, `files.json`).
   - `pcr/tpm2-pcr-private-key.pem` and `pcr/tpm2-pcr-public-key.pem`: an RSA 3072 pair
-    (code scanning alert #84: CNSA 1.0's minimum), or RSA 2048 on a machine whose TPM
-    cannot load a 3072-bit key, which it must at every unlock.
+    (code scanning alert #84: CNSA 1.0's minimum), or EC P-384 on a machine whose TPM
+    cannot load a 3072-bit RSA key, which it must at every unlock. Never RSA 2048, all
+    TPM 2.0 requires (code scanning alert #88).
 - **Plaintext never touches a disk.** The installer creates the keys on the live
   system's tmpfs. Every unlock extracts into a fresh tmpfs at `/run/aios/keys` (mode
   0700), mounted inside the command's private mount namespace. That tmpfs is unmounted
@@ -197,8 +213,13 @@ fails, so no `aios-base` ever ships without the key.
 - **No persisted sbctl directory:** `/var/lib/sbctl` leaves the default manifest's
   `[persist]` list.
 - **`uki` step:** the unlocked `pcr/` is bind-mounted read-only at
-  `<cand>/var/tmp/aios/keys`, a tmpfs mount over the candidate's on-disk directory.
-  `ukify build` gets:
+  `<cand>/var/tmp/aios/keys`, a tmpfs mount over the candidate's on-disk directory. It is
+  bound only after mkinitcpio has built every initramfs, and unbound right after the last
+  `ukify build` (also on failure), so it is bound only while ukify runs: mkinitcpio
+  sources its configuration and hooks as shell (code scanning alert #92). Root code in the
+  chroot could still escape it to the unlocked keystore, so this is defense in depth; the
+  fix is that manifest validation lets no manifest file become code a build runs
+  (`2026-11-03-base-iso-design.md` §4.1). `ukify build` gets:
   `--pcr-private-key=/var/tmp/aios/keys/tpm2-pcr-private-key.pem --pcr-public-key=/var/tmp/aios/keys/tpm2-pcr-public-key.pem --phases=enter-initrd`.
   The UKI then carries a `.pcrsig` that is valid only while PCR 11 is in the
   `enter-initrd` phase. That is before switch-root, so a running system can never
@@ -215,6 +236,28 @@ fails, so no `aios-base` ever ships without the key.
 - **Downgrade:** older UKIs signed with the same `db` key but without a PCR signature
   can no longer unseal.
 - The public key is read from the keystore, not from a root-writable copy.
+- **The key and the TPM are checked first** (code scanning alert #88). The TPM loads the
+  public key at every unlock, and a key it cannot load would leave the disk unlocking with
+  its passphrase only, with no word of why.
+  - **The key:** `aios-exec/src/tpm.rs` reads the PEM `SubjectPublicKeyInfo` (base64 and
+    DER, no tool). Accepted: RSA of at least 3072 bits with exponent 65537, or EC on
+    P-384 (`1.3.132.0.34`). Anything else is refused before the TPM is asked: another
+    curve, another exponent, RSA-PSS, Ed25519, or a file that is no PEM public key. A
+    system installed before can have an RSA 2048 key (any install before alert #84, and
+    one whose TPM could not load RSA 3072 before alert #88): it is refused as too weak,
+    and since aios has no key rotation, the message says to reinstall. A TPM2 slot
+    enrolled before with that key stays.
+  - **The TPM:** `TPM2_TestParms` goes to `/dev/tpmrm0` (`Layout::tpm`, `AIOS_TPM` in
+    test builds) through `CommandRunner::tpm_transmit`: one write of the command, one
+    read of the response. The installed system has tpm2-tss but no tpm2-tools. The
+    command, big-endian: tag `0x8001`, size (u32), code `0x0000018A`, then
+    `TPMT_PUBLIC_PARMS` with no symmetric algorithm and no scheme (`0x0010` each), as
+    systemd describes the key when it loads it. RSA: `0x0001`, `0x0010`, `0x0010`, the
+    modulus size in bits (u16), exponent `0` (65537). EC: `0x0023`, `0x0010`, `0x0010`,
+    curve `0x0004` (P-384), kdf `0x0010`. Response code 0 means it can load such a key;
+    any other refuses enrollment, and so does a TPM that cannot be opened or answers
+    with something that is not a response. The fake runner records the exchange as
+    `tpm DEVICE <hex>` and answers with the response in hex.
 
 ### 3.5 Installer
 
@@ -223,11 +266,24 @@ fails, so no `aios-base` ever ships without the key.
 - **Step 8 (`secureboot-keys`):**
   - Mount a fresh tmpfs (tracked) at `/run/aios-install/keys`, bind its `sbctl/` at
     `/var/lib/sbctl`, then `sbctl create-keys`.
-  - `openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072` and
-    `openssl pkey -pubout` into its `pcr/`. TPM 2.0 requires RSA 2048 only: when
-    `/dev/tpmrm0` exists and `tpm2_testparms rsa3072` fails, the installer logs it and
-    makes RSA 2048 (`pcr_key_bits`, code scanning alert #84). A system installed before
-    keeps its RSA 2048 key.
+  - The PCR policy key pair into its `pcr/`: `openssl genpkey`, then
+    `openssl pkey -pubout`. TPM 2.0 requires RSA 2048 only, which is below CNSA 1.0, so
+    the type depends on what the machine's TPM can load (`pcr_key_type`, code scanning
+    alerts #84 and #88; `tpm2_testparms` asks):
+
+    | `/dev/tpmrm0` | `tpm2_testparms rsa3072` | `tpm2_testparms ecc384` | Key | `aios tpm enroll` |
+    |---|---|---|---|---|
+    | missing | not asked | not asked | RSA 3072 | binds, if the TPM found later can load it |
+    | present | succeeds | not asked | RSA 3072 | binds |
+    | present | fails | succeeds | EC P-384, logged | binds |
+    | present | fails | fails | RSA 3072, logged | refuses: no TPM binding |
+
+    RSA 3072 is `-algorithm RSA -pkeyopt rsa_keygen_bits:3072`; EC P-384 is
+    `-algorithm EC -pkeyopt ec_paramgen_curve:P-384 -pkeyopt ec_param_enc:named_curve`.
+    With no TPM binding, every UKI still carries a PCR signature, `aios tpm enroll`
+    refuses the TPM (§3.4), the disk unlocks with its passphrase only, and the summary
+    says so instead of suggesting `aios tpm enroll`. A system installed with an RSA 2048
+    key keeps it, and `aios tpm enroll` refuses it.
 - **Step 9:** `aios bootstrap ... --keys <dir>`.
 - **Steps 10 and 11:** unchanged. They use the tmpfs `/var/lib/sbctl`.
 - **New step 12 (`seal-keys`):** `aios keys seal --from /run/aios-install/keys --store $TOP/@persist/aios/keys/signing.luks`, passphrase on stdin (the tmpfs holds `sbctl/`,
@@ -243,9 +299,14 @@ fails, so no `aios-base` ever ships without the key.
   - Bootstrap with `--keys`.
   - The golden UKI commands carry the PCR flags.
   - The cryptenroll arguments.
+  - The PCR key checks (code scanning alert #88): each kind of key refused or accepted,
+    the `TPM2_TestParms` bytes for RSA 3072 and EC P-384, a TPM that cannot load the
+    key, and one that does not answer.
 - **bats:**
   - The installer's new step order in `--dry-run`.
   - The passphrase checks (missing, equal to the LUKS one).
+  - `pcr_key_type` for each row of the step 8 table, and the EC P-384 command in
+    `--dry-run`.
 - **e2e:**
   - After install, no `db.key` exists anywhere on the system, and `/var/lib/sbctl` is
     empty.

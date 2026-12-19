@@ -1,8 +1,9 @@
+use crate::sys::hex;
 use crate::ExecError;
 use std::cell::RefCell;
 use std::fmt;
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -188,6 +189,12 @@ pub trait CommandRunner {
     /// before anything that depends on them. A barrier whose order matters, so the fake
     /// records it (as the call `fsync DIR`).
     fn sync_dir(&self, dir: &Path) -> Result<(), ExecError>;
+
+    /// Send the TPM command `command` to the TPM character device `device` and return the
+    /// TPM's response (see [`crate::tpm`]). The installed system has tpm2-tss but no
+    /// tpm2-tools, hence raw I/O. The fake records it as the call `tpm DEVICE <command in
+    /// hex>` and answers with the response in hex on that call's stdout.
+    fn tpm_transmit(&self, device: &Path, command: &[u8]) -> Result<Vec<u8>, ExecError>;
 }
 
 fn subvolume_root_inode(meta: &fs::Metadata) -> bool {
@@ -340,14 +347,34 @@ impl CommandRunner for RealRunner {
     fn sync_dir(&self, dir: &Path) -> Result<(), ExecError> {
         fsync_dir(dir)
     }
+
+    /// One write, one read: the kernel runs the command when it is written (the device is
+    /// blocking) and keeps the whole response, at most [`TPM_BUFSIZE`] bytes, for the read.
+    fn tpm_transmit(&self, device: &Path, command: &[u8]) -> Result<Vec<u8>, ExecError> {
+        let fail = |e: std::io::Error| ExecError::io(device, e);
+        let mut tpm = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(device)
+            .map_err(fail)?;
+        tpm.write_all(command).map_err(fail)?;
+        let mut response = vec![0; TPM_BUFSIZE];
+        let len = tpm.read(&mut response).map_err(fail)?;
+        response.truncate(len);
+        Ok(response)
+    }
 }
+
+/// The largest TPM response the kernel's TPM devices hand out (`TPM_BUFSIZE`).
+const TPM_BUFSIZE: usize = 4096;
 
 /// What [`FakeRunner::on_success`] runs, given the argv.
 pub type Effect = fn(&[&str]);
 
 /// Test double: records every command and answers from a script. Unscripted commands
 /// succeed with empty output. [`CommandRunner::sync_dir`] is recorded and scripted as the
-/// command `fsync DIR`; it syncs nothing.
+/// command `fsync DIR`; it syncs nothing. [`CommandRunner::tpm_transmit`] is the command
+/// `tpm DEVICE <hex>`, whose stdout is the response in hex; it opens no device.
 #[derive(Debug, Default)]
 pub struct FakeRunner {
     calls: RefCell<Vec<Cmd>>,
@@ -582,4 +609,24 @@ impl CommandRunner for FakeRunner {
             Err(ExecError::io(dir, format!("fsync: {}", detail.trim())))
         }
     }
+
+    fn tpm_transmit(&self, device: &Path, command: &[u8]) -> Result<Vec<u8>, ExecError> {
+        let out = self.run(&Cmd::new("tpm").arg_path(device).arg(hex(command)))?;
+        if out.status != 0 {
+            return Err(ExecError::io(device, out.stderr_text().trim()));
+        }
+        unhex(out.stdout_text().trim())
+            .ok_or_else(|| ExecError::io(device, "the scripted response is not hex"))
+    }
+}
+
+/// The bytes the lowercase or uppercase hex `text` spells; `None` if it is not hex.
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(text.get(at..at + 2)?, 16).ok())
+        .collect()
 }

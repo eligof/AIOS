@@ -73,7 +73,9 @@ files = []
 
 [users.@USERNAME@]
 uid    = 1000
-groups = ["wheel", "video", "audio", "input"]
+# No `input`: it reads every keyboard, other users' and the signing passphrase included;
+# logind gives the active session its input devices (code scanning alert #90).
+groups = ["wheel", "video", "audio"]
 shell  = "/usr/bin/zsh"
 
 [users.@USERNAME@.home]
@@ -103,6 +105,11 @@ shell  = "/usr/bin/zsh"
 ".config/systemd/user/"          = "home/@USERNAME@/systemd-user/"
 ".config/systemd/user.control/"  = "home/@USERNAME@/systemd-user-control/"
 ".local/share/systemd/user/"     = "home/@USERNAME@/local-share-systemd-user/"
+# User generators: systemd 262 runs them only from system directories, but a manager that
+# also searched these would run any executable planted there at every login (code
+# scanning alert #89). Pinned empty.
+".config/systemd/user-generators/"       = "home/@USERNAME@/systemd-user-generators/"
+".local/share/systemd/user-generators/"  = "home/@USERNAME@/local-share-systemd-user-generators/"
 ".config/environment.d/"         = "home/@USERNAME@/environment.d/"
 ".local/bin/"                    = "home/@USERNAME@/bin/"
 # D-Bus activation: the session bus starts a service file found here on first call.

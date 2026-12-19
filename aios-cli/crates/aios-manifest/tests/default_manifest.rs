@@ -172,6 +172,15 @@ fn default_home_manages_autostart_vectors() {
             ".local/share/systemd/user/",
             "home/tester/local-share-systemd-user/",
         ),
+        // Code scanning alert #89: user generator directories in ~, pinned empty.
+        (
+            ".config/systemd/user-generators/",
+            "home/tester/systemd-user-generators/",
+        ),
+        (
+            ".local/share/systemd/user-generators/",
+            "home/tester/local-share-systemd-user-generators/",
+        ),
         (".config/environment.d/", "home/tester/environment.d/"),
         (".local/bin/", "home/tester/bin/"),
         (

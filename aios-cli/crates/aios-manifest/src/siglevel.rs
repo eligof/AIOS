@@ -1,7 +1,9 @@
 //! `SigLevel` in a pacman.conf, as pacman reads it (pacman.conf(5); pacman `conf.c`,
 //! `process_siglevel` and `merge_siglevel`). Spec 2026-12-18 §2.4: every repo must require a
 //! trusted package signature, and a repo served from `file://` -- a local directory that
-//! runtime root can write -- a trusted database signature too.
+//! runtime root can write -- a trusted database signature too. So does a repo with any other
+//! server that is not http, https or ftp once pacman has expanded it, since it can't be told
+//! from a local one (code scanning alert #91).
 
 use crate::pacman_conf::{line, Line};
 
@@ -84,17 +86,19 @@ const DEFAULT: Level = Level {
 struct Section {
     name: String,
     level: Level,
-    local: bool,
+    /// Its `Server` values as written; pacman expands them once the whole file is read.
+    servers: Vec<String>,
     bad_tokens: Vec<String>,
 }
 
 /// Every way a repo in `text` (a pacman.conf) accepts an unsigned or untrusted package or,
-/// for a `file://` repo, database: one message each, in file order. Empty = all signed.
+/// for a local repo, database: one message each, in file order. Empty = all signed.
 /// `Include` lines are skipped: [`crate::pacman_conf::problems`] inlines the included files
 /// the manifest provides before it calls this (code scanning alert #73).
 pub fn unsigned_repos(text: &str) -> Vec<String> {
     let mut options = Level::default();
     let mut options_bad = Vec::new();
+    let mut arch: Option<&str> = None;
     let mut repos: Vec<Section> = Vec::new();
     let mut in_options = false;
     for raw in text.lines() {
@@ -105,7 +109,7 @@ pub fn unsigned_repos(text: &str) -> Vec<String> {
                     repos.push(Section {
                         name: name.to_string(),
                         level: Level::default(),
-                        local: false,
+                        servers: Vec::new(),
                         bad_tokens: Vec::new(),
                     });
                 }
@@ -122,6 +126,11 @@ pub fn unsigned_repos(text: &str) -> Vec<String> {
                     }
                 }
             }
+            // pacman splits Architecture at spaces only (`setrepeatingoption`), adds the
+            // words of every line in turn, and gives `$arch` the first.
+            ("Architecture", true, _) => {
+                arch = arch.or_else(|| value.split(' ').find(|w| !w.is_empty()));
+            }
             ("SigLevel", false, Some(repo)) => {
                 for t in value.split_whitespace() {
                     if let Err(t) = repo.level.apply(t) {
@@ -129,10 +138,19 @@ pub fn unsigned_repos(text: &str) -> Vec<String> {
                     }
                 }
             }
-            ("Server", false, Some(repo)) => repo.local |= is_file_url(value),
+            ("Server", false, Some(repo)) => repo.servers.push(value.to_string()),
             _ => {}
         }
     }
+    // pacman reads `auto` as the machine name from uname(2), which on x86_64 is Rust's
+    // ARCH. No machine name holds a `:`, so it can't make a scheme either way.
+    let arch = arch.map(|a| {
+        if a == "auto" {
+            std::env::consts::ARCH
+        } else {
+            a
+        }
+    });
     let base = options.over(DEFAULT);
     let mut out: Vec<String> = options_bad
         .iter()
@@ -152,9 +170,21 @@ pub fn unsigned_repos(text: &str) -> Vec<String> {
         if l.pkg_trust == Some(Trust::TrustAll) {
             out.push(format!("[{name}]: packages must not be TrustAll"));
         }
-        if repo.local {
+        let local = repo
+            .servers
+            .iter()
+            .map(|s| expand(s, arch, name))
+            .find(|url| !over_network(url));
+        if let Some(url) = local {
             if l.db_check != Some(Check::Required) {
-                out.push(format!("[{name}]: a file:// repo needs DatabaseRequired"));
+                out.push(if is_file_url(&url) {
+                    format!("[{name}]: a file:// repo needs DatabaseRequired")
+                } else {
+                    format!(
+                        "[{name}]: Server {url:?} is not http, https or ftp, so the repo needs \
+                         DatabaseRequired"
+                    )
+                });
             }
             if l.db_trust == Some(Trust::TrustAll) {
                 out.push(format!("[{name}]: the database must not be TrustAll"));
@@ -162,6 +192,30 @@ pub fn unsigned_repos(text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// A `Server` value as pacman uses it (pacman `conf.c`, `replace_server_vars`; checked with
+/// pacman-conf 7.1): every `$arch` replaced by `arch`, then every `$repo` by the section's
+/// name, so an `Architecture` of `$repo` ends up as the name too. pacman refuses a
+/// configuration with `$arch` and no `Architecture`; the variable is left as it is here,
+/// which is no network URL. Other variables, `${repo}` or `$REPO`, pacman leaves alone too.
+fn expand(server: &str, arch: Option<&str>, repo: &str) -> String {
+    let server = match arch {
+        Some(arch) => server.replace("$arch", arch),
+        None => server.to_string(),
+    };
+    server.replace("$repo", repo)
+}
+
+/// Whether pacman downloads from `url` over the network: an `http://`, `https://` or
+/// `ftp://` URL, the scheme in any case, as curl reads it. Anything else counts as local --
+/// a `file:` URL, and whatever this can't tell from one (code scanning alert #91).
+fn over_network(url: &str) -> bool {
+    url.split_once("://").is_some_and(|(scheme, _)| {
+        ["http", "https", "ftp"]
+            .iter()
+            .any(|s| scheme.eq_ignore_ascii_case(s))
+    })
 }
 
 /// A `file:` URL, as curl reads one: the scheme in any case, with one slash or more.
@@ -260,6 +314,94 @@ mod tests {
             assert_eq!(
                 unsigned_repos(&text),
                 vec!["[x]: a file:// repo needs DatabaseRequired".to_string()],
+                "{server}"
+            );
+        }
+    }
+
+    #[test]
+    fn repo_is_expanded_before_the_scheme_is_read() {
+        // Code scanning alert #91: pacman reads this server as file:///persist/aios/repo.
+        let text = conf("[file]\nServer = $repo:///persist/aios/repo\n");
+        assert_eq!(
+            unsigned_repos(&text),
+            vec!["[file]: a file:// repo needs DatabaseRequired".to_string()]
+        );
+        let text = conf("[FILE]\nServer = $repo:///persist/aios/repo\n");
+        assert_eq!(
+            unsigned_repos(&text),
+            vec!["[FILE]: a file:// repo needs DatabaseRequired".to_string()]
+        );
+        let signed = conf("[file]\nSigLevel = DatabaseRequired\nServer = $repo:///r\n");
+        assert!(unsigned_repos(&signed).is_empty());
+    }
+
+    #[test]
+    fn arch_is_the_first_word_of_the_first_architecture() {
+        // pacman-conf: `Architecture = file x86_64` makes `$arch` "file", and an
+        // Architecture in a later [options] still counts.
+        let first_word = "[options]\nArchitecture = file x86_64\n[x]\nServer = $arch:///r\n";
+        let later = "[options]\n[x]\nServer = $arch:///r\n[options]\nArchitecture = file\n";
+        for text in [first_word, later] {
+            assert_eq!(
+                unsigned_repos(text),
+                vec!["[x]: a file:// repo needs DatabaseRequired".to_string()],
+                "{text}"
+            );
+        }
+        // The first Architecture wins; `auto` is the machine's.
+        let text =
+            "[options]\nArchitecture = x86_64\nArchitecture = file\n[x]\nServer = $arch:///r\n";
+        assert_eq!(
+            unsigned_repos(text),
+            vec![
+                "[x]: Server \"x86_64:///r\" is not http, https or ftp, so the repo needs \
+                 DatabaseRequired"
+                    .to_string()
+            ]
+        );
+        let text = "[options]\nArchitecture = auto\n[x]\nServer = https://m/$repo/os/$arch\n";
+        assert!(unsigned_repos(text).is_empty());
+        // `$arch` is expanded first, so an Architecture of `$repo` becomes the repo's name.
+        let text = "[options]\nArchitecture = $repo\n[file]\nServer = $arch:///r\n";
+        assert_eq!(
+            unsigned_repos(text),
+            vec!["[file]: a file:// repo needs DatabaseRequired".to_string()]
+        );
+    }
+
+    #[test]
+    fn an_ordinary_mirror_is_remote() {
+        for server in [
+            "https://mirror.example/$repo/os/$arch",
+            "HTTP://mirror.example/$repo/os/$arch",
+            "ftp://mirror.example/$repo/os/$arch",
+        ] {
+            let text = conf(&format!("[core]\nServer = {server}\n"));
+            assert!(unsigned_repos(&text).is_empty(), "{server}");
+        }
+    }
+
+    #[test]
+    fn a_server_that_is_not_http_https_or_ftp_counts_as_local() {
+        // After expansion these are no network URL: another variable, which pacman leaves as
+        // it is; a space; no scheme; `$arch` without an Architecture, which pacman refuses.
+        for (head, server, expanded) in [
+            ("", "$foo:///r", "$foo:///r"),
+            ("", "${repo}:///r", "${repo}:///r"),
+            ("", "file :///r", "file :///r"),
+            ("", "https ://m/r", "https ://m/r"),
+            ("", "/persist/aios/repo", "/persist/aios/repo"),
+            ("", "sftp://m/$repo", "sftp://m/x"),
+            ("[options]\n", "$arch://m/r", "$arch://m/r"),
+        ] {
+            let text = format!("{head}[x]\nServer = {server}\n");
+            assert_eq!(
+                unsigned_repos(&text),
+                vec![format!(
+                    "[x]: Server {expanded:?} is not http, https or ftp, so the repo needs \
+                     DatabaseRequired"
+                )],
                 "{server}"
             );
         }

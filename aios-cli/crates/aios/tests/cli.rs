@@ -39,6 +39,7 @@ enable = ["NetworkManager"]
 
 [files]
 "/etc/pacman.conf" = { source = "files/pacman.conf" }
+"/etc/mkinitcpio.conf" = { source = "files/mkinitcpio.conf" }
 "/etc/nftables.conf" = { source = "files/nftables.conf", mode = "0600" }
 
 [persist]
@@ -57,6 +58,9 @@ shell = "/usr/bin/zsh"
 const PACMAN_CONF: &str = "[options]\nDBPath = /usr/lib/pacman/\n\
                            [aios-local]\nSigLevel = Required DatabaseRequired\n\
                            Server = file:///persist/aios/repo\n";
+
+/// The manifest's `files/mkinitcpio.conf`: settings only, which validation requires.
+const MKINITCPIO_CONF: &str = "HOOKS=(base systemd autodetect block sd-encrypt filesystems aios)\n";
 
 /// Answers for the commands `aios plan` and `aios passwd` run.
 const RESPOND: &str = r#"[
@@ -80,6 +84,7 @@ impl Machine {
         // Sentinel is on by default, and the manifest then needs its rule directory.
         fs::create_dir_all(m.path("config/sentinel/rules")).unwrap();
         m.write("config/files/pacman.conf", PACMAN_CONF, 0o644);
+        m.write("config/files/mkinitcpio.conf", MKINITCPIO_CONF, 0o644);
         m.write("config/files/nftables.conf", "flush ruleset\n", 0o644);
         m.write("config/home/eli/zshrc", "# zshrc\n", 0o644);
         m.write("secrets/passwd/eli", "$y$j9T$salt$hash\n", 0o600);
@@ -178,6 +183,7 @@ impl Machine {
             ("AIOS_KEYSTORE", "persist/aios/keys/signing.luks"),
             ("AIOS_KEYS", "keys"),
             ("AIOS_SBCTL", "sbctl"),
+            ("AIOS_TPM", "tpmrm0"),
         ] {
             cmd.env(var, self.path(rel));
         }
@@ -311,6 +317,11 @@ impl Machine {
         fs::create_dir_all(self.path(&format!("{config}/sentinel/rules"))).unwrap();
         self.write(&format!("{config}/custom.toml"), custom, 0o644);
         self.write(&format!("{config}/files/pacman.conf"), PACMAN_CONF, 0o644);
+        self.write(
+            &format!("{config}/files/mkinitcpio.conf"),
+            MKINITCPIO_CONF,
+            0o644,
+        );
         self.write(
             &format!("{config}/files/nftables.conf"),
             "flush ruleset\n",
@@ -947,23 +958,39 @@ fn keys_seal_and_passwd_drive_cryptsetup() {
     )));
 }
 
+/// An EC P-384 PCR policy key, which a TPM that cannot load RSA 3072 gets (code scanning
+/// alert #88).
+const PCR_EC_P384: &str = "-----BEGIN PUBLIC KEY-----
+MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEKHFsSLZVrjN3v6v2hMKS7/H8e/vtBK2O
+yUg0l17n65pBRnWxlH4n6QYCk/QFZOYNfg1w9Y7vfHDRTdiiQ540URVHKAj01lVh
+VqPUkr5kMluzcM0UAXW1U5df8MnpXnoO
+-----END PUBLIC KEY-----
+";
+
 #[test]
 fn tpm_enroll_unlocks_the_keystore_for_the_pcr_public_key() {
     let m = Machine::new();
+    m.write("keys/pcr/tpm2-pcr-public-key.pem", PCR_EC_P384, 0o600);
     let respond = RESPOND.replacen(
         "[",
-        r#"[{"argv": ["sbctl", "status", "--json"], "stdout": "{\"setup_mode\":false,\"secure_boot\":true}"},"#,
+        r#"[{"argv": ["sbctl", "status", "--json"], "stdout": "{\"setup_mode\":false,\"secure_boot\":true}"},
+            {"argv": ["tpm"], "stdout": "80010000000a00000000"},"#,
         1,
     );
     m.script(&respond, "[]");
     let (out, _) = m.aios_with_stdin(&["tpm", "enroll"], "signing pass\n");
     assert_eq!(out.status.code(), Some(0), "stderr: {}", text(&out.stderr));
-    assert!(
-        m.calls().contains(&format!(
-            "--tpm2-public-key={} --tpm2-public-key-pcrs=11",
-            m.path("keys/pcr/tpm2-pcr-public-key.pem").display()
-        )),
-        "{}",
-        m.calls()
+    let calls = m.calls();
+    let asked = format!(
+        "tpm {} 8001000000140000018a00230010001000040010\n",
+        m.path("tpmrm0").display()
     );
+    let enrolled = format!(
+        "--tpm2-public-key={} --tpm2-public-key-pcrs=11",
+        m.path("keys/pcr/tpm2-pcr-public-key.pem").display()
+    );
+    let (Some(asked), Some(enrolled)) = (calls.find(&asked), calls.find(&enrolled)) else {
+        panic!("{calls}");
+    };
+    assert!(asked < enrolled, "{calls}");
 }

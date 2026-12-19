@@ -139,7 +139,11 @@ summary() {
     else
         log "Secure Boot keys are NOT enrolled: put the firmware in Setup Mode, boot AIOS, then run: run0 aios secureboot enroll"
     fi
-    log "once Secure Boot is on, bind the disk to the TPM: run0 aios tpm enroll"
+    if ((TPM_BINDABLE)); then
+        log "once Secure Boot is on, bind the disk to the TPM: run0 aios tpm enroll"
+    else
+        log "this machine's TPM can load neither an RSA 3072 nor an EC P-384 key: the disk unlocks with its passphrase only"
+    fi
     log "keep the signing passphrase: aios apply, aios secureboot enroll and aios tpm enroll ask for it"
 }
 
@@ -316,10 +320,19 @@ main() {
     run_cmd mkdir -p /var/lib/sbctl
     mount_tracked --bind "$KEYS/sbctl" /var/lib/sbctl
     run_cmd sbctl create-keys
-    local pcr_bits
-    pcr_bits=$(pcr_key_bits)
-    run_cmd openssl genpkey -algorithm RSA -pkeyopt "rsa_keygen_bits:$pcr_bits" \
-        -out "$KEYS/pcr/tpm2-pcr-private-key.pem"
+    # The PCR policy key: RSA 3072, or EC P-384 on a TPM that cannot load RSA 3072 (code
+    # scanning alert #88); TPM_BINDABLE=0 when the TPM can load neither (lib/boot.sh).
+    local pcr_key
+    pcr_key=$(pcr_key_type)
+    TPM_BINDABLE=1
+    if [[ $pcr_key == ecc384 ]]; then
+        run_cmd openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 \
+            -pkeyopt ec_param_enc:named_curve -out "$KEYS/pcr/tpm2-pcr-private-key.pem"
+    else
+        [[ $pcr_key == rsa3072 ]] || TPM_BINDABLE=0
+        run_cmd openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 \
+            -out "$KEYS/pcr/tpm2-pcr-private-key.pem"
+    fi
     run_cmd openssl pkey -in "$KEYS/pcr/tpm2-pcr-private-key.pem" -pubout \
         -out "$KEYS/pcr/tpm2-pcr-public-key.pem"
 

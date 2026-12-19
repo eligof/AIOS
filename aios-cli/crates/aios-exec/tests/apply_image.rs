@@ -26,7 +26,7 @@ fn the_image_is_built_after_services_and_before_the_ukis() {
             cp -a -T {cand}/etc {cand}/usr/lib/aios/generation/etc
             mkfs.erofs -zzstd {top}/@gens/.0008.tmp/usr.erofs {cand}/usr
             veritysetup format {top}/@gens/.0008.tmp/usr.erofs {top}/@gens/.0008.tmp/usr.verity
-            mount --bind {keys}/pcr {cand}/var/tmp/aios/keys
+            arch-chroot {cand} mkinitcpio -k 7.3.0-4-cachyos -g /var/tmp/aios/initramfs-cachyos.img
             "
         )
     );

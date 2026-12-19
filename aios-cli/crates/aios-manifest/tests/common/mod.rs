@@ -22,6 +22,7 @@ enable = ["NetworkManager"]
 
 [files]
 "/etc/pacman.conf" = { source = "files/pacman.conf" }
+"/etc/mkinitcpio.conf" = { source = "files/mkinitcpio.conf" }
 "/etc/nftables.conf" = { source = "files/nftables.conf", mode = "0600" }
 "/etc/pacman.d/hooks/90-mkinitcpio-install.hook" = { symlink = "/dev/null" }
 
@@ -38,6 +39,15 @@ shell = "/usr/bin/zsh"
 ".zshrc" = "home/eli/zshrc"
 ".config/autostart/" = "home/eli/autostart/"
 "#;
+
+/// The `files/mkinitcpio.conf` that `VALID` declares: settings and comments only.
+pub const MKINITCPIO_CONF: &str = "# managed by AIOS
+MODULES=(btrfs)
+BINARIES=()
+FILES=()
+HOOKS=(base systemd autodetect microcode modconf kms keyboard sd-vconsole block sd-encrypt filesystems aios)
+COMPRESSION=\"zstd\"
+";
 
 /// The `files/pacman.conf` that `VALID` declares: every repo signed, the local one's
 /// database too, the mirrorlist a package file.

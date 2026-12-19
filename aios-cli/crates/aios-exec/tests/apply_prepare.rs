@@ -381,6 +381,32 @@ fn a_group_writable_manifest_repo_fails_validation() {
     assert_eq!(fx.calls()[2..], fx.expand("umount {top}"));
 }
 
+/// Code scanning alert #93: runtime root defines a clean filter in the manifest repo's
+/// root-owned `.git/config` and selects it in `.git/info/attributes`, for the next
+/// apply's `git add` to run once the signing keys are unlocked. Apply stops at validate,
+/// before any git command.
+#[test]
+fn a_filter_planted_in_the_git_config_fails_validation_before_git_runs() {
+    let fx = Fixture::booted();
+    let git = fx.layout.config.join(".git");
+    mkdir(&git);
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+    let config = "[core]\n\tbare = false\n[filter \"x\"]\n\tclean = cp -r /keys /tmp; cat\n";
+    common::write(&git.join("config"), config, 0o644);
+    common::write(&git.join("info/attributes"), "* filter=x\n", 0o644);
+    let err = fx.run().unwrap_err();
+    assert_eq!(err.step, Step::Validate);
+    assert_eq!(
+        err.detail,
+        format!(
+            "manifest git config {} line 4: filter.x.clean is not one of the keys git \
+             init writes",
+            git.join("config").display()
+        )
+    );
+    assert_eq!(fx.calls()[2..], fx.expand("umount {top}"));
+}
+
 #[test]
 fn trusted_dirs_need_the_right_owner_and_private_secrets() {
     let fx = Fixture::booted();

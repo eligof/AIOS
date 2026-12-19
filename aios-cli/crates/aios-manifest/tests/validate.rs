@@ -1,7 +1,7 @@
 mod common;
 
 use aios_manifest::{load, parse, validate, ValidationEnv};
-use common::{PACMAN_CONF, VALID};
+use common::{MKINITCPIO_CONF, PACMAN_CONF, VALID};
 use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
@@ -11,14 +11,15 @@ const GOOD_RULE: &str = "[[rule]]\nid = \"x\"\non = \"exec\"\nseverity = \"low\"
                          action = \"alert\"\nmatch = { exe_memfd = true }\n";
 
 /// Temp layout: repo/sentinel/rules/pack.toml (the default rule directory),
-/// repo/{files/pacman.conf, files/nftables.conf, home/eli/zshrc, home/eli/autostart/},
-/// secrets/passwd/eli, zoneinfo/Asia/Jerusalem.
+/// repo/{files/pacman.conf, files/mkinitcpio.conf, files/nftables.conf, home/eli/zshrc,
+/// home/eli/autostart/}, secrets/passwd/eli, zoneinfo/Asia/Jerusalem.
 fn env() -> (TempDir, ValidationEnv) {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
     let repo = root.join("repo");
     fs::create_dir_all(repo.join("files")).unwrap();
     fs::write(repo.join("files/pacman.conf"), PACMAN_CONF).unwrap();
+    fs::write(repo.join("files/mkinitcpio.conf"), MKINITCPIO_CONF).unwrap();
     fs::write(repo.join("files/nftables.conf"), "flush ruleset\n").unwrap();
     fs::create_dir_all(repo.join("home/eli/autostart")).unwrap();
     fs::write(repo.join("home/eli/zshrc"), "# zshrc\n").unwrap();
@@ -1092,6 +1093,21 @@ fn an_included_fragment_that_turns_signatures_off_is_refused() {
         &[("files/extra.conf", "SigLevel = Never\n")],
     );
     assert_pacman_error(&errs, "[core]: packages must be Required, not Never");
+}
+
+/// Code scanning alert #91: pacman expands `$repo` in a server to the section's name before
+/// it reads the scheme. Root named a repo `file` with `Server = $repo:///persist/aios/repo`,
+/// directly or in an included fragment, and left its database unsigned.
+#[test]
+fn a_server_that_expands_to_file_needs_a_signed_database() {
+    let conf = format!("{PACMAN_CONF}\n[file]\nServer = $repo:///persist/aios/repo\n");
+    let errs = pacman_errors(&conf, "", &[]);
+    assert_pacman_error(&errs, "[file]: a file:// repo needs DatabaseRequired");
+
+    let conf = format!("{PACMAN_CONF}\n[file]\nInclude = /etc/pacman.d/aios-extra.conf\n");
+    let fragment = "Server = $repo:///persist/aios/repo\n";
+    let errs = pacman_errors(&conf, EXTRA_ENTRY, &[("files/extra.conf", fragment)]);
+    assert_pacman_error(&errs, "[file]: a file:// repo needs DatabaseRequired");
 }
 
 /// A fragment's lines count for the section that includes it, so a signed one passes, and

@@ -28,6 +28,7 @@ SLICE = "aios_sentinel.slice"
 QUARANTINE_SLICE = "/sys/fs/cgroup/aios-sentinel.slice"
 RUN_QUARANTINE = "/run/aios-sentinel/quarantine"
 EPERM = 1
+EACCES = 13
 EROFS = 30
 
 

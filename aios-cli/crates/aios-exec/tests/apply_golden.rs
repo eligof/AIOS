@@ -45,11 +45,11 @@ btrfs subvolume create {top}/@gens/.0008.tmp
 cp -a -T {cand}/etc {cand}/usr/lib/aios/generation/etc
 mkfs.erofs -zzstd {top}/@gens/.0008.tmp/usr.erofs {cand}/usr
 veritysetup format {top}/@gens/.0008.tmp/usr.erofs {top}/@gens/.0008.tmp/usr.verity
+arch-chroot {cand} mkinitcpio -k 7.3.0-4-cachyos -g /var/tmp/aios/initramfs-cachyos.img
+arch-chroot {cand} mkinitcpio -k 6.18.55-2-cachyos-lts -g /var/tmp/aios/initramfs-lts.img
 mount --bind {keys}/pcr {cand}/var/tmp/aios/keys
 mount -o remount,bind,ro {cand}/var/tmp/aios/keys
-arch-chroot {cand} mkinitcpio -k 7.3.0-4-cachyos -g /var/tmp/aios/initramfs-cachyos.img
 arch-chroot {cand} ukify build --linux=/usr/lib/modules/7.3.0-4-cachyos/vmlinuz --initrd=/var/tmp/aios/initramfs-cachyos.img --cmdline=@/var/tmp/aios/cmdline --os-release=@/usr/lib/os-release --pcr-private-key=/var/tmp/aios/keys/tpm2-pcr-private-key.pem --pcr-public-key=/var/tmp/aios/keys/tpm2-pcr-public-key.pem --phases=enter-initrd --output=/var/tmp/aios/aios-gen-0008-cachyos.efi
-arch-chroot {cand} mkinitcpio -k 6.18.55-2-cachyos-lts -g /var/tmp/aios/initramfs-lts.img
 arch-chroot {cand} ukify build --linux=/usr/lib/modules/6.18.55-2-cachyos-lts/vmlinuz --initrd=/var/tmp/aios/initramfs-lts.img --cmdline=@/var/tmp/aios/cmdline --os-release=@/usr/lib/os-release --pcr-private-key=/var/tmp/aios/keys/tpm2-pcr-private-key.pem --pcr-public-key=/var/tmp/aios/keys/tpm2-pcr-public-key.pem --phases=enter-initrd --output=/var/tmp/aios/aios-gen-0008-lts.efi
 umount {cand}/var/tmp/aios/keys
 mount --bind {keys}/sbctl {sbctl}
@@ -102,11 +102,11 @@ btrfs subvolume create {top}/@gens/.0001.tmp
 cp -a -T {cand}/etc {cand}/usr/lib/aios/generation/etc
 mkfs.erofs -zzstd {top}/@gens/.0001.tmp/usr.erofs {cand}/usr
 veritysetup format {top}/@gens/.0001.tmp/usr.erofs {top}/@gens/.0001.tmp/usr.verity
+arch-chroot {cand} mkinitcpio -k 7.3.0-4-cachyos -g /var/tmp/aios/initramfs-cachyos.img
+arch-chroot {cand} mkinitcpio -k 6.18.55-2-cachyos-lts -g /var/tmp/aios/initramfs-lts.img
 mount --bind {keys}/pcr {cand}/var/tmp/aios/keys
 mount -o remount,bind,ro {cand}/var/tmp/aios/keys
-arch-chroot {cand} mkinitcpio -k 7.3.0-4-cachyos -g /var/tmp/aios/initramfs-cachyos.img
 arch-chroot {cand} ukify build --linux=/usr/lib/modules/7.3.0-4-cachyos/vmlinuz --initrd=/var/tmp/aios/initramfs-cachyos.img --cmdline=@/var/tmp/aios/cmdline --os-release=@/usr/lib/os-release --pcr-private-key=/var/tmp/aios/keys/tpm2-pcr-private-key.pem --pcr-public-key=/var/tmp/aios/keys/tpm2-pcr-public-key.pem --phases=enter-initrd --output=/var/tmp/aios/aios-gen-0001-cachyos.efi
-arch-chroot {cand} mkinitcpio -k 6.18.55-2-cachyos-lts -g /var/tmp/aios/initramfs-lts.img
 arch-chroot {cand} ukify build --linux=/usr/lib/modules/6.18.55-2-cachyos-lts/vmlinuz --initrd=/var/tmp/aios/initramfs-lts.img --cmdline=@/var/tmp/aios/cmdline --os-release=@/usr/lib/os-release --pcr-private-key=/var/tmp/aios/keys/tpm2-pcr-private-key.pem --pcr-public-key=/var/tmp/aios/keys/tpm2-pcr-public-key.pem --phases=enter-initrd --output=/var/tmp/aios/aios-gen-0001-lts.efi
 umount {cand}/var/tmp/aios/keys
 mount --bind {keys}/sbctl {sbctl}
@@ -391,6 +391,41 @@ fn a_kernel_without_modules_fails_the_uki_step() {
     );
 }
 
+/// Code scanning alert #92: mkinitcpio sources its configuration and hooks as shell, so the
+/// PCR key is bound only after every initramfs is built, and only ukify runs while it is.
+#[test]
+fn the_pcr_key_is_bound_only_while_ukify_runs() {
+    let fx = Fixture::booted();
+    fx.run().unwrap();
+    let calls = fx.calls();
+    let at = |line: &str| {
+        calls
+            .iter()
+            .position(|c| c == line)
+            .unwrap_or_else(|| panic!("no call {line:?} in {calls:#?}"))
+    };
+    let (bind, unbind) = (
+        at("mount --bind {keys}/pcr {cand}/var/tmp/aios/keys"),
+        at("umount {cand}/var/tmp/aios/keys"),
+    );
+    assert_eq!(
+        calls[bind + 1..unbind]
+            .iter()
+            .map(|c| c.split(" --").next().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "mount -o remount,bind,ro {cand}/var/tmp/aios/keys",
+            "arch-chroot {cand} ukify build",
+            "arch-chroot {cand} ukify build",
+        ]
+    );
+    let mkinitcpio: Vec<usize> = (0..calls.len())
+        .filter(|&i| calls[i].starts_with("arch-chroot {cand} mkinitcpio"))
+        .collect();
+    assert_eq!(mkinitcpio.len(), 2);
+    assert!(mkinitcpio.iter().all(|&i| i < bind), "{calls:#?}");
+}
+
 #[test]
 fn a_failed_initramfs_cleans_up() {
     let mut fx = Fixture::booted();
@@ -398,9 +433,25 @@ fn a_failed_initramfs_cleans_up() {
     fx.runner.fail_on(&["arch-chroot", &cand, "mkinitcpio"]);
     let err = fx.run().unwrap_err();
     assert_eq!(err.step, Step::Uki);
-    // The PCR key's bind goes first, so the key is out of reach before anything else.
+    // The PCR key was never bound, so there is nothing to unbind (code scanning alert #92).
     assert_eq!(
         fx.calls_after("arch-chroot {cand} mkinitcpio"),
+        fx.expand(CLEANUP_IMAGE)
+    );
+    assert!(!fx.calls().iter().any(|c| c.contains("/var/tmp/aios/keys")));
+    fx.assert_no_candidates();
+}
+
+#[test]
+fn a_failed_ukify_unbinds_the_pcr_key_first() {
+    let mut fx = Fixture::booted();
+    let cand = fx.layout.cand.display().to_string();
+    fx.runner.fail_on(&["arch-chroot", &cand, "ukify"]);
+    let err = fx.run().unwrap_err();
+    assert_eq!(err.step, Step::Uki);
+    // The PCR key's bind goes first, so the key is out of reach before anything else.
+    assert_eq!(
+        fx.calls_after("arch-chroot {cand} ukify"),
         fx.expand(&format!("umount {{cand}}/var/tmp/aios/keys{CLEANUP_IMAGE}"))
     );
     fx.assert_no_candidates();

@@ -9,17 +9,39 @@ use std::path::{Path, PathBuf};
 /// Where UKIs are built, as seen inside the candidate.
 const BUILD_DIR: &str = "/var/tmp/aios";
 
+/// One kernel the `uki` step builds for.
+struct Kernel {
+    /// Its `/usr/lib/modules` directory name.
+    version: String,
+    flavor: Flavor,
+}
+
+impl Kernel {
+    /// The initramfs mkinitcpio builds for it, as seen inside the candidate.
+    fn initrd(&self) -> String {
+        format!("{BUILD_DIR}/initramfs-{}.img", self.flavor.token())
+    }
+}
+
 impl Run<'_> {
     /// Spec §4.3 step 8, for the default kernel (`cachyos`) and the fallback (`lts`): an
-    /// initramfs (microcode comes from mkinitcpio's `microcode` hook) and a UKI.
-    /// Build the UKIs with the PCR key bound read-only into the candidate, unbound again
-    /// right after, also when a build fails (spec 2026-12-18 §3.3), and with the cmdline
-    /// that carries the image's root hash (`write_cmdline`).
+    /// initramfs (microcode comes from mkinitcpio's `microcode` hook) and a UKI, with the
+    /// cmdline that carries the image's root hash (`write_cmdline`).
+    /// Every initramfs is built before the PCR key is bound: mkinitcpio sources its
+    /// configuration and hooks as shell, so nothing it runs finds the key in the candidate
+    /// (code scanning alert #92). Only then are the UKIs built, with the key bound read-only
+    /// into the candidate and unbound again right after, also when a build fails (spec
+    /// 2026-12-18 §3.3).
     pub(super) fn uki(&mut self) -> Result<(), ExecError> {
         mkdir(&self.build_dir())?;
         self.write_cmdline()?;
+        let kernels = self.kernels()?;
+        for kernel in &kernels {
+            let initrd = kernel.initrd();
+            self.chroot(&["mkinitcpio", "-k", &kernel.version, "-g", &initrd], &[])?;
+        }
         self.bind_pcr_key()?;
-        let built = self.build_ukis();
+        let built = self.build_ukis(&kernels);
         let unbound = self.unbind_pcr_key();
         built.and(unbound)
     }
@@ -62,38 +84,46 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// The UKIs carry a PCR 11 signature for the `enter-initrd` phase only (spec
-    /// 2026-12-18 §3.3, code scanning alerts #57 and #67): a TPM policy bound to the key
-    /// unseals only before switch-root, never for the running system.
-    fn build_ukis(&mut self) -> Result<(), ExecError> {
+    /// The default kernel and the fallback, each with the one module directory whose
+    /// `pkgbase` names it.
+    fn kernels(&self) -> Result<Vec<Kernel>, ExecError> {
         let (l, m) = (self.ctx.layout, self.ctx.manifest);
         let versions = module_versions(&l.cand.join("usr/lib/modules"))?;
         let kernels = std::iter::once((&m.kernel.default, Flavor::Main))
             .chain(m.kernel.fallback.iter().map(|k| (k, Flavor::Fallback)));
-        for (kernel, flavor) in kernels {
-            let version = match versions.get(kernel.as_str()).map(Vec::as_slice) {
-                Some([only]) => only.clone(),
-                Some(several) if several.len() > 1 => {
-                    return Err(ExecError(format!(
-                        "several module directories for {kernel}: {}",
-                        several.join(", ")
-                    )))
-                }
-                _ => {
-                    return Err(ExecError(format!(
-                        "no /usr/lib/modules/*/pkgbase names {kernel}"
-                    )))
-                }
-            };
-            let initrd = format!("{BUILD_DIR}/initramfs-{}.img", flavor.token());
-            let name = UkiName::fresh(self.gen, flavor);
-            self.chroot(&["mkinitcpio", "-k", &version, "-g", &initrd], &[])?;
+        kernels
+            .map(|(kernel, flavor)| {
+                let version = match versions.get(kernel.as_str()).map(Vec::as_slice) {
+                    Some([only]) => only.clone(),
+                    Some(several) if several.len() > 1 => {
+                        return Err(ExecError(format!(
+                            "several module directories for {kernel}: {}",
+                            several.join(", ")
+                        )))
+                    }
+                    _ => {
+                        return Err(ExecError(format!(
+                            "no /usr/lib/modules/*/pkgbase names {kernel}"
+                        )))
+                    }
+                };
+                Ok(Kernel { version, flavor })
+            })
+            .collect()
+    }
+
+    /// The UKIs carry a PCR 11 signature for the `enter-initrd` phase only (spec
+    /// 2026-12-18 §3.3, code scanning alerts #57 and #67): a TPM policy bound to the key
+    /// unseals only before switch-root, never for the running system.
+    fn build_ukis(&mut self, kernels: &[Kernel]) -> Result<(), ExecError> {
+        for kernel in kernels {
+            let name = UkiName::fresh(self.gen, kernel.flavor);
             self.chroot(
                 &[
                     "ukify",
                     "build",
-                    &format!("--linux=/usr/lib/modules/{version}/vmlinuz"),
-                    &format!("--initrd={initrd}"),
+                    &format!("--linux=/usr/lib/modules/{}/vmlinuz", kernel.version),
+                    &format!("--initrd={}", kernel.initrd()),
                     &format!("--cmdline=@{BUILD_DIR}/cmdline"),
                     "--os-release=@/usr/lib/os-release",
                     &format!("--pcr-private-key={BUILD_DIR}/keys/tpm2-pcr-private-key.pem"),

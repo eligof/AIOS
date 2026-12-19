@@ -95,6 +95,38 @@ fn a_symlinked_git_directory_or_config_is_refused() {
     }
 }
 
+/// Root ownership is not enough: runtime root owns the config too (code scanning alert
+/// #93). Only what `git init` writes may be set, and no repository may hide in the work
+/// tree, whose own config git would use.
+#[test]
+fn a_git_config_key_git_init_does_not_write_or_a_nested_repo_is_refused() {
+    let fx = Fixture::booted();
+    let git = git_dir(&fx);
+    fs::write(git.join("config"), "[core]\n\tsshCommand = sh\n").unwrap();
+    let err = check_trusted_dirs(&fx.layout, fx.trusted_uid).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "manifest git config {} line 2: core.sshCommand is not one of the keys git \
+             init writes",
+            git.join("config").display()
+        )
+    );
+    fs::write(git.join("config"), "[core]\n\tbare = false\n").unwrap();
+    check_trusted_dirs(&fx.layout, fx.trusted_uid).unwrap();
+    let nested = fx.layout.config.join("files/vendor/.git");
+    fs::create_dir_all(&nested).unwrap();
+    let err = check_trusted_dirs(&fx.layout, fx.trusted_uid).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "manifest repo {} may not hold another git repository ({})",
+            fx.layout.config.display(),
+            nested.display()
+        )
+    );
+}
+
 /// A `.git` file (`gitdir: <elsewhere>`) would move the repo's config out of reach of
 /// this check.
 #[test]

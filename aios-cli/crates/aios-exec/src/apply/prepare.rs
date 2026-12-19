@@ -12,10 +12,15 @@ const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 /// above `repo` is ever used (`GIT_CEILING_DIRECTORIES`): without `<repo>/.git`, git fails
 /// instead of finding one whose config `check_trusted_dirs` never saw. Attributes come
 /// from neither the work tree's `.gitattributes` (`--attr-source` names the empty tree)
-/// nor a system or global attributes file. A filter, diff or merge driver needs a config
-/// entry, and the only config left is the repo's `.git/config`, which `check_trusted_dirs`
-/// requires to be root-owned, plus the `-c` options: hooks point at `/dev/null` (there
-/// are none), and neither an fsmonitor nor a signing program runs.
+/// nor a system or global attributes file. The only config left is the repo's
+/// `.git/config`, plus the `-c` options: hooks point at `/dev/null` (there are none), and
+/// neither an fsmonitor nor a signing program runs. Runtime root owns that config as
+/// much as root does, so `check_trusted_dirs` (run by `validate`, before any of this)
+/// lets it set only what `git init` writes, none of which runs a program; it also
+/// refuses a `config.worktree` or `commondir`, a non-empty `.git/info/attributes`, and
+/// any repository nested in the work tree, whose own config git would use. So no filter,
+/// diff or merge driver, include, alias or other program is defined anywhere git looks
+/// (code scanning alert #93).
 fn git(repo: &Path) -> Cmd {
     let ceiling = repo.parent().unwrap_or(Path::new("/"));
     Cmd::new("git")
@@ -73,7 +78,7 @@ impl Run<'_> {
     }
 
     /// Commit a dirty manifest repo (new files included) and record `HEAD`. git runs as
-    /// root here, so nothing outside the root-owned `.git/config` gets a say in running
+    /// root here, after the signing keys are unlocked, so no config gets a say in running
     /// programs (see [`git`]; spec §4.3 step 1).
     pub(super) fn commit_manifest(&mut self) -> Result<(), ExecError> {
         let runner = self.ctx.runner;

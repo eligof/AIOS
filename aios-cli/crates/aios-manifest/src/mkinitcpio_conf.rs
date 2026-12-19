@@ -141,8 +141,8 @@ fn plain(s: &str, blanks: bool) -> Result<(), String> {
     }
 }
 
-/// The rules for what two settings mean: `HOOKS` names scripts mkinitcpio sources and
-/// `COMPRESSION` a command it runs.
+/// The rules for what three settings mean: `HOOKS` names scripts mkinitcpio sources,
+/// `COMPRESSION` a command it runs, and `COMPRESSION_OPTIONS` that command's arguments.
 fn check(name: &str, value: &Value) -> Result<(), String> {
     let words: Vec<&str> = match value {
         Value::List(_) if SCALARS.contains(&name) => {
@@ -169,7 +169,37 @@ fn check(name: &str, value: &Value) -> Result<(), String> {
                 COMPRESSORS.join(", ")
             )),
         },
+        // mkinitcpio runs `$COMPRESSION "${COMPRESSION_OPTIONS[@]}"`: an output flag or a
+        // file name would make the compressor write or read any file in the candidate as
+        // root, after the image is hashed (code scanning alert #92). Levels, threads,
+        // window sizes and integrity checks only.
+        "COMPRESSION_OPTIONS" => match words.iter().find(|w| !is_compressor_option(w)) {
+            Some(w) => Err(format!(
+                "COMPRESSION_OPTIONS: {w:?} is not a level (-N), thread count (-TN, \
+                 --threads=N), --long[=N], --fast[=N], --best, --ultra, --check=..., -q, -l \
+                 or -e"
+            )),
+            None => Ok(()),
+        },
         _ => Ok(()),
+    }
+}
+
+/// A compressor flag that names no file: a level, a thread count, a window size or an
+/// integrity check.
+fn is_compressor_option(w: &str) -> bool {
+    let number = |s: &str| (1..=3).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
+    match w.split_once('=') {
+        Some(("--long" | "--fast" | "--threads", n)) => number(n),
+        Some(("--check", c)) => matches!(c, "crc32" | "crc64" | "sha256" | "none"),
+        Some(_) => false,
+        None => {
+            matches!(
+                w,
+                "--long" | "--fast" | "--best" | "--ultra" | "-q" | "-l" | "-e"
+            ) || w.strip_prefix("-T").is_some_and(number)
+                || w.strip_prefix('-').is_some_and(number)
+        }
     }
 }
 
@@ -383,6 +413,34 @@ MODULES_DECOMPRESS=no";
             "MODULES_DECOMPRESS=(yes)",
             "MODULES_DECOMPRESS takes one value",
         );
+    }
+
+    /// mkinitcpio passes `COMPRESSION_OPTIONS` to the compressor: an output flag or a file
+    /// name would write or read any file in the candidate (code scanning alert #92).
+    #[test]
+    fn compression_options_name_no_file() {
+        for line in [
+            "COMPRESSION_OPTIONS=(-T0 --long=27 -19 --ultra)",
+            "COMPRESSION_OPTIONS=(-9 -e --check=crc32 --threads=4)",
+            "COMPRESSION_OPTIONS=(-l --fast=3 --best -q --long)",
+            "COMPRESSION_OPTIONS=()",
+        ] {
+            assert_eq!(one(line), Vec::<String>::new(), "{line}");
+        }
+        for (line, bad) in [
+            ("COMPRESSION_OPTIONS=(-o /usr/bin/x)", "\"-o\""),
+            (
+                "COMPRESSION_OPTIONS=(--output-dir-flat=/usr)",
+                "\"--output-dir-flat=/usr\"",
+            ),
+            ("COMPRESSION_OPTIONS=(-T0 /etc/shadow)", "\"/etc/shadow\""),
+            ("COMPRESSION_OPTIONS=(--long=1234)", "\"--long=1234\""),
+            ("COMPRESSION_OPTIONS=(-T)", "\"-T\""),
+            ("COMPRESSION_OPTIONS=(--check=x)", "\"--check=x\""),
+            ("COMPRESSION_OPTIONS='-f -o x'", "\"-f\""),
+        ] {
+            refused(line, &format!("COMPRESSION_OPTIONS: {bad} is not a level"));
+        }
     }
 
     #[test]

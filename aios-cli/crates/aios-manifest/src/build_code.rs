@@ -50,8 +50,20 @@ const BUILD_CODE: &[(&str, &str)] = &[
          these list",
     ),
     (
+        "/etc/kernel",
+        "aios writes the UKI's cmdline here, and a symlink in its place would decide where \
+         that cmdline is written and read; kernel-install's plugins and uki.conf live here \
+         too",
+    ),
+    (
         "/etc/pacman.d/hooks",
         "pacman runs each hook's Exec as root while apply installs packages",
+    ),
+    (
+        "/etc/pacman.d/gnupg",
+        "gpg reads gpg.conf here, which can name programs it runs (agent-program, \
+         dirmngr-program), when pacman verifies packages; apply's keyring step deletes the \
+         directory, but bootstrap's package step comes before it",
     ),
     (
         "/etc/tmpfiles.d",
@@ -180,7 +192,7 @@ mod tests {
             "/etc/initcpio-notes",
             "/etc/systemd/system/x.service",
             "/etc/ssl/certs/x.pem",
-            "/etc/kernel/cmdline",
+            "/etc/kernelx",
         ] {
             assert_eq!(refusal(path, &file()), None, "{path}");
         }

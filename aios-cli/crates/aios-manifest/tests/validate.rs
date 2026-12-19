@@ -1,7 +1,7 @@
 mod common;
 
 use aios_manifest::{load, parse, validate, ValidationEnv};
-use common::{PACMAN_CONF, VALID};
+use common::{MKINITCPIO_CONF, PACMAN_CONF, VALID};
 use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
@@ -11,14 +11,15 @@ const GOOD_RULE: &str = "[[rule]]\nid = \"x\"\non = \"exec\"\nseverity = \"low\"
                          action = \"alert\"\nmatch = { exe_memfd = true }\n";
 
 /// Temp layout: repo/sentinel/rules/pack.toml (the default rule directory),
-/// repo/{files/pacman.conf, files/nftables.conf, home/eli/zshrc, home/eli/autostart/},
-/// secrets/passwd/eli, zoneinfo/Asia/Jerusalem.
+/// repo/{files/pacman.conf, files/mkinitcpio.conf, files/nftables.conf, home/eli/zshrc,
+/// home/eli/autostart/}, secrets/passwd/eli, zoneinfo/Asia/Jerusalem.
 fn env() -> (TempDir, ValidationEnv) {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
     let repo = root.join("repo");
     fs::create_dir_all(repo.join("files")).unwrap();
     fs::write(repo.join("files/pacman.conf"), PACMAN_CONF).unwrap();
+    fs::write(repo.join("files/mkinitcpio.conf"), MKINITCPIO_CONF).unwrap();
     fs::write(repo.join("files/nftables.conf"), "flush ruleset\n").unwrap();
     fs::create_dir_all(repo.join("home/eli/autostart")).unwrap();
     fs::write(repo.join("home/eli/zshrc"), "# zshrc\n").unwrap();

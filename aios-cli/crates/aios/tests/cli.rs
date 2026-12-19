@@ -39,6 +39,7 @@ enable = ["NetworkManager"]
 
 [files]
 "/etc/pacman.conf" = { source = "files/pacman.conf" }
+"/etc/mkinitcpio.conf" = { source = "files/mkinitcpio.conf" }
 "/etc/nftables.conf" = { source = "files/nftables.conf", mode = "0600" }
 
 [persist]
@@ -57,6 +58,9 @@ shell = "/usr/bin/zsh"
 const PACMAN_CONF: &str = "[options]\nDBPath = /usr/lib/pacman/\n\
                            [aios-local]\nSigLevel = Required DatabaseRequired\n\
                            Server = file:///persist/aios/repo\n";
+
+/// The manifest's `files/mkinitcpio.conf`: settings only, which validation requires.
+const MKINITCPIO_CONF: &str = "HOOKS=(base systemd autodetect block sd-encrypt filesystems aios)\n";
 
 /// Answers for the commands `aios plan` and `aios passwd` run.
 const RESPOND: &str = r#"[
@@ -80,6 +84,7 @@ impl Machine {
         // Sentinel is on by default, and the manifest then needs its rule directory.
         fs::create_dir_all(m.path("config/sentinel/rules")).unwrap();
         m.write("config/files/pacman.conf", PACMAN_CONF, 0o644);
+        m.write("config/files/mkinitcpio.conf", MKINITCPIO_CONF, 0o644);
         m.write("config/files/nftables.conf", "flush ruleset\n", 0o644);
         m.write("config/home/eli/zshrc", "# zshrc\n", 0o644);
         m.write("secrets/passwd/eli", "$y$j9T$salt$hash\n", 0o600);
@@ -312,6 +317,11 @@ impl Machine {
         fs::create_dir_all(self.path(&format!("{config}/sentinel/rules"))).unwrap();
         self.write(&format!("{config}/custom.toml"), custom, 0o644);
         self.write(&format!("{config}/files/pacman.conf"), PACMAN_CONF, 0o644);
+        self.write(
+            &format!("{config}/files/mkinitcpio.conf"),
+            MKINITCPIO_CONF,
+            0o644,
+        );
         self.write(
             &format!("{config}/files/nftables.conf"),
             "flush ruleset\n",

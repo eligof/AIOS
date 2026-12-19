@@ -1,4 +1,5 @@
 use crate::pacman_conf::{self, Included};
+use crate::{build_code, mkinitcpio_conf};
 use crate::{
     locate_key, locate_section, locate_value, FileEntry, Manifest, ManifestError, CORE_UNITS,
     KNOWN_KERNELS,
@@ -76,6 +77,10 @@ const RESERVED_CMDLINE_KEYS: &[&str] = &[
 /// pacman's configuration: which package and database signatures count (spec 2026-12-18
 /// §2.4).
 const PACMAN_CONF: &str = "/etc/pacman.conf";
+
+/// mkinitcpio's configuration, which it sources as shell in every build (code scanning
+/// alert #92).
+const MKINITCPIO_CONF: &str = "/etc/mkinitcpio.conf";
 
 /// Where validation looks for files the manifest refers to.
 #[derive(Debug, Clone)]
@@ -271,6 +276,18 @@ impl Validator<'_> {
                 ),
             );
         }
+        // Code scanning alert #92: the same for mkinitcpio.conf, which the check below reads
+        // for anything but settings.
+        if !m.files.keys().any(|p| is_mkinitcpio_conf(p)) {
+            self.err(
+                locate_section(self.raw, &["files"]),
+                format!(
+                    "[files] must declare {MKINITCPIO_CONF:?} with a source: mkinitcpio \
+                     sources it as shell in every build, so aios checks that it only sets \
+                     mkinitcpio's variables"
+                ),
+            );
+        }
         for (path, entry) in &m.files {
             let pos = locate_key(self.raw, "files", &format!("\"{path}\""));
             if has_forbidden_path_char(path) {
@@ -293,6 +310,9 @@ impl Validator<'_> {
                          [sentinel] and sentinel/rules instead"
                     ),
                 );
+            }
+            if let Some(why) = build_code::refusal(path, entry) {
+                self.err(pos, format!("file {path:?}: {why}"));
             }
             match (&entry.source, &entry.symlink) {
                 (Some(_), Some(_)) | (None, None) => self.err(
@@ -327,6 +347,20 @@ impl Validator<'_> {
                                 self.err(pos, format!("file {path:?}: cannot read {src:?}: {e}"))
                             }
                         }
+                    } else if is_mkinitcpio_conf(path) {
+                        // Code scanning alert #92: mkinitcpio sources the file as shell in
+                        // the build, where the signing keys are unlocked, so root's edits may
+                        // only set mkinitcpio's variables.
+                        match std::fs::read_to_string(env.repo_root.join(src)) {
+                            Ok(text) => {
+                                for problem in mkinitcpio_conf::problems(&text) {
+                                    self.err(pos, format!("file {path:?}: {problem}"));
+                                }
+                            }
+                            Err(e) => {
+                                self.err(pos, format!("file {path:?}: cannot read {src:?}: {e}"))
+                            }
+                        }
                     }
                 }
                 (None, Some(_)) if is_pacman_conf(path) => self.err(
@@ -334,6 +368,13 @@ impl Validator<'_> {
                     format!(
                         "file {path:?}: must be a file with a source, not a symlink: aios \
                          reads it to check which signatures pacman accepts"
+                    ),
+                ),
+                (None, Some(_)) if is_mkinitcpio_conf(path) => self.err(
+                    pos,
+                    format!(
+                        "file {path:?}: must be a file with a source, not a symlink: aios \
+                         reads it to check that it only sets mkinitcpio's variables"
                     ),
                 ),
                 (None, Some(_)) => {}
@@ -520,6 +561,11 @@ impl Validator<'_> {
 /// `path` names pacman.conf, compared component by component.
 fn is_pacman_conf(path: &str) -> bool {
     Path::new(path) == Path::new(PACMAN_CONF)
+}
+
+/// `path` names mkinitcpio.conf, compared component by component.
+fn is_mkinitcpio_conf(path: &str) -> bool {
+    Path::new(path) == Path::new(MKINITCPIO_CONF)
 }
 
 /// Where pacman finds the files packages ship for it to include, such as the mirrorlists.

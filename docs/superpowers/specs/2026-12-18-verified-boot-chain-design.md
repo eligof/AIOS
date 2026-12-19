@@ -213,8 +213,13 @@ fails, so no `aios-base` ever ships without the key.
 - **No persisted sbctl directory:** `/var/lib/sbctl` leaves the default manifest's
   `[persist]` list.
 - **`uki` step:** the unlocked `pcr/` is bind-mounted read-only at
-  `<cand>/var/tmp/aios/keys`, a tmpfs mount over the candidate's on-disk directory.
-  `ukify build` gets:
+  `<cand>/var/tmp/aios/keys`, a tmpfs mount over the candidate's on-disk directory. It is
+  bound only after mkinitcpio has built every initramfs, and unbound right after the last
+  `ukify build` (also on failure), so it is bound only while ukify runs: mkinitcpio
+  sources its configuration and hooks as shell (code scanning alert #92). Root code in the
+  chroot could still escape it to the unlocked keystore, so this is defense in depth; the
+  fix is that manifest validation lets no manifest file become code a build runs
+  (`2026-11-03-base-iso-design.md` §4.1). `ukify build` gets:
   `--pcr-private-key=/var/tmp/aios/keys/tpm2-pcr-private-key.pem --pcr-public-key=/var/tmp/aios/keys/tpm2-pcr-public-key.pem --phases=enter-initrd`.
   The UKI then carries a `.pcrsig` that is valid only while PCR 11 is in the
   `enter-initrd` phase. That is before switch-root, so a running system can never

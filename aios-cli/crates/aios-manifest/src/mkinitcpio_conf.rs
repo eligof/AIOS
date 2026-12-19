@@ -1,0 +1,395 @@
+//! The manifest's mkinitcpio.conf, which mkinitcpio sources as bash in the candidate chroot
+//! during apply (code scanning alert #92). Root can edit the manifest, so a command in the
+//! file would run as root in a later build, while the signing keys are unlocked. The file
+//! may therefore only set mkinitcpio's variables to plain words: blank lines, `#` comments
+//! and one setting per line, `NAME=(word ...)`, `NAME=word`, `NAME="words"` or
+//! `NAME='words'`, followed by nothing but a comment. A word holds no character that bash
+//! would expand, substitute, glob, quote, redirect or end a command at.
+
+/// The variables mkinitcpio reads from its configuration (mkinitcpio.conf(5)).
+const VARIABLES: &[&str] = &[
+    "MODULES",
+    "BINARIES",
+    "FILES",
+    "HOOKS",
+    "COMPRESSION",
+    "COMPRESSION_OPTIONS",
+    "MODULES_DECOMPRESS",
+];
+
+/// The variables that hold one value, not a list.
+const SCALARS: &[&str] = &["COMPRESSION", "MODULES_DECOMPRESS"];
+
+/// The compressors mkinitcpio knows (mkinitcpio.conf(5)). mkinitcpio runs `COMPRESSION` as
+/// the command it pipes the image through, so it may name nothing else.
+const COMPRESSORS: &[&str] = &["cat", "gzip", "bzip2", "lzma", "xz", "lzop", "lz4", "zstd"];
+
+/// What a word may hold besides ASCII letters and digits: nothing here means anything to
+/// bash in a word or between quotes.
+const PUNCTUATION: &str = "_-./:+,=@";
+
+/// The blanks bash separates words with on a line.
+const BLANKS: [char; 2] = [' ', '\t'];
+
+/// Every problem with the mkinitcpio.conf `text`, each naming its line.
+pub(crate) fn problems(text: &str) -> Vec<String> {
+    // bash ends a line at `\n` only: a `\r` stays part of the line, where `line` refuses it.
+    text.split('\n')
+        .enumerate()
+        .filter_map(|(i, raw)| line(raw).err().map(|why| format!("line {}: {why}", i + 1)))
+        .collect()
+}
+
+/// A setting's value: a list, `NAME=(...)`, or one string.
+enum Value {
+    List(Vec<String>),
+    One(String),
+}
+
+/// Why bash would read `raw` as more than a comment or a plain setting, if it would.
+fn line(raw: &str) -> Result<(), String> {
+    if raw.contains('\0') {
+        return Err("contains a NUL byte".to_string());
+    }
+    let text = raw.trim_start_matches(BLANKS);
+    if text.is_empty() || text.starts_with('#') {
+        return Ok(());
+    }
+    let name_end = text
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(text.len());
+    let (name, rest) = text.split_at(name_end);
+    let not_a_setting = || {
+        "neither a comment nor a NAME=value setting; mkinitcpio would run it as shell".to_string()
+    };
+    let Some(rest) = rest.strip_prefix('=') else {
+        return Err(not_a_setting());
+    };
+    if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit()) {
+        return Err(not_a_setting());
+    }
+    if !VARIABLES.contains(&name) {
+        return Err(format!(
+            "{name} is not one of mkinitcpio's settings ({})",
+            VARIABLES.join(", ")
+        ));
+    }
+    let (value, tail) = value(rest).map_err(|why| format!("{name}: {why}"))?;
+    let after = tail.trim_start_matches(BLANKS);
+    // A `#` starts a comment only at the start of a word.
+    if !(after.is_empty() || (after.starts_with('#') && after.len() < tail.len())) {
+        return Err(format!("{name}: only a comment may follow the value"));
+    }
+    check(name, &value)
+}
+
+/// The value at the start of `text` (just after `NAME=`) and what follows it on the line.
+fn value(text: &str) -> Result<(Value, &str), String> {
+    let Some(mut rest) = text.strip_prefix('(') else {
+        let (one, tail) = word(text, false)?;
+        return Ok((Value::One(one), tail));
+    };
+    let mut list = Vec::new();
+    loop {
+        rest = rest.trim_start_matches(BLANKS);
+        if let Some(tail) = rest.strip_prefix(')') {
+            return Ok((Value::List(list), tail));
+        }
+        if rest.is_empty() {
+            return Err("the ( has no ) on its line".to_string());
+        }
+        let (item, tail) = word(rest, true)?;
+        if !(tail.is_empty() || tail.starts_with(BLANKS) || tail.starts_with(')')) {
+            return Err(format!("a quoted word is followed by {tail:?}"));
+        }
+        list.push(item);
+        rest = tail;
+    }
+}
+
+/// One word at the start of `text` and what follows it: in double or single quotes, which
+/// may also hold blanks, or bare, up to a blank (or, in a list, a `)`).
+fn word(text: &str, in_list: bool) -> Result<(String, &str), String> {
+    if let Some(quote) = text.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+        let inner = &text[1..];
+        let end = inner
+            .find(quote)
+            .ok_or_else(|| format!("the {quote} has no closing {quote} on its line"))?;
+        let content = &inner[..end];
+        plain(content, true)?;
+        return Ok((content.to_string(), &inner[end + 1..]));
+    }
+    let end = text
+        .find(|c: char| BLANKS.contains(&c) || (in_list && c == ')'))
+        .unwrap_or(text.len());
+    let (bare, tail) = text.split_at(end);
+    plain(bare, false)?;
+    Ok((bare.to_string(), tail))
+}
+
+/// `Err` names the first character of `s` that isn't a letter, a digit, [`PUNCTUATION`] or
+/// (with `blanks`, between quotes) a blank.
+fn plain(s: &str, blanks: bool) -> Result<(), String> {
+    let allowed = |c: char| {
+        c.is_ascii_alphanumeric() || PUNCTUATION.contains(c) || (blanks && BLANKS.contains(&c))
+    };
+    match s.chars().find(|&c| !allowed(c)) {
+        Some(c) => Err(format!(
+            "{c:?} is not allowed in a value (only letters, digits and {PUNCTUATION})"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The rules for what two settings mean: `HOOKS` names scripts mkinitcpio sources and
+/// `COMPRESSION` a command it runs.
+fn check(name: &str, value: &Value) -> Result<(), String> {
+    let words: Vec<&str> = match value {
+        Value::List(_) if SCALARS.contains(&name) => {
+            return Err(format!("{name} takes one value, not a list"));
+        }
+        Value::List(list) => list.iter().map(String::as_str).collect(),
+        // mkinitcpio splits a string given for a list at its blanks.
+        Value::One(one) => one.split(BLANKS).filter(|w| !w.is_empty()).collect(),
+    };
+    match name {
+        // mkinitcpio looks a hook up by name in its hook directories and sources it; a
+        // name with a `/` in it would reach a file anywhere, one the manifest wrote too.
+        "HOOKS" => match words.iter().find(|h| !is_hook_name(h)) {
+            Some(h) => Err(format!(
+                "HOOKS: {h:?} is not a hook name ([A-Za-z0-9_-], not starting with -)"
+            )),
+            None => Ok(()),
+        },
+        "COMPRESSION" => match words.as_slice() {
+            [] => Ok(()),
+            [one] if COMPRESSORS.contains(one) => Ok(()),
+            _ => Err(format!(
+                "COMPRESSION must name one of mkinitcpio's compressors ({}), which it runs",
+                COMPRESSORS.join(", ")
+            )),
+        },
+        _ => Ok(()),
+    }
+}
+
+fn is_hook_name(h: &str) -> bool {
+    !h.is_empty()
+        && !h.starts_with('-')
+        && h.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::problems;
+
+    /// The problems of a one-line file.
+    fn one(line: &str) -> Vec<String> {
+        problems(&format!("{line}\n"))
+    }
+
+    /// `line` alone is refused with a message containing `needle`.
+    fn refused(line: &str, needle: &str) {
+        let got = one(line);
+        assert!(
+            got.len() == 1 && got[0].starts_with("line 1: ") && got[0].contains(needle),
+            "{line:?}: expected one line-1 problem containing {needle:?}, got {got:#?}"
+        );
+    }
+
+    #[test]
+    fn settings_comments_and_blank_lines_pass() {
+        let text = "# AIOS
+   # indented comment
+
+MODULES=(btrfs)
+BINARIES=()
+FILES=(/etc/modprobe.d/x.conf \"/etc/a b\" 'c')
+HOOKS=(base systemd autodetect microcode sd-vconsole sd-encrypt aios) # a comment
+\tHOOKS='base udev'
+COMPRESSION=\"zstd\"
+COMPRESSION=
+COMPRESSION=''
+COMPRESSION_OPTIONS=( -T0 --long=27 )
+MODULES_DECOMPRESS=no";
+        assert_eq!(problems(text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn every_compressor_mkinitcpio_knows_passes() {
+        for c in ["cat", "gzip", "bzip2", "lzma", "xz", "lzop", "lz4", "zstd"] {
+            assert_eq!(one(&format!("COMPRESSION={c}")), Vec::<String>::new());
+        }
+    }
+
+    /// Code scanning alert #92: a command, or a value that bash would expand into one.
+    #[test]
+    fn commands_and_shell_syntax_are_refused() {
+        for (line, needle) in [
+            (
+                "cp /var/tmp/aios/keys/tpm2-pcr-private-key.pem /var/log/",
+                "neither a comment nor a NAME=value setting",
+            ),
+            ("HOOKS=(base $(cp a b))", "'$' is not allowed"),
+            ("HOOKS=(base `id`)", "'`' is not allowed"),
+            ("MODULES=($EVIL)", "'$' is not allowed"),
+            ("COMPRESSION=\"$(id)\"", "'$' is not allowed"),
+            ("COMPRESSION=\"zstd;id\"", "';' is not allowed"),
+            ("COMPRESSION=zstd;id", "';' is not allowed"),
+            ("COMPRESSION=zstd&", "'&' is not allowed"),
+            ("COMPRESSION=zstd|id", "'|' is not allowed"),
+            ("FILES=(</etc/shadow)", "'<' is not allowed"),
+            ("FILES=(>/var/log/x)", "'>' is not allowed"),
+            ("FILES=(a\\ b)", "'\\\\' is not allowed"),
+            ("FILES=(a(b))", "'(' is not allowed"),
+            ("FILES=(\"a'b\")", "'\\'' is not allowed"),
+            ("FILES=('a\"b')", "'\"' is not allowed"),
+            ("FILES=(a\"b\")", "'\"' is not allowed"),
+            ("FILES=(/etc/*)", "'*' is not allowed"),
+            ("FILES=(/etc/passw?)", "'?' is not allowed"),
+            ("FILES=(/etc/[ps]asswd)", "'[' is not allowed"),
+            ("FILES=(~/x)", "'~' is not allowed"),
+            ("FILES=({a,b})", "'{' is not allowed"),
+            ("FILES=(a!b)", "'!' is not allowed"),
+            ("HOOKS=(base #udev)", "'#' is not allowed"),
+            ("COMPRESSION=zstd#x", "'#' is not allowed"),
+            ("COMPRESSION=zstd\r", "'\\r' is not allowed"),
+            ("\r", "neither a comment nor a NAME=value setting"),
+            (
+                "build() { id; }",
+                "neither a comment nor a NAME=value setting",
+            ),
+        ] {
+            refused(line, needle);
+        }
+    }
+
+    #[test]
+    fn only_mkinitcpios_variables_may_be_set() {
+        for (line, needle) in [
+            ("PATH=/etc", "PATH is not one of mkinitcpio's settings"),
+            (
+                "_d_install=/etc/x",
+                "_d_install is not one of mkinitcpio's settings",
+            ),
+            ("hooks=(base)", "hooks is not one of mkinitcpio's settings"),
+            (
+                "export HOOKS=(base)",
+                "neither a comment nor a NAME=value setting",
+            ),
+            (
+                "HOOKS+=(evil)",
+                "neither a comment nor a NAME=value setting",
+            ),
+            ("MODULES[0]=x", "neither a comment nor a NAME=value setting"),
+            ("=x", "neither a comment nor a NAME=value setting"),
+            ("1HOOKS=(x)", "neither a comment nor a NAME=value setting"),
+        ] {
+            refused(line, needle);
+        }
+    }
+
+    /// bash runs what follows a value on its line: `NAME=value cmd` runs `cmd`.
+    #[test]
+    fn only_a_comment_may_follow_a_value() {
+        for (line, needle) in [
+            (
+                "COMPRESSION=zstd id",
+                "COMPRESSION: only a comment may follow the value",
+            ),
+            (
+                "COMPRESSION= id",
+                "COMPRESSION: only a comment may follow the value",
+            ),
+            (
+                "COMPRESSION=\"zstd\"id",
+                "COMPRESSION: only a comment may follow the value",
+            ),
+            (
+                "HOOKS=(base)id",
+                "HOOKS: only a comment may follow the value",
+            ),
+            (
+                "HOOKS=(base)#c",
+                "HOOKS: only a comment may follow the value",
+            ),
+            (
+                "HOOKS=(base)\r",
+                "HOOKS: only a comment may follow the value",
+            ),
+            ("HOOKS=(\"base\"id)", "HOOKS: a quoted word is followed by"),
+            ("HOOKS=(base", "HOOKS: the ( has no ) on its line"),
+            (
+                "COMPRESSION=\"zstd",
+                "COMPRESSION: the \" has no closing \" on its line",
+            ),
+            (
+                "COMPRESSION='zstd",
+                "COMPRESSION: the ' has no closing ' on its line",
+            ),
+        ] {
+            refused(line, needle);
+        }
+    }
+
+    /// A list that goes on to the next line: each line is checked on its own, and neither
+    /// passes.
+    #[test]
+    fn a_list_must_close_on_its_line() {
+        assert_eq!(
+            problems("# c\nHOOKS=(base\nudev)\n"),
+            vec![
+                "line 2: HOOKS: the ( has no ) on its line".to_string(),
+                "line 3: neither a comment nor a NAME=value setting; mkinitcpio would run it as \
+                 shell"
+                    .to_string(),
+            ]
+        );
+    }
+
+    /// mkinitcpio sources the hook it finds by name; with a `/` the name is a path.
+    #[test]
+    fn hooks_must_be_hook_names() {
+        for line in [
+            "HOOKS=(base ../../../../etc/evil)",
+            "HOOKS=(/etc/evil)",
+            "HOOKS=\"base /etc/evil\"",
+            "HOOKS=(-P)",
+            "HOOKS=(base.sh)",
+        ] {
+            refused(line, "is not a hook name");
+        }
+    }
+
+    /// mkinitcpio runs `COMPRESSION` as a command.
+    #[test]
+    fn compression_must_name_a_compressor() {
+        for line in [
+            "COMPRESSION=/etc/evil",
+            "COMPRESSION=sh",
+            "COMPRESSION=\"zstd xz\"",
+        ] {
+            refused(
+                line,
+                "COMPRESSION must name one of mkinitcpio's compressors",
+            );
+        }
+        refused(
+            "COMPRESSION=(zstd)",
+            "COMPRESSION takes one value, not a list",
+        );
+        refused(
+            "MODULES_DECOMPRESS=(yes)",
+            "MODULES_DECOMPRESS takes one value",
+        );
+    }
+
+    #[test]
+    fn a_nul_byte_is_refused_even_in_a_comment() {
+        assert_eq!(
+            problems("HOOKS=(base)\n# a\0b\n"),
+            vec!["line 2: contains a NUL byte".to_string()]
+        );
+    }
+}

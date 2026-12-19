@@ -15,7 +15,17 @@ pub struct Proc {
     /// `never_act_on` exempt it.
     pub system_unit: bool,
     pub cgroup_id: u64,
+    /// A kernel thread: `PF_KTHREAD` in `/proc/<pid>/stat`'s flags. Never
+    /// acted on (spec §6), and told apart by that flag, never by an empty
+    /// `exe` (code scanning alert #94): a user process's `exe` can read
+    /// empty too.
+    pub kthread: bool,
 }
+
+/// `PF_KTHREAD` (`include/linux/sched.h`): the task is a kernel thread.
+/// Set by `kernel_clone` for `kthreadd`'s children only; a user-mode helper
+/// a kworker starts is a user process without it.
+pub const PF_KTHREAD: u64 = 0x0020_0000;
 
 /// Everything the daemon reads out of `/proc`.
 pub trait ProcSource: Send {
@@ -112,6 +122,13 @@ pub fn start_ticks_from_stat(stat: &str) -> Option<u64> {
     let (_, rest) = stat.rsplit_once(')')?;
     // `rest` starts at field 3, `state`.
     rest.split_whitespace().nth(22 - 3)?.parse().ok()
+}
+
+/// Field 9 of a `/proc/<pid>/stat` line, `flags`: the task's `PF_*` bits,
+/// counted from the last `)` as [`start_ticks_from_stat`] does.
+pub fn flags_from_stat(stat: &str) -> Option<u64> {
+    let (_, rest) = stat.rsplit_once(')')?;
+    rest.split_whitespace().nth(9 - 3)?.parse().ok()
 }
 
 /// `/proc/<pid>/cmdline` is NUL-separated; join with spaces.
@@ -224,8 +241,7 @@ pub fn ld_outside_usr(env: &[u8]) -> bool {
 pub fn exe_name(pid: u32) -> Option<String> {
     use sentinel_sys::fileid;
     use std::os::fd::AsFd;
-    let link = format!("/proc/{pid}/exe");
-    let shown = std::fs::read_link(&link).ok()?;
+    let (link, shown) = exe_link_of(pid)?;
     let named = fileid::open_path(std::path::Path::new(&link))
         .ok()
         .and_then(|fd| {
@@ -242,6 +258,31 @@ pub fn exe_name(pid: u32) -> Option<String> {
             })
         });
     Some(named.unwrap_or(shown).to_string_lossy().into_owned())
+}
+
+/// The `exe` link of `pid` that reads, and what it shows. Once the thread
+/// group leader of a multithreaded process has exited, its
+/// `/proc/<pid>/exe` no longer resolves while the other threads run on
+/// (code scanning alert #94); every thread shares the image, so the first
+/// `/proc/<pid>/task/<tid>/exe` that resolves names it. `None` when no
+/// thread's does: a kernel thread, or a process gone.
+fn exe_link_of(pid: u32) -> Option<(String, std::path::PathBuf)> {
+    let link = format!("/proc/{pid}/exe");
+    if let Ok(shown) = std::fs::read_link(&link) {
+        return Some((link, shown));
+    }
+    let mut tids: Vec<u32> = std::fs::read_dir(format!("/proc/{pid}/task"))
+        .ok()?
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse().ok())
+        .filter(|t| *t != pid)
+        .collect();
+    tids.sort_unstable();
+    tids.into_iter().find_map(|t| {
+        let link = format!("/proc/{pid}/task/{t}/exe");
+        let shown = std::fs::read_link(&link).ok()?;
+        Some((link, shown))
+    })
 }
 
 /// Most bytes of `/proc/<pid>/cmdline` an entry keeps (code scanning alert
@@ -331,6 +372,10 @@ impl ProcSource for RealProc {
             unit,
             system_unit,
             cgroup_id,
+            kthread: std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|s| flags_from_stat(&s))
+                .is_some_and(|f| f & PF_KTHREAD != 0),
         })
     }
 
@@ -447,6 +492,21 @@ mod tests {
         }
         assert_eq!(start_ticks_from_stat("4242 (bash) S 1 2"), None);
         assert_eq!(start_ticks_from_stat(""), None);
+    }
+
+    #[test]
+    fn the_flags_are_field_9_counted_past_the_command_name() {
+        // A kworker's flags (PF_KTHREAD among them), then a shell's.
+        for (flags, kthread) in [(69_238_880u64, true), (4_194_560, false)] {
+            let tail = format!("S 2 0 0 0 -1 {flags} 0 0 0 0 0 0 0 0 20 0 1 0 98765 0 0");
+            for comm in ["kworker/0:1", "a) b (c", ") 7 7 7 7 7 7 7 ("] {
+                let line = format!("4242 ({comm}) {tail}\n");
+                assert_eq!(flags_from_stat(&line), Some(flags), "{line}");
+                assert_eq!(flags & PF_KTHREAD != 0, kthread, "{line}");
+            }
+        }
+        assert_eq!(flags_from_stat("4242 (bash) S 1 2 2 0 -1"), None);
+        assert_eq!(flags_from_stat(""), None);
     }
 
     /// This process started after boot and before now, on the clock the
@@ -684,6 +744,7 @@ mod tests {
             unit: "session-2.scope".to_string(),
             system_unit: true,
             cgroup_id: 77,
+            kthread: false,
         });
         assert_eq!(p.read(4242).unwrap().exe, "/usr/bin/bash");
         assert!(p.read(9999).is_none());
@@ -697,6 +758,76 @@ mod tests {
         assert_eq!(p.pid, me);
         assert!(!p.exe.is_empty(), "exe should resolve for the test binary");
         assert!(RealProc.pids().contains(&me));
+    }
+
+    /// `kthreadd` is a kernel thread and this process is not (code scanning
+    /// alert #94). Skipped where pid 2 is not `kthreadd` (a pid namespace).
+    #[test]
+    fn real_proc_tells_a_kernel_thread_by_its_flag() {
+        assert!(
+            !RealProc
+                .read(std::process::id())
+                .expect("own entry")
+                .kthread
+        );
+        let comm = std::fs::read_to_string("/proc/2/comm").unwrap_or_default();
+        if comm.trim() == "kthreadd" {
+            let k = RealProc.read(2).expect("kthreadd's entry");
+            assert!(k.kthread, "kthreadd carries PF_KTHREAD");
+            assert!(k.exe.is_empty(), "and no image");
+        }
+    }
+
+    /// A multithreaded process whose main thread has exited runs on, and
+    /// its `/proc/<pid>/exe` no longer resolves; its image is still named,
+    /// through a thread that runs (code scanning alert #94).
+    #[test]
+    fn a_process_whose_leader_exited_is_still_named() {
+        extern "C" fn linger(_: *mut libc::c_void) -> *mut libc::c_void {
+            // SAFETY: sleep and _exit are async-signal-safe.
+            unsafe {
+                libc::sleep(30);
+                libc::_exit(0)
+            }
+        }
+        // SAFETY: the child calls only pthread_create, which glibc's fork
+        // leaves usable, then ends its main thread; it never returns here.
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0, "fork");
+        if child == 0 {
+            // SAFETY: a valid out-pointer and a thread entry point.
+            unsafe {
+                let mut t: libc::pthread_t = 0;
+                if libc::pthread_create(&mut t, std::ptr::null(), linger, std::ptr::null_mut()) != 0
+                {
+                    libc::_exit(1);
+                }
+                // exit(2) ends this thread only. pthread_exit would unwind
+                // through the test's Rust frames, which aborts.
+                libc::syscall(libc::SYS_exit, 0);
+                libc::_exit(1);
+            }
+        }
+        let pid = child as u32;
+        let link = format!("/proc/{pid}/exe");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::fs::read_link(&link).is_ok() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let leader_gone = std::fs::read_link(&link).is_err();
+        let named = exe_name(pid);
+        let read = RealProc.read(pid);
+        // SAFETY: our own child, killed and reaped.
+        unsafe {
+            libc::kill(child, libc::SIGKILL);
+            libc::waitpid(child, std::ptr::null_mut(), 0);
+        }
+        assert!(leader_gone, "the leader's exe link went with it");
+        let me = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+        assert_eq!(named.as_deref(), Some(&*me.to_string_lossy()));
+        let read = read.expect("its entry");
+        assert_eq!(read.exe, me.to_string_lossy());
+        assert!(!read.kthread);
     }
 
     // Review finding 2: a hybrid host's legacy v1 cgroup lines

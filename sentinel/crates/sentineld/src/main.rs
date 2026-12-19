@@ -10,11 +10,11 @@ use clap::Parser;
 use sentinel_common::wire::{CFG_ENFORCE, CFG_SELFGUARD};
 use sentineld::alert::Store;
 use sentineld::daemon::Daemon;
-use sentineld::engine::{Policy, RuleSet};
+use sentineld::engine::{find_journald, Policy, RuleSet};
 use sentineld::eprintln;
 use sentineld::kernel::Kernel;
 use sentineld::loader::{Mode, RealKernel};
-use sentineld::proc::{ProcSource, RealProc};
+use sentineld::proc::RealProc;
 use sentineld::report::SystemSink;
 use sentineld::resolve::HomeBinds;
 use sentineld::status::{self, Health};
@@ -492,19 +492,9 @@ fn main() -> Result<()> {
         }
         None => HomeBinds::default(),
     };
-    let procs = RealProc;
-    let journald_pid = procs
-        .pids()
-        .into_iter()
-        .find(|p| {
-            procs
-                .read(*p)
-                .is_some_and(|q| q.exe.ends_with("systemd-journald"))
-        })
-        .unwrap_or(0);
     let policy = Policy::new(
         std::process::id(),
-        journald_pid,
+        find_journald(&RealProc),
         config.never_act_on.clone(),
     );
     let mut store = Store::open(&boot.alerts).map_err(|e| anyhow::anyhow!("alert store: {e}"))?;

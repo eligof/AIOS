@@ -55,4 +55,10 @@ package() {
   install -Dm755 "$srcdir/target/release/aios" "$pkgdir/usr/bin/aios"
   install -Dm644 "$_root/packaging/aios-cli/aios-home.service" \
     "$pkgdir/usr/lib/systemd/system/aios-home.service"
+  # A user with a managed home path left unbound can't log in (code scanning alert #95):
+  # system-login's pam_access reads the list aios home bind writes in /run.
+  install -Dm644 "$_root/packaging/aios-cli/aios-home-access.tmpfiles" \
+    "$pkgdir/usr/lib/tmpfiles.d/aios-home-access.conf"
+  install -d "$pkgdir/etc/security/access.d"
+  ln -s /run/aios/home-access.conf "$pkgdir/etc/security/access.d/aios-home.conf"
 }

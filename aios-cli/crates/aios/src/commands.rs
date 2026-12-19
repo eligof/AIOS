@@ -61,13 +61,26 @@ pub fn run(command: Command) -> Result<(), Failure> {
 }
 
 /// `aios home bind` (base ISO spec §4.4): each displaced object is a warning, each target
-/// left unbound an error; the unit fails if any is, and the boot goes on.
+/// left unbound an error; the unit fails if any is, and the boot goes on, but each user
+/// with a target left unbound can't log in until a run binds them all (code scanning
+/// alert #95). A run that can't read the targets refuses every user but root.
 fn home_bind() -> Result<(), Failure> {
     use aios_exec::home;
+    let access = std::path::Path::new(home::ACCESS_FILE);
+    let refuse_all = |why: String| match home::write_access(access, home::REFUSE_ALL) {
+        Ok(()) => Failure::op(format!("{why}; every login but root's is refused")),
+        Err(e) => Failure::op(format!("{why}; cannot write {}: {e}", home::ACCESS_FILE)),
+    };
     let text = std::fs::read_to_string(home::TARGETS_FILE)
-        .map_err(|e| Failure::op(format!("aios: cannot read {}: {e}", home::TARGETS_FILE)))?;
-    let targets = home::parse_targets(&text).map_err(|e| Failure::op(format!("aios: {e}")))?;
+        .map_err(|e| refuse_all(format!("aios: cannot read {}: {e}", home::TARGETS_FILE)))?;
+    let targets = home::parse_targets(&text).map_err(|e| refuse_all(format!("aios: {e}")))?;
     let r = home::bind_all(&home::Roots::system(), &targets, &home::RealMounter);
+    if let Err(e) = home::write_access(access, &home::access_rules(&r.refused)) {
+        return Err(refuse_all(format!(
+            "aios: home: cannot write {}: {e}",
+            home::ACCESS_FILE
+        )));
+    }
     for line in &r.done {
         println!("aios: home: {line}");
     }
@@ -76,6 +89,9 @@ fn home_bind() -> Result<(), Failure> {
     }
     for (target, why) in &r.failed {
         eprintln!("aios: home: {target}: not bound: {why}");
+    }
+    for user in &r.refused {
+        eprintln!("aios: home: {user} cannot log in until every managed path is bound");
     }
     if r.failed.is_empty() {
         Ok(())

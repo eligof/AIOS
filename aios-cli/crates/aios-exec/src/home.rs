@@ -10,16 +10,37 @@
 //! a target is pinned (bound onto itself, private) so it can be neither renamed nor
 //! removed while the system runs (code scanning alert #4); each target gets a read-only
 //! bind of its source, read-only before it is visible.
+//!
+//! A directory on the way that cannot be made the user's -- a read-only btrfs subvolume,
+//! one with the immutable or append-only flag, both cleared where they can be -- is renamed
+//! aside like anything else in the way, and made again. A user any of whose targets is
+//! still left unbound cannot log in until a run binds them all ([`ACCESS_FILE`]; code
+//! scanning alert #95).
 
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
-use rustix::fs::{self, AtFlags, FileType, Gid, Mode, OFlags, RenameFlags, ResolveFlags, Uid, CWD};
+use rustix::fs::{
+    self, AtFlags, FileType, Gid, IFlags, Mode, OFlags, RenameFlags, ResolveFlags, Uid, CWD,
+};
 use rustix::io::Errno;
+use std::collections::BTreeSet;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Where the targets are read from: Sentinel's list of them, which `aios apply` renders in
 /// every generation (§4.4).
 pub use aios_render::HOME_BINDS as TARGETS_FILE;
+
+/// The users whose logins are refused, as `pam_access` rules (base ISO spec §4.4, code
+/// scanning alert #95). `/etc/security/access.d/aios-home.conf`, which the aios-cli
+/// package ships, is a symlink to it, read by the `pam_access` of `system-login`: every
+/// login, display manager and `user@.service` goes through it; root's own tools (`su`,
+/// `runuser`) do not. `tmpfiles.d` makes it at boot refusing every user but root, until
+/// `aios home bind` writes it.
+pub const ACCESS_FILE: &str = "/run/aios/home-access.conf";
+
+/// What [`ACCESS_FILE`] holds until a run of `aios home bind` has finished, and what a
+/// run that cannot tell whose targets are bound writes: every user but root is refused.
+pub const REFUSE_ALL: &str = "-:ALL EXCEPT root:ALL\n";
 
 /// Copies of one name a directory may already hold before displacing gives up.
 const MAX_DISPLACED: u32 = 99;
@@ -68,6 +89,9 @@ pub struct Report {
     pub displaced: Vec<String>,
     /// Each target left unbound, with why.
     pub failed: Vec<(String, String)>,
+    /// The users with a target left unbound: their logins are refused
+    /// ([`access_rules`]).
+    pub refused: BTreeSet<String>,
 }
 
 /// The mount operations, behind a trait so the walk is tested without root.
@@ -214,9 +238,63 @@ pub fn bind_all(roots: &Roots, targets: &[Target], m: &dyn Mounter) -> Report {
     for t in sorted(targets) {
         if let Err(e) = bind_one(roots, t, m, &mut r) {
             r.failed.push((shown(roots, t), e.to_string()));
+            r.refused.insert(t.user.clone());
         }
     }
     r
+}
+
+/// [`ACCESS_FILE`]'s text: one `pam_access` rule refusing each of `refused` everywhere,
+/// or none. A name that is not a plain user name (`[a-z_][a-z0-9_-]*`, at most 32) can't
+/// be written as one, so it refuses every user but root ([`REFUSE_ALL`]). Without
+/// `nodefgroup`, which `system-login` does not pass, `pam_access` also takes a name for a
+/// group of that name: that only refuses more.
+pub fn access_rules(refused: &BTreeSet<String>) -> String {
+    let mut out = String::from(
+        "# Written by aios home bind (aios-home.service). A user listed here has a managed\n\
+         # home path left unbound, and cannot log in until a run binds them all.\n",
+    );
+    for u in refused {
+        if !plain_user_name(u) {
+            out.push_str(REFUSE_ALL);
+            return out;
+        }
+        out.push_str(&format!("-:{u}:ALL\n"));
+    }
+    out
+}
+
+fn plain_user_name(n: &str) -> bool {
+    let mut chars = n.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c == '_')
+        && n.len() <= 32
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
+/// Replace `path` with `text` in one rename: a login never reads half of it. The
+/// directory is made if missing (`tmpfiles.d` makes it at boot).
+pub fn write_access(path: &Path, text: &str) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::other("no directory"))?;
+    std::fs::create_dir_all(dir)?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("no file name"))?
+        .to_string_lossy();
+    let tmp = dir.join(format!(".{name}.{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)
 }
 
 /// By user, then path: a parent comes before what is under it.
@@ -260,17 +338,26 @@ fn bind_one(roots: &Roots, t: &Target, m: &dyn Mounter, r: &mut Report) -> io::R
         return Err(io::Error::other("an empty path"));
     };
     let mode = if parts[0] == ".ssh" { 0o700 } else { 0o755 };
+    // What is made or renamed in the home needs it writable.
+    unlock(&dir, &at, r)?;
     for name in parents {
         at = format!("{at}/{name}");
-        let made = ensure_dir(&dir, name, &at, r)?;
-        let d = open_dir(&dir, name)?;
-        fs::fchown(&d, Some(uid), Some(gid))?;
-        // A directory made here gets `mode`; one the user already has keeps its own,
-        // only narrowed to it, never opened up (code scanning alert #86).
-        let have = fs::fstat(&d)?.st_mode & 0o7777;
-        let want = if made { mode } else { have & mode };
-        if want != have {
-            fs::fchmod(&d, Mode::from_raw_mode(want))?;
+        let mut made = ensure_dir(&dir, name, &at, r)?;
+        let mut d = open_dir(&dir, name)?;
+        match own_dir(&d, &at, (uid, gid), mode, made, r) {
+            Ok(()) => {}
+            // A directory the user had that can't be made theirs -- a read-only btrfs
+            // subvolume, or flags that would not clear -- is in the way like a symlink:
+            // renamed aside and made again. Left as it was, what was planted in it stayed
+            // visible past the targets below it (code scanning alert #95).
+            Err(e) if !made && matches!(e, Errno::ROFS | Errno::PERM) => {
+                drop(d);
+                displace(&dir, name, &at, FileType::Directory, r)?;
+                made = ensure_dir(&dir, name, &at, r)?;
+                d = open_dir(&dir, name)?;
+                own_dir(&d, &at, (uid, gid), mode, made, r)?;
+            }
+            Err(e) => return Err(e.into()),
         }
         if !m.is_mount_root(d.as_fd())? {
             m.pin(dir.as_fd(), name)?;
@@ -295,6 +382,58 @@ fn bind_one(roots: &Roots, t: &Target, m: &dyn Mounter, r: &mut Report) -> io::R
     }
     m.bind_ro(src.as_fd(), target.as_fd())?;
     r.done.push(format!("bound {at}"));
+    Ok(())
+}
+
+/// Make the directory `d` the home owner's: its flags cleared ([`unlock`]), its owner
+/// set, and its mode: a directory made here gets `mode`; one the user already has keeps
+/// its own, only narrowed to it, never opened up (code scanning alert #86).
+fn own_dir(
+    d: &OwnedFd,
+    at: &str,
+    (uid, gid): (Uid, Gid),
+    mode: u32,
+    made: bool,
+    r: &mut Report,
+) -> Result<(), Errno> {
+    #[cfg(test)]
+    tests::refused(d)?;
+    unlock(d, at, r)?;
+    fs::fchown(d, Some(uid), Some(gid))?;
+    let have = fs::fstat(d)?.st_mode & 0o7777;
+    let want = if made { mode } else { have & mode };
+    if want != have {
+        fs::fchmod(d, Mode::from_raw_mode(want))?;
+    }
+    Ok(())
+}
+
+/// Clear the immutable and append-only flags of `fd` (a directory or a regular file
+/// opened for reading), and report it: with either set nothing in a directory can be
+/// made, renamed or removed, and an immutable object can't be renamed or have its owner
+/// set (code scanning alert #95). A filesystem without flags has none to clear.
+fn unlock(fd: &OwnedFd, at: &str, r: &mut Report) -> Result<(), Errno> {
+    let flags = match fs::ioctl_getflags(fd) {
+        Ok(f) => f,
+        Err(Errno::NOTTY | Errno::NOTSUP | Errno::INVAL) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let stuck = flags & (IFlags::IMMUTABLE | IFlags::APPEND);
+    if stuck.is_empty() {
+        return Ok(());
+    }
+    fs::ioctl_setflags(fd, flags - stuck)?;
+    r.done.push(format!(
+        "cleared the {} flag on {at}",
+        match (
+            stuck.contains(IFlags::IMMUTABLE),
+            stuck.contains(IFlags::APPEND)
+        ) {
+            (true, true) => "immutable and append-only",
+            (true, false) => "immutable",
+            _ => "append-only",
+        }
+    ));
     Ok(())
 }
 
@@ -367,6 +506,21 @@ fn displace(
     was: FileType,
     r: &mut Report,
 ) -> io::Result<()> {
+    // An immutable or append-only object can't be renamed. Only a directory or a regular
+    // file has flags to clear; nothing else is opened.
+    if matches!(was, FileType::Directory | FileType::RegularFile) {
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY;
+        let fd = fs::openat2(
+            parent,
+            name,
+            flags | OFlags::CLOEXEC,
+            Mode::empty(),
+            RESOLVE,
+        )?;
+        if FileType::from_raw_mode(fs::fstat(&fd)?.st_mode) == was {
+            unlock(&fd, at, r)?;
+        }
+    }
     let numbered = (1..=MAX_DISPLACED).map(|n| Ok(format!("{name}.aios-displaced-{n}")));
     let random =
         (0..RANDOM_TRIES).map(|_| random_suffix().map(|x| format!("{name}.aios-displaced-{x}")));
@@ -465,6 +619,21 @@ mod tests {
     fn id(fd: BorrowedFd<'_>) -> Id {
         let st = fs::fstat(fd).unwrap();
         (st.st_dev, st.st_ino)
+    }
+
+    thread_local! {
+        /// Directories `own_dir` fails on, with the error: what a read-only btrfs
+        /// subvolume or a flag that won't clear does, which a test can't make unprivileged.
+        static REFUSED: RefCell<HashMap<Id, Errno>> = RefCell::new(HashMap::new());
+    }
+
+    pub(super) fn refused(d: &OwnedFd) -> Result<(), Errno> {
+        let i = id(d.as_fd());
+        REFUSED.with(|m| m.borrow().get(&i).map_or(Ok(()), |e| Err(*e)))
+    }
+
+    fn refuse(p: &Path, e: Errno) {
+        REFUSED.with(|m| m.borrow_mut().insert(path_id(p), e));
     }
 
     /// Mounts as a record keyed by inode: a pinned directory and a bound target are
@@ -792,6 +961,92 @@ mod tests {
             home(&roots).join(".zshrc").is_file(),
             "the last target was still walked"
         );
+    }
+
+    /// Code scanning alert #95: a parent the user had that can't be made theirs -- a
+    /// read-only subvolume (EROFS), flags that stay set (EPERM) -- is renamed aside with
+    /// what was planted in it, made again, and the targets below it are bound.
+    #[test]
+    fn a_parent_that_cant_be_made_the_users_is_displaced_and_made_again() {
+        for e in [Errno::ROFS, Errno::PERM] {
+            let (_d, roots) = tree();
+            let h = home(&roots);
+            std::fs::create_dir_all(h.join(".config/autostart")).unwrap();
+            std::fs::write(h.join(".config/autostart/evil.desktop"), "x").unwrap();
+            refuse(&h.join(".config"), e);
+            let m = Fake::default();
+            let r = bind_all(&roots, &targets(), &m);
+            assert!(r.failed.is_empty() && r.refused.is_empty(), "{e}: {r:?}");
+            assert_eq!(r.displaced.len(), 1, "{e}: {:?}", r.displaced);
+            assert!(
+                r.displaced[0].contains(".config (a directory) moved to .config.aios-displaced-1")
+            );
+            assert!(h
+                .join(".config.aios-displaced-1/autostart/evil.desktop")
+                .is_file());
+            assert!(!h.join(".config/autostart/evil.desktop").exists());
+            assert_eq!(mode(&h.join(".config")), 0o755, "made again");
+            assert_eq!(
+                m.binds.borrow().get(&path_id(&h.join(".config/autostart"))),
+                Some(&path_id(&roots.sources.join("u/.config/autostart")))
+            );
+        }
+    }
+
+    /// Any other failure leaves the target unbound, and its user's logins refused; the
+    /// other targets still run.
+    #[test]
+    fn a_parent_that_fails_otherwise_refuses_its_users_logins() {
+        let (_d, roots) = tree();
+        let h = home(&roots);
+        std::fs::create_dir(h.join(".config")).unwrap();
+        refuse(&h.join(".config"), Errno::IO);
+        let r = bind_all(&roots, &targets(), &Fake::default());
+        let failed: Vec<&str> = r.failed.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(failed[0].ends_with("/u/.config/autostart"), "{failed:?}");
+        assert_eq!(r.refused, BTreeSet::from(["u".to_string()]));
+        assert!(r.displaced.is_empty(), "{:?}", r.displaced);
+    }
+
+    #[test]
+    fn the_access_file_refuses_each_user_with_a_target_unbound() {
+        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
+        let rules = |v: &[&str]| {
+            access_rules(&set(v))
+                .lines()
+                .filter(|l| !l.starts_with('#'))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rules(&[]), Vec::<String>::new());
+        assert_eq!(rules(&["u", "_svc-2"]), vec!["-:_svc-2:ALL", "-:u:ALL"]);
+        // Not a name pam_access reads as one user: everyone but root.
+        for bad in [
+            "ALL",
+            "a b",
+            "a:b",
+            "a,b",
+            "(wheel)",
+            "1u",
+            "",
+            &"a".repeat(33),
+        ] {
+            assert_eq!(rules(&["u", bad]), vec![REFUSE_ALL.trim_end()], "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_access_file_is_replaced_whole() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("run/aios/home-access.conf");
+        write_access(&p, REFUSE_ALL).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), REFUSE_ALL);
+        write_access(&p, "-:u:ALL\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "-:u:ALL\n");
+        assert_eq!(mode(&p), 0o644);
+        let left: Vec<_> = std::fs::read_dir(p.parent().unwrap()).unwrap().collect();
+        assert_eq!(left.len(), 1, "no temporary file left");
     }
 
     const REAL_CHILD: &str = "AIOS_HOME_REAL_MOUNTS_CHILD";

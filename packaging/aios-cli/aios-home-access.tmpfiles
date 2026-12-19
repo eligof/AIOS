@@ -1,0 +1,6 @@
+# Until `aios home bind` (aios-home.service) has bound every managed home path, no user
+# but root logs in (base ISO spec §4.4, code scanning alert #95): pam_access reads this
+# file through /etc/security/access.d/aios-home.conf, and the run replaces it with one
+# rule per user that has a path left unbound, or none.
+d /run/aios 0755 root root -
+f /run/aios/home-access.conf 0644 root root - -:ALL EXCEPT root:ALL\n

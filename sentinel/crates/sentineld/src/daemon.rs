@@ -1306,6 +1306,8 @@ impl Daemon {
             return;
         };
 
+        self.check_journald(r.pid);
+
         // 3. Context ring.
         self.table.record_context(r.pid, r.detail.clone(), now_ms);
 
@@ -1383,6 +1385,7 @@ impl Daemon {
             (exe, resolved, exited)
         };
         let r = Resolved::from_commit_with(c, &exe, resolved, &self.table);
+        self.check_journald(r.pid);
         self.table.record_context(r.pid, r.detail.clone(), now_ms);
         let decisions = self.rules.decide(&r, &self.policy, now_ms);
         for d in decisions {
@@ -1390,6 +1393,24 @@ impl Daemon {
         }
         if exited {
             self.table.retire(r.pid);
+        }
+    }
+
+    /// Before anything is decided on an event of `pid`: if it is journald's
+    /// pid and the journald process found at start no longer holds it, the
+    /// policy forgets the pid (code scanning alert #96). Otherwise a root
+    /// process could kill journald and take the freed pid (`clone3` with
+    /// `set_tid`) to run past every freeze and kill rule. A start that
+    /// cannot be read means journald is gone.
+    fn check_journald(&mut self, pid: u32) {
+        let Some(j) = self.policy.journald() else {
+            return;
+        };
+        if j.pid == pid && self.procs.start_boot_ns(pid) != Some(j.start_ns) {
+            self.policy.forget_journald();
+            eprintln!(
+                "sentineld: warning: systemd-journald (pid {pid}) is gone; its pid is no longer protected"
+            );
         }
     }
 
@@ -1610,6 +1631,12 @@ action = "freeze"
 match = { exe = ["/usr/bin/bash"], stdio_socket = true }
 "#;
 
+    /// journald as the daemon found it at start: pid 9, started at 1 µs.
+    const JOURNALD: crate::engine::Journald = crate::engine::Journald {
+        pid: 9,
+        start_ns: 1_000,
+    };
+
     fn p(pid: u32, ppid: u32, exe: &str) -> Proc {
         Proc {
             pid,
@@ -1620,6 +1647,7 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
             unit: "session-2.scope".to_string(),
             system_unit: true,
             cgroup_id: 77,
+            kthread: false,
         }
     }
 
@@ -1650,7 +1678,7 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
             Box::new(src),
             Box::new(FakeSink::default()),
             crate::alert::Store::open(&dir.join("alerts")).unwrap(),
-            crate::engine::Policy::new(7, 9, vec![]),
+            crate::engine::Policy::new(7, Some(JOURNALD), vec![]),
             crate::resolve::HomeBinds::default(),
         );
         d.seed_table();
@@ -2052,7 +2080,7 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
     fn removing_a_never_act_on_entry_unprotects_it_at_once() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut d, _k) = daemon(tmp.path());
-        d.policy = crate::engine::Policy::new(7, 9, d.config.never_act_on.clone());
+        d.policy = crate::engine::Policy::new(7, Some(JOURNALD), d.config.never_act_on.clone());
         assert!(d.policy.is_protected(500, "dbus-broker.service"));
         let changes = d
             .load_generation(
@@ -3064,6 +3092,52 @@ match = { dest = ["10.0.2.99/32"], port = [9] }
         let q = d.quarantines.get(&hit.id).expect("registered");
         assert_eq!(q.pids, vec![300]);
         assert!(k.frozen.contains(&q.cgroup));
+    }
+
+    /// Code scanning alert #96: journald's pid is never acted on while the
+    /// journald process found at start holds it. Once another process
+    /// holds it -- journald was killed and the pid taken -- that process is
+    /// acted on like any other, and the pid stays unprotected.
+    #[test]
+    fn journalds_pid_protects_only_the_journald_found_at_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(dir.path());
+        k.pid_cgroups
+            .insert(JOURNALD.pid, "/user.slice/session-2.scope".to_string());
+        let at = |d: &mut Daemon, start: u64| {
+            let mut src = FakeProc::default();
+            src.add(p(1, 0, "/usr/lib/systemd/systemd"));
+            src.starts.insert(JOURNALD.pid, start);
+            d.procs = Box::new(src);
+        };
+        let mut c = commit_event(JOURNALD.pid);
+        c.hdr.ts_ns = 10_000;
+        let outcome = |d: &Daemon| {
+            d.store
+                .read_all()
+                .unwrap()
+                .into_iter()
+                .rev()
+                .find(|a| a.rule == "reverse-shell")
+                .expect("reverse-shell alert")
+                .outcome
+        };
+
+        at(&mut d, JOURNALD.start_ns);
+        d.on_commit(&c, k.as_mut());
+        assert_eq!(outcome(&d), "suppressed", "journald itself");
+        assert!(d.quarantines.list().is_empty());
+
+        at(&mut d, 5_000);
+        d.on_commit(&c, k.as_mut());
+        assert_eq!(outcome(&d), "frozen", "another process on its pid");
+        assert_eq!(d.policy.journald(), None);
+
+        at(&mut d, JOURNALD.start_ns);
+        assert!(
+            !d.policy.is_protected(JOURNALD.pid, ""),
+            "forgotten for good"
+        );
     }
 
     #[test]

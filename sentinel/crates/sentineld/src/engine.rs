@@ -73,17 +73,50 @@ impl Decision {
     }
 }
 
+/// The `systemd-journald` process the daemon found at start: its pid, and
+/// when the process holding that pid started (`ProcSource::start_boot_ns`).
+/// The pid alone names whatever process gets the number next (code
+/// scanning alert #96); the pair names this process only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Journald {
+    pub pid: u32,
+    pub start_ns: u64,
+}
+
+/// Where the system manager runs `systemd-journald`: the image and the unit
+/// [`find_journald`] takes for it.
+pub const JOURNALD_EXE: &str = "/usr/lib/systemd/systemd-journald";
+pub const JOURNALD_UNIT: &str = "systemd-journald.service";
+
+/// The running `systemd-journald`: the process that runs [`JOURNALD_EXE`]
+/// as the system manager's [`JOURNALD_UNIT`] -- not any image whose name
+/// ends in `systemd-journald`, which any user may name a program -- with
+/// its start read after that, so the pair is the process seen. `None` when
+/// there is none, or it is gone before its start is read.
+pub fn find_journald(src: &dyn crate::proc::ProcSource) -> Option<Journald> {
+    src.pids().into_iter().find_map(|pid| {
+        let p = src.read(pid)?;
+        if p.kthread || !p.system_unit || p.unit != JOURNALD_UNIT || p.exe != JOURNALD_EXE {
+            return None;
+        }
+        let start_ns = src.start_boot_ns(pid)?;
+        Some(Journald { pid, start_ns })
+    })
+}
+
 /// Which processes are never frozen or killed (spec §6).
 pub struct Policy {
     /// The daemon's own tgid.
     pub self_tgid: u32,
-    /// `systemd-journald`'s pid, or 0 if it is not running.
-    pub journald_pid: u32,
+    /// `systemd-journald`, while the process found at start holds its pid;
+    /// `None` once it does not ([`Policy::forget_journald`]), or if none
+    /// ran.
+    journald: Option<Journald>,
     never_act_on: GlobSet,
 }
 
 impl Policy {
-    pub fn new(self_tgid: u32, journald_pid: u32, never_act_on: Vec<String>) -> Policy {
+    pub fn new(self_tgid: u32, journald: Option<Journald>, never_act_on: Vec<String>) -> Policy {
         let mut b = GlobSetBuilder::new();
         for g in &never_act_on {
             // Validated by `config::validate`; a bad glob here is a bug.
@@ -93,7 +126,7 @@ impl Policy {
         }
         Policy {
             self_tgid,
-            journald_pid,
+            journald,
             never_act_on: b.build().unwrap_or_else(|_| GlobSet::empty()),
         }
     }
@@ -102,32 +135,46 @@ impl Policy {
     /// The same daemon and journald pids with another `never_act_on` list
     /// (S5 §2.4: a removed entry is unprotected at once).
     pub fn with_never_act_on(&self, never_act_on: Vec<String>) -> Policy {
-        Policy::new(self.self_tgid, self.journald_pid, never_act_on)
+        Policy::new(self.self_tgid, self.journald, never_act_on)
     }
 
+    /// The journald process the pid still names, if any.
+    pub fn journald(&self) -> Option<Journald> {
+        self.journald
+    }
+
+    /// The journald process found at start no longer holds its pid (code
+    /// scanning alert #96): from now on the number is any process's. A
+    /// journald started since is protected by `never_act_on` alone.
+    pub fn forget_journald(&mut self) {
+        self.journald = None;
+    }
+
+    /// The caller has checked, for an event of `pid`, that the journald
+    /// process still holds the pid ([`Policy::forget_journald`]).
     pub fn is_protected(&self, pid: u32, unit: &str) -> bool {
         pid <= 2
             || pid == self.self_tgid
-            || (self.journald_pid != 0 && pid == self.journald_pid)
+            || self.journald.is_some_and(|j| j.pid == pid)
             || (!unit.is_empty() && self.never_act_on.is_match(unit))
     }
 
-    /// The same, plus every process with no executable.
+    /// The same, plus every kernel thread.
     ///
     /// Kernel threads are never acted on (spec §6) and `pid <= 2` does not
-    /// cover them: a kworker is an ordinary pid whose `/proc/<pid>/exe` does
-    /// not resolve, so `RealProc` admits it to the table with an empty `exe`
-    /// and a rule not keyed on the executable would otherwise freeze it. An
-    /// empty `exe` means a kernel thread or a process that died before the
-    /// read — nothing that can be frozen either way, and nothing a user-space
-    /// process can fake, because a deleted or memfd image still reports a path.
+    /// cover them: a kworker is an ordinary pid. It is told by `PF_KTHREAD`
+    /// (`Resolved::kthread`), never by an empty `exe` (code scanning alert
+    /// #94): a user process's `exe` reads empty too, while it is gone or
+    /// unreadable, and exempting that let a process whose main thread had
+    /// exited -- its `/proc/<pid>/exe` no longer resolves -- run past every
+    /// freeze and kill rule.
     ///
     /// `never_act_on` is matched against the unit only when it is the system
     /// manager's own (`Resolved::system_unit`): a user's `systemd-evil.service`
     /// under `user@<uid>.service` is not exempt (code scanning alert #1).
     pub fn is_protected_event(&self, r: &Resolved) -> bool {
         let unit = if r.system_unit { r.unit.as_str() } else { "" };
-        self.is_protected(r.pid, unit) || r.exe.is_empty()
+        self.is_protected(r.pid, unit) || r.kthread
     }
 }
 
@@ -611,7 +658,7 @@ mod tests {
 
     #[test]
     fn a_policy_can_be_rebuilt_with_another_never_act_on() {
-        let p = Policy::new(7, 9, vec!["a.service".to_string()]);
+        let p = Policy::new(7, Some(JOURNALD), vec!["a.service".to_string()]);
         let q = p.with_never_act_on(vec![]);
         assert!(p.is_protected(500, "a.service"));
         assert!(!q.is_protected(500, "a.service"));
@@ -716,6 +763,7 @@ match = { exe_deleted = true }
             unit: unit.to_string(),
             system_unit: true,
             cgroup_id: 77,
+            kthread: false,
         }
     }
 
@@ -770,8 +818,13 @@ match = { exe_deleted = true }
         Resolved::from_raw(&exec_event(pid), &t, &src, &HomeBinds::default()).expect("a known kind")
     }
 
+    const JOURNALD: Journald = Journald {
+        pid: 9,
+        start_ns: 1_000,
+    };
+
     fn policy() -> Policy {
-        Policy::new(7, 9, vec!["systemd-*.service".to_string()])
+        Policy::new(7, Some(JOURNALD), vec!["systemd-*.service".to_string()])
     }
 
     #[test]
@@ -1157,12 +1210,12 @@ match = { exe_deleted = true }
     }
 
     #[test]
-    fn a_process_with_no_executable_is_protected() {
+    fn a_kernel_thread_is_protected() {
         let mut rs = ruleset();
-        // What a kernel thread looks like: /proc/<pid>/exe does not resolve,
-        // so `RealProc` reports an empty exe. Spec §6 never acts on those, and
-        // pid <= 2 does not cover a kworker.
-        let (r, _) = exec_for(420, "", "", false, true);
+        // A kworker: an ordinary pid, no image, PF_KTHREAD. Spec §6 never
+        // acts on it, and pid <= 2 does not cover it.
+        let (mut r, _) = exec_for(420, "", "", false, true);
+        r.kthread = true;
         assert!(
             !policy().is_protected(420, ""),
             "the pid and unit checks alone do not cover a kworker"
@@ -1174,6 +1227,65 @@ match = { exe_deleted = true }
             .expect("rule hit");
         assert_eq!(hit.outcome, Outcome::Suppressed);
         assert!(!hit.acts());
+    }
+
+    /// Code scanning alert #94: a user process whose image reads empty --
+    /// its main thread exited, so `/proc/<pid>/exe` no longer resolves --
+    /// is no kernel thread, and is acted on like any process.
+    #[test]
+    fn a_user_process_with_no_executable_is_acted_on() {
+        let mut rs = ruleset();
+        let (r, _) = exec_for(420, "", "", false, true);
+        assert!(r.exe.is_empty() && !r.kthread);
+        let d = rs.decide(&r, &policy(), 0);
+        let hit = d
+            .iter()
+            .find(|x| x.rule_id == "any-stdio")
+            .expect("rule hit");
+        assert_eq!(hit.outcome, Outcome::Frozen);
+        assert!(hit.acts());
+    }
+
+    /// Code scanning alert #96: journald is the process found at start,
+    /// never just its pid.
+    #[test]
+    fn journald_is_the_system_units_image_and_its_start() {
+        let journald = |pid: u32, exe: &str, unit: &str, system_unit: bool| Proc {
+            system_unit,
+            ..proc_at(pid, 1, exe, unit)
+        };
+        let mut src = FakeProc::default();
+        // Lower pids that only look like it: any user may name a program
+        // systemd-journald, or run the image outside its unit.
+        src.add(journald(
+            300,
+            "/home/u/systemd-journald",
+            JOURNALD_UNIT,
+            true,
+        ));
+        src.add(journald(301, JOURNALD_EXE, "session-2.scope", true));
+        src.add(journald(302, JOURNALD_EXE, JOURNALD_UNIT, false));
+        assert_eq!(find_journald(&src), None, "none of them is journald");
+        src.add(journald(400, JOURNALD_EXE, JOURNALD_UNIT, true));
+        assert_eq!(find_journald(&src), None, "its start is unreadable: gone");
+        src.starts.insert(400, 5_000);
+        assert_eq!(
+            find_journald(&src),
+            Some(Journald {
+                pid: 400,
+                start_ns: 5_000
+            })
+        );
+    }
+
+    #[test]
+    fn a_forgotten_journald_pid_is_any_process() {
+        let mut p = policy();
+        assert!(p.is_protected(9, ""));
+        p.forget_journald();
+        assert!(!p.is_protected(9, ""));
+        assert_eq!(p.journald(), None);
+        assert_eq!(p.with_never_act_on(vec![]).journald(), None);
     }
 
     #[test]

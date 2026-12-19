@@ -99,6 +99,10 @@ pub struct Resolved {
     /// `unit` is the system manager's own (`proc::system_unit_from_cgroup`): only then
     /// may `never_act_on` exempt it.
     pub system_unit: bool,
+    /// A kernel thread (`Proc::kthread`): never acted on (spec §6). An exec
+    /// is never one's: a kernel thread does not exec, and a user-mode
+    /// helper that does is a user process.
+    pub kthread: bool,
     pub path: String,
     pub managed_home: bool,
     /// Destination of a connect or listen, as `(address, port)`.
@@ -364,6 +368,7 @@ impl Resolved {
         let argv = me.map(|p| p.argv.clone()).unwrap_or_default();
         let unit = me.map(|p| p.unit.clone()).unwrap_or_default();
         let system_unit = me.is_some_and(|p| p.system_unit);
+        let kthread = me.is_some_and(|p| p.kthread);
         let chain = table.ancestors(h.pid);
         let parent_exe = chain.first().map(|p| p.exe.clone()).unwrap_or_default();
         let ancestors: Vec<String> = chain.iter().map(|p| p.exe.clone()).collect();
@@ -537,6 +542,7 @@ impl Resolved {
             ancestor_pids,
             unit,
             system_unit,
+            kthread,
             path,
             managed_home,
             net,
@@ -616,6 +622,7 @@ impl Resolved {
             ancestor_pids: chain.iter().map(|p| p.pid).collect(),
             unit,
             system_unit,
+            kthread: false,
             path: String::new(),
             managed_home: false,
             net: None,
@@ -702,6 +709,7 @@ mod tests {
                 unit: "session-2.scope".to_string(),
                 system_unit: true,
                 cgroup_id: 77,
+                kthread: false,
             });
         }
         let mut t = Table::default();

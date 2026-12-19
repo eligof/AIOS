@@ -4,7 +4,9 @@
 # (user@.service is ordered after it): no user code runs before the binds are made.
 #
 # A failure is reported (journal, `systemctl --failed`, `aios status`) and never blocks
-# the boot or a login: the health check does not count it.
+# the boot: the health check does not count it. It blocks the logins of each user with a
+# path left unbound (/run/aios/home-access.conf, read by pam_access; code scanning alert
+# #95), and every user's but root's if the run never finishes.
 
 [Unit]
 Description=AIOS: managed home paths

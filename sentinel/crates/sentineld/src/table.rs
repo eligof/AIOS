@@ -201,8 +201,8 @@ impl Table {
         self.insert(p);
     }
 
-    /// An exec committed (S5 §3.2): the image, argv and cgroup changed.
-    /// `/proc` answers for the uid, unit and cgroup; a process already gone
+    /// An exec committed (S5 §3.2): the image, argv and cgroup changed, and
+    /// the process is no kernel thread. `/proc` answers for the uid, unit and cgroup; a process already gone
     /// keeps what its fork recorded, and one never seen takes the record's
     /// parent, so even a short-lived program is in the table. `exe` (the
     /// kernel's path, canonicalised; `None` for a memfd or deleted image, or
@@ -253,6 +253,10 @@ impl Table {
         if let Some(pp) = recorded {
             p.ppid = pp;
         }
+        // An exec is a user process's: a kernel thread never execs, and a
+        // user-mode helper forked from a kworker kept its flag in the copy
+        // (code scanning alert #94).
+        p.kthread = false;
         if let Some(exe) = exe {
             p.exe = exe.to_string();
         }
@@ -526,6 +530,7 @@ mod tests {
             unit: "session-2.scope".to_string(),
             system_unit: true,
             cgroup_id: 77,
+            kthread: false,
         }
     }
 

@@ -34,6 +34,15 @@ LUKS = E2E_INSTALL["LUKS_PASSPHRASE"]
 SIGNING = E2E_INSTALL["SIGNING_PASSPHRASE"]
 # The TPM2 PIN test_12 enrolls.
 PIN = "4242"
+# Code scanning alert #95: the pam_access rules aios home bind writes.
+ACCESS = "/run/aios/home-access.conf"
+# chattr +i without e2fsprogs: FS_IOC_GETFLAGS, then FS_IOC_SETFLAGS with FS_IMMUTABLE_FL
+# (perl comes with git).
+SET_IMMUTABLE = (
+    "perl -e 'open(my $f, q(<), $ARGV[0]) or die $!; my $b = pack(q(L), 0);"
+    " ioctl($f, 0x80086601, $b) or die $!;"
+    " ioctl($f, 0x40086602, pack(q(L), unpack(q(L), $b) | 0x10)) or die $!'"
+)
 # How the initrd asks for that PIN at boot. systemd-cryptsetup unlocks through the LUKS2
 # token plugin and says "Please enter LUKS2 token PIN:" (systemd 262); its TPM2 path, and
 # systemd-cryptenroll at enrollment, say "TPM2 PIN".
@@ -419,6 +428,17 @@ def test_03_runtime_state_is_ephemeral_and_declared_state_persists(machine: Mach
         f"cd /home/{USER} && mv .ssh .ssh-moved && mkdir -m 0700 .ssh"
         " && ln -s /etc/nftables.conf .ssh/authorized_keys"
     )
+    # Code scanning alert #95, what runtime root could leave for the next boot: ~/.config
+    # a read-only btrfs subvolume holding a planted autostart entry, whose owner nothing
+    # can set; and ~/.local immutable, so nothing in it can be made or renamed.
+    shell.check(f"umount -R /home/{USER}/.config")
+    shell.check(
+        f"cd /home/{USER} && mv .config .config-e2e && btrfs subvolume create .config"
+        " && mkdir -p .config/autostart && echo '[Desktop Entry]' >.config/autostart/aios-e2e.desktop"
+        f" && chown -R {USER}: .config && btrfs property set .config ro true"
+    )
+    shell.check(f"{SET_IMMUTABLE} /home/{USER}/.local")
+    assert shell.run(f"mkdir /home/{USER}/.local/aios-e2e").rc != 0, "immutable"
 
     shell = machine.reboot()
 
@@ -464,6 +484,51 @@ def test_04_a_planted_symlink_does_not_redirect_the_home_bind(machine: Machine) 
     assert shell.check("sha256sum </etc/nftables.conf") == shell.check(
         "sha256sum </persist/aios/config/files/nftables.conf"
     )
+
+
+def test_04b_a_home_path_that_cant_be_made_the_users_is_repaired(machine: Machine) -> None:
+    """(g) code scanning alert #95: the read-only subvolume planted at ~/.config was renamed
+    aside with its autostart entry and the directory made again, so the managed autostart
+    directory under it is bound; ~/.local's immutable flag was cleared. Both are reported,
+    and nobody's login is refused."""
+    shell = machine.shell
+    assert shell is not None
+    home = f"/home/{USER}"
+    assert shell.check("systemctl show -p Result --value aios-home.service") == "success"
+    assert shell.check(f"btrfs property get {home}/.config.aios-displaced-1 ro") == "ro=true"
+    assert shell.run(f"test -f {home}/.config.aios-displaced-1/autostart/aios-e2e.desktop").rc == 0
+    machine.assert_ro_bind(f"{home}/.config/autostart")
+    assert shell.run(f"test -e {home}/.config/autostart/aios-e2e.desktop").rc == 1
+    journal = shell.check("journalctl -b -u aios-home --no-pager")
+    assert f"displaced {home}/.config (a directory) moved to .config.aios-displaced-1" in journal, journal
+    assert f"cleared the immutable flag on {home}/.local" in journal, journal
+    machine.as_user(f"mkdir {home}/.local/aios-e2e && rmdir {home}/.local/aios-e2e")
+    assert shell.check(f"readlink /etc/security/access.d/aios-home.conf") == ACCESS
+    assert shell.check(f"grep -v '^#' {ACCESS} || true") == ""
+
+
+def test_04c_a_user_with_a_home_path_left_unbound_cannot_log_in(machine: Machine) -> None:
+    """(g) code scanning alert #95: a run of aios home bind that leaves one of the user's
+    paths unbound (its source in /etc/aios/home gone) refuses the user's logins through pam_access: the user
+    manager no longer starts. A run that binds everything lets the user in again."""
+    shell = machine.shell
+    assert shell is not None
+    src = f"/etc/aios/home/{USER}/.zshrc"
+    uid = shell.check(f"id -u {USER}")
+    shell.check(f"mv {src} {src}.e2e")
+    failed = shell.run("aios home bind")
+    assert failed.rc != 0, failed.output
+    assert f"{USER} cannot log in until every managed path is bound" in failed.output, failed.output
+    assert shell.check(f"grep -v '^#' {ACCESS}") == f"-:{USER}:ALL"
+    shell.check(f"systemctl stop user@{uid}.service")
+    refused = shell.run(f"systemctl start user@{uid}.service")
+    assert refused.rc != 0, refused.output
+    assert shell.run(f"systemctl is-active user@{uid}.service").output.strip() != "active"
+
+    shell.check(f"mv {src}.e2e {src}")
+    shell.check("aios home bind")
+    assert shell.check(f"grep -v '^#' {ACCESS} || true") == ""
+    shell.check(f"systemctl start user@{uid}.service")
 
 
 def test_05_sentinel_alerts_on_persistence_and_guards_the_plan(machine: Machine) -> None:

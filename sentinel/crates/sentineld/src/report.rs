@@ -83,9 +83,20 @@ impl Default for SystemSink {
 
 impl SystemSink {
     pub fn new() -> SystemSink {
+        SystemSink::to_journal("/run/systemd/journal/socket")
+    }
+
+    /// The sink, sending to the journal socket at `path`. Non-blocking (code
+    /// scanning alert #97): a datagram socket blocks a send while the
+    /// receiver's queue is full, and journald stopped -- or stopped reading
+    /// -- would hold the event loop, and the daemon's lock, in that send for
+    /// good. A send that would block is dropped; the store and the TTYs still
+    /// have the alert.
+    pub fn to_journal(path: &str) -> SystemSink {
         let journal = std::os::unix::net::UnixDatagram::unbound()
             .ok()
-            .filter(|s| s.connect("/run/systemd/journal/socket").is_ok());
+            .filter(|s| s.set_nonblocking(true).is_ok())
+            .filter(|s| s.connect(path).is_ok());
         SystemSink { journal }
     }
 
@@ -182,6 +193,29 @@ impl Sink for FakeSink {
 
 #[cfg(test)]
 mod tests {
+
+    /// Code scanning alert #97: a journal that reads nothing never holds an
+    /// emit. Each datagram fills its queue until a send would block; it is
+    /// dropped, not waited on.
+    #[test]
+    fn a_journal_that_reads_nothing_never_blocks_an_emit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("socket");
+        let _journal = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut sink = SystemSink::to_journal(path.to_str().unwrap());
+            assert!(sink.journal.is_some(), "connected");
+            let a = alert_at("01J", "x", "low", "alerted");
+            for _ in 0..5_000 {
+                sink.emit(&a);
+            }
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(20))
+            .expect("5000 emits into a full queue returned");
+    }
+
     use super::*;
 
     #[test]

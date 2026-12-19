@@ -8,7 +8,7 @@ use ipnet::IpNet;
 use sentinel_common::event::{Action, EventKind, Mode};
 use sentinel_common::rule::KRule;
 use sentinel_common::wire::KVerdict;
-use sentinel_detect::beacon::{Beacon, BeaconConfig};
+use sentinel_detect::beacon::{Beacon, BeaconConfig, BeaconReason};
 use sentinel_detect::dns_tunnel::{DnsReason, DnsTunnel, DnsTunnelConfig};
 use sentinel_rules::matcher::{compile_all, UserRule};
 use sentinel_rules::model::Rule;
@@ -102,6 +102,19 @@ pub fn find_journald(src: &dyn crate::proc::ProcSource) -> Option<Journald> {
         let start_ns = src.start_boot_ns(pid)?;
         Some(Journald { pid, start_ns })
     })
+}
+
+/// A detector whose table overflowed with live keys (code scanning alerts
+/// #100, #101) says so at this severity, and never acts.
+pub const SATURATED_SEVERITY: &str = "medium";
+
+/// Copy every field of the object `src` into the object `dst`.
+fn merge_json(dst: &mut serde_json::Value, src: &serde_json::Value) {
+    if let (Some(dst), Some(src)) = (dst.as_object_mut(), src.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
 }
 
 /// Which processes are never frozen or killed (spec §6).
@@ -591,7 +604,10 @@ impl Detectors {
         }
     }
 
-    /// Feed one connect to the beacon detector.
+    /// Feed one connect to the beacon detector. A saturation (code scanning
+    /// alert #100) only alerts, at [`SATURATED_SEVERITY`], whatever the
+    /// detector's own action: the process that filled the table may be a
+    /// busy client, not the beacon it pushed out.
     pub fn on_connect(
         &mut self,
         exe: &str,
@@ -603,25 +619,39 @@ impl Detectors {
             return None;
         }
         let hit = self.beacon.observe(exe, dest, port, now_ms)?;
+        let (severity, action, detail) = match hit.reason {
+            BeaconReason::Periodic { count, cov } => (
+                self.beacon_severity.clone(),
+                self.beacon_action,
+                serde_json::json!({ "count": count, "cov": cov }),
+            ),
+            BeaconReason::Saturated { keys } => (
+                SATURATED_SEVERITY.to_string(),
+                Action::Alert,
+                serde_json::json!({ "reason": "saturated", "keys": keys }),
+            ),
+        };
+        let mut event = serde_json::json!({
+            "on": "connect",
+            "detector": "beacon",
+            "dest": hit.dest,
+            "port": hit.port,
+        });
+        merge_json(&mut event, &detail);
         Some(DetectorHit {
             rule_id: "beacon",
-            severity: self.beacon_severity.clone(),
-            action: self.beacon_action,
-            event: serde_json::json!({
-                "on": "connect",
-                "detector": "beacon",
-                "dest": hit.dest,
-                "port": hit.port,
-                "count": hit.count,
-                "cov": hit.cov,
-            }),
+            severity,
+            action,
+            event,
             exe: hit.exe,
         })
     }
 
-    /// Feed one resolved query name to the DNS-tunnel detector.
+    /// Feed one resolved query name to the DNS-tunnel detector. A saturation
+    /// (code scanning alert #101) only alerts, at [`SATURATED_SEVERITY`].
     pub fn on_dns(&mut self, qname: &str, now_ms: u64) -> Option<DetectorHit> {
         let hit = self.dns.observe(qname, now_ms)?;
+        let (mut severity, mut action) = (self.dns_severity.clone(), self.dns_action);
         let reason = match &hit.reason {
             DnsReason::HighEntropy { label, bits } => serde_json::json!({
                 "reason": "entropy", "label": label, "bits": bits
@@ -629,21 +659,21 @@ impl Detectors {
             DnsReason::HighRate { unique } => serde_json::json!({
                 "reason": "rate", "unique": unique
             }),
+            DnsReason::Saturated { domains } => {
+                (severity, action) = (SATURATED_SEVERITY.to_string(), Action::Alert);
+                serde_json::json!({ "reason": "saturated", "domains": domains })
+            }
         };
         let mut event = serde_json::json!({
             "on": "dns",
             "detector": "dns_tunnel",
             "domain": hit.domain,
         });
-        if let (Some(dst), Some(src)) = (event.as_object_mut(), reason.as_object()) {
-            for (k, v) in src {
-                dst.insert(k.clone(), v.clone());
-            }
-        }
+        merge_json(&mut event, &reason);
         Some(DetectorHit {
             rule_id: "dns-tunnel",
-            severity: self.dns_severity.clone(),
-            action: self.dns_action,
+            severity,
+            action,
             // Host-level: the alert names the domain, not a process (§5.4).
             event,
             exe: String::new(),

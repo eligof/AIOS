@@ -29,6 +29,12 @@ pub const F_MODULE_REQUEST: u32 = 1 << 6;
 /// the initial one (S5 §3.1): a fresh mount inside `unshare -Urm`, rootless
 /// podman, flatpak, bwrap.
 pub const F_USERNS_FS: u32 = 1 << 7;
+/// An exec commit's process sees another file tree than PID 1's (code
+/// scanning alert #99): another mount namespace, or a chroot. A path it
+/// names, `/usr/...` included, is not the system's, so its environment's
+/// library names are not taken at their word. Set by the kernel on the
+/// commit; no rule reads it.
+pub const F_FOREIGN_ROOT: u32 = 1 << 8;
 
 // UID (G_UID).
 pub const U_USER: u32 = 1 << 0;

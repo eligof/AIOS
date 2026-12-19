@@ -4,7 +4,8 @@ use std::collections::HashSet;
 
 use sentinel_common::event::EventKind;
 use sentinel_common::facts::{
-    Facts, F_DELETED, F_ENV_LD, F_MEMFD, F_OUTSIDE_USR, F_STDIO_SOCKET, F_USERNS_FS, G_FLAGS,
+    Facts, F_DELETED, F_ENV_LD, F_FOREIGN_ROOT, F_MEMFD, F_OUTSIDE_USR, F_STDIO_SOCKET,
+    F_USERNS_FS, G_FLAGS,
 };
 use sentinel_common::wire::{
     EventHeader, ExecCommit, ExecPayload, FileId, KVerdict, RawEvent, ENV_WINDOW,
@@ -582,7 +583,12 @@ impl Resolved {
         let env = &c.env[..(c.env_len as usize).min(ENV_WINDOW)];
         let libs = crate::proc::ld_libraries(env);
         let incomplete = c.env_incomplete != 0;
-        if incomplete || crate::proc::ld_outside_usr(env) {
+        // Code scanning alert #99: `/usr/...` is the system's `/usr` only to
+        // a process that sees the system's file tree. In a mount namespace of
+        // its own, or a chroot, a user can put any library at such a name
+        // (a bind mount over /usr/lib/x), so every library named counts.
+        let foreign = facts.has(G_FLAGS, F_FOREIGN_ROOT);
+        if incomplete || (foreign && !libs.is_empty()) || crate::proc::ld_outside_usr(env) {
             facts.set(G_FLAGS, F_ENV_LD);
         }
         let fds: Vec<u32> = (0..3).filter(|i| c.stdio_inet & (1 << i) != 0).collect();
@@ -597,6 +603,7 @@ impl Resolved {
             "outside_usr": facts.has(G_FLAGS, F_OUTSIDE_USR),
             "userns_fs": facts.has(G_FLAGS, F_USERNS_FS),
             "env_ld": facts.has(G_FLAGS, F_ENV_LD),
+            "foreign_root": foreign,
             "ld_libraries": libs,
             "env_truncated": incomplete,
             "env_bytes": c.env_total,
@@ -1131,6 +1138,33 @@ mod tests {
         assert_eq!(r.detail["env_truncated"], true);
         assert!(r.facts.has(G_FLAGS, F_ENV_LD));
         assert_eq!(r.detail["env_ld"], true);
+    }
+
+    /// Code scanning alert #99: a process that sees another file tree than
+    /// PID 1's -- its own mount namespace, a chroot -- names no trusted
+    /// library by a `/usr/...` path: a bind mount there can put anything at
+    /// that name. In the system's tree the same name is quiet.
+    #[test]
+    fn a_usr_preload_counts_only_in_the_systems_file_tree() {
+        let (t, src) = fixture();
+        let env = b"LD_PRELOAD=/usr/lib/libgamemodeauto.so.0\0";
+        let c = test_commit(200, "/usr/bin/true", env, false);
+        let r = Resolved::from_commit(&c, &t, &src);
+        assert!(!r.facts.has(G_FLAGS, F_ENV_LD), "the system's /usr");
+        assert_eq!(r.detail["foreign_root"], false);
+
+        let mut c = test_commit(200, "/usr/bin/true", env, false);
+        c.hdr.facts[G_FLAGS] |= F_FOREIGN_ROOT;
+        let r = Resolved::from_commit(&c, &t, &src);
+        assert!(r.facts.has(G_FLAGS, F_ENV_LD), "another file tree's /usr");
+        assert_eq!(r.detail["foreign_root"], true);
+        assert_eq!(r.detail["env_ld"], true);
+
+        // With no library named, a foreign tree alone is nothing.
+        let mut c = test_commit(200, "/usr/bin/true", b"LD_LIBRARY_PATH=/usr/lib\0", false);
+        c.hdr.facts[G_FLAGS] |= F_FOREIGN_ROOT;
+        let r = Resolved::from_commit(&c, &t, &src);
+        assert!(!r.facts.has(G_FLAGS, F_ENV_LD));
     }
 
     #[test]

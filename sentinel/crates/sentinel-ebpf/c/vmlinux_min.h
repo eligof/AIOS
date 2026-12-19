@@ -36,6 +36,7 @@ struct css_set { struct cgroup *dfl_cgrp; };
  * not yet past do_exit's decrement of it. */
 typedef struct { int counter; } atomic_t;
 struct signal_struct { atomic_t live; };
+struct fs_struct;
 struct task_struct {
     int pid; int tgid;
     int exit_code;
@@ -44,6 +45,7 @@ struct task_struct {
     const struct cred *cred;
     struct seccomp seccomp;
     struct nsproxy *nsproxy;
+    struct fs_struct *fs;
     struct mm_struct *mm;
     struct files_struct *files;
     struct hlist_node pid_links[4];
@@ -85,6 +87,8 @@ struct bpf_prog_aux { __u32 id; _Bool kprobe_write_ctx; };
 struct bpf_insn { __u8 code; __u8 regs; __s16 off; __s32 imm; };
 struct bpf_prog { struct bpf_prog_aux *aux; __u32 len; struct bpf_insn insnsi[]; };
 struct path { struct vfsmount *mnt; struct dentry *dentry; };
+/* Code scanning alert #99: a task's root directory (chroot moves it). */
+struct fs_struct { struct path root; };
 struct file { struct inode *f_inode; struct path f_path; unsigned int f_mode; void *private_data; };
 /* S5 §1.2: mnt_id_unique is never reused (6.8); mnt_group_id is the shared
  * peer group, 0 when the mount is not shared. */
@@ -116,7 +120,8 @@ struct sock_common {
     struct in6_addr skc_v6_rcv_saddr;
 };
 struct sock { struct sock_common __sk_common; };
-struct socket { struct sock *sk; };
+/* type: SOCK_STREAM 1, SOCK_DGRAM 2, ... (the bind hook, code scanning alert #102). */
+struct socket { short type; struct sock *sk; };
 /* msg_name: the kernel's copy of the destination a send names, NULL on a
  * connected socket's send. */
 struct msghdr { void *msg_name; };

@@ -7,6 +7,8 @@
 #   2. LD_PRELOAD and LD_AUDIT, each the only entry of its environment
 #      (env -i: the Critic's short environment), raise ld-preload; a library
 #      under /usr, and LD_LIBRARY_PATH alone, do not (S5 §3.2's narrowing).
+#   2b. Code scanning alert #99: the same preload under /usr, from a mount
+#      namespace of its own or a chroot, raises ld-preload.
 #   3. Code scanning alert #85: an LD_PRELOAD after 5000 bytes of padding
 #      still raises ld-preload (the kernel walks the whole environment for
 #      its LD_* entries), and one hidden among more LD_* entries than the
@@ -164,6 +166,22 @@ expect true "LD_PRELOAD outside /usr raises ld-preload" "$(event ld-preload ecm-
 expect true "LD_AUDIT outside /usr raises ld-preload" "$(event ld-preload ecm-audit env_ld)"
 expect none "a preload under /usr is quiet" "$(event ld-preload ecm-usr env_ld)"
 expect none "LD_LIBRARY_PATH alone is quiet" "$(event ld-preload ecm-llp env_ld)"
+
+# 2b. Code scanning alert #99: the same /usr preload from a process that
+#     sees another file tree than PID 1's -- a mount namespace of its own,
+#     where a bind mount can put anything at /usr/lib/libc.so.6, or a
+#     chroot -- raises ld-preload.
+unshare -m env -i LD_PRELOAD=/usr/lib/libc.so.6 /usr/bin/true ecm-ns 2>/dev/null
+mkdir -p $D/root
+mount --bind / $D/root
+chroot $D/root /usr/bin/env -i LD_PRELOAD=/usr/lib/libc.so.6 /usr/bin/true ecm-chroot 2>/dev/null
+umount $D/root
+/usr/bin/true ecm-ns-end
+settle ecm-ns-end
+expect true "a /usr preload in a mount namespace of its own raises ld-preload" "$(event ld-preload ecm-ns env_ld)"
+expect true "it names the foreign root" "$(event ld-preload ecm-ns foreign_root)"
+expect true "so does one in a chroot" "$(event ld-preload ecm-chroot env_ld)"
+expect false "the system's tree is no foreign root" "$(event commit-marker ecm-usr foreign_root)"
 
 # 3. 5000 bytes of padding first, then nine LD_* entries.
 PAD=$(head -c 5000 /dev/zero | tr '\0' A)

@@ -186,6 +186,13 @@ unsafe fn try_process_exec(task: *const c_void, bprm: *const c_void) {
     if (*c).stdio_inet != 0 {
         f.0[G_FLAGS] |= F_STDIO_SOCKET;
     }
+    // Code scanning alert #99: where the dynamic loader will look for an
+    // `LD_*` library, `/usr/...` names the system's `/usr` only under PID
+    // 1's root. Unknown (not configured, or unreadable) counts as foreign.
+    let root = crate::maps::CONFIG.get(0).map(|c| c.root_mnt_id).unwrap_or(0);
+    if shim::task_sees_system_root(task, root) != Some(true) {
+        f.0[G_FLAGS] |= F_FOREIGN_ROOT;
+    }
     e.submit(0);
 }
 
@@ -459,8 +466,51 @@ unsafe fn try_listen(ctx: &LsmContext) -> Result<i32, i32> {
     if a.family == AF_UNIX || is_loopback(&a) {
         return Ok(0);
     }
+    judge_listener(&a)
+}
+
+/// `SOCK_DGRAM`: a UDP (or UDP-Lite) socket.
+const SOCK_DGRAM: u16 = 2;
+
+/// socket_bind, for datagram sockets (code scanning alert #102). UDP never
+/// calls listen(2): a socket bound to an address is open to datagrams from
+/// anywhere the firewall lets them in, so a bind to a non-loopback address
+/// on a port of its choosing is judged and recorded as a listen, by the
+/// same rules. A stream socket is judged at its listen, and a bind to port
+/// 0 -- the kernel picks a free one, as it does at a client's first send --
+/// names no service anyone can reach unasked, and passes.
+#[lsm(hook = "socket_bind")]
+pub fn bind(ctx: LsmContext) -> i32 {
+    match unsafe { try_bind(&ctx) } {
+        Ok(v) => v,
+        Err(v) => v,
+    }
+}
+
+unsafe fn try_bind(ctx: &LsmContext) -> Result<i32, i32> {
+    let ret: i64 = ctx.arg(3);
+    if ret != 0 {
+        return Err(ret as c_int);
+    }
+    let sock: *const c_void = ctx.arg(0);
+    if shim::sock_type(sock) != Some(SOCK_DGRAM) {
+        return Ok(0);
+    }
+    let address: *const c_void = ctx.arg(1);
+    let Some(a) = shim::sockaddr(address) else {
+        return Ok(0);
+    };
+    if (a.family != AF_INET && a.family != AF_INET6) || is_loopback(&a) || a.port_be == 0 {
+        return Ok(0);
+    }
+    judge_listener(&a)
+}
+
+/// The verdict on a listener on `a`, not loopback: a stream socket's listen,
+/// or a datagram socket's bind. Decided before the ring (S5 §2.5).
+#[inline(always)]
+unsafe fn judge_listener(a: &shim::SockAddr) -> Result<i32, i32> {
     let port = u16::from_be(a.port_be);
-    // S5 §2.5: decide before the ring.
     let mut j = facts_kern::judge();
     j.facts.0[G_FLAGS] |= F_LISTEN_NON_LOOPBACK;
     // The bound port, as the connect hook fills the destination's: a `port`
@@ -473,7 +523,7 @@ unsafe fn try_listen(ctx: &LsmContext) -> Result<i32, i32> {
     if let Some(mut e) = emit::reserve() {
         let p = e.as_mut_ptr();
         if facts_kern::fill_header_judged(p, EventKind::Listen as u8, &j) {
-            net_payload(p, &a, port);
+            net_payload(p, a, port);
             crate::engine::record_verdict(p, &v, deny.is_some());
             e.submit(0);
         } else {

@@ -68,6 +68,7 @@ pub struct SockAddr {
 unsafe extern "C" {
     fn shim_sockaddr(address: *const c_void, out: *mut SockAddr) -> i32;
     fn shim_sock_laddr(sock: *const c_void, out: *mut SockAddr) -> i32;
+    fn shim_sock_type(sock: *const c_void, out: *mut u16) -> i32;
     fn shim_msg_dest(msg: *const c_void, out: *mut SockAddr) -> i32;
     fn shim_current_core(task: *const c_void, out: *mut TaskCore) -> i32;
     fn shim_exec_info(bprm: *const c_void, out: *mut ExecInfo) -> i32;
@@ -112,6 +113,7 @@ unsafe extern "C" {
     fn shim_mount_walk_step(w: *mut MountWalk) -> i32;
     fn shim_path_mount_root(path: *const c_void, mnt: *mut *const c_void) -> i32;
     fn shim_current_mnt_ns_inum(task: *const c_void, inum: *mut u32) -> i32;
+    fn shim_task_sees_system_root(task: *const c_void, root_mnt_id: u64) -> i32;
     fn shim_current_exe_file_id(out: *mut FileId) -> i32;
     fn shim_proc_task_knob(file: *const c_void, tgid: *mut u32) -> i32;
     fn shim_perf_target_tgid(event: *const c_void, tgid: *mut u32) -> i32;
@@ -232,6 +234,16 @@ pub unsafe fn msg_dest(msg: *const c_void) -> Result<Option<SockAddr>, ()> {
 }
 
 /// Bound local family/address/big-endian port of a `struct socket*`.
+/// `struct socket`'s type: `SOCK_STREAM` 1, `SOCK_DGRAM` 2, ...
+pub unsafe fn sock_type(sock: *const c_void) -> Option<u16> {
+    let mut t = 0u16;
+    if shim_sock_type(sock, &mut t) == 0 {
+        Some(t)
+    } else {
+        None
+    }
+}
+
 pub unsafe fn sock_laddr(sock: *const c_void) -> Option<SockAddr> {
     let mut o: SockAddr = core::mem::zeroed();
     if shim_sock_laddr(sock, &mut o) == 0 {
@@ -486,6 +498,18 @@ pub unsafe fn current_mnt_ns_inum() -> Option<u32> {
         Some(v)
     } else {
         None
+    }
+}
+
+/// Whether `task` sees the system's file tree: its root directory is the
+/// root of the mount `root_mnt_id` names, PID 1's root -- not a chroot, nor
+/// a mount namespace's copy (code scanning alert #99). `None` when it cannot
+/// be read.
+pub unsafe fn task_sees_system_root(task: *const c_void, root_mnt_id: u64) -> Option<bool> {
+    match shim_task_sees_system_root(task, root_mnt_id) {
+        1 => Some(true),
+        0 => Some(false),
+        _ => None,
     }
 }
 

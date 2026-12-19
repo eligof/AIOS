@@ -32,14 +32,27 @@ impl Default for BeaconConfig {
     }
 }
 
-/// A fired beacon detection.
+/// Why a beacon detection fired.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BeaconReason {
+    /// The key's connects are periodic: `count` of them, with this
+    /// coefficient of variation.
+    Periodic { count: u32, cov: f64 },
+    /// The table is full and a key still inside the window was evicted to
+    /// make room for this one (code scanning alert #100): past `max_keys`
+    /// live keys the detector no longer sees every key's history, so a
+    /// beacon hidden among enough others could go unseen. At most once a
+    /// window.
+    Saturated { keys: usize },
+}
+
+/// A fired beacon detection: the key it names, and why.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BeaconHit {
     pub exe: String,
     pub dest: String,
     pub port: u16,
-    pub count: u32,
-    pub cov: f64,
+    pub reason: BeaconReason,
 }
 
 #[derive(Default)]
@@ -52,6 +65,8 @@ struct KeyState {
 pub struct Beacon {
     cfg: BeaconConfig,
     keys: HashMap<(String, String, u16), KeyState>,
+    /// When a live key was last evicted with a hit ([`BeaconReason::Saturated`]).
+    last_saturated: Option<u64>,
 }
 
 impl Beacon {
@@ -59,17 +74,25 @@ impl Beacon {
         Beacon {
             cfg,
             keys: HashMap::new(),
+            last_saturated: None,
         }
     }
 
-    /// Record one connect. Returns a hit when the key just became a beacon.
+    /// Record one connect. Returns a hit when the key just became a beacon,
+    /// or when making room for it evicted a key still inside the window.
+    ///
+    /// Only a key not tracked yet makes room (code scanning alert #100): one
+    /// that is already here keeps its history, however full the table. It
+    /// used to be evicted first, so 4096 keys visited in turn each lost
+    /// their own history before every connect, and none ever fired.
     pub fn observe(&mut self, exe: &str, dest: &str, port: u16, now_ms: u64) -> Option<BeaconHit> {
-        self.evict_if_needed(now_ms);
+        let key = (exe.to_string(), dest.to_string(), port);
+        let mut saturated = None;
+        if !self.keys.contains_key(&key) {
+            saturated = self.make_room(now_ms);
+        }
         let cfg = self.cfg.clone();
-        let st = self
-            .keys
-            .entry((exe.to_string(), dest.to_string(), port))
-            .or_default();
+        let st = self.keys.entry(key).or_default();
         st.last_seen = now_ms;
         st.times.push_back(now_ms);
         // Bounded twice over: by the window and by the sample cap, so one key
@@ -86,42 +109,66 @@ impl Beacon {
             }
         }
 
+        let saturated_hit = saturated.map(|keys| BeaconHit {
+            exe: exe.to_string(),
+            dest: dest.to_string(),
+            port,
+            reason: BeaconReason::Saturated { keys },
+        });
         if (st.times.len() as u32) < cfg.min_connects {
-            return None;
+            return saturated_hit;
         }
         // The cooldown first: it is the cheap check, and it alone decides
         // nothing fires.
         if let Some(last) = st.last_fired {
             if now_ms.saturating_sub(last) < cfg.refire_ms {
-                return None;
+                return saturated_hit;
             }
         }
         let cov = coefficient_of_variation(st.times.make_contiguous());
         if cov > cfg.max_cov {
-            return None;
+            return saturated_hit;
         }
         st.last_fired = Some(now_ms);
         Some(BeaconHit {
             exe: exe.to_string(),
             dest: dest.to_string(),
             port,
-            count: st.times.len() as u32,
-            cov,
+            reason: BeaconReason::Periodic {
+                count: st.times.len() as u32,
+                cov,
+            },
         })
     }
 
-    fn evict_if_needed(&mut self, _now_ms: u64) {
+    /// Below `max_keys`, nothing. At it, evict the least recently seen key,
+    /// and return how many keys there are if that one was still inside the
+    /// window and no saturation was reported within the last window.
+    fn make_room(&mut self, now_ms: u64) -> Option<usize> {
         if self.keys.len() < self.cfg.max_keys {
-            return;
+            return None;
         }
-        if let Some(k) = self
+        let (k, last_seen) = self
             .keys
             .iter()
             .min_by_key(|(_, s)| s.last_seen)
-            .map(|(k, _)| k.clone())
-        {
-            self.keys.remove(&k);
+            .map(|(k, s)| (k.clone(), s.last_seen))?;
+        self.keys.remove(&k);
+        let live = now_ms.saturating_sub(last_seen) <= self.cfg.window_ms;
+        let quiet = !matches!(self.last_saturated,
+            Some(t) if now_ms.saturating_sub(t) < self.cfg.window_ms);
+        if live && quiet {
+            self.last_saturated = Some(now_ms);
+            return Some(self.keys.len() + 1);
         }
+        None
+    }
+
+    /// How many connects of a key the statistics hold right now.
+    pub fn samples(&self, exe: &str, dest: &str, port: u16) -> usize {
+        self.keys
+            .get(&(exe.to_string(), dest.to_string(), port))
+            .map_or(0, |s| s.times.len())
     }
 }
 

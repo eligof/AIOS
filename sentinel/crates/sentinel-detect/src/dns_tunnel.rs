@@ -31,8 +31,21 @@ impl Default for DnsTunnelConfig {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum DnsReason {
-    HighEntropy { label: String, bits: f64 },
-    HighRate { unique: u32 },
+    HighEntropy {
+        label: String,
+        bits: f64,
+    },
+    HighRate {
+        unique: u32,
+    },
+    /// The table is full and a domain queried within the last minute was
+    /// evicted to make room for this one (code scanning alert #101): past
+    /// `max_keys` live domains the rate count no longer sees every domain,
+    /// so a tunnel spread over enough of them could go unseen. At most once
+    /// per `refire_ms`.
+    Saturated {
+        domains: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -58,6 +71,8 @@ pub struct DnsTunnel {
     domains: HashMap<String, DomainState>,
     /// Keyed per process, so no one can choose names that collide.
     hasher: RandomState,
+    /// When a live domain was last evicted with a hit ([`DnsReason::Saturated`]).
+    last_saturated: Option<u64>,
 }
 
 impl DnsTunnel {
@@ -66,11 +81,18 @@ impl DnsTunnel {
             cfg,
             domains: HashMap::new(),
             hasher: RandomState::new(),
+            last_saturated: None,
         }
     }
 
     /// Record one resolved query name. Returns a hit when the domain just
-    /// crossed a threshold.
+    /// crossed a threshold, or when making room for it evicted a domain
+    /// queried within the last minute.
+    ///
+    /// Only a domain not tracked yet makes room (code scanning alert #101):
+    /// one that is already here keeps its count, however full the table. It
+    /// used to be evicted first, so 4096 domains queried in turn each lost
+    /// their own count before every query, and none reached the rate.
     pub fn observe(&mut self, qname: &str, now_ms: u64) -> Option<DnsHit> {
         let qname = qname.trim_end_matches('.').to_ascii_lowercase();
         let registered = psl::domain_str(&qname)?.to_string();
@@ -80,7 +102,10 @@ impl DnsTunnel {
             .map(|s| s.trim_end_matches('.'))
             .unwrap_or("");
 
-        self.evict_if_needed();
+        let mut saturated = None;
+        if !self.domains.contains_key(&registered) {
+            saturated = self.make_room(now_ms);
+        }
         let cfg = self.cfg.clone();
         let key = (!sub.is_empty()).then(|| self.hasher.hash_one(sub));
         let st = self.domains.entry(registered.clone()).or_default();
@@ -98,8 +123,12 @@ impl DnsTunnel {
             }
         }
 
+        let saturated_hit = saturated.map(|domains| DnsHit {
+            domain: registered.clone(),
+            reason: DnsReason::Saturated { domains },
+        });
         if Self::refiring(st, now_ms, cfg.refire_ms) {
-            return None;
+            return saturated_hit;
         }
 
         // entropy trigger on any long label
@@ -129,7 +158,7 @@ impl DnsTunnel {
             });
         }
 
-        None
+        saturated_hit
     }
 
     /// How many subdomains of `domain` the rate count holds right now.
@@ -141,18 +170,28 @@ impl DnsTunnel {
         matches!(st.last_fired, Some(last) if now_ms.saturating_sub(last) < refire_ms)
     }
 
-    fn evict_if_needed(&mut self) {
+    /// Below `max_keys`, nothing. At it, evict the least recently queried
+    /// domain, and return how many domains there are if that one was queried
+    /// within the rate window and no saturation was reported within
+    /// `refire_ms`.
+    fn make_room(&mut self, now_ms: u64) -> Option<usize> {
         if self.domains.len() < self.cfg.max_keys {
-            return;
+            return None;
         }
-        if let Some(k) = self
+        let (k, last_seen) = self
             .domains
             .iter()
             .min_by_key(|(_, s)| s.last_seen)
-            .map(|(k, _)| k.clone())
-        {
-            self.domains.remove(&k);
+            .map(|(k, s)| (k.clone(), s.last_seen))?;
+        self.domains.remove(&k);
+        let live = now_ms.saturating_sub(last_seen) <= RATE_WINDOW_MS;
+        let quiet = !matches!(self.last_saturated,
+            Some(t) if now_ms.saturating_sub(t) < self.cfg.refire_ms);
+        if live && quiet {
+            self.last_saturated = Some(now_ms);
+            return Some(self.domains.len() + 1);
         }
+        None
     }
 }
 

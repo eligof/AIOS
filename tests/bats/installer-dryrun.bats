@@ -245,6 +245,31 @@ golden_auto() {
     [[ "$out" == *"rebooting into AIOS"*"DRYRUN systemctl reboot"* ]]
 }
 
+@test "a TPM that cannot load RSA 3072 gets an EC P-384 PCR policy key, one that loads neither no binding" {
+    # Code scanning alert #88: never RSA 2048.
+    export AIOS_TPM_DEVICE="$T/tpmrm0"
+    : >"$AIOS_TPM_DEVICE"
+    ln -s "$BATS_TEST_DIRNAME/fakes/installer" "$T/bin/tpm2_testparms"
+    echo ecc384 >"$FAKE_SYS/tpm2-algs"
+    ec='openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -pkeyopt ec_param_enc:named_curve -out /run/aios-install/keys/pcr/tpm2-pcr-private-key.pem'
+
+    install_dry --config "$T/install.conf"
+
+    [ "$status" -eq 0 ]
+    diff <(golden | sed "s|^openssl genpkey -algorithm RSA .*|$ec|") - <<<"$DRY"
+    [[ "$LOG" == *"the PCR policy key is EC P-384"* ]]
+    [[ "$LOG" == *"bind the disk to the TPM: run0 aios tpm enroll"* ]]
+
+    : >"$FAKE_SYS/tpm2-algs"
+    install_dry --config "$T/install.conf"
+
+    [ "$status" -eq 0 ]
+    diff <(golden) - <<<"$DRY"
+    [[ "$LOG" == *"this TPM can load neither an RSA 3072 nor an EC P-384 key: the PCR policy key is RSA 3072"* ]]
+    [[ "$LOG" == *"TPM can load neither an RSA 3072 nor an EC P-384 key: the disk unlocks with its passphrase only"* ]]
+    [[ "$LOG" != *"run0 aios tpm enroll"* ]]
+}
+
 @test "dry-run mode only runs read-only queries" {
     install_dry --config "$T/install.conf"
 

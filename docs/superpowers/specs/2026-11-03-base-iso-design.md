@@ -526,7 +526,7 @@ The renderer adds `lockdown=integrity` when `kernel.lockdown = "integrity"`, and
 7. Mount the ESP at `/efi` on the live system, where the installed system mounts it too.
 8. Secure Boot keys, in a tmpfs (tracked) at `/run/aios-install/keys`:
    - Bind its `sbctl/` to the live system's `/var/lib/sbctl` (tracked), then `sbctl create-keys`.
-   - The PCR policy key pair: `openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072` (2048 when the machine's TPM cannot load a 3072-bit key; code scanning alert #84) into `pcr/tpm2-pcr-private-key.pem`, `openssl pkey -pubout` into `pcr/tpm2-pcr-public-key.pem`.
+   - The PCR policy key pair: `openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072` into `pcr/tpm2-pcr-private-key.pem`, `openssl pkey -pubout` into `pcr/tpm2-pcr-public-key.pem`. On a machine whose TPM cannot load RSA 3072, `-algorithm EC -pkeyopt ec_paramgen_curve:P-384 -pkeyopt ec_param_enc:named_curve` instead; on one that can load neither, RSA 3072 all the same, and the disk is not bound to that TPM. Never RSA 2048 (code scanning alerts #84 and #88; verified boot spec 2026-12-18 §3.5).
    - Then `aios bootstrap` (step 9) can sign.
 9. `aios bootstrap --target /mnt/aios-top --esp /efi --manifest /mnt/aios-top/@persist/aios/config/manifest.toml --luks-uuid <uuid> --keys /run/aios-install/keys`.
    - It takes `--luks-uuid` (from `cryptsetup luksUUID`). Its pacstrap verifies with, and copies, the live keyring. So step 1 checks that this keyring trusts exactly the CachyOS keys and the aios-local key pinned in `installer/lib/keys.sh`, which `make keys` (part of `make iso`) generates from the build host's keyring and `build/keyring/aios-trusted`.

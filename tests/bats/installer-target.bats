@@ -177,24 +177,36 @@ allow id 046d:c52b serial "" name "USB Receiver" with-interface { 03:01:01 03:01
     [ "$(loader_conf)" = "$(printf '%b' "$rust")" ]
 }
 
-@test "the PCR policy key is RSA 3072 unless this machine's TPM cannot load one" {
-    # Code scanning alert #84: RSA 2048 is below CNSA 1.0's 3072, but TPM 2.0 requires
-    # 2048 only, and the TPM loads the key at every unlock.
+@test "the PCR policy key is RSA 3072, else EC P-384, as this machine's TPM can load; never RSA 2048" {
+    # Code scanning alerts #84 and #88: RSA 2048, all TPM 2.0 requires, is below CNSA 1.0's
+    # 3072, and the TPM loads the key at every unlock. No TPM yet: RSA 3072, unasked.
     export AIOS_TPM_DEVICE="$BATS_TEST_TMPDIR/tpmrm0"
-    run --separate-stderr pcr_key_bits
-    [ "$status" -eq 0 ] && [ "$output" = 3072 ] && [ -z "$stderr" ]
+    ln -s "$BATS_TEST_DIRNAME/fakes/installer" "$BIN/tpm2_testparms"
+    run --separate-stderr pcr_key_type
+    [ "$status" -eq 0 ] && [ "$output" = rsa3072 ] && [ -z "$stderr" ]
+    [ ! -s "$CALLS" ]
 
     : >"$AIOS_TPM_DEVICE"
-    printf '#!/bin/sh\necho "$*" >>"%s"\n[ "$FAKE_TESTPARMS" = ok ]\n' "$BATS_TEST_TMPDIR/tp" \
-        >"$BIN/tpm2_testparms"
-    chmod +x "$BIN/tpm2_testparms"
-    FAKE_TESTPARMS=ok run --separate-stderr pcr_key_bits
-    [ "$output" = 3072 ] && [ -z "$stderr" ]
-    [ "$(cat "$BATS_TEST_TMPDIR/tp")" = "-T device:$AIOS_TPM_DEVICE rsa3072" ]
+    printf '%s\n' rsa3072 ecc384 >"$FAKE_SYS/tpm2-algs"
+    run --separate-stderr pcr_key_type
+    [ "$status" -eq 0 ] && [ "$output" = rsa3072 ] && [ -z "$stderr" ]
+    [ "$(cat "$CALLS")" = "tpm2_testparms -T device:$AIOS_TPM_DEVICE rsa3072" ]
 
-    FAKE_TESTPARMS=no run --separate-stderr pcr_key_bits
-    [ "$status" -eq 0 ] && [ "$output" = 2048 ]
-    [ "$stderr" = "aios-install: this TPM cannot load an RSA 3072 key: the PCR policy key is RSA 2048" ]
+    : >"$CALLS"
+    echo ecc384 >"$FAKE_SYS/tpm2-algs"
+    run --separate-stderr pcr_key_type
+    [ "$status" -eq 0 ] && [ "$output" = ecc384 ]
+    [ "$stderr" = "aios-install: this TPM cannot load an RSA 3072 key: the PCR policy key is EC P-384" ]
+    diff - "$CALLS" <<EOF
+tpm2_testparms -T device:$AIOS_TPM_DEVICE rsa3072
+tpm2_testparms -T device:$AIOS_TPM_DEVICE ecc384
+EOF
+
+    # Neither: an RSA 3072 key all the same, and no TPM binding.
+    : >"$FAKE_SYS/tpm2-algs"
+    run --separate-stderr pcr_key_type
+    [ "$status" -eq 0 ] && [ "$output" = none ]
+    [ "$stderr" = "aios-install: this TPM can load neither an RSA 3072 nor an EC P-384 key: the PCR policy key is RSA 3072, aios tpm enroll will refuse this TPM, and the disk unlocks with its passphrase only" ]
 }
 
 @test "Setup Mode is read from sbctl status --json" {

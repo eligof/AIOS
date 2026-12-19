@@ -509,11 +509,11 @@ def test_04b_a_home_path_that_cant_be_made_the_users_is_repaired(machine: Machin
 
 def test_04c_a_user_with_a_home_path_left_unbound_cannot_log_in(machine: Machine) -> None:
     """(g) code scanning alert #95: a run of aios home bind that leaves one of the user's
-    paths unbound (its source gone) refuses the user's logins through pam_access: the user
+    paths unbound (its source in /etc/aios/home gone) refuses the user's logins through pam_access: the user
     manager no longer starts. A run that binds everything lets the user in again."""
     shell = machine.shell
     assert shell is not None
-    src = f"/etc/aios/home/{USER}/zshrc"
+    src = f"/etc/aios/home/{USER}/.zshrc"
     uid = shell.check(f"id -u {USER}")
     shell.check(f"mv {src} {src}.e2e")
     failed = shell.run("aios home bind")

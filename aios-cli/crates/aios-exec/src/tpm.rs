@@ -186,7 +186,7 @@ fn base64(text: &str) -> Option<Vec<u8>> {
             bits &= (1 << pending) - 1;
         }
     }
-    (symbols % 4 == 0 && padding <= 2).then_some(bytes)
+    (symbols.is_multiple_of(4) && padding <= 2).then_some(bytes)
 }
 
 /// The parameters of a key the TPM is asked to load (`TPMT_PUBLIC_PARMS`), for the two

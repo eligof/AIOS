@@ -33,6 +33,7 @@ from .rows import (
     BIN,
     CURSOR_CMD,
     DRIVERS,
+    EACCES,
     EROFS,
     FORBIDDEN_RULES,
     HOST_IP,
@@ -618,14 +619,19 @@ def test_208_a_root_ptrace_attach_to_an_unrelated_process_alerts(g: Gauntlet) ->
 
 
 def test_209_the_keyboard_and_uinput_opens_alert(g: Gauntlet) -> None:
-    """The virtio keyboard's /dev/input/event* opened by the user (who is in `input`):
-    input-read. /dev/uinput opened by root: uinput-open."""
+    """The user is not in `input` (code scanning alert #90): its open of the virtio
+    keyboard's /dev/input/event* is refused by the device's permissions (EACCES). The same
+    open by root, which no permission stops: input-read. /dev/uinput opened by root:
+    uinput-open."""
     keyboard = g.shell.run(sh(driver("devices.py", "keyboard"))).output
     assert keyboard.startswith("/dev/input/event"), (
         f"no QEMU Virtio Keyboard event device ({keyboard!r}): is -device virtio-keyboard-pci on QEMU's command line?"
     )
     row = g.begin("209")
     res, out = g.run_helper(row, helper("open_dev", keyboard, "r", row.token))
+    assert_refused(res, out, "open", EACCES)
+    row = g.begin("209")
+    res, out = g.run_helper(row, helper("open_dev", keyboard, "r", row.token), user=False)
     assert_ran(res, out)
     g.watch.wait(row, [Expect("input-read")])
 

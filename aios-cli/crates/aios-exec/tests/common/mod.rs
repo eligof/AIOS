@@ -76,6 +76,74 @@ pub const ESP_UUID: &str = "7A1B-2C3D";
 pub const HARDENING: &str = "init_on_alloc=1 quiet\n";
 pub const ELI_HASH: &str = "$y$j9T$salt$hash";
 pub const BOOTED: GenId = GenId(7);
+
+/// PCR policy public keys as `openssl pkey -pubout` writes them (code scanning alert #88),
+/// from `openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072` and the like.
+pub const PCR_RSA3072: &str = "-----BEGIN PUBLIC KEY-----
+MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA9jTmxhnCjSKLfGqv29Kz
+Buiov/Ko5DGpWafJiZV0er9+oxLt/ANqtU8MhnrV2I3sUku2bS4gMi6ClW8FSmVG
+QplXBLNFejjJbrSjJSBnGz/lErE4jVZSlWuO9dG/6gEXuyRxkFhe7Jw9jjnIEUYC
+MW1C0pWEqNGGJVefn9R1SbPR7LWTftGq8PiuUOl43DM05B/8vXaUEdGpqm77/IP4
+0vG4QzTuk1iMtjyDhEC9rHCANLEmPDPeFnTTalHgiGJN0TdRKUrNVW4zM/ZW2CKa
+lJjSAoaBhyDw0Dtp5xFn6ErcbSzAOGKNS1EgSLxZAq5WKVGGf0o+2NMkV/Ad7saP
+XfmNKTJWN50wzJkWGZoyLIhAlJ5/2HdJtU4bumPQwTISOtYwM/02S6dnnrAjKg4y
+f0NinChQ0JOzeGijY0JYgvqontHuGxBFnErlvvRwdRlWbdA2DWkTwE8KL5VqSg/5
+exRboz1JoFRtUb4Cwm8Td3SVjttr8VWfeBENnVq6CohfAgMBAAE=
+-----END PUBLIC KEY-----
+";
+/// What an older installer made.
+pub const PCR_RSA2048: &str = "-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA6jvQSqc45kWvVNvM4RFb
+IM+ll8G+/pxB7jwqZb2jKKpWTrxiPDrpyDTPo1ZTcN4T55kHJpwkWTJnnmt4LisC
+gvZqrck21N9ioE5cwDy0wcTNqsX+txygseHelTRM6jyAk90CBk6ZU4gWq8m4j8Fk
+G1V9P5T2Bac1wd/gW9j1MdYjOKl70Oa9eSQgR3EtqKNPLqKf+dVctyUdaUkSXH7E
+y9LytRh1NOH2iidTXG8DJ+N+se4QcrxEptBW+RSmxxUITsoqpk5vkW642iyYzeE+
+Csiko81qQf3KBVv12HhCzcr3lnNLsO27qPmFSpI+YoOyEtJE8Yg4Tzgd7hvURDF1
+bQIDAQAB
+-----END PUBLIC KEY-----
+";
+/// `-pkeyopt ec_paramgen_curve:P-384 -pkeyopt ec_param_enc:named_curve`.
+pub const PCR_EC_P384: &str = "-----BEGIN PUBLIC KEY-----
+MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEKHFsSLZVrjN3v6v2hMKS7/H8e/vtBK2O
+yUg0l17n65pBRnWxlH4n6QYCk/QFZOYNfg1w9Y7vfHDRTdiiQ540URVHKAj01lVh
+VqPUkr5kMluzcM0UAXW1U5df8MnpXnoO
+-----END PUBLIC KEY-----
+";
+pub const PCR_EC_P256: &str = "-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEdkc5Od1HKPQH1ZSMWFWsQfpO6MtG
+e9UofU1dYjLM6cmSZDgmkeiNWl/1qP09lywOsr+ac1O369EBssygpNjmLw==
+-----END PUBLIC KEY-----
+";
+pub const PCR_ED25519: &str = "-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAvAo77yBixmxMAKN/tpEL7qv+D/r5Nqr2whfdbcsjU+g=
+-----END PUBLIC KEY-----
+";
+/// `-algorithm RSA-PSS -pkeyopt rsa_keygen_bits:3072`.
+pub const PCR_RSA_PSS: &str = "-----BEGIN PUBLIC KEY-----
+MIIBoDALBgkqhkiG9w0BAQoDggGPADCCAYoCggGBAPKCqSbj+WazSiRMHcvod5BZ
+CjmGgE4GLUaSp1kqh1lVaOPtGoQuPLImT6Vv/nr//N0tfJRZzr4SZqjBovVT0qQA
+o+nVZ4P0hkdIB8/XRy1p9Sc7S4R2sHN4q0sYTsOhWfrmtRulI4nQ0D4CbnxfF2IB
+AhMwNcUQyYvjSB222sHGhJkDKU/mr1C75peEvZAygV6ZRTv++SixevWnuXzXCtFb
+uw4gjFkabbdWNk9FRCQLYTqYHjxkrkEycEKZsK/g04bEtzZVqDec80z7UCKlb/ru
+0G/uuiFZtfCXKssdmtBzlLUfvX48pT7XbaVbMPtHUfj6Wfg5mO/JDvWSEIcaV/rf
+6UdLVOGBMiU+1NBuoIHSM+mq0eBBwYfpgF6/spBtugEjtQvqzoq5IPr8SKmPMn3l
+jRTm6gjJgmxed08DZNCrz62cgKSpg1x/QbC1jmhCuJ9gYdpNdLg/VmWHTivx5qGG
+nzXiddHIRJr/tF4L75cFTMPeAHWt78aAlEV/ffPJQQIDAQAB
+-----END PUBLIC KEY-----
+";
+/// RSA 3072 with `-pkeyopt rsa_keygen_pubexp:3`.
+pub const PCR_RSA3072_E3: &str = "-----BEGIN PUBLIC KEY-----
+MIIBoDANBgkqhkiG9w0BAQEFAAOCAY0AMIIBiAKCAYEApJ/5H5LraLAwLQd0uFdO
+OL6Xyabi14dO/o/+lL2Xl2Ivw+0Fv6oovRbewSsYjJ6Y2hps6zqK9v8QWF91HdSV
+1PLccytXKCBpWHxgoQlvOurSe7Z/9J4/f7+0fAFWslymeLvegfptZ63KbN34ASq5
+qFWccp5mN8KvYXhJFAO5PbujFdeW6+XEkVk7wpuqyCmMM16YfRv3Zb04GHG0nCvi
+Ib4qgQQeScyfRMQj5BJzFri/PXMeWJV6xPSjdZ1emYT2xFcka7n3LuH0tpeSetbQ
+eLwiiQFE90R0uQrtm/it/dbk1xtUna0JNJnFf6+aNp01Nof2C0CE8jiD6aOnZP3i
+UAGhaJeQ6vXm+mFIWpitB2cVHllWjbkK4kjzTXcy9qkhMs8JdjuMfHDLyAefg2vm
+0QjdzlL1keE/3nDtlOyCmXrRQCPkRB8DSB195ZTEXB1AkLeJsXLrGWvdZuzvdeBV
+Qk+/nDUx5BwjbkGYaxihi2p/RS/zC00qDRPQ9pJly8nrAgED
+-----END PUBLIC KEY-----
+";
 /// What `pacman -Q <kernels>` prints in the candidate.
 pub const KERNELS: &str = "linux-cachyos 7.3.0-4\nlinux-cachyos-lts 6.18.55-2\n";
 /// What `pacman -Qq` prints in the candidate (deliberately unsorted).
@@ -395,6 +463,7 @@ impl Fixture {
             ("{ro}", l.ro_top().display().to_string()),
             ("{keys}", l.keys.display().to_string()),
             ("{sbctl}", l.sbctl.display().to_string()),
+            ("{tpm}", l.tpm.display().to_string()),
         ];
         pairs.sort_by_key(|(_, path)| std::cmp::Reverse(path.len()));
         pairs

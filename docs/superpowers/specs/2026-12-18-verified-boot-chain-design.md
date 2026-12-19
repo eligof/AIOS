@@ -230,6 +230,28 @@ fails, so no `aios-base` ever ships without the key.
 - **Downgrade:** older UKIs signed with the same `db` key but without a PCR signature
   can no longer unseal.
 - The public key is read from the keystore, not from a root-writable copy.
+- **The key and the TPM are checked first** (code scanning alert #88). The TPM loads the
+  public key at every unlock, and a key it cannot load would leave the disk unlocking with
+  its passphrase only, with no word of why.
+  - **The key:** `aios-exec/src/tpm.rs` reads the PEM `SubjectPublicKeyInfo` (base64 and
+    DER, no tool). Accepted: RSA of at least 3072 bits with exponent 65537, or EC on
+    P-384 (`1.3.132.0.34`). Anything else is refused before the TPM is asked: another
+    curve, another exponent, RSA-PSS, Ed25519, or a file that is no PEM public key. A
+    system installed before can have an RSA 2048 key (any install before alert #84, and
+    one whose TPM could not load RSA 3072 before alert #88): it is refused as too weak,
+    and since aios has no key rotation, the message says to reinstall. A TPM2 slot
+    enrolled before with that key stays.
+  - **The TPM:** `TPM2_TestParms` goes to `/dev/tpmrm0` (`Layout::tpm`, `AIOS_TPM` in
+    test builds) through `CommandRunner::tpm_transmit`: one write of the command, one
+    read of the response. The installed system has tpm2-tss but no tpm2-tools. The
+    command, big-endian: tag `0x8001`, size (u32), code `0x0000018A`, then
+    `TPMT_PUBLIC_PARMS` with no symmetric algorithm and no scheme (`0x0010` each), as
+    systemd describes the key when it loads it. RSA: `0x0001`, `0x0010`, `0x0010`, the
+    modulus size in bits (u16), exponent `0` (65537). EC: `0x0023`, `0x0010`, `0x0010`,
+    curve `0x0004` (P-384), kdf `0x0010`. Response code 0 means it can load such a key;
+    any other refuses enrollment, and so does a TPM that cannot be opened or answers
+    with something that is not a response. The fake runner records the exchange as
+    `tpm DEVICE <hex>` and answers with the response in hex.
 
 ### 3.5 Installer
 
@@ -258,6 +280,9 @@ fails, so no `aios-base` ever ships without the key.
   - Bootstrap with `--keys`.
   - The golden UKI commands carry the PCR flags.
   - The cryptenroll arguments.
+  - The PCR key checks (code scanning alert #88): each kind of key refused or accepted,
+    the `TPM2_TestParms` bytes for RSA 3072 and EC P-384, a TPM that cannot load the
+    key, and one that does not answer.
 - **bats:**
   - The installer's new step order in `--dry-run`.
   - The passphrase checks (missing, equal to the LUKS one).

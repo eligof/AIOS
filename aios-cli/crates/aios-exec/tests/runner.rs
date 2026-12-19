@@ -262,6 +262,46 @@ fn the_real_runner_fsyncs_a_directory() {
     );
 }
 
+#[test]
+fn the_fake_records_tpm_io_as_a_tpm_call_answered_in_hex() {
+    let tpm = std::path::Path::new("/dev/tpmrm0");
+    let mut fake = FakeRunner::new();
+    fake.respond(&["tpm"], Output::ok("80010000000A00000000\n"));
+    let response = fake.tpm_transmit(tpm, &[0x80, 0x01, 0xab]).unwrap();
+    assert_eq!(response, [0x80, 0x01, 0, 0, 0, 0x0a, 0, 0, 0, 0]);
+    assert_eq!(fake.calls(), ["tpm /dev/tpmrm0 8001ab"]);
+    fake.respond(&["tpm"], Output::ok("+8"));
+    let err = fake.tpm_transmit(tpm, &[]).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "/dev/tpmrm0: the scripted response is not hex"
+    );
+    fake.fail_on(&["tpm"]);
+    let err = fake.tpm_transmit(tpm, &[]).unwrap_err();
+    assert_eq!(err.to_string(), "/dev/tpmrm0: injected failure");
+}
+
+/// A FIFO opened read-write gives back what was written to it: one write, then one read,
+/// like a TPM device and its response.
+#[test]
+fn the_real_runner_writes_a_tpm_command_and_reads_the_response() {
+    use rustix::fs::{mknodat, FileType, Mode, CWD};
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("tpmrm0");
+    mknodat(CWD, &fifo, FileType::Fifo, Mode::RUSR | Mode::WUSR, 0).unwrap();
+    let command = [0x80, 0x01, 0, 0, 0, 0x0a, 0, 0, 0x01, 0x8a];
+    assert_eq!(RealRunner.tpm_transmit(&fifo, &command).unwrap(), command);
+    let missing = dir.path().join("missing");
+    let err = RealRunner.tpm_transmit(&missing, &command).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "{}: No such file or directory (os error 2)",
+            missing.display()
+        )
+    );
+}
+
 fn touch_marker(argv: &[&str]) {
     fs::write(argv[1], "ran").unwrap();
 }

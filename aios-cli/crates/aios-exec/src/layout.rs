@@ -53,6 +53,9 @@ pub struct Layout {
     /// sbctl's directory, where the unlocked keys are bound for `sbctl sign` and
     /// `sbctl enroll-keys`. `AIOS_SBCTL`, default `/var/lib/sbctl`.
     pub sbctl: PathBuf,
+    /// The TPM, through the kernel's resource manager: `aios tpm enroll` asks it whether it
+    /// can load the PCR policy key. `AIOS_TPM`, default `/dev/tpmrm0`.
+    pub tpm: PathBuf,
 }
 
 impl Layout {
@@ -79,6 +82,7 @@ impl Layout {
             keystore: path("AIOS_KEYSTORE", "/persist/aios/keys/signing.luks"),
             keys: path("AIOS_KEYS", "/run/aios/keys"),
             sbctl: path("AIOS_SBCTL", "/var/lib/sbctl"),
+            tpm: path("AIOS_TPM", "/dev/tpmrm0"),
         }
     }
 
@@ -104,6 +108,7 @@ impl Layout {
             keystore: root.join("keystore"),
             keys: root.join("keys"),
             sbctl: root.join("sbctl"),
+            tpm: root.join("tpmrm0"),
         }
     }
 

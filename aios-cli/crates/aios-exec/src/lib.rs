@@ -15,6 +15,7 @@ mod probe;
 mod runner;
 mod steps;
 mod sys;
+pub mod tpm;
 mod trust;
 
 pub use apply::{apply, ApplyCtx, ApplyOutcome, Mode};

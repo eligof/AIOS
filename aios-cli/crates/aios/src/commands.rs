@@ -189,14 +189,15 @@ fn secureboot_enroll(cx: &Context) -> Result<(), Failure> {
     Ok(())
 }
 
-/// `aios tpm enroll`: bound to PCR 7 and the PCR 11 policy of the keystore's PCR key.
+/// `aios tpm enroll`: bound to PCR 7 and the PCR 11 policy of the keystore's PCR key, once
+/// that key is strong enough and this machine's TPM can load it.
 fn tpm_enroll(cx: &Context) -> Result<(), Failure> {
     let _lock = cx.lock(true)?;
     let device = ops::tpm_target(cx.runner(), &cx.layout)?;
     let keys = unlock(cx)?;
     println!(
         "{}",
-        ops::tpm_enroll(cx.runner(), &device, &keys.pcr_public())?
+        ops::tpm_enroll(cx.runner(), &cx.layout, &device, &keys.pcr_public())?
     );
     Ok(())
 }

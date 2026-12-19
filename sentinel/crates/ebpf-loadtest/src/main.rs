@@ -708,7 +708,7 @@ fn commit_json(c: &sentinel_common::wire::ExecCommit) -> String {
     header_json(
         &c.hdr,
         &format!(
-            ",\"exe\":\"{}\",\"argv\":\"{}\",\"fs\":\"{}:{}:{}\",\"ino\":{},\"env_len\":{},\"env_total\":{},\"env_ld_preload\":{},\"env_ld_audit\":{},\"stdio_inet\":{},\"flags_stdio_socket\":{}",
+            ",\"exe\":\"{}\",\"argv\":\"{}\",\"fs\":\"{}:{}:{}\",\"ino\":{},\"env_len\":{},\"env_total\":{},\"env_incomplete\":{},\"env_ld_preload\":{},\"env_ld_audit\":{},\"stdio_inet\":{},\"flags_stdio_socket\":{}",
             exe,
             argv,
             c.exe_id.kind,
@@ -717,6 +717,7 @@ fn commit_json(c: &sentinel_common::wire::ExecCommit) -> String {
             c.exe_id.ino,
             c.env_len,
             c.env_total,
+            c.env_incomplete != 0,
             has(b"LD_PRELOAD="),
             has(b"LD_AUDIT="),
             c.stdio_inet,

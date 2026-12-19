@@ -3719,7 +3719,8 @@ match = { managed_home = true }
         let tmp = tempfile::tempdir().unwrap();
         let (mut d, mut k) = daemon(tmp.path());
         let mut c = commit_event(200);
-        c.env_total = 9000; // more than the window held
+        c.env_total = 9000;
+        c.env_incomplete = 1; // the kernel could not keep every LD_ entry
         d.on_commit(&c, k.as_mut());
         let a = d
             .store

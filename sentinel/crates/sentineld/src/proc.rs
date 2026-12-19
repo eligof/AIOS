@@ -35,8 +35,8 @@ pub trait ProcSource: Send {
     fn canonical_path(&self, _path: &str) -> Option<String> {
         None
     }
-    /// The path `/proc/<pid>/exe` shows: the kernel's own name for the image
-    /// a live process runs (review F3); `None` once it is gone.
+    /// The name of the image a live process runs (review F3; [`exe_name`]);
+    /// `None` once it is gone. Callers check it is that image here.
     fn exe_link(&self, _pid: u32) -> Option<String> {
         None
     }
@@ -195,7 +195,7 @@ fn under_usr(p: &str) -> bool {
 /// `/usr`.
 /// `LD_LIBRARY_PATH` alone loads nothing. fakeroot, gamemode and MangoHud
 /// preload from `/usr`: quiet. The input is any NUL-separated environment
-/// block: the exec-commit record's 4 KiB window (S5 §3.2).
+/// block: the exec-commit record's window of `LD_*` entries (S5 §3.2).
 pub fn ld_outside_usr(env: &[u8]) -> bool {
     let libs = ld_libraries(env);
     if libs.is_empty() {
@@ -211,6 +211,37 @@ pub fn ld_outside_usr(env: &[u8]) -> bool {
             search_outside
         }
     })
+}
+
+/// The name, here, of the image `pid` runs; `None` once it is gone (code
+/// scanning alert #87). `/proc/<pid>/exe` shows the path through the mount
+/// the process reached the image by: in a mount namespace of its own, a
+/// bind mount gives `/usr/bin/bash` any name, a path here that is another
+/// file, a symlink to it, or nothing. That name stands when, canonical
+/// here, it is the image; otherwise the image's own name here, found by its
+/// file handle (`fileid::own_name`); failing both, the name shown, which a
+/// caller that checks the image's identity refuses.
+pub fn exe_name(pid: u32) -> Option<String> {
+    use sentinel_sys::fileid;
+    use std::os::fd::AsFd;
+    let link = format!("/proc/{pid}/exe");
+    let shown = std::fs::read_link(&link).ok()?;
+    let named = fileid::open_path(std::path::Path::new(&link))
+        .ok()
+        .and_then(|fd| {
+            let vouched = |p: &std::path::Path| {
+                std::fs::canonicalize(p)
+                    .ok()
+                    .filter(|c| fileid::same_file(fd.as_fd(), c))
+            };
+            vouched(&shown).or_else(|| {
+                fileid::own_name(fd.as_fd())
+                    .ok()
+                    .flatten()
+                    .and_then(|p| vouched(&p))
+            })
+        });
+    Some(named.unwrap_or(shown).to_string_lossy().into_owned())
 }
 
 /// Most bytes of `/proc/<pid>/cmdline` an entry keeps (code scanning alert
@@ -288,9 +319,7 @@ impl ProcSource for RealProc {
         Some(Proc {
             pid,
             ppid,
-            exe: std::fs::read_link(format!("/proc/{pid}/exe"))
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default(),
+            exe: exe_name(pid).unwrap_or_default(),
             argv: argv_from_cmdline(
                 &read_capped(
                     std::path::Path::new(&format!("/proc/{pid}/cmdline")),
@@ -325,9 +354,7 @@ impl ProcSource for RealProc {
     }
 
     fn exe_link(&self, pid: u32) -> Option<String> {
-        std::fs::read_link(format!("/proc/{pid}/exe"))
-            .ok()
-            .map(|p| p.to_string_lossy().into_owned())
+        exe_name(pid)
     }
 
     fn is_file(&self, path: &str, id: &sentinel_common::wire::FileId) -> bool {

@@ -5,6 +5,8 @@
 # Literal $ in single quotes is test data; bats runs each test in a subshell.
 # shellcheck disable=SC2016,SC2030,SC2031
 
+bats_require_minimum_version 1.5.0
+
 setup() {
     ROOT="$BATS_TEST_DIRNAME/../.."
     LIB="$ROOT/installer/lib"
@@ -173,6 +175,26 @@ allow id 046d:c52b serial "" name "USB Receiver" with-interface { 03:01:01 03:01
 
     [ -n "$rust" ]
     [ "$(loader_conf)" = "$(printf '%b' "$rust")" ]
+}
+
+@test "the PCR policy key is RSA 3072 unless this machine's TPM cannot load one" {
+    # Code scanning alert #84: RSA 2048 is below CNSA 1.0's 3072, but TPM 2.0 requires
+    # 2048 only, and the TPM loads the key at every unlock.
+    export AIOS_TPM_DEVICE="$BATS_TEST_TMPDIR/tpmrm0"
+    run --separate-stderr pcr_key_bits
+    [ "$status" -eq 0 ] && [ "$output" = 3072 ] && [ -z "$stderr" ]
+
+    : >"$AIOS_TPM_DEVICE"
+    printf '#!/bin/sh\necho "$*" >>"%s"\n[ "$FAKE_TESTPARMS" = ok ]\n' "$BATS_TEST_TMPDIR/tp" \
+        >"$BIN/tpm2_testparms"
+    chmod +x "$BIN/tpm2_testparms"
+    FAKE_TESTPARMS=ok run --separate-stderr pcr_key_bits
+    [ "$output" = 3072 ] && [ -z "$stderr" ]
+    [ "$(cat "$BATS_TEST_TMPDIR/tp")" = "-T device:$AIOS_TPM_DEVICE rsa3072" ]
+
+    FAKE_TESTPARMS=no run --separate-stderr pcr_key_bits
+    [ "$status" -eq 0 ] && [ "$output" = 2048 ]
+    [ "$stderr" = "aios-install: this TPM cannot load an RSA 3072 key: the PCR policy key is RSA 2048" ]
 }
 
 @test "Setup Mode is read from sbctl status --json" {

@@ -42,6 +42,8 @@ setup() {
     export AIOS_DEFAULTS="$ROOT/manifest" AIOS_LIVE_REPO="$T/repo" AIOS_ZONEINFO="$T/zoneinfo"
     export AIOS_PASSWD_FILE=/dev/null AIOS_LDSO="$T/ld.so" AIOS_FWCFG_DIR="$T/fw_cfg"
     export AIOS_CACHYOS_MIRRORLIST="$T/cachyos-mirrorlist"
+    # No TPM: the PCR policy key is RSA 3072 (the build host's own TPM is not asked).
+    export AIOS_TPM_DEVICE="$T/no-tpm"
     echo 'Server = https://cdn77.cachyos.org/repo/$arch/$repo' >"$AIOS_CACHYOS_MIRRORLIST"
     unset AIOS_INSTALL_DRYRUN_FAILS
     DEFAULTS=$AIOS_DEFAULTS LIVE_REPO=$AIOS_LIVE_REPO
@@ -157,7 +159,7 @@ install -d -m 0700 /run/aios-install/keys/sbctl /run/aios-install/keys/pcr
 mkdir -p /var/lib/sbctl
 mount --bind /run/aios-install/keys/sbctl /var/lib/sbctl
 sbctl create-keys
-openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out /run/aios-install/keys/pcr/tpm2-pcr-private-key.pem
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out /run/aios-install/keys/pcr/tpm2-pcr-private-key.pem
 openssl pkey -in /run/aios-install/keys/pcr/tpm2-pcr-private-key.pem -pubout -out /run/aios-install/keys/pcr/tpm2-pcr-public-key.pem
 aios bootstrap --target /mnt/aios-top --esp /efi --manifest /mnt/aios-top/@persist/aios/config/manifest.toml --luks-uuid 00000000-0000-0000-0000-000000000000 --keys /run/aios-install/keys
 bootctl install --esp-path=/efi

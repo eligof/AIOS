@@ -820,16 +820,20 @@ namespace copy and a bind keep the identity (`exe_on_namespace`, `lockdown_names
 ### 3.2 One exec event, at commit
 
 - A `sched_process_exec` BTF tracepoint emits the **exec-commit event**, the single
-  complete record of an exec: executable path, `FileId`, argv and an environment window
-  (each read clamped to `arg_end`/`env_end`, never past the stack top), the full
+  complete record of an exec: executable path, `FileId`, argv (read clamped to
+  `arg_end`, never past the stack top), every `LD_*` entry of the environment (the
+  kernel walks the whole block with `bpf_loop`, code scanning alert #85), the full
   environment length, and `stdio_socket` flags computed in the kernel. Commit events go
   to **their own ring**, so an exec storm drops commit records (counted) but never the
   kernel-rule and guard records.
 - `bprm_check_security` records only on a kernel rule hit (deny or alert), as every
   denying hook does since §2.5. User rules are evaluated on the commit event.
-- The daemon parses the window with `environ_has_ld`, extended to `LD_AUDIT`; an
-  environment larger than the window is `env_truncated` in the alert detail (padding past
-  the window is a documented limit).
+- The daemon parses the window with `environ_has_ld`, extended to `LD_AUDIT`. The window
+  holds up to 8 `LD_*` entries, each starting in its first 2 KiB and shorter than 2 KiB;
+  more, a longer one, or a walk that cannot finish (unreadable, over 128 Ki steps) is
+  `env_incomplete`, which is `env_truncated` in the alert detail and fails closed:
+  `env_ld` (code scanning alert #85: until then the window was the first 4 KiB, and
+  padding before an `LD_PRELOAD` hid it).
 - `ld-preload` is narrowed in the same change: `LD_PRELOAD`/`LD_AUDIT` only (not
   `LD_LIBRARY_PATH`), and only when a named library lies outside `/usr` — fakeroot,
   gamemode and MangoHud stay quiet.
@@ -847,13 +851,21 @@ must come after its commit, or they are judged against the pre-exec image.
 `Daemon::on_commit` updates the table (`Table::on_commit`; fork, exit and commit are
 ordered by the kernel's stamps, review F4) and runs the user exec rules, which run on
 commits only (`RuleSet::decide`). A commit's executable is resolved in the process's
-context, not the daemon's (review F3): `/proc/<pid>/exe` while the process runs that
-image, else the path as spelled unless it names the reader's own files (`/dev/fd`,
+context, not the daemon's (review F3): the name of the image the process runs while it
+runs it (`proc::exe_name`), else the path as spelled unless it names the reader's own files (`/dev/fd`,
 `/proc/self`, `/proc/thread-self`, `/dev/std*`), else the image the table held (what
 `/proc/self/exe` re-runs), each checked against the record's `exe_id` (on overlayfs by
-inode); failing all, the spelling, with `exe_unresolved`. A check record (a kernel hit) is
+inode); failing all, the spelling, with `exe_unresolved`. `/proc/<pid>/exe` is always
+the image, but in a mount namespace of the process's own a bind mount gives the image any
+name, and the link shows that one (code scanning alert #87): `/usr/bin/bash` bound on
+`/tmp/x` and run with stdio on a socket dodged `reverse-shell`. So the name is what is
+checked, canonical here, its last component not followed; one that is not the image is
+replaced by the image's own name here, found by its file handle (`fileid::own_name`:
+`name_to_handle_at` on the link, `open_by_handle_at` through each mount of its device in
+the daemon's `mountinfo`). A filesystem without file handles (overlayfs without
+`nfs_export`) keeps the shown name, unresolved. A check record (a kernel hit) is
 resolved the same way (`resolve::check_exe`): such a spelling is read through the
-process's own `/proc` entries (its fd, while still open), `/proc/<pid>/exe` vouches once
+process's own `/proc` entries (its fd, while still open), the image's name vouches once
 the exec has run (never for a denied one, unless it re-ran the caller's own image), and
 each candidate is checked against the record's filesystem, the only identity it carries.
 
@@ -862,7 +874,7 @@ each candidate is checked against the record's filesystem, the only identity it 
 are resolved lexically, and a bare name counts when any `LD_LIBRARY_PATH` directory lies
 outside `/usr`. Every occurrence of each variable counts, a superset of ld.so's last-wins
 (review F2), and `$ORIGIN` is never under `/usr`. `env_truncated` is
-`env_total > env_len`. `stdio_socket` is the kernel's (`stdio_inet`: fds 0-2 that are
+the kernel's `env_incomplete`, and sets `env_ld`. `stdio_socket` is the kernel's (`stdio_inet`: fds 0-2 that are
 `AF_INET` or `AF_INET6` sockets). The compiler's deny check is `validate::deny_problem`
 (the observe-only kinds `memfd`, `write_refused` and `module`, and any rule a user-space
 predicate decides), shared by `validate`, `compile_all` and `compile_kernel`.
@@ -970,7 +982,8 @@ tmpfs sets `exe_userns_fs`), `exe_on_mount_root` (a non-root `exe_on` path is dr
 with a critical alert), `lockdown_namespace` (a PrivateTmp-style namespace exec from
 `/usr` is allowed during a lockdown — fails on the old code), `exec_commit` (argv and
 `LD_PRELOAD`/`LD_AUDIT` of a short-lived `/usr/bin/true`; `env -i LD_PRELOAD=x` seen;
-padded environment reports `env_truncated`; a commit storm drops no kernel record),
+an `LD_PRELOAD` after 5000 bytes of padding raises `ld-preload`, and nine `LD_*`
+entries are `env_truncated` and `env_ld`; a commit storm drops no kernel record),
 `stdio_socket_kernel`, `write_refused_identity` (symlinked path, foreign namespace,
 writer exited, unlink/rename), `module_sources` (memory load alerts, `/usr` load
 silent), `module_autoload_user`, plus the 3.7 scenarios. The lockdown and module
@@ -1051,8 +1064,9 @@ Collected over the §3 tasks and its review, and checked against the code at the
 - A `freeze` or `kill` rule that matches the commit of a program already gone fails with
   §6's critical "nothing to freeze": unchanged behaviour, now reachable for short-lived
   programs.
-- The environment window is 4 KiB: a variable after enough padding is not seen
-  (`env_truncated` says so). `env_ld` resolves a bare library name through
+- `env_ld` fails closed on an environment whose `LD_*` entries the window cannot hold
+  (more than 8, or one of 2 KiB or more): such an exec alerts whatever it preloads.
+  `env_ld` resolves a bare library name through
   `LD_LIBRARY_PATH` only (not the binary's `RPATH`/`RUNPATH`); `/etc/ld.so.preload` and
   executable mappings of files outside `/usr` (`mmap_file`) are not seen. The `/usr` test
   is lexical: inside a user namespace with a mount namespace of its own,

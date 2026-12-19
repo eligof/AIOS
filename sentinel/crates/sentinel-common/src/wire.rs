@@ -178,20 +178,24 @@ pub struct ExecCommit {
     /// The start of the argument block, NUL-separated, read no further than
     /// `arg_end`.
     pub argv: [u8; ARGV_LEN],
-    /// The start of the environment block, NUL-separated, read no further
-    /// than `env_end`.
+    /// Every `LD_*` entry of the environment, in order, each with its NUL
+    /// (code scanning alert #85: the kernel walks the whole block, so no
+    /// padding before an `LD_PRELOAD` pushes it out of the window).
     pub env: [u8; ENV_WINDOW],
     /// The image that runs (`bprm->file`: the interpreter, for a script).
     pub exe_id: FileId,
     pub exe_len: u16,
     pub argv_len: u16,
     pub env_len: u32,
-    /// `env_end - env_start`: the whole environment. More than `env_len`
-    /// means it did not fit the window.
+    /// `env_end - env_start`: the whole environment.
     pub env_total: u64,
     /// Bit i set: fd i (0..=2) is an `AF_INET` or `AF_INET6` socket.
     pub stdio_inet: u32,
-    pub _pad: u32,
+    /// Nonzero: `env` may lack an `LD_*` entry -- the walk did not finish
+    /// (unreadable, or more than `MAX_ENV_STEPS` steps), or there were more
+    /// `LD_*` entries, or longer ones, than the window takes. User space
+    /// fails closed: `env_ld` (code scanning alert #85).
+    pub env_incomplete: u32,
 }
 
 // ---- map value types (shared so the loader fills them identically) ----
@@ -1658,7 +1662,7 @@ mod tests {
         assert_eq!(core::mem::offset_of!(ExecCommit, env), 592);
         assert_eq!(core::mem::offset_of!(ExecCommit, exe_id), 4688);
         assert_eq!(core::mem::offset_of!(ExecCommit, env_total), 4720);
-        assert_eq!(core::mem::offset_of!(ExecCommit, _pad), 4732);
+        assert_eq!(core::mem::offset_of!(ExecCommit, env_incomplete), 4732);
         assert_eq!(ENV_WINDOW, 4096);
     }
 

@@ -7,8 +7,10 @@
 #   2. LD_PRELOAD and LD_AUDIT, each the only entry of its environment
 #      (env -i: the Critic's short environment), raise ld-preload; a library
 #      under /usr, and LD_LIBRARY_PATH alone, do not (S5 §3.2's narrowing).
-#   3. An environment padded past the window reports env_truncated and hides
-#      what follows the padding (the documented limit).
+#   3. Code scanning alert #85: an LD_PRELOAD after 5000 bytes of padding
+#      still raises ld-preload (the kernel walks the whole environment for
+#      its LD_* entries), and one hidden among more LD_* entries than the
+#      window keeps fails closed: env_truncated, and env_ld.
 #   4. Review F3: a commit's executable is resolved in the process's
 #      context, never the daemon's. A fexecve'd bash (the kernel names it
 #      /dev/fd/N) with stdio on TCP is /usr/bin/bash while it runs, and
@@ -17,6 +19,10 @@
 #      fd and its own binary.) A kernel hit is resolved the same way: a
 #      denied fexecve from /dev/shm is named /dev/shm/... or, the process
 #      gone, kept as /dev/fd/N and marked -- never the daemon's fd N.
+#   4b. Code scanning alert #87: a bash on an EROFS image (as AIOS's /usr),
+#      bind-mounted under another name in a mount namespace of its own and
+#      run with stdio on TCP, is named by its own path here, found by its
+#      file handle, and matches the rule written for that path.
 #   5. A storm of commits with no daemon running fills COMMITS: the commits
 #      are dropped and counted, and every kernel-rule refusal made meanwhile
 #      is still on EVENTS for the restarted daemon.
@@ -58,6 +64,14 @@ action   = "alert"
 match    = { exe = ["/usr/bin/bash"], stdio_socket = true }
 
 [[rule]]
+id       = "ecm-alias"
+desc     = "the bash on the EROFS image, with stdio on a socket"
+on       = "exec"
+severity = "low"
+action   = "alert"
+match    = { exe = ["/tmp/ecm/ro/bash"], stdio_socket = true }
+
+[[rule]]
 id       = "ecm-self"
 desc     = "the self-exec, by the binary it re-runs"
 on       = "exec"
@@ -81,6 +95,13 @@ CC=$(command -v cc || command -v clang)
 cp $D/exec_chain $D/ecm-self
 cp /bin/true /dev/shm/ecm-t
 cp /bin/true /dev/shm/ecm-fd
+mkdir -p $D/ro-src $D/ro
+cp /usr/bin/bash $D/ro-src/bash
+# The VM's PATH lacks the build host's tools (make tools fetches erofs-utils).
+MKFS_EROFS=$(command -v mkfs.erofs || echo "$SENTINEL/../build/hosttools/root/usr/bin/mkfs.erofs")
+"$MKFS_EROFS" $D/ro.img $D/ro-src >/dev/null
+modprobe loop 2>/dev/null || true
+mount -t erofs -o loop,ro $D/ro.img $D/ro
 
 start() {
     ./target/debug/sentineld --no-selfguard --config $D/sentinel.toml --rules $D/rules \
@@ -144,13 +165,16 @@ expect true "LD_AUDIT outside /usr raises ld-preload" "$(event ld-preload ecm-au
 expect none "a preload under /usr is quiet" "$(event ld-preload ecm-usr env_ld)"
 expect none "LD_LIBRARY_PATH alone is quiet" "$(event ld-preload ecm-llp env_ld)"
 
-# 3. 5000 bytes of padding first: the window ends inside it.
+# 3. 5000 bytes of padding first, then nine LD_* entries.
 PAD=$(head -c 5000 /dev/zero | tr '\0' A)
 env -i "PAD=$PAD" LD_PRELOAD=/nonexistent/ecm.so /usr/bin/true ecm-padded 2>/dev/null
-settle ecm-padded
-expect true "a padded environment is env_truncated" "$(event commit-marker ecm-padded env_truncated)"
-expect false "the variable past the window is not seen" "$(event commit-marker ecm-padded env_ld)"
-expect none "no ld-preload for the padded exec" "$(event ld-preload ecm-padded env_ld)"
+env -i LD_A=1 LD_B=1 LD_C=1 LD_D=1 LD_E=1 LD_F=1 LD_G=1 LD_H=1 \
+    LD_PRELOAD=/nonexistent/ecm.so /usr/bin/true ecm-many 2>/dev/null
+settle ecm-many
+expect false "a padded environment is walked whole" "$(event commit-marker ecm-padded env_truncated)"
+expect true "the LD_PRELOAD past the padding raises ld-preload" "$(event ld-preload ecm-padded env_ld)"
+expect true "nine LD_ entries are env_truncated" "$(event commit-marker ecm-many env_truncated)"
+expect true "and fail closed" "$(event ld-preload ecm-many env_ld)"
 
 # 4. A fexecve'd bash, alive while the daemon reads its commit (a reverse
 #    shell stays connected), and an exec of /proc/self/exe.
@@ -163,6 +187,17 @@ expect '"/usr/bin/bash"' "a fexecve'd bash with stdio on TCP" "$(proc_exe ecm-re
 expect false "its exe_unresolved" "$(event ecm-revshell ecm-fexec exe_unresolved)"
 expect '"/tmp/ecm/ecm-self"' "an exec of /proc/self/exe" "$(proc_exe ecm-self 'exec_chain 0')"
 wait "$FEXEC" || true
+# 4b. Here, $D/alias is an empty file; in the namespace, the image's bash.
+: >$D/alias
+unshare -m --propagation private sh -c \
+    "mount --bind $D/ro/bash $D/alias && exec $D/stdio_exec tcp $D/alias -c 'sleep 3; :' ecm-alias" &
+ALIAS=$!
+sleep 1
+/usr/bin/true ecm-alias-done
+settle ecm-alias-done
+expect '"/tmp/ecm/ro/bash"' "a bind-mount alias is named by the image's own path" "$(proc_exe ecm-alias ecm-alias)"
+expect false "its exe_unresolved" "$(event ecm-alias ecm-alias exe_unresolved)"
+wait "$ALIAS" || true
 # The kernel hit (deny-shm) of a fexecve from /dev/shm.
 if $D/stdio_exec unix -f /dev/shm/ecm-fd 2>/dev/null; then
     echo "ASSERT FAIL: a fexecve from /dev/shm ran"; exit 1

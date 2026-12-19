@@ -259,13 +259,19 @@ fn bind_one(roots: &Roots, t: &Target, m: &dyn Mounter, r: &mut Report) -> io::R
     let Some((last, parents)) = parts.split_last() else {
         return Err(io::Error::other("an empty path"));
     };
-    let mode = Mode::from_raw_mode(if parts[0] == ".ssh" { 0o700 } else { 0o755 });
+    let mode = if parts[0] == ".ssh" { 0o700 } else { 0o755 };
     for name in parents {
         at = format!("{at}/{name}");
-        ensure_dir(&dir, name, &at, r)?;
+        let made = ensure_dir(&dir, name, &at, r)?;
         let d = open_dir(&dir, name)?;
         fs::fchown(&d, Some(uid), Some(gid))?;
-        fs::fchmod(&d, mode)?;
+        // A directory made here gets `mode`; one the user already has keeps its own,
+        // only narrowed to it, never opened up (code scanning alert #86).
+        let have = fs::fstat(&d)?.st_mode & 0o7777;
+        let want = if made { mode } else { have & mode };
+        if want != have {
+            fs::fchmod(&d, Mode::from_raw_mode(want))?;
+        }
         if !m.is_mount_root(d.as_fd())? {
             m.pin(dir.as_fd(), name)?;
             r.done.push(format!("pinned {at}"));
@@ -293,21 +299,23 @@ fn bind_one(roots: &Roots, t: &Target, m: &dyn Mounter, r: &mut Report) -> io::R
 }
 
 /// `parent/name` is a directory: made when missing, and whatever else stands there
-/// displaced first.
-fn ensure_dir(parent: &OwnedFd, name: &str, at: &str, r: &mut Report) -> io::Result<()> {
+/// displaced first. True when it was made here.
+fn ensure_dir(parent: &OwnedFd, name: &str, at: &str, r: &mut Report) -> io::Result<bool> {
     match fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Directory => return Ok(()),
+        Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Directory => return Ok(false),
         Ok(st) => displace(parent, name, at, FileType::from_raw_mode(st.st_mode), r)?,
         Err(Errno::NOENT) => {}
         Err(e) => return Err(e.into()),
     }
     // 0700 until the caller sets its owner and mode.
     match fs::mkdirat(parent, name, Mode::from_raw_mode(0o700)) {
-        Ok(()) | Err(Errno::EXIST) => {}
+        Ok(()) => {}
+        // Made by someone else since the stat: theirs, not ours.
+        Err(Errno::EXIST) => return Ok(false),
         Err(e) => return Err(e.into()),
     }
     r.done.push(format!("made {at}/"));
-    Ok(())
+    Ok(true)
 }
 
 /// `parent/name` is a directory or a regular file, as the target wants: one that already
@@ -744,6 +752,29 @@ mod tests {
         assert!(second.done.is_empty(), "{:?}", second.done);
         assert!(second.displaced.is_empty() && second.failed.is_empty());
         assert_eq!(*m.calls.borrow(), calls, "no mount made twice");
+    }
+
+    /// A parent the user already has keeps its mode, only ever narrowed to `0755`
+    /// (`0700` under `~/.ssh`): a private `.config` is not opened up at every boot
+    /// (code scanning alert #86).
+    #[test]
+    fn an_existing_parent_is_never_opened_up() {
+        let (_d, roots) = tree();
+        let h = home(&roots);
+        let set = |rel: &str, m: u32| {
+            std::fs::create_dir_all(h.join(rel)).unwrap();
+            std::fs::set_permissions(h.join(rel), std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        set(".config", 0o700);
+        set(".ssh", 0o775);
+        let r = bind_all(&roots, &targets(), &Fake::default());
+        assert!(r.failed.is_empty(), "{:?}", r.failed);
+        assert_eq!(mode(&h.join(".config")), 0o700, "kept private");
+        assert_eq!(mode(&h.join(".ssh")), 0o700, "narrowed, never widened");
+        set(".config", 0o777);
+        let r = bind_all(&roots, &targets(), &Fake::default());
+        assert!(r.failed.is_empty(), "{:?}", r.failed);
+        assert_eq!(mode(&h.join(".config")), 0o755, "no write for others");
     }
 
     #[test]

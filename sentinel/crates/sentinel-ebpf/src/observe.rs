@@ -175,20 +175,140 @@ unsafe fn try_process_exec(task: *const c_void, bprm: *const c_void) {
             mm.arg_start,
             mm.arg_end,
         ) as u16;
-        (*c).env_len = read_user_window(
-            (*c).env.as_mut_ptr(),
-            sentinel_common::wire::ENV_WINDOW as u64,
-            mm.env_start,
-            mm.env_end,
-        ) as u32;
+        let (len, complete) = env_ld_entries((*c).env.as_mut_ptr(), mm.env_start, mm.env_end);
+        (*c).env_len = len;
+        (*c).env_incomplete = u32::from(!complete);
         (*c).env_total = mm.env_end.saturating_sub(mm.env_start);
+    } else {
+        (*c).env_incomplete = 1;
     }
     (*c).stdio_inet = shim::stdio_inet(task);
     if (*c).stdio_inet != 0 {
         f.0[G_FLAGS] |= F_STDIO_SOCKET;
     }
-    (*c)._pad = 0;
     e.submit(0);
+}
+
+/// Bytes of an environment entry one step of the walk reads: on the
+/// callback's stack, which shares the 512 bytes with the program's.
+const ENV_STEP: u64 = 128;
+/// Steps the walk takes at most (`bpf_loop`'s cap is 8 Mi): an entry takes
+/// one per `ENV_STEP - 1` bytes, so 6 MiB of arguments and environment, all
+/// an exec takes, are about 50 Ki steps unless split into tiny entries.
+const MAX_ENV_STEPS: u32 = 1 << 17;
+/// `LD_*` entries the walk keeps. ld.so reads `LD_PRELOAD`, `LD_AUDIT` and
+/// `LD_LIBRARY_PATH`; more than this many `LD_*` entries is someone hiding
+/// one among them.
+const MAX_LD_ENTRIES: usize = 8;
+/// Half the window: an entry is copied to an offset below it, at most this
+/// many bytes, so the copy provably stays in the window.
+const ENV_HALF: u64 = sentinel_common::wire::ENV_WINDOW as u64 / 2;
+
+/// The environment walk's state, in the `bpf_loop` context.
+#[repr(C)]
+struct EnvWalk {
+    /// The next byte to read.
+    at: u64,
+    /// `env_end`.
+    end: u64,
+    /// Where each `LD_*` entry starts, in order.
+    ld: [u64; MAX_LD_ENTRIES],
+    n_ld: u32,
+    /// 1: `at` is the start of an entry, not the middle of a long one.
+    entry_start: u32,
+    /// 0 walking, 1 at `end`, 2 incomplete (unreadable, or more `LD_*`
+    /// entries than `ld` holds).
+    done: u32,
+    _pad: u32,
+}
+
+/// `bpf_loop` callback: up to `ENV_STEP - 1` bytes of one entry. An entry
+/// that starts with `LD_` has its start recorded.
+unsafe extern "C" fn env_walk_one(_i: u64, ctx: *mut c_void) -> i64 {
+    let w = &mut *(ctx as *mut EnvWalk);
+    if w.at >= w.end {
+        w.done = 1;
+        return 1;
+    }
+    let mut buf = [0u8; ENV_STEP as usize];
+    let n = aya_ebpf::helpers::generated::bpf_probe_read_user_str(
+        buf.as_mut_ptr() as *mut c_void,
+        ENV_STEP as u32,
+        w.at as *const c_void,
+    );
+    if n <= 0 {
+        w.done = 2;
+        return 1;
+    }
+    let n = n as u64;
+    if w.entry_start != 0 && buf[0] == b'L' && buf[1] == b'D' && buf[2] == b'_' {
+        if w.n_ld as usize >= MAX_LD_ENTRIES {
+            w.done = 2;
+            return 1;
+        }
+        w.ld[(w.n_ld as usize) & (MAX_LD_ENTRIES - 1)] = w.at;
+        w.n_ld += 1;
+    }
+    // `n` counts the NUL the helper wrote: short of `ENV_STEP`, the entry
+    // ended there; at it, the entry goes on past the NUL the helper added.
+    if n < ENV_STEP {
+        w.at += n;
+        w.entry_start = 1;
+    } else {
+        w.at += n - 1;
+        w.entry_start = 0;
+    }
+    0
+}
+
+/// Copy every `LD_*` entry of the environment `[start, end)` into `dst` (the
+/// record's `ENV_WINDOW`), in order, NUL-separated (code scanning alert #85:
+/// the first 4 KiB alone let padding hide an `LD_PRELOAD` past them). The
+/// bytes written, and whether `dst` holds every one: false when the walk
+/// could not finish, or an entry did not fit -- the caller fails closed.
+#[inline(always)]
+unsafe fn env_ld_entries(dst: *mut u8, start: u64, end: u64) -> (u32, bool) {
+    let mut w = EnvWalk {
+        at: start,
+        end,
+        ld: [0; MAX_LD_ENTRIES],
+        n_ld: 0,
+        entry_start: 1,
+        done: 0,
+        _pad: 0,
+    };
+    aya_ebpf::helpers::bpf_loop(
+        MAX_ENV_STEPS,
+        env_walk_one as *mut c_void,
+        &mut w as *mut EnvWalk as *mut c_void,
+        0,
+    );
+    let mut complete = w.done == 1;
+    let mut len: u64 = 0;
+    for i in 0..MAX_LD_ENTRIES {
+        if i as u32 >= w.n_ld {
+            break;
+        }
+        if len >= ENV_HALF {
+            complete = false;
+            break;
+        }
+        // An offset below half the window and a copy of at most half: the
+        // verifier sees the write inside it.
+        let off = len & (ENV_HALF - 1);
+        let m = aya_ebpf::helpers::generated::bpf_probe_read_user_str(
+            dst.add(off as usize) as *mut c_void,
+            ENV_HALF as u32,
+            w.ld[i] as *const c_void,
+        );
+        // `m` counts the NUL; `ENV_HALF` is an entry cut short.
+        if m <= 0 || m as u64 >= ENV_HALF {
+            complete = false;
+            break;
+        }
+        len = off + m as u64;
+    }
+    (len as u32, complete)
 }
 
 /// A connect's or a listen's payload.

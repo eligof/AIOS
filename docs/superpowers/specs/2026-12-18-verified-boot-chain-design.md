@@ -166,8 +166,9 @@ fails, so no `aios-base` ever ships without the key.
   equal to the LUKS passphrase.
 - **Payload:** a tar stream written straight to the mapped device, with no filesystem:
   - `sbctl/`: what `/var/lib/sbctl` holds (keys, GUID, `files.json`).
-  - `pcr/tpm2-pcr-private-key.pem` and `pcr/tpm2-pcr-public-key.pem`: an RSA 2048 pair,
-    what `ukify genkey` makes.
+  - `pcr/tpm2-pcr-private-key.pem` and `pcr/tpm2-pcr-public-key.pem`: an RSA 3072 pair
+    (code scanning alert #84: CNSA 1.0's minimum), or RSA 2048 on a machine whose TPM
+    cannot load a 3072-bit key, which it must at every unlock.
 - **Plaintext never touches a disk.** The installer creates the keys on the live
   system's tmpfs. Every unlock extracts into a fresh tmpfs at `/run/aios/keys` (mode
   0700), mounted inside the command's private mount namespace. That tmpfs is unmounted
@@ -222,8 +223,11 @@ fails, so no `aios-base` ever ships without the key.
 - **Step 8 (`secureboot-keys`):**
   - Mount a fresh tmpfs (tracked) at `/run/aios-install/keys`, bind its `sbctl/` at
     `/var/lib/sbctl`, then `sbctl create-keys`.
-  - `openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048` and
-    `openssl pkey -pubout` into its `pcr/`.
+  - `openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072` and
+    `openssl pkey -pubout` into its `pcr/`. TPM 2.0 requires RSA 2048 only: when
+    `/dev/tpmrm0` exists and `tpm2_testparms rsa3072` fails, the installer logs it and
+    makes RSA 2048 (`pcr_key_bits`, code scanning alert #84). A system installed before
+    keeps its RSA 2048 key.
 - **Step 9:** `aios bootstrap ... --keys <dir>`.
 - **Steps 10 and 11:** unchanged. They use the tmpfs `/var/lib/sbctl`.
 - **New step 12 (`seal-keys`):** `aios keys seal --from /run/aios-install/keys --store $TOP/@persist/aios/keys/signing.luks`, passphrase on stdin (the tmpfs holds `sbctl/`,

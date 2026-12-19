@@ -1094,6 +1094,21 @@ fn an_included_fragment_that_turns_signatures_off_is_refused() {
     assert_pacman_error(&errs, "[core]: packages must be Required, not Never");
 }
 
+/// Code scanning alert #91: pacman expands `$repo` in a server to the section's name before
+/// it reads the scheme. Root named a repo `file` with `Server = $repo:///persist/aios/repo`,
+/// directly or in an included fragment, and left its database unsigned.
+#[test]
+fn a_server_that_expands_to_file_needs_a_signed_database() {
+    let conf = format!("{PACMAN_CONF}\n[file]\nServer = $repo:///persist/aios/repo\n");
+    let errs = pacman_errors(&conf, "", &[]);
+    assert_pacman_error(&errs, "[file]: a file:// repo needs DatabaseRequired");
+
+    let conf = format!("{PACMAN_CONF}\n[file]\nInclude = /etc/pacman.d/aios-extra.conf\n");
+    let fragment = "Server = $repo:///persist/aios/repo\n";
+    let errs = pacman_errors(&conf, EXTRA_ENTRY, &[("files/extra.conf", fragment)]);
+    assert_pacman_error(&errs, "[file]: a file:// repo needs DatabaseRequired");
+}
+
 /// A fragment's lines count for the section that includes it, so a signed one passes, and
 /// so does a package's mirrorlist under /etc/pacman.d/.
 #[test]

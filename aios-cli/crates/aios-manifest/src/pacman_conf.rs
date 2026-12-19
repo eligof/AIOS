@@ -200,6 +200,22 @@ mod tests {
     }
 
     #[test]
+    fn a_fragment_server_is_expanded_for_the_including_section() {
+        // Code scanning alert #91: `$repo` is the section that includes the fragment, and an
+        // Architecture the fragment sets in [options] is `$arch`.
+        let text = "[options]\n[file]\nInclude = /f\n";
+        assert_eq!(
+            with_fragment(text, "Server = $repo:///persist/aios/repo\n"),
+            vec!["[file]: a file:// repo needs DatabaseRequired".to_string()]
+        );
+        let text = "[options]\nInclude = /f\n[x]\nServer = $arch:///persist/aios/repo\n";
+        assert_eq!(
+            with_fragment(text, "Architecture = file\n"),
+            vec!["[x]: a file:// repo needs DatabaseRequired".to_string()]
+        );
+    }
+
+    #[test]
     fn a_section_a_fragment_opens_goes_on_after_the_include() {
         // As pacman-conf shows: the SigLevel after the Include belongs to [y].
         let text = "[options]\n[x]\nInclude = /f\nSigLevel = Never\n";

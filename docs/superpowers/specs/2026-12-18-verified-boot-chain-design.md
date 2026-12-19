@@ -90,8 +90,9 @@ fails, so no `aios-base` ever ships without the key.
 - The default manifest's `[aios-local]` becomes `SigLevel = Required DatabaseRequired`
   (trust level `TrustedOnly`, pacman's default).
 - `aios validate` (and with it `plan`, `apply` and `bootstrap`) refuses a manifest whose
-  `/etc/pacman.conf` lets a repo with a `file://` server through without a trusted
-  signature. Both the package and the database level must be `Required`, and `TrustAll`
+  `/etc/pacman.conf` lets a repo with a `file://` server (or any other server that is not
+  http, https or ftp, see below) through without a trusted signature. Both the package
+  and the database level must be `Required`, and `TrustAll`
   is refused. pacman's own merge rules decide the levels: the per-repo `SigLevel` beats
   `[options]` for each of package and database separately, and an unset level takes
   pacman's default.
@@ -112,6 +113,18 @@ fails, so no `aios-base` ever ships without the key.
   - Lines are split as pacman splits them: a NUL or a line over 4000 bytes (pacman reads
     4095 at a time) is refused, only C's spaces are trimmed, and a `file:` URL is matched
     in any case.
+  - A `Server` is classified as pacman uses it, after its variables are expanded (code
+    scanning alert #91). pacman replaces `$arch` with the first word of the first
+    `Architecture` (split at spaces only, `auto` being the machine's, a later `[options]`
+    counting too), then `$repo` with the section name. So in a section named `file`,
+    `Server = $repo:///persist/aios/repo` is a `file://` server, and so is
+    `Server = $arch:///persist/aios/repo` with `Architecture = file x86_64`. Only an
+    `http://`, `https://` or `ftp://` URL, the scheme in any case, counts as remote. Every
+    other server counts as local and needs `DatabaseRequired`: a `file:` URL, and anything
+    that is still none of those after expansion, such as another variable (pacman leaves
+    `${repo}` and `$REPO` as they are), a space in the scheme, or no scheme at all. The
+    same holds for a server in an included `[files]` fragment, whose `$repo` is the section
+    that includes it.
 - The ISO build's `iso/pacman.conf.in` reads its own `build/repo` with `SigLevel = Never`.
   The build host built and signed the repo itself, and its keyring does not know the repo
   key; even `Optional` checks a signature that is there. The threat is the installed
@@ -138,8 +151,10 @@ fails, so no `aios-base` ever ships without the key.
 
 - **Unit:**
   - The SigLevel evaluator: pacman's defaults, a per-repo override, the
-    Package/Database prefixes, `TrustAll`, a repo with no `SigLevel`, a non-`file://`
-    repo ignored.
+    Package/Database prefixes, `TrustAll`, a repo with no `SigLevel`, an http, https or
+    ftp repo's database left alone, and the server expansions of alert #91 (`$repo` in a
+    section `file`, also from a fragment; `$arch`; an upper-case scheme; a server that is
+    still not a network URL).
   - `validate` refuses `Optional TrustAll` for `[aios-local]`.
   - `validate` refuses each attack of alerts #73, #78 and #79 as reported: a fragment with
     `SigLevel = Never` and a `file://` server, `/etc/pacman.conf` as a symlink into the

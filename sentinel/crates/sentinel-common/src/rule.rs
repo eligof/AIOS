@@ -1,7 +1,7 @@
 //! The compiled kernel rule and the shared evaluator.
 
 use crate::event::{Action, EventKind, Mode};
-use crate::facts::{Facts, NGROUPS};
+use crate::facts::{Facts, F_MOUNT_UNKNOWN, G_FLAGS, G_MOUNT, NGROUPS};
 
 /// Kernel-synchronous evaluation bounds the tables (§5.3).
 pub const MAX_RULES: usize = 64;
@@ -91,10 +91,14 @@ pub fn eval(rule: &KRule, facts: &Facts) -> bool {
         }
         g += 1;
     }
-    // except: any overlap suppresses
+    // except: any overlap suppresses -- but over G_MOUNT only when the
+    // image's filesystems are known. Unknown, every slot is set, and an
+    // `exe_on` exception would spare what a walk that failed must not (code
+    // scanning alert #104).
+    let mount_known = f[G_FLAGS] & F_MOUNT_UNKNOWN == 0;
     let mut g = 0;
     while g < NGROUPS {
-        if rule.ex_any[g] & f[g] != 0 {
+        if (g != G_MOUNT || mount_known) && rule.ex_any[g] & f[g] != 0 {
             return false;
         }
         g += 1;
@@ -153,6 +157,26 @@ mod tests {
         // drop the uid bit: the AND fails even with dest present
         f.0[G_UID] = 0;
         assert!(!eval(&r, &f));
+    }
+
+    /// Code scanning alert #104: an image whose filesystems the kernel could
+    /// not tell has every `exe_on` slot: a deny on one holds, and an `exe_on`
+    /// exception does not spare it. Exceptions in other groups still do.
+    #[test]
+    fn an_unknown_filesystem_is_spared_by_no_exe_on_exception() {
+        // deny exec outside /usr, except exe_on slot 1 (say, /usr itself)
+        let mut r = exec_rule();
+        r.all[G_FLAGS] = F_OUTSIDE_USR;
+        r.ex_any[G_MOUNT] = slot_bit(1);
+        let mut f = Facts::new();
+        f.set(G_FLAGS, F_OUTSIDE_USR);
+        f.set(G_MOUNT, u32::MAX);
+        assert!(!eval(&r, &f), "known, the exception holds");
+        f.set(G_FLAGS, F_MOUNT_UNKNOWN);
+        assert!(eval(&r, &f), "unknown, it does not");
+        r.ex_any[G_UID] = U_USER;
+        f.set(G_UID, U_USER);
+        assert!(!eval(&r, &f), "an exception elsewhere still does");
     }
 
     #[test]

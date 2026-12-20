@@ -649,9 +649,8 @@ unsafe fn try_open(ctx: &LsmContext) -> Result<i32, i32> {
     if d.mode & 0o170000 != 0o020000 {
         return Ok(0); // not S_ISCHR
     }
-    let major = d.rdev >> 20;
     let len = if d.name_len > 0 { (d.name_len - 1) as usize & 63 } else { 0 };
-    let Some((class, bit)) = facts_kern::device_class(major, &d.name, len) else {
+    let Some((class, bit)) = facts_kern::device_class(d.rdev, &d.name, len) else {
         return Ok(0);
     };
     // S5 §2.5: decide before the ring.

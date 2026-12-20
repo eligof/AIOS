@@ -182,6 +182,12 @@ fn default_home_manages_autostart_vectors() {
             "home/tester/local-share-systemd-user-generators/",
         ),
         (".config/environment.d/", "home/tester/environment.d/"),
+        // Code scanning alert #108: the user manager's configuration, pinned.
+        (".config/systemd/user.conf", "home/tester/systemd-user.conf"),
+        (
+            ".config/systemd/user.conf.d/",
+            "home/tester/systemd-user.conf.d/",
+        ),
         (".local/bin/", "home/tester/bin/"),
         (
             ".local/share/dbus-1/services/",

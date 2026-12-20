@@ -111,6 +111,11 @@ shell  = "/usr/bin/zsh"
 ".config/systemd/user-generators/"       = "home/@USERNAME@/systemd-user-generators/"
 ".local/share/systemd/user-generators/"  = "home/@USERNAME@/local-share-systemd-user-generators/"
 ".config/environment.d/"         = "home/@USERNAME@/environment.d/"
+# The user manager's own configuration: DefaultEnvironment= or ManagerEnvironment= there
+# (LD_PRELOAD, PATH) reaches every user service at every login (code scanning alert #108).
+# Pinned to a comment-only file and an empty drop-in directory.
+".config/systemd/user.conf"      = "home/@USERNAME@/systemd-user.conf"
+".config/systemd/user.conf.d/"   = "home/@USERNAME@/systemd-user.conf.d/"
 ".local/bin/"                    = "home/@USERNAME@/bin/"
 # D-Bus activation: the session bus starts a service file found here on first call.
 ".local/share/dbus-1/services/"  = "home/@USERNAME@/local-share-dbus-services/"

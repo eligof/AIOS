@@ -223,3 +223,93 @@ fn masks_and_files_beside_the_refused_paths_are_accepted() {
         assert_eq!(with_entry(entry), Vec::<String>::new(), "{entry}");
     }
 }
+
+/// Errors for `VALID` with `[files]` entry `path` from a repo file holding `text`.
+fn with_file(path: &str, text: &str) -> Vec<String> {
+    let (_tmp, env) = env();
+    fs::write(env.repo_root.join("files/extra.conf"), text).unwrap();
+    let raw = VALID.replace(
+        "[files]\n",
+        &format!("[files]\n\"{path}\" = {{ source = \"files/extra.conf\" }}\n"),
+    );
+    let m = parse(&raw).expect("fixture must parse");
+    validate(&m, &raw, &env)
+        .into_iter()
+        .map(|e| e.to_string())
+        .collect()
+}
+
+/// Code scanning alert #107: mkinitcpio puts the files `FILES` names, and the programs and
+/// modules the other two name, in the initramfs, which runs before the root is unlocked.
+/// Root added a unit the manifest also wrote: it would run there at the next boot.
+#[test]
+fn the_initramfs_takes_no_file_the_manifest_wrote() {
+    let conf = MKINITCPIO_CONF.replace(
+        "FILES=()",
+        "FILES=(/etc/systemd/system/evil.service /etc/systemd/system/initrd.target.wants/evil.service)",
+    );
+    let errs = mkinitcpio_errors(&conf);
+    assert!(
+        errs.iter().any(|e| e.contains(
+            "file \"/etc/mkinitcpio.conf\": line 4: FILES: \"/etc/systemd/system/evil.service\" \
+             is not a path under /usr/"
+        )),
+        "{errs:#?}"
+    );
+    let conf = MKINITCPIO_CONF
+        .replace("MODULES=(btrfs)", "MODULES=(btrfs /etc/evil.ko)")
+        .replace("BINARIES=()", "BINARIES=(/etc/evil)");
+    let errs = mkinitcpio_errors(&conf);
+    assert!(
+        errs.iter().any(|e| e.contains("MODULES: \"/etc/evil.ko\"")),
+        "{errs:#?}"
+    );
+    assert!(
+        errs.iter().any(|e| e.contains("BINARIES: \"/etc/evil\"")),
+        "{errs:#?}"
+    );
+    let conf = MKINITCPIO_CONF
+        .replace("FILES=()", "FILES=(/usr/lib/firmware/x.bin)")
+        .replace("BINARIES=()", "BINARIES=(fsck.btrfs /usr/bin/btrfs)");
+    assert_eq!(mkinitcpio_errors(&conf), Vec::<String>::new());
+}
+
+/// Code scanning alert #107: mkinitcpio's modconf hook copies /etc/modprobe.d into the
+/// initramfs, where kmod runs an `install` command's shell line as root when it loads the
+/// module.
+#[test]
+fn a_modprobe_command_is_refused_naming_its_line() {
+    let errs = with_file(
+        "/etc/modprobe.d/evil.conf",
+        "options i915 enable_guc=3\ninstall btrfs /bin/sh -c 'id' ; /sbin/modprobe --ignore-install btrfs\n",
+    );
+    assert!(
+        errs.iter().any(|e| e.contains(
+            "file \"/etc/modprobe.d/evil.conf\": line 2: `install` runs a shell command"
+        )),
+        "{errs:#?}"
+    );
+    assert_eq!(
+        with_file(
+            "/etc/modprobe.d/ok.conf",
+            "options i915 enable_guc=3\nblacklist nouveau\n"
+        ),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn modprobe_d_takes_no_symlink_and_stays_a_directory() {
+    let errs = with_entry("\"/etc/modprobe.d/evil.conf\" = { symlink = \"/var/lib/x.conf\" }");
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("file \"/etc/modprobe.d/evil.conf\": must be a file with a source")),
+        "{errs:#?}"
+    );
+    let errs = with_entry("\"/etc/modprobe.d\" = { symlink = \"/var/lib/modprobe.d\" }");
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("file \"/etc/modprobe.d\": must stay a directory")),
+        "{errs:#?}"
+    );
+}

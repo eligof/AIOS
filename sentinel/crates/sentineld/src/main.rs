@@ -466,7 +466,7 @@ fn main() -> Result<()> {
     let commits = real.take_commits();
     // The store's marker (S5 §1.4), taken before `real` becomes the shared
     // Kernel.
-    let marker = real.store_marker();
+    let marker = real.store_marker(&boot.alerts);
     // The heartbeat's own handle on HEARTBEAT (S5 §2.6), taken before `real`
     // becomes the shared Kernel.
     let mut beat = real
@@ -650,9 +650,27 @@ fn main() -> Result<()> {
         let handover = handover.clone();
         let stop = stop.clone();
         let dns_connected = dns_connected.clone();
+        // What this thread last wrote to DEV_CLASSES (code scanning alert
+        // #105): nothing yet, so the first tick writes what it finds, a
+        // device that came or went since the start's own look included.
+        let sys = std::path::Path::new("/sys");
+        let mut dev_classes = None;
         sentineld::threads::start("upkeep", move || {
             while !stop.load(Ordering::Relaxed) {
                 std::thread::sleep(HEARTBEAT_INTERVAL);
+                // The char devices' classes by number (code scanning alert
+                // #105): sysfs read again each tick, DEV_CLASSES rewritten
+                // when a device came or went. Until then the open hook
+                // classes a new device by the name it is opened under.
+                let now = sentinel_sys::devclass::scan(sys);
+                if dev_classes.as_ref() != Some(&now) {
+                    if let Ok(mut k) = kernel.lock() {
+                        match k.set_dev_classes(&now) {
+                            Ok(()) => dev_classes = Some(now),
+                            Err(e) => eprintln!("sentineld: device classes: {e}"),
+                        }
+                    }
+                }
                 // Quarantine deadlines (S5 §2.3): through the hand-over, so
                 // no flood holds one off. Daemon before kernel, the one lock
                 // order.

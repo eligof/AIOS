@@ -243,6 +243,12 @@ pub struct KConfig {
     /// it, a namespace copy and a bind included. `FsId::NONE`: the daemon
     /// did not trust it, and `usr_mnt_id` decides, as before §3.
     pub usr_fs: FsId,
+    /// The unique id (`mnt_id_unique`) of the mount PID 1's root directory
+    /// is the root of: a process whose root is anything else -- a chroot, a
+    /// mount namespace of its own -- sees another file tree, where
+    /// `/usr/...` is not the system's (code scanning alert #99). 0 = not set,
+    /// or PID 1's root is no mount's root: every process counts as foreign.
+    pub root_mnt_id: u64,
 }
 
 /// `statx` mask bit for `stx_ino` (stable kernel ABI value).
@@ -944,7 +950,7 @@ const _: () = {
     assert!(size_of::<RawEvent>() % 8 == 0);
     assert!(size_of::<ExecCommit>() == 4736);
     assert!(size_of::<ExecCommit>() % 8 == 0);
-    assert!(size_of::<KConfig>() == 40);
+    assert!(size_of::<KConfig>() == 48);
     assert!(size_of::<FileId>() == 24);
     assert!(size_of::<FsId>() == 16);
     assert!(size_of::<FsKey>() == 24);
@@ -1214,7 +1220,7 @@ mod tests {
         assert_eq!(size_of::<BpfPayload>(), 16);
         assert!(size_of::<BpfPayload>() <= size_of::<ExecPayload>());
         assert_eq!(core::mem::offset_of!(BpfPayload, id), 8);
-        assert_eq!(size_of::<KConfig>(), 40);
+        assert_eq!(size_of::<KConfig>(), 48);
         assert_eq!(core::mem::offset_of!(KConfig, mnt_ns_inum), 20);
     }
 
@@ -1652,7 +1658,8 @@ mod tests {
         assert_eq!(core::mem::offset_of!(KConfig, usr_mnt_id), 16);
         assert_eq!(core::mem::offset_of!(KConfig, mnt_ns_inum), 20);
         assert_eq!(core::mem::offset_of!(KConfig, usr_fs), 24);
-        assert_eq!(size_of::<KConfig>(), 40);
+        assert_eq!(core::mem::offset_of!(KConfig, root_mnt_id), 40);
+        assert_eq!(size_of::<KConfig>(), 48);
     }
 
     #[test]

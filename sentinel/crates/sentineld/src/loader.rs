@@ -52,13 +52,14 @@ pub const MAP_NAMES: [&str; 29] = [
 /// its own setup `bpf()` calls; the BPF-object and bpffs guards come just
 /// before it (S5 §1.2), and the check of what a `bpf_loaders` executable
 /// loads (S5 §1.3).
-pub const LSM_PROGRAMS: [(&str, &str); 40] = [
+pub const LSM_PROGRAMS: [(&str, &str); 41] = [
     ("exec_commit", "bprm_committed_creds"),
     ("task_alloc", "task_alloc"),
     ("exec", "bprm_check_security"),
     ("connect", "socket_connect"),
     ("sendmsg", "socket_sendmsg"),
     ("listen", "socket_listen"),
+    ("bind", "socket_bind"),
     ("open", "file_open"),
     ("ptrace", "ptrace_access_check"),
     ("module_read", "kernel_read_file"),
@@ -139,13 +140,14 @@ pub const TRACING_PROGRAMS: [(&str, &str, bool); 8] = [
 /// gives no `FdLink` for a `TracePointLink`, so there is nothing to pin. A
 /// restart that reuses the pins therefore re-attaches that one program —
 /// cheap, and the alternative is losing memfd events after every restart.
-pub const PINNED_LINKS: [&str; 51] = [
+pub const PINNED_LINKS: [&str; 52] = [
     "exec_commit",
     "task_alloc",
     "exec",
     "connect",
     "sendmsg",
     "listen",
+    "bind",
     "open",
     "ptrace",
     "module_read",
@@ -693,6 +695,25 @@ impl RealKernel {
         if let Some(a) = &usr.alert {
             eprintln!("sentineld: /usr: {a}; the lockdown keeps the mount-id check");
         }
+        // Code scanning alert #99: the file tree an exec's `LD_*` library
+        // names are read in is the system's only under PID 1's root.
+        let root_mnt_id = match sentinel_sys::mounts::root_mount_id(1) {
+            Ok(Some(id)) => id,
+            Ok(None) => {
+                eprintln!(
+                    "sentineld: warning: PID 1's root is no mount's root; every exec's /usr \
+                     library names count as outside /usr"
+                );
+                0
+            }
+            Err(e) => {
+                eprintln!(
+                    "sentineld: warning: PID 1's root mount: {e}; every exec's /usr library \
+                     names count as outside /usr"
+                );
+                0
+            }
+        };
         let cfg = sentinel_common::wire::KConfig {
             lockdown_after_ns,
             daemon_tgid: std::process::id(),
@@ -708,6 +729,7 @@ impl RealKernel {
             usr_mnt_id: usr.mnt_id,
             mnt_ns_inum,
             usr_fs: usr.fs,
+            root_mnt_id,
         };
 
         for sub in ["maps", "links"] {
@@ -3028,7 +3050,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("maps")).unwrap();
         std::fs::create_dir_all(dir.path().join("links")).unwrap();
-        // `open` did not attach: the LSM programs before it and the tracing
+        // `bind` did not attach: the LSM programs before it and the tracing
         // ones did, and are what it pinned.
         let held = [
             "fork",
@@ -3050,7 +3072,7 @@ mod tests {
         assert!(pins_hold(dir.path(), &held), "its own pin set is whole");
         assert!(
             !pins_reusable(dir.path()),
-            "`open` comes before the anchor: a start after it finds no live side, and \
+            "`bind` comes before the anchor: a start after it finds no live side, and \
              replaces the set"
         );
         std::fs::remove_file(dir.path().join("links").join("exec")).unwrap();
@@ -3181,7 +3203,8 @@ mod tests {
         assert_eq!(by_prog["guard_rlimit"], "task_setrlimit");
         assert_eq!(by_prog["guard_pivotroot"], "sb_pivotroot");
         assert_eq!(by_prog["module_request"], "kernel_module_request");
-        assert_eq!(LSM_PROGRAMS.len(), 40);
+        assert_eq!(by_prog["bind"], "socket_bind");
+        assert_eq!(LSM_PROGRAMS.len(), 41);
         assert_eq!(by_prog["guard_perf"], "perf_event_alloc");
     }
 
@@ -3207,7 +3230,7 @@ mod tests {
         assert!(!MAP_NAMES.contains(&"MOUNTS"));
         assert!(MAP_NAMES.contains(&"ACTIVE_SET"));
         assert!(PINNED_LINKS.contains(&"guard_pivotroot"));
-        assert_eq!(PINNED_LINKS.len(), 51);
+        assert_eq!(PINNED_LINKS.len(), 52);
     }
 
     #[test]
@@ -3683,11 +3706,11 @@ mod tests {
                 "listen"
             ]
         );
-        assert_eq!(&off[..2], ["open", "ptrace"]);
+        assert_eq!(&off[..2], ["bind", "open"]);
         assert_eq!(on.len() + off.len(), LSM_PROGRAMS.len());
         let m = degraded_message(&attached);
         let head = format!(
-            "LSM programs missing ({}/{}), so what they enforce is off: open, ptrace, ",
+            "LSM programs missing ({}/{}), so what they enforce is off: bind, open, ",
             off.len(),
             LSM_PROGRAMS.len()
         );
@@ -3743,6 +3766,7 @@ mod tests {
             usr_mnt_id: 3,
             mnt_ns_inum: 4,
             usr_fs: sentinel_common::wire::FsId::NONE,
+            root_mnt_id: 5,
         };
         let pinned = cfg(CFG_ENFORCE | CFG_SELFGUARD, 5_000_000_000);
         let wanted = KConfig {

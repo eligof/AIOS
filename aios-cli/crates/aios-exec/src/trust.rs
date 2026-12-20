@@ -8,8 +8,9 @@ use std::path::Path;
 /// owned by `uid` (0 in production) and not group- or world-writable. So must the repo's
 /// `.git` directory and `.git/config`, if present, and that config may set nothing but
 /// what `git init` writes (see [`check_git_dir`]): git, run as root, reads no other config
-/// (spec §4.3 step 1), so nothing can define a filter or diff driver for it. Checked
-/// before the manifest is read, so nobody else can swap files between validation and use.
+/// (spec §4.3 step 1), so nothing can define a filter or diff driver for it. So must every
+/// file and directory of the repo's work tree ([`check_work_tree`]). Checked before the
+/// manifest is read, so nobody else can swap a file between validation and use.
 pub fn check_trusted_dirs(layout: &Layout, uid: u32) -> Result<(), ExecError> {
     check_dir(&layout.config, "manifest repo", uid)?;
     check_git_dir(&layout.config, uid)?;
@@ -38,7 +39,7 @@ const GIT_INIT_KEYS: [&str; 4] = [
 /// objects and refs elsewhere) may not exist; `info/attributes`, the one attributes file
 /// git still reads (`git` in apply/prepare.rs), must be missing or empty, so git reads no
 /// attributes at all; and no other repository may sit in the work tree, since git runs
-/// one it finds there with that repository's own config (see [`check_no_nested_repo`]).
+/// one it finds there with that repository's own config (see [`check_work_tree`]).
 fn check_git_dir(repo: &Path, uid: u32) -> Result<(), ExecError> {
     let git = repo.join(".git");
     if check(&git, "manifest git directory", Kind::Dir, uid, true)? {
@@ -67,7 +68,7 @@ fn check_git_dir(repo: &Path, uid: u32) -> Result<(), ExecError> {
             }
         }
     }
-    check_no_nested_repo(repo)
+    check_work_tree(repo, uid)
 }
 
 /// `path` sets only [`GIT_INIT_KEYS`], each to a plain word. It is read in a subset of
@@ -155,13 +156,24 @@ fn section_name(line: &str) -> Option<String> {
     }
 }
 
-/// No `.git` (directory, `gitdir:` file or symlink) anywhere below `repo` but its own.
+/// Every file and directory below `repo` (its own `.git` aside) is owned by `uid` and not
+/// group- or world-writable, and no `.git` (directory, `gitdir:` file or symlink) is
+/// anywhere below it but its own.
+///
+/// Validation reads `[files]` sources (pacman.conf, mkinitcpio.conf), and the build reads
+/// them again later, with the signing keys unlocked. The repo directory alone being
+/// root's proved nothing about what is in it: a source in a subdirectory, or a file, that
+/// another user could write was checked, then swapped before the build read it (code
+/// scanning alert #98). A symlink's own owner and mode change nothing (only its directory
+/// decides who can replace it), so a symlink is not checked; what it points to is, where
+/// that is in the repo, and validation refuses a source that resolves outside it.
+///
 /// git, checking whether a nested repository (a gitlink in the index) is dirty, runs
 /// `git status` inside it, and that reads the nested repository's own config and
 /// attributes, which nothing here checks: a clean filter there runs just as one in
 /// `.git/config` would (code scanning alert #93). The walk doesn't follow symlinks, nor
 /// does git, which refuses a symlinked submodule path.
-fn check_no_nested_repo(repo: &Path) -> Result<(), ExecError> {
+fn check_work_tree(repo: &Path, uid: u32) -> Result<(), ExecError> {
     let mut dirs = vec![repo.to_path_buf()];
     while let Some(dir) = dirs.pop() {
         for entry in fs::read_dir(&dir).map_err(|e| ExecError::io(&dir, e))? {
@@ -177,11 +189,17 @@ fn check_no_nested_repo(repo: &Path) -> Result<(), ExecError> {
                     path.display()
                 )));
             }
-            if entry
-                .file_type()
-                .map_err(|e| ExecError::io(&path, e))?
-                .is_dir()
-            {
+            let meta = fs::symlink_metadata(&path).map_err(|e| ExecError::io(&path, e))?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.uid() != uid || meta.mode() & 0o022 != 0 {
+                return Err(ExecError(format!(
+                    "manifest repo entry {} must be root-owned and not group/world-writable",
+                    path.display()
+                )));
+            }
+            if meta.is_dir() {
                 dirs.push(path);
             }
         }
@@ -245,7 +263,7 @@ fn check(path: &Path, what: &str, kind: Kind, uid: u32, optional: bool) -> Resul
 
 #[cfg(test)]
 mod tests {
-    use super::{check, check_git_dir, Kind};
+    use super::{check, check_git_dir, check_work_tree, Kind};
     use std::fs;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::Path;
@@ -267,6 +285,48 @@ mod tests {
                 git.display()
             )
         );
+    }
+
+    /// Code scanning alert #98: a file or a directory anywhere in the work tree that
+    /// another user could write is refused, not only the repo directory itself; a
+    /// symlink's own mode is not looked at.
+    #[test]
+    fn a_writable_entry_anywhere_in_the_work_tree_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let files = root.join("files");
+        fs::create_dir_all(files.join("deep")).unwrap();
+        for d in [root, &files, &files.join("deep")] {
+            fs::set_permissions(d, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let conf = files.join("deep/mkinitcpio.conf");
+        fs::write(&conf, "HOOKS=(base)\n").unwrap();
+        fs::set_permissions(&conf, fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink("deep/mkinitcpio.conf", files.join("link")).unwrap();
+        let uid = fs::metadata(root).unwrap().uid();
+        check_work_tree(root, uid).unwrap();
+
+        for (path, mode) in [
+            (&conf, 0o664),
+            (&conf, 0o646),
+            (&files, 0o775),
+            (&files, 0o757),
+        ] {
+            let was = fs::metadata(path).unwrap().mode() & 0o777;
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+            let err = check_work_tree(root, uid).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "manifest repo entry {} must be root-owned and not group/world-writable",
+                    path.display()
+                ),
+                "{mode:o}"
+            );
+            fs::set_permissions(path, fs::Permissions::from_mode(was)).unwrap();
+        }
+        // Tests can't chown: another owner is shown with a uid that isn't the owner.
+        assert!(check_work_tree(root, uid.wrapping_add(1)).is_err());
     }
 
     /// The config `git init` writes (git 2.56 on Linux).

@@ -44,6 +44,25 @@ pub fn mount_id_of(path: &Path) -> io::Result<u64> {
     Ok(sx.stx_mnt_id)
 }
 
+/// The unique id of the mount `pid`'s root directory is, when that directory
+/// is the mount's root: what a process that sees the same file tree as `pid`
+/// has for its root (code scanning alert #99). `Ok(None)` when the root is a
+/// directory below a mount's root (a chroot).
+pub fn root_mount_id(pid: u32) -> io::Result<Option<u64>> {
+    let path = format!("/proc/{pid}/root");
+    let c = cpath(Path::new(&path))?;
+    let sx = statx_at(libc::AT_FDCWD, &c, 0, STATX_MNT_ID_UNIQUE)?;
+    if sx.stx_mask & STATX_MNT_ID_UNIQUE == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("statx {path}: no unique mount id (kernel older than 6.8?)"),
+        ));
+    }
+    let attr = libc::STATX_ATTR_MOUNT_ROOT as u64;
+    let is_root = sx.stx_attributes_mask & attr != 0 && sx.stx_attributes & attr != 0;
+    Ok(is_root.then_some(sx.stx_mnt_id))
+}
+
 #[repr(C)]
 struct MntIdReq {
     size: u32,

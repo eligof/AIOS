@@ -1,4 +1,12 @@
-use sentinel_detect::beacon::{Beacon, BeaconConfig};
+use sentinel_detect::beacon::{Beacon, BeaconConfig, BeaconHit, BeaconReason};
+
+/// `(count, cov)` of a periodic hit; panics on any other.
+fn periodic(h: &BeaconHit) -> (u32, f64) {
+    match h.reason {
+        BeaconReason::Periodic { count, cov } => (count, cov),
+        r => panic!("not periodic: {r:?}"),
+    }
+}
 
 fn cfg() -> BeaconConfig {
     BeaconConfig {
@@ -19,8 +27,9 @@ fn perfectly_periodic_traffic_fires() {
     }
     let h = hit.expect("fires on the 6th periodic connect");
     assert_eq!(h.dest, "203.0.113.5");
-    assert!(h.cov <= 0.2);
-    assert_eq!(h.count, 6);
+    let (count, cov) = periodic(&h);
+    assert!(cov <= 0.2);
+    assert_eq!(count, 6);
 }
 
 #[test]
@@ -89,7 +98,10 @@ fn one_key_keeps_at_most_max_samples_connects() {
         }
     }
     let h = last.expect("still periodic, still fires");
-    assert_eq!(h.count as usize, sentinel_detect::beacon::MAX_SAMPLES);
+    assert_eq!(
+        periodic(&h).0 as usize,
+        sentinel_detect::beacon::MAX_SAMPLES
+    );
 }
 
 /// A `min_connects` above the cap still fires: the cap never holds fewer than that.
@@ -104,5 +116,78 @@ fn a_min_connects_above_the_cap_still_fires() {
     for i in 0..u64::from(n) {
         hit = b.observe("/tmp/implant", "203.0.113.5", 443, i * 1_000);
     }
-    assert_eq!(hit.expect("fires at min_connects").count, n);
+    assert_eq!(periodic(&hit.expect("fires at min_connects")).0, n);
+}
+
+/// Code scanning alert #100: a full table of keys visited in turn, least
+/// recently seen first, keeps every key's history: a tracked key never makes
+/// room. Each used to evict itself before its own connect, and none fired.
+#[test]
+fn a_full_table_visited_in_turn_keeps_every_history() {
+    let mut b = Beacon::new(BeaconConfig {
+        max_keys: 4,
+        ..cfg()
+    });
+    let mut fired = Vec::new();
+    for round in 0..6u64 {
+        for d in 0..4u64 {
+            let dest = format!("203.0.113.{d}");
+            if let Some(h) = b.observe("/tmp/implant", &dest, 443, round * 100_000 + d) {
+                assert!(
+                    matches!(h.reason, BeaconReason::Periodic { count: 6, .. }),
+                    "{h:?}"
+                );
+                fired.push(h.dest);
+            }
+        }
+    }
+    assert_eq!(
+        fired.len(),
+        4,
+        "every key fires on its 6th connect: {fired:?}"
+    );
+    assert_eq!(b.samples("/tmp/implant", "203.0.113.0", 443), 6);
+}
+
+/// One key more than the table holds, visited in turn, pushes out a live key
+/// at every connect: the detector says it is saturated, once a window.
+#[test]
+fn evicting_a_live_key_reports_saturation_once_a_window() {
+    let mut b = Beacon::new(BeaconConfig {
+        max_keys: 4,
+        ..cfg()
+    });
+    let mut hits = Vec::new();
+    for round in 0..6u64 {
+        for d in 0..5u64 {
+            let dest = format!("203.0.113.{d}");
+            if let Some(h) = b.observe("/tmp/implant", &dest, 443, round * 100_000 + d) {
+                hits.push((round, h));
+            }
+        }
+    }
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    let (round, h) = &hits[0];
+    assert_eq!(*round, 0, "the fifth key's first connect");
+    assert_eq!(h.dest, "203.0.113.4");
+    assert_eq!(h.reason, BeaconReason::Saturated { keys: 4 });
+    // A window later it is reported again.
+    let h = b
+        .observe("/tmp/implant", "203.0.113.9", 443, 3_700_000)
+        .expect("saturated again an hour on");
+    assert!(matches!(h.reason, BeaconReason::Saturated { .. }), "{h:?}");
+}
+
+/// Evicting a key last seen before the window is ordinary housekeeping.
+#[test]
+fn evicting_a_stale_key_reports_nothing() {
+    let mut b = Beacon::new(BeaconConfig {
+        max_keys: 2,
+        ..cfg()
+    });
+    assert!(b.observe("/usr/bin/curl", "203.0.113.1", 443, 0).is_none());
+    assert!(b.observe("/usr/bin/curl", "203.0.113.2", 443, 0).is_none());
+    assert!(b
+        .observe("/usr/bin/curl", "203.0.113.3", 443, 3_600_001)
+        .is_none());
 }

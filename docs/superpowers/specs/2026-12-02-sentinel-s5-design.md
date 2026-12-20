@@ -873,7 +873,11 @@ each candidate is checked against the record's filesystem, the only identity it 
 `LD_AUDIT`, of which a name with a `/` counts unless it is under `/usr/` once `.` and `..`
 are resolved lexically, and a bare name counts when any `LD_LIBRARY_PATH` directory lies
 outside `/usr`. Every occurrence of each variable counts, a superset of ld.so's last-wins
-(review F2), and `$ORIGIN` is never under `/usr`. `env_truncated` is
+(review F2), and `$ORIGIN` is never under `/usr`. A `/usr/...` name is the system's
+`/usr` only to a process whose root is PID 1's: one in a mount namespace of its own, or a
+chroot, can put any library at that name (a bind mount over `/usr/lib/x`), so the kernel
+marks its commit `F_FOREIGN_ROOT` (its root is not the root of the mount `KConfig.root_mnt_id`
+names) and every library such a commit names counts (code scanning alert #99). `env_truncated` is
 the kernel's `env_incomplete`, and sets `env_ld`. `stdio_socket` is the kernel's (`stdio_inet`: fds 0-2 that are
 `AF_INET` or `AF_INET6` sockets). The compiler's deny check is `validate::deny_problem`
 (the observe-only kinds `memfd`, `write_refused` and `module`, and any rule a user-space

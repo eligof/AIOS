@@ -125,6 +125,16 @@ int shim_sockaddr(const void *address, struct sentinel_addr *o) {
     return e;
 }
 
+/* struct socket's type (SOCK_STREAM 1, SOCK_DGRAM 2, ...), for the bind
+ * hook (code scanning alert #102). */
+int shim_sock_type(const void *sock, unsigned short *type) {
+    const struct socket *so = sock;
+    short t = 0;
+    int e = BPF_CORE_READ_INTO(&t, so, type);
+    *type = (unsigned short)t;
+    return e;
+}
+
 /* The destination a send names (struct msghdr*): msg_name, the kernel's
  * copy of what sendto(2), sendmsg(2), sendmmsg(2) or io_uring was given --
  * read as shim_sockaddr reads a connect's, an IPv4-mapped address as IPv4.
@@ -830,6 +840,32 @@ int shim_current_mnt_ns_inum(const void *task, unsigned int *inum)
 	const struct task_struct *t = task;
 
 	return BPF_CORE_READ_INTO(inum, t, nsproxy, mnt_ns, ns.inum);
+}
+
+/* Whether a task sees the system's file tree (code scanning alert #99): 1
+ * when its root directory is the root of the mount `root_mnt_id` (unique
+ * id) names -- PID 1's root -- 0 otherwise (a chroot, or a mount namespace
+ * of its own, whose copy of that mount has another id), -1 when it cannot
+ * be read. */
+int shim_task_sees_system_root(const void *task, __u64 root_mnt_id)
+{
+	const struct task_struct *t = task;
+	const struct vfsmount *root_mnt = 0;
+	const struct dentry *root_dentry = 0, *mnt_root = 0;
+	unsigned long off = bpf_core_field_offset(((struct mount *)0)->mnt);
+	__u64 id = 0;
+	int e = 0;
+
+	e |= BPF_CORE_READ_INTO(&root_mnt, t, fs, root.mnt);
+	e |= BPF_CORE_READ_INTO(&root_dentry, t, fs, root.dentry);
+	if (e || !root_mnt)
+		return -1;
+	if (BPF_CORE_READ_INTO(&mnt_root, root_mnt, mnt_root))
+		return -1;
+	if (BPF_CORE_READ_INTO(&id, (const struct mount *)((const char *)root_mnt - off),
+			       mnt_id_unique))
+		return -1;
+	return root_mnt_id != 0 && id == root_mnt_id && root_dentry == mnt_root;
 }
 
 /* ---- what kills the daemon without task_kill (S5 §1.2) ---- */

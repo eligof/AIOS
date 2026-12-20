@@ -335,6 +335,7 @@ fn heartbeat_selftest() -> Result<()> {
         usr_mnt_id: 0,
         mnt_ns_inum: 0,
         usr_fs: sentinel_common::wire::FsId::NONE,
+        root_mnt_id: 0,
     };
     {
         let mut config = Array::<_, PodConfig>::try_from(
@@ -433,6 +434,7 @@ fn quarantine_selftest(probe: &str) -> Result<()> {
             usr_mnt_id: 0,
             mnt_ns_inum: 0,
             usr_fs: sentinel_common::wire::FsId::NONE,
+            root_mnt_id: 0,
         };
         let mut config = aya::maps::Array::<_, PodConfig>::try_from(
             bpf.map_mut("CONFIG")
@@ -756,6 +758,7 @@ fn load(enforce: bool, selfguard: bool, guard_dir: Option<std::path::PathBuf>) -
             usr_mnt_id: usr,
             mnt_ns_inum: 0,
             usr_fs,
+            root_mnt_id: 0,
         };
         let mut config = aya::maps::Array::<_, PodConfig>::try_from(
             bpf.map_mut("CONFIG")
@@ -814,6 +817,7 @@ fn load(enforce: bool, selfguard: bool, guard_dir: Option<std::path::PathBuf>) -
     attach_lsm(&mut bpf, &btf, "connect", "socket_connect")?;
     attach_lsm(&mut bpf, &btf, "sendmsg", "socket_sendmsg")?;
     attach_lsm(&mut bpf, &btf, "listen", "socket_listen")?;
+    attach_lsm(&mut bpf, &btf, "bind", "socket_bind")?;
     attach_lsm(&mut bpf, &btf, "open", "file_open")?;
     attach_lsm(&mut bpf, &btf, "ptrace", "ptrace_access_check")?;
     attach_lsm(&mut bpf, &btf, "module_read", "kernel_read_file")?;

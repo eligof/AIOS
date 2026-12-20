@@ -110,3 +110,59 @@ fn a_subdomain_seen_over_a_minute_ago_is_forgotten() {
     }
     assert_eq!(d.retained("tun.example"), 11);
 }
+
+/// Code scanning alert #101: a full table of domains queried in turn, least
+/// recently queried first, keeps every domain's count: a tracked domain
+/// never makes room. Each used to evict itself before its own query, and
+/// none reached the rate.
+#[test]
+fn a_full_table_queried_in_turn_keeps_every_count() {
+    let mut d = DnsTunnel::new(DnsTunnelConfig {
+        max_keys: 4,
+        ..cfg()
+    });
+    let mut fired = Vec::new();
+    for i in 0..31u64 {
+        for n in 0..4u64 {
+            if let Some(h) = d.observe(&format!("s{i}.tun{n}.example"), i * 100 + n) {
+                assert_eq!(h.reason, DnsReason::HighRate { unique: 31 });
+                fired.push(h.domain);
+            }
+        }
+    }
+    assert_eq!(fired.len(), 4, "{fired:?}");
+}
+
+/// One domain more than the table holds, queried in turn, pushes out a live
+/// domain at every query: the detector says it is saturated, once per
+/// `refire_ms`.
+#[test]
+fn evicting_a_live_domain_reports_saturation_once() {
+    let mut d = DnsTunnel::new(DnsTunnelConfig {
+        max_keys: 4,
+        ..cfg()
+    });
+    let mut hits = Vec::new();
+    for i in 0..31u64 {
+        for n in 0..5u64 {
+            if let Some(h) = d.observe(&format!("s{i}.tun{n}.example"), i * 100 + n) {
+                hits.push(h);
+            }
+        }
+    }
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].domain, "tun4.example");
+    assert_eq!(hits[0].reason, DnsReason::Saturated { domains: 4 });
+}
+
+/// Evicting a domain last queried over a minute ago is housekeeping.
+#[test]
+fn evicting_a_stale_domain_reports_nothing() {
+    let mut d = DnsTunnel::new(DnsTunnelConfig {
+        max_keys: 2,
+        ..cfg()
+    });
+    assert!(d.observe("www.a.example", 0).is_none());
+    assert!(d.observe("www.b.example", 0).is_none());
+    assert!(d.observe("www.c.example", 60_001).is_none());
+}

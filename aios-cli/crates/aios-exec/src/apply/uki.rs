@@ -9,6 +9,16 @@ use std::path::{Path, PathBuf};
 /// Where UKIs are built, as seen inside the candidate.
 const BUILD_DIR: &str = "/var/tmp/aios";
 
+/// How mkinitcpio runs (code scanning alert #107): in a mount namespace of its own, with an
+/// empty, read-only `/etc/systemd/system`. Its systemd hook adds every drop-in under
+/// `/etc/systemd/system/<unit>.d/` of each unit it puts in the initramfs, and takes a unit
+/// from there when `/usr` lacks it: a manifest file there (an `ExecStartPre=` for
+/// `systemd-udevd.service`) would run in the initramfs, before the root is unlocked and with
+/// the TPM able to unseal it. The initramfs's units and drop-ins come from the packages and
+/// the hooks alone. The namespace ends with mkinitcpio; nothing is left to unmount.
+const MKINITCPIO_SCRIPT: &str = "mount -t tmpfs -o ro,nosuid,nodev,noexec,mode=0755 \
+                                 aios-no-etc-units /etc/systemd/system && exec mkinitcpio \"$@\"";
+
 /// One kernel the `uki` step builds for.
 struct Kernel {
     /// Its `/usr/lib/modules` directory name.
@@ -38,7 +48,23 @@ impl Run<'_> {
         let kernels = self.kernels()?;
         for kernel in &kernels {
             let initrd = kernel.initrd();
-            self.chroot(&["mkinitcpio", "-k", &kernel.version, "-g", &initrd], &[])?;
+            self.chroot(
+                &[
+                    "unshare",
+                    "--mount",
+                    "--propagation",
+                    "private",
+                    "sh",
+                    "-c",
+                    MKINITCPIO_SCRIPT,
+                    "mkinitcpio",
+                    "-k",
+                    &kernel.version,
+                    "-g",
+                    &initrd,
+                ],
+                &[],
+            )?;
         }
         self.bind_pcr_key()?;
         let built = self.build_ukis(&kernels);

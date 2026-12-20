@@ -1,5 +1,5 @@
 use crate::pacman_conf::{self, Included};
-use crate::{build_code, mkinitcpio_conf};
+use crate::{build_code, mkinitcpio_conf, modprobe_conf};
 use crate::{
     locate_key, locate_section, locate_value, FileEntry, Manifest, ManifestError, CORE_UNITS,
     KNOWN_KERNELS,
@@ -73,6 +73,10 @@ const RESERVED_CMDLINE_KEYS: &[&str] = &[
     "apparmor",
     "security",
 ];
+
+/// kmod's configuration, which mkinitcpio's `modconf` hook copies into the initramfs (code
+/// scanning alert #107).
+const MODPROBE_D: &str = "/etc/modprobe.d";
 
 /// pacman's configuration: which package and database signatures count (spec 2026-12-18
 /// §2.4).
@@ -314,6 +318,15 @@ impl Validator<'_> {
             if let Some(why) = build_code::refusal(path, entry) {
                 self.err(pos, format!("file {path:?}: {why}"));
             }
+            if Path::new(path) == Path::new(MODPROBE_D) {
+                self.err(
+                    pos,
+                    format!(
+                        "file {path:?}: must stay a directory: mkinitcpio copies its *.conf \
+                         files into the initramfs, so aios checks each one"
+                    ),
+                );
+            }
             match (&entry.source, &entry.symlink) {
                 (Some(_), Some(_)) | (None, None) => self.err(
                     pos,
@@ -361,6 +374,19 @@ impl Validator<'_> {
                                 self.err(pos, format!("file {path:?}: cannot read {src:?}: {e}"))
                             }
                         }
+                    } else if is_under(path, MODPROBE_D) {
+                        // Code scanning alert #107: the initramfs runs no command the manifest
+                        // supplies.
+                        match std::fs::read_to_string(env.repo_root.join(src)) {
+                            Ok(text) => {
+                                for problem in modprobe_conf::problems(&text) {
+                                    self.err(pos, format!("file {path:?}: {problem}"));
+                                }
+                            }
+                            Err(e) => {
+                                self.err(pos, format!("file {path:?}: cannot read {src:?}: {e}"))
+                            }
+                        }
                     }
                 }
                 (None, Some(_)) if is_pacman_conf(path) => self.err(
@@ -375,6 +401,14 @@ impl Validator<'_> {
                     format!(
                         "file {path:?}: must be a file with a source, not a symlink: aios \
                          reads it to check that it only sets mkinitcpio's variables"
+                    ),
+                ),
+                (None, Some(_)) if is_under(path, MODPROBE_D) => self.err(
+                    pos,
+                    format!(
+                        "file {path:?}: must be a file with a source, not a symlink: \
+                         mkinitcpio copies it into the initramfs, so aios checks that it \
+                         runs no command"
                     ),
                 ),
                 (None, Some(_)) => {}

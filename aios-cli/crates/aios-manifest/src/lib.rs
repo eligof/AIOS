@@ -4,6 +4,7 @@ mod build_code;
 mod locate;
 mod mkinitcpio_conf;
 mod model;
+mod modprobe_conf;
 mod pacman_conf;
 mod sentinel;
 pub mod siglevel;

@@ -4,7 +4,8 @@
 //! may therefore only set mkinitcpio's variables to plain words: blank lines, `#` comments
 //! and one setting per line, `NAME=(word ...)`, `NAME=word`, `NAME="words"` or
 //! `NAME='words'`, followed by nothing but a comment. A word holds no character that bash
-//! would expand, substitute, glob, quote, redirect or end a command at.
+//! would expand, substitute, glob, quote, redirect or end a command at. What the file puts
+//! in the initramfs comes from the packages, in `/usr`, alone (code scanning alert #107).
 
 /// The variables mkinitcpio reads from its configuration (mkinitcpio.conf(5)).
 const VARIABLES: &[&str] = &[
@@ -141,8 +142,9 @@ fn plain(s: &str, blanks: bool) -> Result<(), String> {
     }
 }
 
-/// The rules for what three settings mean: `HOOKS` names scripts mkinitcpio sources,
-/// `COMPRESSION` a command it runs, and `COMPRESSION_OPTIONS` that command's arguments.
+/// The rules for what the settings mean: `HOOKS` names scripts mkinitcpio sources,
+/// `COMPRESSION` a command it runs, `COMPRESSION_OPTIONS` that command's arguments, and
+/// `MODULES`, `BINARIES` and `FILES` what it puts in the initramfs.
 fn check(name: &str, value: &Value) -> Result<(), String> {
     let words: Vec<&str> = match value {
         Value::List(_) if SCALARS.contains(&name) => {
@@ -181,8 +183,61 @@ fn check(name: &str, value: &Value) -> Result<(), String> {
             )),
             None => Ok(()),
         },
+        // Code scanning alert #107: what these three name goes into the initramfs, which
+        // runs before the root is unlocked, with the TPM able to unseal it, and which apply
+        // signs. A file the manifest wrote under /etc would run there at every boot: a unit
+        // in initrd.target.wants, a script a unit runs, a module built to order. So only the
+        // packages' files, in the verified /usr, by path or by the name mkinitcpio looks
+        // up there.
+        "MODULES" => match words.iter().find(|m| !is_module_name(m)) {
+            Some(m) => Err(format!(
+                "MODULES: {m:?} is not a module name ([A-Za-z0-9_-]): \
+                 mkinitcpio would add the file a path names to the initramfs"
+            )),
+            None => Ok(()),
+        },
+        "BINARIES" => match words
+            .iter()
+            .find(|b| !(is_command_name(b) || is_usr_path(b)))
+        {
+            Some(b) => Err(format!(
+                "BINARIES: {b:?} is neither a command name nor a path under /usr/: the \
+                 initramfs takes only the packages' programs"
+            )),
+            None => Ok(()),
+        },
+        "FILES" => match words.iter().find(|f| !is_usr_path(f)) {
+            Some(f) => Err(format!(
+                "FILES: {f:?} is not a path under /usr/: the initramfs takes only the \
+                 packages' files, not ones the manifest writes"
+            )),
+            None => Ok(()),
+        },
         _ => Ok(()),
     }
+}
+
+/// An absolute path below `/usr/`, every component a name: no `.`, `..` or empty one.
+fn is_usr_path(p: &str) -> bool {
+    p.strip_prefix("/usr/").is_some_and(|rest| {
+        rest.split('/')
+            .all(|c| !c.is_empty() && c != "." && c != "..")
+    })
+}
+
+/// A program name, which mkinitcpio looks up on the PATH (in `/usr`): no `/`.
+fn is_command_name(b: &str) -> bool {
+    !b.is_empty() && !b.contains('/') && !b.starts_with('-') && b != "." && b != ".."
+}
+
+/// A kernel module's name, which mkinitcpio looks up under `/usr/lib/modules`. `modinfo`,
+/// which resolves it, would take a path as the file. (mkinitcpio's optional `name?` is a
+/// glob to bash, refused with the other glob characters.)
+fn is_module_name(m: &str) -> bool {
+    !m.is_empty()
+        && !m.starts_with('-')
+        && m.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
 }
 
 /// A compressor flag that names no file: a level, a thread count, a window size or an
@@ -235,7 +290,9 @@ mod tests {
 
 MODULES=(btrfs)
 BINARIES=()
-FILES=(/etc/modprobe.d/x.conf \"/etc/a b\" 'c')
+FILES=(/usr/lib/firmware/x.bin \"/usr/share/a b\" '/usr/lib/c')
+BINARIES=(fsck.btrfs /usr/bin/btrfs)
+MODULES=(btrfs nvidia_drm dm-verity)
 HOOKS=(base systemd autodetect microcode sd-vconsole sd-encrypt aios) # a comment
 \tHOOKS='base udev'
 COMPRESSION=\"zstd\"
@@ -389,6 +446,48 @@ MODULES_DECOMPRESS=no";
             "HOOKS=(base.sh)",
         ] {
             refused(line, "is not a hook name");
+        }
+    }
+
+    /// Code scanning alert #107: the initramfs takes only the packages' files, never one
+    /// the manifest wrote under /etc, which would run before the root is unlocked.
+    #[test]
+    fn files_binaries_and_modules_come_from_usr() {
+        for (line, needle) in [
+            (
+                "FILES=(/etc/systemd/system/evil.service)",
+                "FILES: \"/etc/systemd/system/evil.service\" is not a path under /usr/",
+            ),
+            (
+                "FILES=(/usr/../etc/x)",
+                "FILES: \"/usr/../etc/x\" is not a path",
+            ),
+            ("FILES=(/usr/./x)", "is not a path under /usr/"),
+            ("FILES=(/usr//x)", "is not a path under /usr/"),
+            ("FILES=(/usr/)", "is not a path under /usr/"),
+            ("FILES=(/usr)", "is not a path under /usr/"),
+            ("FILES=(usr/lib/x)", "is not a path under /usr/"),
+            (
+                "FILES=\"/usr/lib/a /etc/b\"",
+                "FILES: \"/etc/b\" is not a path",
+            ),
+            ("FILES=(/crypto_keyfile.bin)", "is not a path under /usr/"),
+            (
+                "BINARIES=(/etc/evil)",
+                "BINARIES: \"/etc/evil\" is neither a command name nor a path under /usr/",
+            ),
+            ("BINARIES=(../etc/evil)", "is neither a command name"),
+            ("BINARIES=(-x)", "is neither a command name"),
+            ("BINARIES=(/usr/../etc/x)", "is neither a command name"),
+            (
+                "MODULES=(/etc/evil.ko)",
+                "MODULES: \"/etc/evil.ko\" is not a module name",
+            ),
+            ("MODULES=(evil.ko)", "is not a module name"),
+            ("MODULES=(-x)", "is not a module name"),
+            ("MODULES=(a.b)", "is not a module name"),
+        ] {
+            refused(line, needle);
         }
     }
 

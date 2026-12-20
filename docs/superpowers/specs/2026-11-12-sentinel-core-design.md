@@ -120,7 +120,7 @@ except   = { ancestors = ["/usr/bin/sshd"] }
 
 - `match`: every listed predicate must hold. A list value matches if any element does.
 - `except`: the rule does not fire if any listed predicate holds.
-- `window = { count = 5, within = "60s", by = "exe" }` (optional): fire only when `count` matching events with the same `by` key (`exe`, `uid`, `unit` or `dest`) occur within `within`. Windows make a rule user-space only (§5.3). A window keeps only the latest `count` events per key, and at most 4096 keys per rule: keys whose window has passed are dropped first, then the least recently seen (code scanning alert #62).
+- `window = { count = 5, within = "60s", by = "exe" }` (optional): fire only when `count` matching events with the same `by` key (`exe`, `uid`, `unit` or `dest`) occur within `within`. Windows make a rule user-space only (§5.3). A window keeps only the latest `count` events per key, and at most 4096 keys per rule: keys whose window has passed are dropped first, then those with the fewest events in the window, the least recently seen among equals (code scanning alerts #62, #103). Only a key not tracked yet makes room. Evicting keys still inside the window restarts their counts, so a process spreading its events over 4096 keys could stay under the threshold: that is reported, at most once a window, as an alert-only hit of the rule (severity `medium`, "window saturated"), whatever the rule's action.
 - `mode = "audit"`: the action is not taken. The alert says what would have happened (`outcome = "would-deny"` and so on). New rules can be trialed this way.
 - Rule files that fail to parse, unknown keys, duplicate ids, predicates that don't apply to the rule's `on`, empty matches, and globs that don't compile are errors.
 

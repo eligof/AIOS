@@ -13,7 +13,7 @@ use sentinel_detect::dns_tunnel::{DnsReason, DnsTunnel, DnsTunnelConfig};
 use sentinel_rules::matcher::{compile_all, UserRule};
 use sentinel_rules::model::Rule;
 use sentinel_rules::validate::parse_duration_ms;
-use sentinel_rules::window::WindowState;
+use sentinel_rules::window::{Recorded, WindowState};
 use sentinel_rules::{compile::Tables, RuleError};
 
 use crate::kernel::ActiveSet;
@@ -277,6 +277,29 @@ impl RuleSet {
         }
     }
 
+    /// A windowed rule's map was full of live keys and some were evicted
+    /// for this event's (code scanning alert #103): their counts start over,
+    /// so a process spreading its events over enough keys could stay under
+    /// the threshold. Reported under the rule's id, alert-only, at
+    /// [`SATURATED_SEVERITY`], whatever the rule's action: the event's
+    /// process may be a busy one, not the one whose count went.
+    fn saturated(&self, idx: u32, mode: Mode, keys: usize) -> Decision {
+        let r = &self.rules[idx as usize];
+        Decision {
+            rule_index: idx,
+            rule_id: r.id.clone(),
+            desc: format!(
+                "{} -- window saturated: {keys} keys inside the window, the least advanced \
+                 evicted",
+                r.desc
+            ),
+            severity: SATURATED_SEVERITY.to_string(),
+            action: Action::Alert,
+            mode,
+            outcome: Outcome::Alerted,
+        }
+    }
+
     fn decision(&self, idx: u32, action: Action, mode: Mode, outcome: Outcome) -> Decision {
         let r = &self.rules[idx as usize];
         Decision {
@@ -320,12 +343,18 @@ impl RuleSet {
         for (idx, action, mode, by) in hits {
             if let Some(by) = by {
                 let key = Self::window_key(&by, r);
-                let fired = self
+                let rec = self
                     .windows
                     .get_mut(&idx)
-                    .map(|w| w.record(&key, now_ms))
-                    .unwrap_or(true);
-                if !fired {
+                    .map(|w| w.observe(&key, now_ms))
+                    .unwrap_or(Recorded {
+                        fired: true,
+                        saturated: None,
+                    });
+                if let Some(keys) = rec.saturated {
+                    out.push(self.saturated(idx, mode, keys));
+                }
+                if !rec.fired {
                     continue;
                 }
             }
@@ -1182,6 +1211,39 @@ match = { exe_deleted = true }
         let d = rs.decide(&r, &policy(), 2000);
         assert_eq!(d.len(), 1, "3rd fires");
         assert_eq!(d[0].rule_id, "noisy");
+    }
+
+    /// Code scanning alert #103: a windowed rule whose map fills with live
+    /// keys evicts some, and says so, under its own id, alert-only, however
+    /// it acts on a hit.
+    #[test]
+    fn a_saturated_window_alerts_once_a_window() {
+        let mut rs = ruleset_from(
+            r#"
+[[rule]]
+id = "spray"
+on = "exec"
+severity = "high"
+action = "kill"
+match = { exe = ["/usr/bin/noisy"] }
+window = { count = 3, within = "60s", by = "uid" }
+"#,
+        );
+        let (mut r, _) = exec_for(200, "/usr/bin/noisy", "session-2.scope", false, false);
+        let mut saturated = Vec::new();
+        for uid in 0..2 * sentinel_rules::window::MAX_KEYS as u32 {
+            r.uid = 10_000 + uid;
+            saturated.extend(rs.decide(&r, &policy(), u64::from(uid)));
+        }
+        assert_eq!(saturated.len(), 1, "{saturated:#?}");
+        let d = &saturated[0];
+        assert_eq!(d.rule_id, "spray");
+        assert_eq!(
+            (d.action, d.outcome, d.severity.as_str()),
+            (Action::Alert, Outcome::Alerted, SATURATED_SEVERITY)
+        );
+        assert!(d.desc.contains("window saturated"), "{}", d.desc);
+        assert!(!d.acts());
     }
 
     #[test]

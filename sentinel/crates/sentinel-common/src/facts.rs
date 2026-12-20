@@ -61,6 +61,20 @@ pub const P_OTHER_UID: u32 = 1 << 0;
 pub const P_NON_DESCENDANT: u32 = 1 << 1;
 pub const P_ANY: u32 = 1 << 2;
 
+/// The `G_DEVICE` bit of an `OpenPayload::dev_class` code (`wire::DEV_*`);
+/// `None` for none.
+#[inline(always)]
+pub fn device_bit(class: u8) -> Option<u32> {
+    match class {
+        1 => Some(D_CAMERA),
+        2 => Some(D_MIC),
+        3 => Some(D_INPUT),
+        4 => Some(D_UINPUT),
+        5 => Some(D_HIDRAW),
+        _ => None,
+    }
+}
+
 /// The table-slot bit for literal-uid slot `i` (0-based). Slots 0..30 map to
 /// bits 2..=31 of the UID group.
 #[inline]
@@ -117,6 +131,20 @@ mod tests {
         // bit 2 is the first literal slot; slot 29 is the last (30 slots).
         assert_eq!(uid_literal_bit(0), 1 << 2);
         assert_eq!(uid_literal_bit(29), 1 << 31);
+    }
+
+    #[test]
+    fn each_device_class_has_its_bit() {
+        use crate::wire::*;
+        assert_eq!(device_bit(DEV_NONE), None);
+        assert_eq!(device_bit(DEV_CAMERA), Some(D_CAMERA));
+        assert_eq!(device_bit(DEV_MIC), Some(D_MIC));
+        assert_eq!(device_bit(DEV_INPUT), Some(D_INPUT));
+        assert_eq!(device_bit(DEV_UINPUT), Some(D_UINPUT));
+        assert_eq!(device_bit(DEV_HIDRAW), Some(D_HIDRAW));
+        assert_eq!(device_bit(6), None);
+        assert_eq!(dev_key(116, 5), 116 << 20 | 5);
+        assert_eq!(dev_key(240, DEV_MINOR_ANY), 240 << 20 | 0xf_ffff);
     }
 
     #[test]

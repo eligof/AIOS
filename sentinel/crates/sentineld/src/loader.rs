@@ -13,7 +13,7 @@ use sentinel_sys::marks::FileIdKey;
 pub const PIN_ROOT: &str = "/sys/fs/bpf/aios-sentinel";
 
 /// Every map the daemon binds, from the S2 ABI and S5 §1.
-pub const MAP_NAMES: [&str; 29] = [
+pub const MAP_NAMES: [&str; 30] = [
     "EVENTS",
     "DROPS",
     "HEARTBEAT",
@@ -43,6 +43,7 @@ pub const MAP_NAMES: [&str; 29] = [
     "LOADER_GEN",
     "HOME_BINDS",
     "COMMITS",
+    "DEV_CLASSES",
 ];
 
 /// LSM programs as `(program name, kernel hook name)`. `Lsm::load` takes the
@@ -929,6 +930,7 @@ impl RealKernel {
             .map_err(|e| eprintln!("sentineld: warning: cannot read the kernel's BTF: {e}"))
             .ok();
         reseed_deny_kfuncs(&mut k.bpf, btf.as_ref())?;
+        reseed_dev_classes(&mut k.bpf, &sentinel_sys::devclass::scan(Path::new("/sys")))?;
         k.attach_memfd()?;
         k.guard_own_objects()?;
         Ok(k)
@@ -991,6 +993,9 @@ impl RealKernel {
         //     kfuncs no program may call (plan amendment 15).
         reseed_loaders(&mut bpf, st.loaders)?;
         reseed_deny_kfuncs(&mut bpf, Some(&btf))?;
+        // The char devices' classes by number, before the open hook attaches
+        // (code scanning alert #105).
+        reseed_dev_classes(&mut bpf, &sentinel_sys::devclass::scan(Path::new("/sys")))?;
 
         // 4. GUARDED_BPF: this object's maps (by its own ids, not by what a
         //    stale pin names) and the mounts the pins will hang on, before
@@ -2068,6 +2073,31 @@ impl crate::heartbeat::Beat for HeartbeatWriter {
     }
 }
 
+/// Make `DEV_CLASSES` hold `classes` (code scanning alert #105): take out
+/// the keys it no longer has -- devices that are gone, so nothing present
+/// loses its class -- then insert every entry, which a full map of stale
+/// keys would otherwise refuse.
+fn reseed_dev_classes(
+    bpf: &mut aya::Ebpf,
+    classes: &std::collections::BTreeMap<u32, u8>,
+) -> Result<(), KernelError> {
+    let mut m = hash_map::<u32, u8>(bpf, "DEV_CLASSES")?;
+    let stale: Vec<u32> = m
+        .keys()
+        .filter_map(Result::ok)
+        .filter(|k| !classes.contains_key(k))
+        .collect();
+    for k in stale {
+        m.remove(&k)
+            .map_err(|e| KernelError(format!("DEV_CLASSES: clear: {}", chain(&e))))?;
+    }
+    for (key, class) in classes {
+        m.insert(key, class, 0)
+            .map_err(|e| map_err("DEV_CLASSES", format!("{key:#x}"), chain(&e)))?;
+    }
+    Ok(())
+}
+
 /// Make `BPF_LOADERS` the `FileId`s of `[sentinel] bpf_loaders` (S5 §1.3).
 /// A path that cannot be identified -- not there (yet) -- is skipped with a
 /// warning, and so is a file on overlayfs, whose identity no exec matches
@@ -2796,6 +2826,13 @@ impl Kernel for RealKernel {
         Ok(newly)
     }
 
+    fn set_dev_classes(
+        &mut self,
+        classes: &std::collections::BTreeMap<u32, u8>,
+    ) -> Result<(), KernelError> {
+        reseed_dev_classes(&mut self.bpf, classes)
+    }
+
     fn refresh_home_binds(
         &mut self,
         targets: &[String],
@@ -3243,7 +3280,8 @@ mod tests {
         assert!(PINNED_LINKS.contains(&"guard_sigio"));
         assert!(PINNED_LINKS.contains(&"guard_rlimit"));
         assert!(MAP_NAMES.contains(&"LOADER_GEN"));
-        assert_eq!(MAP_NAMES.len(), 29);
+        assert_eq!(MAP_NAMES.len(), 30);
+        assert!(MAP_NAMES.contains(&"DEV_CLASSES"));
         assert!(MAP_NAMES.contains(&"EXECUTOR_EXE"));
         assert!(MAP_NAMES.contains(&"FILESYSTEMS"));
         assert!(!MAP_NAMES.contains(&"MOUNTS"));

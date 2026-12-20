@@ -5,6 +5,7 @@
 //! swap.
 
 pub mod bpfsys;
+pub mod devclass;
 pub mod dirfd;
 pub mod fileid;
 pub mod marks;

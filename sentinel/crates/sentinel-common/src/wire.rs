@@ -70,7 +70,7 @@ pub struct NetPayload {
 pub struct OpenPayload {
     pub path: [u8; PATH_LEN],
     pub path_len: u16,
-    pub dev_class: u8, // 0 none,1 camera,2 mic,3 input,4 uinput,5 hidraw
+    pub dev_class: u8, // DEV_*: 0 none,1 camera,2 mic,3 input,4 uinput,5 hidraw
     pub _pad: u8,
     pub mode: u32,
     /// A refused write's refusing mount, by the `FileId` of its root (S5
@@ -492,6 +492,29 @@ pub const MAX_BPF_LOADERS: usize = 16;
 
 /// Capacity of `HOME_BINDS` (S5 §3.3): the home binds watched by identity.
 pub const MAX_HOME_BINDS: usize = 64;
+
+/// `OpenPayload::dev_class` codes, and `DEV_CLASSES` values.
+pub const DEV_NONE: u8 = 0;
+pub const DEV_CAMERA: u8 = 1;
+pub const DEV_MIC: u8 = 2;
+pub const DEV_INPUT: u8 = 3;
+pub const DEV_UINPUT: u8 = 4;
+pub const DEV_HIDRAW: u8 = 5;
+
+/// Capacity of `DEV_CLASSES` (code scanning alert #105): the char devices
+/// classed by number -- every ALSA node, uinput, and one entry per hidraw
+/// major.
+pub const MAX_DEV_CLASSES: usize = 1024;
+
+/// The minor of a `DEV_CLASSES` key that stands for every minor of its major
+/// (the kernel's `MINORMASK`): hidraw's major is dynamic, its minors too.
+pub const DEV_MINOR_ANY: u32 = 0xf_ffff;
+
+/// A `DEV_CLASSES` key: the kernel's own `dev_t` encoding, as `i_rdev`
+/// holds it (`major << 20 | minor`).
+pub const fn dev_key(major: u32, minor: u32) -> u32 {
+    major << 20 | (minor & DEV_MINOR_ANY)
+}
 
 /// The `bpf_prog_type`s a `bpf_loaders` executable may load (S5 §1.3):
 /// kprobe (2), tracepoint (5), perf event (7) and raw tracepoint (17).

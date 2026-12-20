@@ -9,7 +9,7 @@ use sentinel_common::rule::{
 };
 use sentinel_common::wire::{
     CidrEntry, FileId, FsKey, KConfig, PortRange, MAX_BPF_LOADERS, MAX_DENY_KFUNCS,
-    MAX_GUARDED_BPF, MAX_GUARDED_SYSFILES, MAX_HOME_BINDS,
+    MAX_DEV_CLASSES, MAX_GUARDED_BPF, MAX_GUARDED_SYSFILES, MAX_HOME_BINDS,
 };
 
 pub const RING_BYTES: u32 = 8 * 1024 * 1024;
@@ -117,6 +117,15 @@ pub static BPF_LOADERS: HashMap<FileId, u8> = HashMap::with_max_entries(MAX_BPF_
 /// `write_refused` whatever path, symlink or namespace led there.
 #[map]
 pub static HOME_BINDS: HashMap<FileId, u8> = HashMap::with_max_entries(MAX_HOME_BINDS as u32, 0);
+/// Char devices' classes by number (code scanning alert #105), as the
+/// kernel's own names in sysfs give them, written by the daemon at start and
+/// whenever they change: key `wire::dev_key(major, minor)` (minor
+/// `DEV_MINOR_ANY` for a whole major), value a `wire::DEV_*` code, 0 for
+/// none. A node's own name is anyone's to choose -- a root `mknod` gives
+/// any device any name -- so it is only the fallback for a device not in
+/// the map yet.
+#[map]
+pub static DEV_CLASSES: HashMap<u32, u8> = HashMap::with_max_entries(MAX_DEV_CLASSES as u32, 0);
 /// vmlinux BTF ids of the kfuncs no program but the daemon's may call
 /// (`DENY_KFUNC_NAMES`, plan amendment 15), resolved by the daemon at
 /// start; `DENY_KFUNCS_RESOLVED` says it did. Until then every kfunc call

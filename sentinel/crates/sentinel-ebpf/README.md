@@ -17,7 +17,7 @@ S5 §3 changed the layout:
 
 ## Maps
 
-28 maps (`MAP_NAMES`). Every one is pinned at `/sys/fs/bpf/aios-sentinel/maps/<NAME>` and every one is in `GUARDED_BPF`: no process but the daemon gets an fd to one. `bpf` refuses `BPF_MAP_GET_FD_BY_ID` of a guarded id and every `BPF_OBJ_GET` but PID 1's, and `bpf_map` refuses every new fd to a guarded map, PID 1's included.
+30 maps (`MAP_NAMES`). Every one is pinned at `/sys/fs/bpf/aios-sentinel/maps/<NAME>` and every one is in `GUARDED_BPF`: no process but the daemon gets an fd to one. `bpf` refuses `BPF_MAP_GET_FD_BY_ID` of a guarded id and every `BPF_OBJ_GET` but PID 1's, and `bpf_map` refuses every new fd to a guarded map, PID 1's included.
 
 | Name | Type | Key → value | Entries | Written by | Purpose |
 |---|---|---|---|---|---|
@@ -47,6 +47,7 @@ S5 §3 changed the layout:
 | `BPF_LOADERS` | hash | `FileId` → `u8` | 16 | daemon, every start; `LoadGeneration` removes | `[sentinel] bpf_loaders` |
 | `LOADER_GEN` | array | `u32` → `u32` | 1 | daemon | the generation loader marks are made under; a bump revokes every loader mark already given (S5 §2.4) |
 | `HOME_BINDS` | hash | `FileId` → `u8` | 64 (`MAX_HOME_BINDS`) | daemon: start, `LoadGeneration`, every mount-table change | the root identity of each home bind in place (its source); a `-EROFS` from a mount with that root is a `write_refused` (S5 §3.3) |
+| `DEV_CLASSES` | hash | `dev_key(major, minor)` `u32` → `u8` `DEV_*` | 1024 (`MAX_DEV_CLASSES`) | daemon: start (before `open` attaches), and each 500 ms tick when sysfs changed | char devices' classes by number, from the kernel's names in sysfs (`sentinel_sys::devclass::scan`): every ALSA node (`pcmC*D*c` a microphone, the rest none), each hidraw major (minor `DEV_MINOR_ANY`), uinput (code scanning alert #105) |
 | `DENY_KFUNCS` | hash | BTF id `u32` → `u8` | 32 | daemon, every start | kfuncs and struct_ops types no program but the daemon's may use; key 0 = resolved |
 | `CGROUP_MOVE` | array | `u32` → `u64` `pid_tgid` | 1 | kernel | the thread whose `cgroup.procs`/`cgroup.threads` write names one of the daemon's tasks |
 
@@ -83,7 +84,7 @@ S5 §3 changed the layout:
 | 5 | `sendmsg` | `socket_sendmsg` | 3 | quarantine; a send that names an IPv4 or IPv6 destination is judged as a connect to it (lockdown, connect rules) and recorded as a Connect event when refused or matched; an unreadable destination is refused |
 | 6 | `listen` | `socket_listen` | 2 | not loopback: rules; Listen event |
 | 6b | `bind` | `socket_bind` | 3 | a datagram socket (`SOCK_DGRAM`) bound to an IPv4 or IPv6 address, not loopback, on a port it names (not 0): judged and recorded as a listen, by the listen rules (code scanning alert #102: UDP never calls listen(2)) |
-| 7 | `open` | `file_open` | 1 | write-opens: daemon's `oom_score_adj`/`oom_adj`/`autogroup`/`timerslack_ns`, kill switches, PID 1's loader files, the file guard, the cgroup guard; device-node Open events and rules |
+| 7 | `open` | `file_open` | 1 | write-opens: daemon's `oom_score_adj`/`oom_adj`/`autogroup`/`timerslack_ns`, kill switches, PID 1's loader files, the file guard, the cgroup guard; device-node Open events and rules, the device classed by its number first (`DEV_CLASSES`, then V4L 81, input 13, uinput 10:223), by the opened name only for a device the map lacks yet (code scanning alert #105: a renamed node or a `mknod` alias opened the device unclassed) |
 | 8 | `ptrace` | `ptrace_access_check` | 2 | attach-mode checks of the daemon or PID 1 refused; read-mode checks pass unreported; Ptrace event; rules |
 | 9 | `module_read` | `kernel_read_file` | 3 | Module event (`READING_MODULE` 2, `READING_MODULE_COMPRESSED` 7), `source` `MODULE_FROM_FILE`; `F_OUTSIDE_USR` unless the file's filesystem is `/usr`'s (`engine::on_usr`); observe only (S5 §3.5) |
 | 10 | `module_data` | `kernel_load_data` | 2 | Module event (`init_module` from memory), `source` `MODULE_FROM_MEMORY`, always `F_OUTSIDE_USR`; observe only (S5 §3.5) |

@@ -134,6 +134,13 @@ pub trait Kernel: Send {
         &mut self,
         targets: &[String],
     ) -> Result<Vec<(String, sentinel_common::wire::FileId)>, KernelError>;
+
+    /// Make `DEV_CLASSES` the char devices' classes by number,
+    /// `sentinel_sys::devclass::scan` (code scanning alert #105).
+    fn set_dev_classes(
+        &mut self,
+        classes: &std::collections::BTreeMap<u32, u8>,
+    ) -> Result<(), KernelError>;
 }
 
 /// A `Kernel` that records calls instead of making them.
@@ -269,6 +276,12 @@ impl Kernel for FakeKernel {
             .iter()
             .filter_map(|t| self.home_binds.get(t).map(|id| (t.clone(), *id)))
             .collect())
+    }
+    fn set_dev_classes(
+        &mut self,
+        classes: &std::collections::BTreeMap<u32, u8>,
+    ) -> Result<(), KernelError> {
+        self.record(format!("set_dev_classes {}", classes.len()))
     }
     #[cfg(test)]
     fn recorded(&self) -> Vec<String> {

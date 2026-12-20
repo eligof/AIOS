@@ -1,11 +1,14 @@
 use crate::shim::{self, TaskCore};
 use aya_ebpf::helpers::bpf_ktime_get_ns;
 use sentinel_common::facts::*;
-use crate::maps::{CIDRS, PORTS, UID_LITERALS};
+use crate::maps::{CIDRS, DEV_CLASSES, PORTS, UID_LITERALS};
 use sentinel_common::rule::{
     cidr_slot, port_slot, uid_slot, MAX_CIDRS, MAX_PORT_SETS, MAX_UID_LITERALS,
 };
-use sentinel_common::wire::{CidrEntry, EventHeader, RawEvent, FILE_ID_BTRFS};
+use sentinel_common::wire::{
+    CidrEntry, EventHeader, RawEvent, DEV_CAMERA, DEV_HIDRAW, DEV_INPUT, DEV_MIC, DEV_MINOR_ANY,
+    DEV_UINPUT, FILE_ID_BTRFS,
+};
 
 /// Fill the common header from the current task; returns the task core for reuse.
 pub fn fill_header(ev: *mut RawEvent, kind: u8) -> Option<TaskCore> {
@@ -346,14 +349,30 @@ fn starts_with(name: &[u8; 64], pre: &[u8]) -> bool {
     true
 }
 
-/// Device class of a char device by major / dentry name: (OpenPayload.dev_class, D_* bit).
-pub fn device_class(major: u32, name: &[u8; 64], len: usize) -> Option<(u8, u32)> {
+/// Device class of a char device, `(OpenPayload.dev_class, D_* bit)`, by
+/// its number `rdev` (`i_rdev`) first (code scanning alert #105): what
+/// `DEV_CLASSES` says of the device, or of its whole major; then the fixed
+/// numbers (V4L 81, input 13, uinput 10:223). The opened name -- anyone
+/// root lets `mknod` can give a device any name -- decides only for a
+/// device the map does not hold yet: one plugged in since the daemon's last
+/// look at sysfs.
+pub fn device_class(rdev: u32, name: &[u8; 64], len: usize) -> Option<(u8, u32)> {
+    let known = unsafe { DEV_CLASSES.get(&rdev) }
+        .or_else(|| unsafe { DEV_CLASSES.get(&(rdev | DEV_MINOR_ANY)) });
+    if let Some(&class) = known {
+        return device_bit(class).map(|bit| (class, bit));
+    }
+    let (major, minor) = (rdev >> 20, rdev & DEV_MINOR_ANY);
     match major {
-        81 => Some((1, D_CAMERA)),
-        13 => Some((3, D_INPUT)),
-        116 if name_ends_with(name, len, b'c') => Some((2, D_MIC)),
-        _ if starts_with(name, b"uinput") => Some((4, D_UINPUT)),
-        _ if starts_with(name, b"hidraw") => Some((5, D_HIDRAW)),
+        81 => Some((DEV_CAMERA, D_CAMERA)),
+        13 => Some((DEV_INPUT, D_INPUT)),
+        10 if minor == UINPUT_MINOR => Some((DEV_UINPUT, D_UINPUT)),
+        116 if name_ends_with(name, len, b'c') => Some((DEV_MIC, D_MIC)),
+        _ if starts_with(name, b"uinput") => Some((DEV_UINPUT, D_UINPUT)),
+        _ if starts_with(name, b"hidraw") => Some((DEV_HIDRAW, D_HIDRAW)),
         _ => None,
     }
 }
+
+/// uinput's fixed minor on the misc major 10 (`UINPUT_MINOR`).
+const UINPUT_MINOR: u32 = 223;

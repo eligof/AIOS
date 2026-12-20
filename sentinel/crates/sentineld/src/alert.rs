@@ -137,6 +137,10 @@ const LIVE: &str = "alerts.jsonl";
 /// `open_by_handle_at`, reaches a mark on the inode itself.
 pub trait FileMarker: Send + std::fmt::Debug {
     fn mark(&mut self, f: &std::fs::File) -> Result<(), String>;
+    /// `f` is no longer the store's: take its mark off and let go of every
+    /// fd held to it, so its blocks are freed with its last name (code
+    /// scanning alert #106).
+    fn release(&mut self, f: &std::fs::File) -> Result<(), String>;
 }
 
 /// Rotation threshold (spec §9).
@@ -557,12 +561,33 @@ impl Store {
 
     /// Remove the oldest rotated files past [`KEEP_ROTATED`] (code scanning
     /// alert #68). The journal holds its own copy of every alert (spec §9).
-    fn prune(&self) -> Result<(), StoreError> {
+    /// Each one's mark goes with it, and the marker's fd to it (code scanning
+    /// alert #106): held open, a removed file kept its blocks until the
+    /// daemon exited, and alerts any user can provoke filled the filesystem
+    /// all the same. The mark goes after the name, so a file that could not
+    /// be removed stays guarded.
+    fn prune(&mut self) -> Result<(), StoreError> {
         let rotated = self.rotated()?;
         let excess = rotated.len().saturating_sub(KEEP_ROTATED);
         for (_, name) in &rotated[..excess] {
+            let file = self.dir.open_file(name, libc::O_RDONLY, 0);
             if let Err(e) = self.dir.remove(name) {
                 return err(format!("cannot prune {}: {e}", self.dir.display_of(name)));
+            }
+            match (file, self.marker.as_mut()) {
+                (Ok(f), Some(m)) => {
+                    if let Err(e) = m.release(&f) {
+                        eprintln!(
+                            "sentineld: cannot release the file guard's hold on pruned {}: {e}",
+                            self.dir.display_of(name)
+                        );
+                    }
+                }
+                (Err(e), Some(_)) => eprintln!(
+                    "sentineld: cannot release the file guard's hold on pruned {}: {e}",
+                    self.dir.display_of(name)
+                ),
+                (_, None) => {}
             }
         }
         Ok(())
@@ -1351,7 +1376,11 @@ mod tests {
     }
 
     #[derive(Debug, Default, Clone)]
-    struct CountingMarker(std::sync::Arc<std::sync::Mutex<Vec<u64>>>, bool);
+    struct CountingMarker(
+        std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
+        bool,
+        std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
+    );
 
     impl FileMarker for CountingMarker {
         fn mark(&mut self, f: &std::fs::File) -> Result<(), String> {
@@ -1363,6 +1392,40 @@ mod tests {
             self.0.lock().unwrap().push(ino);
             Ok(())
         }
+        fn release(&mut self, f: &std::fs::File) -> Result<(), String> {
+            use std::os::unix::fs::MetadataExt;
+            let ino = f.metadata().map_err(|e| e.to_string())?.ino();
+            self.2.lock().unwrap().push(ino);
+            Ok(())
+        }
+    }
+
+    // Code scanning alert #106: every file pruned is released -- its mark
+    // and the fd held to it -- so the store's files, held or not, never pass
+    // the retention limit.
+    #[test]
+    fn a_pruned_file_is_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path()).unwrap();
+        let m = CountingMarker::default();
+        s.set_marker(Box::new(m.clone()));
+        s.rotate_at = 1;
+        for i in 0..3 * KEEP_ROTATED {
+            s.append(store_alert(&format!("A{i}"))).unwrap();
+        }
+        let marked = m.0.lock().unwrap().clone();
+        let released = m.2.lock().unwrap().clone();
+        assert_eq!(
+            marked.len(),
+            3 * KEEP_ROTATED,
+            "each append made a new file"
+        );
+        assert_eq!(
+            released,
+            marked[..marked.len() - KEEP_ROTATED].to_vec(),
+            "the oldest, in order"
+        );
+        assert_eq!(s.rotated().unwrap().len(), KEEP_ROTATED);
     }
 
     // S5 §1.4: a file the store creates is marked the way the files that
@@ -1394,7 +1457,7 @@ mod tests {
     fn a_file_the_marker_refuses_is_still_written() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = Store::open(dir.path()).unwrap();
-        let m = CountingMarker(Default::default(), true);
+        let m = CountingMarker(Default::default(), true, Default::default());
         s.set_marker(Box::new(m.clone()));
         s.append(store_alert("A1")).unwrap();
         s.append(store_alert("A2")).unwrap();

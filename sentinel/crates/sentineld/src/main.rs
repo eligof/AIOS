@@ -466,7 +466,7 @@ fn main() -> Result<()> {
     let commits = real.take_commits();
     // The store's marker (S5 §1.4), taken before `real` becomes the shared
     // Kernel.
-    let marker = real.store_marker();
+    let marker = real.store_marker(&boot.alerts);
     // The heartbeat's own handle on HEARTBEAT (S5 §2.6), taken before `real`
     // becomes the shared Kernel.
     let mut beat = real

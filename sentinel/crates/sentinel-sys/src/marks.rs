@@ -162,6 +162,8 @@ pub trait MarkSink {
     /// The marks the inode carries now (0 for none).
     fn marks(&mut self, fd: BorrowedFd<'_>) -> io::Result<u32>;
     fn set_marks(&mut self, fd: BorrowedFd<'_>, marks: u32) -> io::Result<()>;
+    /// Take the inode's entry away (none there is no error).
+    fn clear_marks(&mut self, fd: BorrowedFd<'_>) -> io::Result<()>;
 }
 
 /// A `GUARD_IDS` key: aya's `Pod` is a foreign trait, and so is `FileId`.
@@ -191,6 +193,13 @@ impl<T: std::borrow::BorrowMut<aya::maps::MapData>> MarkSink
         self.insert(&key, &marks, 0)
             .map_err(|e| io::Error::other(format!("GUARD_IDS: {e}")))
     }
+    fn clear_marks(&mut self, fd: BorrowedFd<'_>) -> io::Result<()> {
+        let key = FileIdKey(crate::fileid::of_fd(fd)?);
+        match self.remove(&key) {
+            Ok(()) | Err(aya::maps::MapError::KeyNotFound) => Ok(()),
+            Err(e) => Err(io::Error::other(format!("GUARD_IDS: {e}"))),
+        }
+    }
 }
 
 /// An fd per marked inode. A `FileId` keeps naming the inode only while the
@@ -208,6 +217,25 @@ impl HeldMarks {
     }
     pub fn is_empty(&self) -> bool {
         self.held.is_empty()
+    }
+
+    /// Move out the fds held for entries directly in `dir`, which is
+    /// recognised by its identity, not by how its path is spelled: the alert
+    /// store's files, which the store's marker lets go of when the store
+    /// deletes them (code scanning alert #106).
+    pub fn take_in(&mut self, dir: &Path) -> HeldMarks {
+        let Ok(want) = crate::fileid::of_path(dir) else {
+            return HeldMarks::default();
+        };
+        let in_dir = |p: &Path| {
+            p.parent()
+                .is_some_and(|d| crate::fileid::of_path(d).is_ok_and(|id| id == want))
+        };
+        let (taken, kept) = std::mem::take(&mut self.held)
+            .into_iter()
+            .partition(|(p, _)| in_dir(p));
+        self.held = kept;
+        HeldMarks { held: taken }
     }
 }
 
@@ -232,6 +260,31 @@ pub fn mark_held(
     sink.set_marks(fd.as_fd(), m | bits)?;
     held.held.push((path, fd));
     Ok(())
+}
+
+/// Take `bits` off the inode `fd` refers to and, once no mark is left, its
+/// entry and every fd `held` holds to it; returns how many fds (code scanning
+/// alert #106). An inode a held fd keeps alive stays allocated after its last
+/// name is gone, until the daemon exits, and so does its entry. An inode that
+/// keeps other marks keeps its fds: they keep its `FileId` from naming the
+/// next file made there.
+pub fn release_held(
+    sink: &mut dyn MarkSink,
+    fd: BorrowedFd<'_>,
+    bits: u32,
+    held: &mut HeldMarks,
+) -> io::Result<usize> {
+    let id = crate::fileid::of_fd(fd)?;
+    let left = sink.marks(fd)? & !bits;
+    if left != 0 {
+        sink.set_marks(fd, left)?;
+        return Ok(0);
+    }
+    sink.clear_marks(fd)?;
+    let before = held.held.len();
+    held.held
+        .retain(|(_, h)| crate::fileid::of_fd(h.as_fd()).map_or(true, |hid| hid != id));
+    Ok(before - held.held.len())
 }
 
 /// Mark every target, OR-ing into what it carries, and hold an fd to each.
@@ -375,6 +428,66 @@ mod tests {
             self.marks.insert(key(fd)?, marks);
             Ok(())
         }
+        fn clear_marks(&mut self, fd: BorrowedFd<'_>) -> io::Result<()> {
+            self.marks.remove(&key(fd)?);
+            Ok(())
+        }
+    }
+
+    /// Code scanning alert #106: a released inode loses the bits, its entry
+    /// once none is left, and every fd held to it; other inodes keep theirs.
+    #[test]
+    fn release_takes_the_bits_and_the_held_fds_off_one_inode() {
+        let d = tempfile::tempdir().unwrap();
+        let (f, g) = (d.path().join("f"), d.path().join("g"));
+        std::fs::write(&f, b"").unwrap();
+        std::fs::write(&g, b"").unwrap();
+        let mut sink = FakeSink::default();
+        let mut held = HeldMarks::default();
+        let targets = [
+            (f.clone(), GM_GUARD),
+            (g.clone(), GM_GUARD),
+            (f.clone(), GM_GUARD),
+        ];
+        assert!(apply(&mut sink, &targets, &mut held).is_empty());
+        assert_eq!(held.len(), 3);
+        let file = open_marked(&f).unwrap();
+        assert_eq!(
+            release_held(&mut sink, file.as_fd(), GM_GUARD, &mut held).unwrap(),
+            2
+        );
+        assert_eq!(held.len(), 1, "g's fd stays");
+        assert_eq!(sink.marks.len(), 1, "f's entry is gone");
+        assert_eq!(sink.marks(file.as_fd()).unwrap(), 0);
+        // Another bit on the inode keeps its entry, and its fds.
+        assert!(apply(&mut sink, &[(g.clone(), GM_ANCESTOR)], &mut held).is_empty());
+        let gf = open_marked(&g).unwrap();
+        assert_eq!(
+            release_held(&mut sink, gf.as_fd(), GM_GUARD, &mut held).unwrap(),
+            0
+        );
+        assert_eq!(sink.marks(gf.as_fd()).unwrap(), GM_ANCESTOR);
+        assert_eq!(held.len(), 2, "still marked, still held");
+    }
+
+    #[test]
+    fn take_in_moves_the_fds_of_one_directorys_entries() {
+        let d = tempfile::tempdir().unwrap();
+        let store = d.path().join("store");
+        std::fs::create_dir(&store).unwrap();
+        std::fs::write(store.join("a"), b"").unwrap();
+        std::fs::write(d.path().join("b"), b"").unwrap();
+        let mut sink = FakeSink::default();
+        let mut held = HeldMarks::default();
+        let targets = [
+            (store.clone(), GM_GUARD),
+            (store.join("a"), GM_GUARD),
+            (d.path().join("b"), GM_GUARD),
+        ];
+        assert!(apply(&mut sink, &targets, &mut held).is_empty());
+        // Spelled another way, the same directory.
+        let taken = held.take_in(&d.path().join("store/../store"));
+        assert_eq!((taken.len(), held.len()), (1, 2));
     }
 
     #[test]

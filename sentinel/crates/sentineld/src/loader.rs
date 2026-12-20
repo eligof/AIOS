@@ -1162,8 +1162,14 @@ impl RealKernel {
     }
 
     /// A marker for the alert store (S5 §1.4), on its own handle to this
-    /// instance's `GUARD_IDS`: every file the store creates is marked.
-    pub fn store_marker(&self) -> Result<Box<dyn crate::alert::FileMarker>, KernelError> {
+    /// instance's `GUARD_IDS`: every file the store creates is marked. It
+    /// takes over the fds the file guard holds to the files already in the
+    /// store directory `store`, so it can let go of every store file the
+    /// store deletes (code scanning alert #106).
+    pub fn store_marker(
+        &mut self,
+        store: &Path,
+    ) -> Result<Box<dyn crate::alert::FileMarker>, KernelError> {
         use std::os::fd::AsFd;
         let data = match self.bpf.map("GUARD_IDS") {
             Some(aya::maps::Map::HashMap(d)) => d,
@@ -1180,7 +1186,7 @@ impl RealKernel {
             .map_err(|e| KernelError(format!("GUARD_IDS: {e}")))?;
         Ok(Box::new(StoreMarker {
             ids,
-            held: sentinel_sys::marks::HeldMarks::default(),
+            held: self.held.take_in(store),
         }))
     }
 
@@ -2008,7 +2014,8 @@ fn mark_cgroup(
 }
 
 /// The alert store's marker (S5 §1.4): marks a file the store creates
-/// `GM_GUARD` in `GUARD_IDS`, and holds an fd to it.
+/// `GM_GUARD` in `GUARD_IDS`, and holds an fd to it, until the store deletes
+/// the file (code scanning alert #106).
 pub struct StoreMarker {
     ids: aya::maps::HashMap<aya::maps::MapData, FileIdKey, u32>,
     held: sentinel_sys::marks::HeldMarks,
@@ -2032,6 +2039,18 @@ impl crate::alert::FileMarker for StoreMarker {
             sentinel_common::wire::GM_GUARD,
             &mut self.held,
         )
+        .map_err(|e| e.to_string())
+    }
+
+    fn release(&mut self, f: &std::fs::File) -> Result<(), String> {
+        use std::os::fd::AsFd;
+        sentinel_sys::marks::release_held(
+            &mut self.ids,
+            f.as_fd(),
+            sentinel_common::wire::GM_GUARD,
+            &mut self.held,
+        )
+        .map(drop)
         .map_err(|e| e.to_string())
     }
 }

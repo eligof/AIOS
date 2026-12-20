@@ -52,7 +52,16 @@ pub fn exec_file_facts(f: &mut Facts, set: u32, i: &shim::ExecInfo) {
     // user may create where it may write -- is an identity of its own; the
     // image is under every subvolume the walk passes.
     if i.fs.kind == FILE_ID_BTRFS && i.dentry != 0 {
-        f.0[G_MOUNT] |= unsafe { nested_fs_bits(set, i.dentry) };
+        match unsafe { nested_fs_bits(set, i.dentry) } {
+            Some(bits) => f.0[G_MOUNT] |= bits,
+            // Fails closed (code scanning alert #104): every slot, so a deny
+            // on any `exe_on` root holds, and `F_MOUNT_UNKNOWN`, so `eval`
+            // lets no `exe_on` exception spare the image.
+            None => {
+                f.0[G_MOUNT] = u32::MAX;
+                f.0[G_FLAGS] |= F_MOUNT_UNKNOWN;
+            }
+        }
     }
 }
 
@@ -115,10 +124,9 @@ unsafe extern "C" fn subvol_walk_one(_i: u64, ctx: *mut core::ffi::c_void) -> i6
 
 /// The `exe_on` slots of `set` of every btrfs subvolume the image at
 /// `dentry` is nested in (review F1), walking `d_parent` to the
-/// filesystem's root. A walk that cannot finish -- deeper than
-/// `MAX_SUBVOL_WALK`, or unreadable -- fails closed: every slot, so a deny
-/// on any `exe_on` root holds (and an `except` on one does not spare it).
-unsafe fn nested_fs_bits(set: u32, dentry: u64) -> u32 {
+/// filesystem's root; `None` for a walk that cannot finish -- deeper than
+/// `MAX_SUBVOL_WALK`, or unreadable -- which the caller fails closed.
+unsafe fn nested_fs_bits(set: u32, dentry: u64) -> Option<u32> {
     let mut c = SubvolWalk {
         d: dentry,
         set,
@@ -133,9 +141,9 @@ unsafe fn nested_fs_bits(set: u32, dentry: u64) -> u32 {
         0,
     );
     if c.done == 1 {
-        c.bits
+        Some(c.bits)
     } else {
-        u32::MAX
+        None
     }
 }
 

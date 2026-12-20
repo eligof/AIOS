@@ -35,6 +35,12 @@ pub const F_USERNS_FS: u32 = 1 << 7;
 /// library names are not taken at their word. Set by the kernel on the
 /// commit; no rule reads it.
 pub const F_FOREIGN_ROOT: u32 = 1 << 8;
+/// The kernel could not tell every filesystem an exec's image is nested in
+/// (code scanning alert #104): the btrfs subvolume walk did not finish. Every
+/// `G_MOUNT` slot is set then, so an `exe_on` match holds, and `eval` reads
+/// no `except` over `G_MOUNT`, so an `exe_on` exception never spares the
+/// image. Set by the kernel; no rule reads it.
+pub const F_MOUNT_UNKNOWN: u32 = 1 << 9;
 
 // UID (G_UID).
 pub const U_USER: u32 = 1 << 0;

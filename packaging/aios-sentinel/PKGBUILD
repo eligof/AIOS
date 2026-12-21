@@ -81,4 +81,9 @@ package() {
     "$pkgdir/usr/lib/systemd/system/aios-sentinel.service"
   install -Dm644 "$_root/packaging/aios-sentinel/aios_sentinel.slice" \
     "$pkgdir/usr/lib/systemd/system/aios_sentinel.slice"
+  # system-login's pam_access reads the login gate sentineld opens (code scanning alert #110).
+  install -Dm644 "$_root/packaging/aios-sentinel/aios-sentinel-access.tmpfiles" \
+    "$pkgdir/usr/lib/tmpfiles.d/aios-sentinel-access.conf"
+  install -d "$pkgdir/etc/security/access.d"
+  ln -s /run/aios/sentinel-access.conf "$pkgdir/etc/security/access.d/aios-sentinel.conf"
 }

@@ -639,6 +639,49 @@ fn persist_file_conflicting_with_a_generated_file_rejected() {
     );
 }
 
+/// Code scanning alert #111: a persist path is bound from storage runtime root can write over
+/// the verified generation at every boot, so none may reach a path that decides logins,
+/// privileges, code run as root or what is trusted -- equal to it, under it, or above it.
+#[test]
+fn persist_paths_over_security_config_rejected() {
+    let cases = [
+        ("/etc/pam.d", "/etc/pam.d"),
+        ("/etc/pam.d/system-login", "/etc/pam.d"),
+        ("/etc/security", "/etc/security"),
+        ("/etc/sudoers.d", "/etc/sudoers.d"),
+        ("/etc/polkit-1/rules.d", "/etc/polkit-1"),
+        ("/etc/ssh", "/etc/ssh"),
+        ("/etc/profile.d", "/etc/profile.d"),
+        ("/etc/udev/rules.d", "/etc/udev"),
+        ("/etc/NetworkManager", "/etc/NetworkManager/dispatcher.d"),
+        (
+            "/etc/NetworkManager/dispatcher.d",
+            "/etc/NetworkManager/dispatcher.d",
+        ),
+        ("/etc/ssl/certs", "/etc/ssl"),
+        ("/etc/X11/xorg.conf.d", "/etc/X11"),
+    ];
+    for (p, sec) in cases {
+        let raw = with_persist_dirs(&format!("\"{p}\""));
+        assert_error(
+            &raw,
+            &format!("persist path {p:?} would let runtime root change {sec:?} for good"),
+        );
+    }
+    let raw = VALID.replace(
+        "files = []",
+        "files = [\"/etc/sudoers\", \"/etc/environment\"]",
+    );
+    assert_error(
+        &raw,
+        "persist path \"/etc/sudoers\" would let runtime root change",
+    );
+    assert_error(
+        &raw,
+        "persist path \"/etc/environment\" would let runtime root change",
+    );
+}
+
 #[test]
 fn persist_paths_near_managed_ones_accepted() {
     let raw = with_persist_dirs(

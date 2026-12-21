@@ -26,6 +26,78 @@ const GENERATED_ETC: &[&str] = &[
     "/etc/tmpfiles.d/zz-aios-pkgdirs.conf",
 ];
 
+/// `/etc` paths that decide who may log in and with what rights, what runs as root, and which
+/// keys and certificates are trusted (code scanning alert #111). A persist path is bound from
+/// `/persist`, which runtime root can write, over the verified generation at every boot: one
+/// equal to, under or above any of these would let root change it for good without the manifest
+/// or the signed image (a PAM module that accepts any password, a sudoers line, a unit, a
+/// preload). They come from the manifest and the packages alone.
+const SECURITY_ETC: &[&str] = &[
+    // Logins, privileges and their policy.
+    "/etc/pam.d",
+    "/etc/security",
+    "/etc/sudoers",
+    "/etc/sudoers.d",
+    "/etc/sudo.conf",
+    "/etc/doas.conf",
+    "/etc/polkit-1",
+    "/etc/ssh",
+    "/etc/login.defs",
+    "/etc/securetty",
+    "/etc/shells",
+    "/etc/nsswitch.conf",
+    "/etc/sddm.conf",
+    "/etc/sddm.conf.d",
+    // What runs as root, or in every login.
+    "/etc/systemd",
+    "/etc/environment",
+    "/etc/environment.d",
+    "/etc/profile",
+    "/etc/profile.d",
+    "/etc/bash.bashrc",
+    "/etc/bash.bash_logout",
+    "/etc/zsh",
+    "/etc/xdg",
+    "/etc/X11",
+    "/etc/dbus-1",
+    "/etc/udev",
+    "/etc/binfmt.d",
+    "/etc/sysusers.d",
+    "/etc/tmpfiles.d",
+    "/etc/modprobe.d",
+    "/etc/modules-load.d",
+    "/etc/sysctl.conf",
+    "/etc/sysctl.d",
+    "/etc/crontab",
+    "/etc/anacrontab",
+    "/etc/cron.d",
+    "/etc/cron.hourly",
+    "/etc/cron.daily",
+    "/etc/cron.weekly",
+    "/etc/cron.monthly",
+    "/etc/NetworkManager/dispatcher.d",
+    "/etc/ld.so.preload",
+    "/etc/ld.so.conf",
+    "/etc/ld.so.conf.d",
+    "/etc/ld.so.cache",
+    // The boot chain and what it trusts.
+    "/etc/crypttab",
+    "/etc/mkinitcpio.conf",
+    "/etc/mkinitcpio.conf.d",
+    "/etc/mkinitcpio.d",
+    "/etc/initcpio",
+    "/etc/pacman.conf",
+    "/etc/pacman.d",
+    "/etc/ca-certificates",
+    "/etc/ssl",
+    "/etc/pki",
+    // Protection.
+    "/etc/apparmor",
+    "/etc/apparmor.d",
+    "/etc/nftables.conf",
+    "/etc/usbguard",
+];
+
 /// Mount points and runtime trees a persist bind may not equal or sit under.
 /// `/bin`, `/sbin`, `/lib`, `/lib64` and the pacman database are symlinks into (or live on) the
 /// read-only `/usr`, so binding over them would reach it.
@@ -473,6 +545,20 @@ impl Validator<'_> {
                 self.err(
                     pos,
                     format!("persist path {p:?} conflicts with {other:?}, which aios manages"),
+                );
+            }
+            // Code scanning alert #111.
+            if let Some(sec) = SECURITY_ETC
+                .iter()
+                .find(|s| is_under(p, s) || is_under(s, p))
+            {
+                self.err(
+                    pos,
+                    format!(
+                        "persist path {p:?} would let runtime root change {sec:?} for good, \
+                         outside the manifest and the verified image: it decides logins, \
+                         privileges, code run as root or what is trusted"
+                    ),
                 );
             }
         }

@@ -476,9 +476,22 @@ const SOCK_DGRAM: u16 = 2;
 /// calls listen(2): a socket bound to an address is open to datagrams from
 /// anywhere the firewall lets them in, so a bind to a non-loopback address
 /// on a port of its choosing is judged and recorded as a listen, by the
-/// same rules. A stream socket is judged at its listen, and a bind to port
-/// 0 -- the kernel picks a free one, as it does at a client's first send --
-/// names no service anyone can reach unasked, and passes.
+/// same rules. A stream socket is judged at its listen.
+///
+/// A bind to port 0 passes (code scanning alert #109, decided by a review
+/// council, 2026-12-22). It makes the same socket the kernel makes with no
+/// bind at all: a UDP socket's first `sendto` or `connect` binds it to the
+/// wildcard address on a port the kernel picks, `getsockname` shows that
+/// port, and no `socket_bind` runs. So judging port 0 here would catch only
+/// the programs honest enough to bind first -- WebRTC, voice chat, games --
+/// and stop no one, and this hook cannot even see the port: the kernel
+/// picks it after `security_socket_bind`. What keeps such a socket from
+/// being a service is the firewall: AIOS's input chain drops by default and
+/// accepts only established and related traffic, so it hears only from
+/// peers it has sent to first, and that send is what the connect and
+/// sendmsg hooks, the beacon and the DNS-tunnel detectors watch. A firewall
+/// that opens the kernel's ephemeral range opens every such socket, chosen
+/// or not; that is the firewall's to refuse (base ISO spec, `nftables`).
 #[lsm(hook = "socket_bind")]
 pub fn bind(ctx: LsmContext) -> i32 {
     match unsafe { try_bind(&ctx) } {

@@ -45,6 +45,11 @@ struct Cli {
     /// The manifest-managed home targets, one per line (S4 fills this in).
     #[arg(long)]
     home_binds: Option<PathBuf>,
+    /// The login gate to open once running with the LSM programs attached,
+    /// or when the configuration turns Sentinel off (code scanning alert
+    /// #110; `status::LOGIN_GATE` on an installed system). None: no gate.
+    #[arg(long)]
+    login_gate: Option<PathBuf>,
     /// The booted generation's metadata, for `Status` until the first
     /// `LoadGeneration`. Missing or unreadable is not fatal.
     #[arg(long, default_value = sentineld::daemon::GENERATION_FILE)]
@@ -323,6 +328,16 @@ fn main() -> Result<()> {
             // Nothing is loaded, so nothing is enforced and there is no lockdown.
             // Ready first: under `Type=notify` an exit before READY=1 is a failed start.
             status::notify(&status::disabled_payload());
+            // Turned off on purpose: nothing to wait for (code scanning
+            // alert #110).
+            if let Some(gate) = &cli.login_gate {
+                if let Err(e) = status::set_login_gate(gate, true) {
+                    eprintln!(
+                        "sentineld: cannot open the login gate {}: {e}",
+                        gate.display()
+                    );
+                }
+            }
             eprintln!("sentineld: disabled by configuration; exiting");
             std::process::exit(status::EXIT_DISABLED);
         }
@@ -750,6 +765,23 @@ fn main() -> Result<()> {
     // 8. Ready.
     status::write_state(&boot.state, health)
         .with_context(|| format!("cannot write {}", boot.state.display()))?;
+    // The login gate (code scanning alert #110): open only with the LSM
+    // programs attached. Degraded enforces nothing, so it stays (or goes)
+    // shut, and only root logs in until a start that attaches them.
+    if let Some(gate) = &cli.login_gate {
+        let open = health == Health::Ok;
+        match status::set_login_gate(gate, open) {
+            Ok(()) if !open => eprintln!(
+                "sentineld: degraded: logins stay refused to all but root ({})",
+                gate.display()
+            ),
+            Ok(()) => {}
+            Err(e) => eprintln!(
+                "sentineld: cannot set the login gate {}: {e}",
+                gate.display()
+            ),
+        }
+    }
     status::notify_ready();
     eprintln!("sentineld: ready ({})", health.as_str());
 

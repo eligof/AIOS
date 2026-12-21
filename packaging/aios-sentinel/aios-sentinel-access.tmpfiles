@@ -1,0 +1,7 @@
+# Until sentineld runs with its LSM programs attached, no user but root logs in (code
+# scanning alert #110): pam_access reads this file through
+# /etc/security/access.d/aios-sentinel.conf, and sentineld opens it at ready when it is
+# not degraded, or when [sentinel] enable = false. A sentineld that started first made it
+# already; `f` leaves that one alone.
+d /run/aios 0755 root root -
+f /run/aios/sentinel-access.conf 0644 root root - -:ALL EXCEPT root:ALL\n

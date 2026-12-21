@@ -58,6 +58,33 @@ pub fn write_state(path: &Path, h: Health) -> std::io::Result<()> {
     std::fs::write(path, h.as_str())
 }
 
+/// The login gate (code scanning alert #110): a `pam_access` rule file,
+/// linked as `/etc/security/access.d/aios-sentinel.conf`, that `tmpfiles.d`
+/// makes at every boot refusing every user but root. The daemon opens it once
+/// it runs with its LSM programs attached (`ok`), or when the configuration
+/// turns Sentinel off; a daemon that never starts, or comes up `degraded`,
+/// enforcing nothing, leaves it shut. Root still logs in to repair.
+pub const LOGIN_GATE: &str = "/run/aios/sentinel-access.conf";
+
+/// The gate shut: every user but root is refused.
+pub const LOGIN_REFUSED: &str = "-:ALL EXCEPT root:ALL\n";
+
+/// The gate open: no rule.
+pub const LOGIN_OPEN: &str = "# Sentinel is running: no login is refused here.\n";
+
+/// Open or shut the login gate at `path`, replacing the file whole so
+/// `pam_access` never reads half of it.
+pub fn set_login_gate(path: &Path, open: bool) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(
+        ".{}.tmp",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("gate")
+    ));
+    std::fs::write(&tmp, if open { LOGIN_OPEN } else { LOGIN_REFUSED })?;
+    std::fs::rename(&tmp, path)
+}
+
 /// What the daemon writes on its way out of a shutdown (S5 §2.2).
 pub const STOPPED: &str = "stopped";
 
@@ -149,6 +176,27 @@ mod tests {
         let p = String::from_utf8(disabled_payload()).unwrap();
         assert_eq!(p, "READY=1\nSTATUS=disabled by configuration\n");
         assert_eq!(EXIT_DISABLED, 3);
+    }
+
+    #[test]
+    fn the_login_gate_opens_and_shuts_whole() {
+        let d = tempfile::tempdir().unwrap();
+        let gate = d.path().join("run/aios/sentinel-access.conf");
+        set_login_gate(&gate, false).unwrap();
+        assert_eq!(std::fs::read_to_string(&gate).unwrap(), LOGIN_REFUSED);
+        set_login_gate(&gate, true).unwrap();
+        let open = std::fs::read_to_string(&gate).unwrap();
+        assert!(
+            open.lines().all(|l| l.starts_with('#')),
+            "an open gate holds no rule: {open:?}"
+        );
+        set_login_gate(&gate, false).unwrap();
+        assert_eq!(std::fs::read_to_string(&gate).unwrap(), LOGIN_REFUSED);
+        let left: Vec<_> = std::fs::read_dir(gate.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left.len(), 1, "no temporary file left: {left:?}");
     }
 
     #[test]

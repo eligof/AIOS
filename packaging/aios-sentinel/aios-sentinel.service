@@ -34,7 +34,7 @@ Slice=aios_sentinel.slice
 TimeoutStopSec=5s
 # Every generation renders this file (header-only when the manifest has no
 # home entries), so it always exists.
-ExecStart=/usr/bin/sentineld --home-binds /etc/aios/sentinel/home-binds
+ExecStart=/usr/bin/sentineld --home-binds /etc/aios/sentinel/home-binds --login-gate /run/aios/sentinel-access.conf
 Restart=always
 RestartSec=1
 # A generation with `enable = false` makes sentineld send READY=1 and exit 3.

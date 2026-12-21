@@ -309,6 +309,8 @@ Rule validation errors fail the plan like any manifest error. The diff prints a 
 
 `aios-health.sh` gains one check: when `/etc/aios/sentinel/sentinel.toml` has `enable = true`, `aios-sentinel.service` must be active and `/run/aios-sentinel/state` must read `ok` (`sentineld` writes `ok` or `degraded` there once it is ready, §12). `aios-health.service` is ordered `After=aios-sentinel.service`. A generation whose Sentinel can't start (bad rules, failed program load) therefore fails its health check, and the existing three-boot fallback (Base ISO §3) returns to the previous generation.
 
+**Login gate (code scanning alert #110).** The health check only leaves the boot unblessed, and the unit is pulled in with `Wants=`, so a Sentinel that failed to start or came up degraded left a usable, unprotected system. Until `sentineld` runs with its LSM programs attached, no user but root logs in: `tmpfiles.d` (`aios-sentinel-access.conf`, in the aios-sentinel package) makes `/run/aios/sentinel-access.conf` at every boot holding `-:ALL EXCEPT root:ALL`, the package links it as `/etc/security/access.d/aios-sentinel.conf` for the `pam_access` of `system-login` (every console, SSH and display-manager login and every `user@.service`), and `sentineld --login-gate` replaces it with a comment-only file at ready when the state is `ok`, or when `enable = false` turns Sentinel off. A start that never reaches ready, or reaches it `degraded`, leaves it shut (a degraded restart shuts it again); root still logs in to repair, as with the home binds (base ISO §4.4).
+
 ## 12. Error handling
 
 | Failure | Behaviour |

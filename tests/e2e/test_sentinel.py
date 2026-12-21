@@ -479,6 +479,12 @@ def test_100_a_fresh_install_starts_quiet_and_the_beacon_starts(g: Gauntlet, net
     g.row = None
     boot = g.loud_alerts()
 
+    # Code scanning alert #110: tmpfiles shut the login gate at boot and sentineld, running
+    # with its LSM programs attached, opened it: pam_access reads no rule in it.
+    gate = shell.check("readlink /etc/security/access.d/aios-sentinel.conf; "
+                       "grep -v '^#' /run/aios/sentinel-access.conf || true").splitlines()
+    assert gate == ["/run/aios/sentinel-access.conf"], gate
+
     out = g.user_check(["/usr/bin/sh", "-c", "id -u; cat /proc/self/cgroup"]).splitlines()
     assert out[0] == "1000", out
     assert re.fullmatch(r"0::/user\.slice/user-1000\.slice/user@1000\.service/app\.slice/[^/]+\.scope", out[-1]), out

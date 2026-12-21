@@ -185,6 +185,16 @@ stop_lines() {
     grep -Fq '/usr/lib/systemd/system/aios_sentinel.slice' "$PKGBUILD"
 }
 
+# Code scanning alert #110: until sentineld runs with its LSM programs attached, no user but
+# root logs in. tmpfiles shuts the gate at boot, pam_access reads it, sentineld opens it.
+@test "the login gate is shut at boot, read by pam_access and opened by the daemon" {
+    TMPF=$ROOT/packaging/aios-sentinel/aios-sentinel-access.tmpfiles
+    grep -qx 'f /run/aios/sentinel-access.conf 0644 root root - -:ALL EXCEPT root:ALL\\n' "$TMPF"
+    grep -Fq '/usr/lib/tmpfiles.d/aios-sentinel-access.conf' "$PKGBUILD"
+    grep -Fq 'ln -s /run/aios/sentinel-access.conf "$pkgdir/etc/security/access.d/aios-sentinel.conf"' "$PKGBUILD"
+    grep -Eq '^ExecStart=/usr/bin/sentineld .*--login-gate /run/aios/sentinel-access.conf( |$)' "$UNIT"
+}
+
 @test "prepare() fetches the eBPF crate from its own directory, where its build-std config is read" {
     FAKES=$BATS_TEST_TMPDIR/bin
     LOG=$BATS_TEST_TMPDIR/cargo.log

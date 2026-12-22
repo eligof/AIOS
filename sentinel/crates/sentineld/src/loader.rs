@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::kernel::{ActiveSet, Kernel, KernelError, NHOOKS};
+use crate::kernel::{ActiveSet, Kernel, KernelError, Returned, NHOOKS};
 use crate::plan::{apply_tables, ExeOn, TableSink};
 use sentinel_common::rule::{cidr_slot, fs_key, port_slot, rule_slot, uid_slot, KRule};
 use sentinel_common::wire::{CidrEntry, FsId, PortRange};
@@ -2980,6 +2980,33 @@ impl Kernel for RealKernel {
     fn cgroup_attach(&mut self, path: &str, pid: u32) -> Result<(), KernelError> {
         std::fs::write(format!("{path}/cgroup.procs"), pid.to_string())
             .map_err(|e| KernelError(format!("cgroup_attach {path} {pid}: {e}")))
+    }
+
+    fn cgroup_return(&mut self, from: &str, to: &str, pid: u32) -> Result<Returned, KernelError> {
+        use sentinel_sys::bpfsys::{pidfd_exists, pidfd_open};
+        let failed = |e: std::io::Error| KernelError(format!("cgroup_return {to} {pid}: {e}"));
+        let fd = match pidfd_open(pid) {
+            Ok(fd) => fd,
+            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Ok(Returned::Gone),
+            Err(e) => return Err(failed(e)),
+        };
+        // A process keeps its number until it is reaped, and a pidfd's process
+        // exists until then: whatever is asked of the number before the pidfd
+        // still answers was asked of that process.
+        let here = self.cgroup_of(pid);
+        if !pidfd_exists(&fd).map_err(failed)? || here.is_ok_and(|c| c != from) {
+            return Ok(Returned::Gone);
+        }
+        let wrote = std::fs::write(format!("{to}/cgroup.procs"), pid.to_string());
+        // Unanswered counts as not proven.
+        let exists = pidfd_exists(&fd).unwrap_or(false);
+        match wrote {
+            Ok(()) if exists => Ok(Returned::Moved),
+            Ok(()) => Ok(Returned::Unproven),
+            // ESRCH for a zombie too: it exited, and only waits to be reaped.
+            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => Ok(Returned::Gone),
+            Err(e) => Err(failed(e)),
+        }
     }
 
     fn cgroup_freeze(&mut self, path: &str, on: bool) -> Result<(), KernelError> {

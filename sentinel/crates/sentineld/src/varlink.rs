@@ -935,7 +935,12 @@ fn handle(method: &str, params: &serde_json::Value, svc: &Arc<Service>) -> Vec<u
                 }
             };
             let r = if method == "Release" {
-                action::release(k.as_mut(), &q)
+                let mut unproven = Vec::new();
+                let r = action::release(k.as_mut(), &q, &mut unproven);
+                if !unproven.is_empty() {
+                    d.report_unproven_release(&q, &unproven, k.wall_ms());
+                }
+                r
             } else {
                 action::kill_quarantine(k.as_mut(), &q)
             };

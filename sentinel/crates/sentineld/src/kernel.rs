@@ -34,6 +34,18 @@ pub struct ActiveSet {
     pub since_ns: u64,
 }
 
+/// What became of a process `Kernel::cgroup_return` was to move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Returned {
+    /// It is in its new cgroup.
+    Moved,
+    /// It ended before the move; nothing was written.
+    Gone,
+    /// It ended around the write, so the number may have named another
+    /// process by then, which would now be in the new cgroup.
+    Unproven,
+}
+
 /// Maps, cgroupfs, socket destruction and the clock — every effect the daemon
 /// has on the kernel.
 pub trait Kernel: Send {
@@ -96,6 +108,10 @@ pub trait Kernel: Send {
     fn cgroup_create(&mut self, path: &str) -> Result<u64, KernelError>;
     fn cgroup_remove(&mut self, path: &str) -> Result<(), KernelError>;
     fn cgroup_attach(&mut self, path: &str, pid: u32) -> Result<(), KernelError>;
+    /// Move `pid` from the cgroup `from` to `to`, proving it is the process
+    /// `from` holds and not a later one given the same number (code scanning
+    /// alert #113). An error leaves the process in `from`.
+    fn cgroup_return(&mut self, from: &str, to: &str, pid: u32) -> Result<Returned, KernelError>;
     fn cgroup_freeze(&mut self, path: &str, on: bool) -> Result<(), KernelError>;
     /// Whether `path`'s own `cgroup.freeze` is set.
     fn cgroup_frozen(&self, path: &str) -> Result<bool, KernelError>;
@@ -161,6 +177,9 @@ pub struct FakeKernel {
     pub pid_cgroups: HashMap<u32, String>,
     /// What `cgroup_procs` answers, per cgroup path.
     pub cgroup_pids: HashMap<String, Vec<u32>>,
+    /// Pids `cgroup_return` finds gone, and ones that end around its write.
+    pub gone: std::collections::HashSet<u32>,
+    pub reused: std::collections::HashSet<u32>,
     pub heartbeat_ns: u64,
     pub drops_value: u64,
     pub commit_drops_value: u64,
@@ -307,10 +326,25 @@ impl Kernel for FakeKernel {
     fn cgroup_remove(&mut self, path: &str) -> Result<(), KernelError> {
         self.record(format!("cgroup_remove {path}"))?;
         self.cgroups.remove(path);
+        self.frozen.remove(path);
         Ok(())
     }
     fn cgroup_attach(&mut self, path: &str, pid: u32) -> Result<(), KernelError> {
         self.record(format!("cgroup_attach {path} {pid}"))
+    }
+    fn cgroup_return(&mut self, from: &str, to: &str, pid: u32) -> Result<Returned, KernelError> {
+        if self.gone.contains(&pid) {
+            return Ok(Returned::Gone);
+        }
+        self.record(format!("cgroup_attach {to} {pid}"))?;
+        if let Some(pids) = self.cgroup_pids.get_mut(from) {
+            pids.retain(|p| *p != pid);
+        }
+        Ok(if self.reused.contains(&pid) {
+            Returned::Unproven
+        } else {
+            Returned::Moved
+        })
     }
     fn cgroup_freeze(&mut self, path: &str, on: bool) -> Result<(), KernelError> {
         self.record(format!(

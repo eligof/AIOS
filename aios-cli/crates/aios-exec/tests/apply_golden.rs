@@ -9,8 +9,7 @@ use std::path::Path;
 const APPLY: &str = "
 mount -t btrfs -o subvolid=5 /dev/mapper/aios {top}
 mount --make-rprivate {top}
-{git} status --porcelain
-{git} rev-parse --short HEAD
+{git} rev-parse --short 3f9c2a1b5d7e9f00112233445566778899aabbcc
 mountpoint -q {cand}
 btrfs subvolume create {top}/@usr-cand
 cp -a -T {usr} {top}/@usr-cand
@@ -54,7 +53,11 @@ arch-chroot {cand} ukify build --linux=/usr/lib/modules/6.18.55-2-cachyos-lts/vm
 umount {cand}/var/tmp/aios/keys
 mount --bind {keys}/sbctl {sbctl}
 sbctl sign {cand}/var/tmp/aios/aios-gen-0008-cachyos.efi
+sbctl --disable-landlock verify --json {cand}/var/tmp/aios/aios-gen-0008-cachyos.efi
 sbctl sign {cand}/var/tmp/aios/aios-gen-0008-lts.efi
+sbctl --disable-landlock verify --json {cand}/var/tmp/aios/aios-gen-0008-lts.efi
+sbctl --disable-landlock verify --json {esp}/EFI/BOOT/BOOTX64.EFI
+sbctl --disable-landlock verify --json {esp}/EFI/systemd/systemd-bootx64.efi
 umount {sbctl}
 df --output=avail -B1 {esp}
 umount -R {cand}
@@ -73,8 +76,7 @@ umount {top}
 
 const BOOTSTRAP: &str = "
 mount --make-rprivate {top}
-{git} status --porcelain
-{git} rev-parse --short HEAD
+{git} rev-parse --short 3f9c2a1b5d7e9f00112233445566778899aabbcc
 mountpoint -q {cand}
 btrfs subvolume create {top}/@usr-cand
 btrfs subvolume create {top}/@etc-cand
@@ -111,7 +113,9 @@ arch-chroot {cand} ukify build --linux=/usr/lib/modules/6.18.55-2-cachyos-lts/vm
 umount {cand}/var/tmp/aios/keys
 mount --bind {keys}/sbctl {sbctl}
 sbctl sign {cand}/var/tmp/aios/aios-gen-0001-cachyos.efi
+sbctl --disable-landlock verify --json {cand}/var/tmp/aios/aios-gen-0001-cachyos.efi
 sbctl sign {cand}/var/tmp/aios/aios-gen-0001-lts.efi
+sbctl --disable-landlock verify --json {cand}/var/tmp/aios/aios-gen-0001-lts.efi
 umount {sbctl}
 df --output=avail -B1 {esp}
 umount -R {cand}

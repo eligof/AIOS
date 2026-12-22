@@ -10,6 +10,7 @@ pub mod gens_fs;
 pub mod home;
 pub mod keystore;
 mod layout;
+mod manifest_tree;
 pub mod ops;
 mod probe;
 mod runner;
@@ -21,7 +22,8 @@ mod trust;
 pub use apply::{apply, ApplyCtx, ApplyOutcome, Mode};
 pub use error::ExecError;
 pub use facts::{read_hashes, MachineFacts};
-pub use layout::{generation_etc, skeleton, Layout};
+pub use layout::{generation_etc, hardening_cmdline, skeleton, Layout};
+pub use manifest_tree::{freeze_manifest, ManifestTree};
 pub use probe::{parse_unit_state, read_etc_entry, DirProbe};
 pub use runner::{
     run_ok, status_error, Cmd, CommandRunner, Effect, FakeRunner, Output, RealRunner,

@@ -1,16 +1,19 @@
 use crate::failure::Failure;
 use crate::lock::{self, Lock};
 use aios_exec::{
-    check_trusted_dirs, luks_uuid_from_cmdline, run_ok, Cmd, CommandRunner, Layout, MachineFacts,
-    RealRunner, Step, StepError,
+    check_trusted_dirs, freeze_manifest, luks_uuid_from_cmdline, run_ok, Cmd, CommandRunner,
+    Layout, MachineFacts, ManifestTree, RealRunner, Step, StepError,
 };
 use aios_gen::{gen_from_cmdline, GenId};
 use aios_manifest::{load, Manifest, ValidationEnv};
 use rustix::mount::{mount_change, MountPropagationFlags};
 use rustix::thread::UnshareFlags;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// The manifest's name in its repo.
+pub const MANIFEST_FILE: &str = "manifest.toml";
 
 /// The test override named `name` (an `AIOS_*` environment variable). Only builds with the
 /// `test-hooks` feature, which the CLI tests require, read it: a release build has no
@@ -148,23 +151,36 @@ impl Context {
     /// Check the manifest repo and secrets ownership, then load and validate
     /// `<config>/manifest.toml`. Problems with the manifest exit 2.
     pub fn load_manifest(&self) -> Result<Manifest, Failure> {
-        self.load_manifest_at(&self.layout.manifest_path())
+        self.check_trusted()?;
+        self.load_from(&self.layout.config, MANIFEST_FILE.as_ref())
     }
 
-    /// Like `load_manifest`, for the manifest file `path` in the repo `layout.config`.
-    pub fn load_manifest_at(&self, path: &Path) -> Result<Manifest, Failure> {
+    /// Check the ownership like `load_manifest`, then fix the repo's files as one tree
+    /// (`freeze_manifest`) and load and validate its file `name`. For the commands that
+    /// build: everything they read comes from that tree.
+    pub fn freeze_manifest(&self, name: &OsStr) -> Result<(ManifestTree, Manifest), Failure> {
+        self.check_trusted()?;
+        let tree = freeze_manifest(self.runner(), &self.layout)?;
+        let manifest = self.load_from(&tree.dir, name)?;
+        Ok((tree, manifest))
+    }
+
+    fn check_trusted(&self) -> Result<(), Failure> {
         check_trusted_dirs(&self.layout, self.trusted_uid()).map_err(|e| {
             Failure::from(StepError {
                 step: Step::Validate,
                 detail: e.0,
             })
-        })?;
+        })
+    }
+
+    fn load_from(&self, repo_root: &Path, name: &OsStr) -> Result<Manifest, Failure> {
         let env = ValidationEnv {
-            repo_root: self.layout.config.clone(),
+            repo_root: repo_root.to_path_buf(),
             secrets_dir: self.layout.secrets.clone(),
             zoneinfo_dir: self.zoneinfo.clone(),
         };
-        load(path, &env).map_err(Failure::manifest)
+        load(&repo_root.join(name), &env).map_err(Failure::manifest)
     }
 
     /// The generation the running kernel booted (`aios.gen=`).

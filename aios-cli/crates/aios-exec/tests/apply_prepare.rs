@@ -12,17 +12,16 @@ fn mounts_the_top_level_and_records_head_of_a_clean_repo() {
     let outcome = fx.run().unwrap();
     assert_eq!(outcome.manifest_commit, "3f9c2a1");
     assert_eq!(
-        fx.calls()[..4],
+        fx.calls()[..3],
         fx.expand(
             "
             mount -t btrfs -o subvolid=5 /dev/mapper/aios {top}
             mount --make-rprivate {top}
-            {git} status --porcelain
-            {git} rev-parse --short HEAD
+            {git} rev-parse --short 3f9c2a1b5d7e9f00112233445566778899aabbcc
             "
         )
     );
-    assert!(!fx.calls().iter().any(|c| c.contains(" commit ")));
+    assert!(!fx.calls().iter().any(|c| c.contains("commit-tree")));
     assert_eq!(
         fx.runner.calls()[2],
         format!(
@@ -30,9 +29,10 @@ fn mounts_the_top_level_and_records_head_of_a_clean_repo() {
              GIT_CEILING_DIRECTORIES={} git -C {} \
              --attr-source=4b825dc642cb6eb9a060e54bf8d69288fbee4904 \
              -c core.attributesFile=/dev/null -c core.hooksPath=/dev/null \
-             -c core.fsmonitor=false -c commit.gpgsign=false status --porcelain",
+             -c core.fsmonitor=false -c commit.gpgsign=false rev-parse --short {}",
             fx.dir.path().display(),
-            fx.layout.config.display()
+            fx.layout.config.display(),
+            common::HEAD
         )
     );
 }
@@ -44,10 +44,7 @@ fn mounts_the_top_level_and_records_head_of_a_clean_repo() {
 #[test]
 fn every_git_call_ignores_outside_config_and_work_tree_attributes() {
     let mut fx = Fixture::booted();
-    fx.runner.respond(
-        &common::git(&fx.layout.config, &["status"]),
-        Output::ok(" M manifest.toml\n"),
-    );
+    dirty(&mut fx);
     fx.run().unwrap();
     let ceiling = fx.dir.path().display().to_string();
     let env: Vec<(String, String)> = [
@@ -70,37 +67,83 @@ fn every_git_call_ignores_outside_config_and_work_tree_attributes() {
         .map(|c| {
             c.args
                 .iter()
-                .find(|a| ["status", "add", "commit", "rev-parse"].contains(&a.as_str()))
+                .find(|a| {
+                    ["commit-tree", "update-ref", "read-tree", "rev-parse"].contains(&a.as_str())
+                })
                 .unwrap()
                 .as_str()
         })
         .collect();
-    assert_eq!(subcommands, ["status", "add", "commit", "rev-parse"]);
+    assert_eq!(
+        subcommands,
+        ["commit-tree", "update-ref", "read-tree", "rev-parse"]
+    );
     for git in &gits {
         assert_eq!(git.env, env, "{git}");
         assert_eq!(git.args[2..11], common::GIT_OPTIONS, "{git}");
     }
 }
 
+/// The tree apply builds from is not the one `HEAD` holds.
+fn dirty(fx: &mut Fixture) {
+    fx.tree.id = NEW_TREE.to_string();
+    fx.runner.respond(
+        &common::git(
+            &fx.layout.config,
+            &[
+                "-c",
+                "user.name=aios",
+                "-c",
+                "user.email=aios@localhost",
+                "commit-tree",
+            ],
+        ),
+        Output::ok(format!("{NEW_COMMIT}\n")),
+    );
+}
+
+const NEW_TREE: &str = "beefbeefbeefbeefbeefbeefbeefbeefbeefbeef";
+const NEW_COMMIT: &str = "c0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ff";
+
 #[test]
 fn a_dirty_repo_is_committed_for_the_new_generation() {
     let mut fx = Fixture::booted();
-    fx.runner.respond(
-        &common::git(&fx.layout.config, &["status"]),
-        Output::ok(" M manifest.toml\n?? files/new.conf\n"),
-    );
+    dirty(&mut fx);
     fx.run().unwrap();
+    let identity = "-c user.name=aios -c user.email=aios@localhost";
+    let head = common::HEAD;
     assert_eq!(
         fx.calls()[2..6],
-        fx.expand(
+        fx.expand(&format!(
             "
-            {git} status --porcelain
-            {git} add -A
-            {git} -c user.name=aios -c user.email=aios@localhost commit --no-verify -m 'aios: manifest for gen-0008'
-            {git} rev-parse --short HEAD
+            {{git}} {identity} commit-tree -m 'aios: manifest for gen-0008' -p {head} {NEW_TREE}
+            {{git}} {identity} update-ref HEAD {NEW_COMMIT} {head}
+            {{git}} read-tree {NEW_COMMIT}
+            {{git}} rev-parse --short {NEW_COMMIT}
             "
-        )
+        ))
     );
+}
+
+/// Someone committed while the plan waited for its answer.
+#[test]
+fn a_moved_head_fails_before_anything_is_built() {
+    let mut fx = Fixture::booted();
+    dirty(&mut fx);
+    fx.runner.fail_on(&common::git(
+        &fx.layout.config,
+        &[
+            "-c",
+            "user.name=aios",
+            "-c",
+            "user.email=aios@localhost",
+            "update-ref",
+        ],
+    ));
+    let err = fx.run().unwrap_err();
+    assert_eq!(err.step, Step::CommitManifest);
+    assert!(err.detail.contains("HEAD moved"), "{}", err.detail);
+    assert!(!fx.calls().iter().any(|c| c.starts_with("btrfs")));
 }
 
 /// Complete or not: an image left half-built (`.NNNN.tmp`) is no generation.
@@ -109,17 +152,14 @@ fn the_new_id_follows_every_generation_in_gens() {
     let mut fx = Fixture::booted();
     mkdir(&fx.layout.gens().join("0011"));
     mkdir(&fx.layout.gens().join(".0013.tmp"));
-    fx.runner.respond(
-        &common::git(&fx.layout.config, &["status"]),
-        Output::ok(" M manifest.toml\n"),
-    );
+    dirty(&mut fx);
     // The fixture's prebuilt UKIs are named for gen-0008, so this run fails later on;
     // only the commit message matters here.
     let _ = fx.run();
     assert!(fx
         .calls()
         .iter()
-        .any(|c| c.ends_with("commit --no-verify -m 'aios: manifest for gen-0012'")));
+        .any(|c| c.contains("commit-tree -m 'aios: manifest for gen-0012'")));
 }
 
 /// Verified boot spec 2026-12-18 §4.2: each candidate is a new subvolume filled from the
@@ -129,7 +169,7 @@ fn copies_the_booted_image_into_fresh_candidates() {
     let fx = Fixture::booted();
     fx.run().unwrap();
     assert_eq!(
-        fx.calls()[5..11],
+        fx.calls()[4..10],
         fx.expand(
             "
             btrfs subvolume create {top}/@usr-cand
@@ -148,7 +188,7 @@ fn bootstrap_creates_empty_candidates() {
     let fx = Fixture::fresh();
     fx.run().unwrap();
     assert_eq!(
-        fx.calls()[4..8],
+        fx.calls()[3..7],
         fx.expand(
             "
             btrfs subvolume create {top}/@usr-cand
@@ -168,7 +208,7 @@ fn stale_images_are_deleted_before_anything_else() {
     }
     fx.run().unwrap();
     assert_eq!(
-        fx.calls()[4..9],
+        fx.calls()[3..8],
         fx.expand(
             "
             btrfs subvolume show {top}/@gens/.0005.tmp
@@ -197,7 +237,7 @@ fn a_symlinked_stale_image_fails_before_any_candidate_is_touched() {
             fx.layout.gens().join(".0005.tmp").display()
         )
     );
-    assert_eq!(fx.calls()[4..], fx.expand("umount {top}"));
+    assert_eq!(fx.calls()[3..], fx.expand("umount {top}"));
     assert!(fx.layout.subvol("@root-cand").is_dir());
     assert!(fx.layout.home.is_dir());
 }
@@ -209,7 +249,7 @@ fn stale_candidates_are_deleted_first() {
     mkdir(&fx.layout.subvol("@root-cand"));
     fx.run().unwrap();
     assert_eq!(
-        fx.calls()[4..10],
+        fx.calls()[3..9],
         fx.expand(
             "
             mountpoint -q {cand}
@@ -228,7 +268,7 @@ fn assembles_the_candidate_root() {
     let fx = Fixture::booted();
     fx.run().unwrap();
     assert_eq!(
-        fx.calls()[11..17],
+        fx.calls()[10..16],
         fx.expand(
             "
             mount --bind {top}/@root-cand {cand}
@@ -282,7 +322,7 @@ fn a_candidate_root_left_mounted_is_unmounted_before_anything_is_deleted() {
     fx.runner.respond(&["mountpoint"], Output::ok(""));
     fx.run().unwrap();
     assert_eq!(
-        fx.calls_after("{git}")[1..5],
+        fx.calls_after("{git}")[..4],
         fx.expand(
             "
             mountpoint -q {cand}
@@ -427,7 +467,8 @@ fn trusted_dirs_need_the_right_owner_and_private_secrets() {
 #[test]
 fn a_failed_commit_unmounts_the_top_level() {
     let mut fx = Fixture::booted();
-    fx.runner.fail_on(&["git"]);
+    fx.runner
+        .fail_on(&common::git(&fx.layout.config, &["rev-parse"]));
     let err = fx.run().unwrap_err();
     assert_eq!(err.step, Step::CommitManifest);
     assert_eq!(fx.calls_after("{git}"), fx.expand("umount {top}"));
@@ -495,4 +536,26 @@ fn a_failed_bind_unmounts_and_deletes_everything() {
         fx.expand(CLEANUP_MOUNTED)
     );
     fx.assert_no_candidates();
+}
+
+/// The repo changed after the plan was made: the build still takes the planned files.
+#[test]
+fn sources_come_from_the_frozen_tree_not_the_repo() {
+    let mut fx = Fixture::booted();
+    let frozen = fx.dir.path().join("frozen");
+    let copied = std::process::Command::new("cp")
+        .arg("-a")
+        .args([&fx.layout.config, &frozen])
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    fx.tree.dir = frozen;
+    common::write(
+        &fx.layout.config.join("files/nftables.conf"),
+        "edited later\n",
+        0o644,
+    );
+    fx.run().unwrap();
+    let built = fs::read_to_string(fx.layout.cand.join("etc/nftables.conf")).unwrap();
+    assert_eq!(built, "flush ruleset\n");
 }

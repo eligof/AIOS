@@ -9,7 +9,8 @@ use std::fs;
 /// plan only read them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MachineFacts {
-    /// Content of `/usr/lib/aios/cmdline-hardening`.
+    /// Content of the running system's `/usr/lib/aios/cmdline-hardening`, which plan
+    /// compares with. A build renders with its candidate's instead.
     pub hardening_cmdline: String,
     /// UUID of the LUKS2 partition (`rd.luks.name=<uuid>=aios`).
     pub luks_uuid: String,

@@ -1,47 +1,7 @@
 use super::{copy_tree, mkdir, Mode, Run, CANDIDATES, ETC_CAND, ROOT_CAND, USR_CAND};
-use crate::{btrfs, check_trusted_dirs, generation_etc, gens_fs, run_ok, skeleton, Cmd, ExecError};
+use crate::manifest_tree::commit_manifest_tree;
+use crate::{btrfs, check_trusted_dirs, generation_etc, gens_fs, skeleton, ExecError};
 use aios_gen::{next_id, GenId};
-use std::path::Path;
-
-/// The empty tree of a SHA-1 repository (what `git init` makes), which git knows without
-/// reading the object store.
-const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-
-/// `git -C <repo>`, as aios runs it as root (spec §4.3 step 1). Neither the system nor
-/// the global config is read (`GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_GLOBAL`), and no repo
-/// above `repo` is ever used (`GIT_CEILING_DIRECTORIES`): without `<repo>/.git`, git fails
-/// instead of finding one whose config `check_trusted_dirs` never saw. Attributes come
-/// from neither the work tree's `.gitattributes` (`--attr-source` names the empty tree)
-/// nor a system or global attributes file. The only config left is the repo's
-/// `.git/config`, plus the `-c` options: hooks point at `/dev/null` (there are none), and
-/// neither an fsmonitor nor a signing program runs. Runtime root owns that config as
-/// much as root does, so `check_trusted_dirs` (run by `validate`, before any of this)
-/// lets it set only what `git init` writes, none of which runs a program; it also
-/// refuses a `config.worktree` or `commondir`, a non-empty `.git/info/attributes`, and
-/// any repository nested in the work tree, whose own config git would use. So no filter,
-/// diff or merge driver, include, alias or other program is defined anywhere git looks
-/// (code scanning alert #93).
-fn git(repo: &Path) -> Cmd {
-    let ceiling = repo.parent().unwrap_or(Path::new("/"));
-    Cmd::new("git")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_ATTR_NOSYSTEM", "1")
-        .env("GIT_CEILING_DIRECTORIES", ceiling.display().to_string())
-        .arg("-C")
-        .arg_path(repo)
-        .arg(format!("--attr-source={EMPTY_TREE}"))
-        .args([
-            "-c",
-            "core.attributesFile=/dev/null",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "commit.gpgsign=false",
-        ])
-}
 
 impl Run<'_> {
     /// Mount the top level (apply only; bootstrap gets it mounted) and pick the generation
@@ -77,27 +37,16 @@ impl Run<'_> {
         self.ctx.facts.render_ctx(self.gen).map(drop)
     }
 
-    /// Commit a dirty manifest repo (new files included) and record `HEAD`. git runs as
-    /// root here, after the signing keys are unlocked, so no config gets a say in running
-    /// programs (see [`git`]; spec §4.3 step 1).
+    /// Commit the manifest tree this apply builds from, unless `HEAD` holds it already, and
+    /// record that commit. git runs as root here, after the signing keys are unlocked, so no
+    /// config gets a say in running programs (see `manifest_tree`; spec §4.3 step 1).
     pub(super) fn commit_manifest(&mut self) -> Result<(), ExecError> {
-        let runner = self.ctx.runner;
-        let git = || git(&self.ctx.layout.config);
-        let status = run_ok(runner, &git().args(["status", "--porcelain"]))?;
-        if !status.stdout_text().trim().is_empty() {
-            run_ok(runner, &git().args(["add", "-A"]))?;
-            let identity = ["-c", "user.name=aios", "-c", "user.email=aios@localhost"];
-            let commit = git().args(identity).args(["commit", "--no-verify", "-m"]);
-            run_ok(
-                runner,
-                &commit.arg(format!("aios: manifest for gen-{}", self.gen)),
-            )?;
-        }
-        let head = run_ok(runner, &git().args(["rev-parse", "--short", "HEAD"]))?;
-        self.manifest_commit = head.stdout_text().trim().to_string();
-        if self.manifest_commit.is_empty() {
-            return Err(ExecError::new("git rev-parse printed no commit"));
-        }
+        self.manifest_commit = commit_manifest_tree(
+            self.ctx.runner,
+            &self.ctx.layout.config,
+            self.ctx.tree,
+            &format!("aios: manifest for gen-{}", self.gen),
+        )?;
         Ok(())
     }
 

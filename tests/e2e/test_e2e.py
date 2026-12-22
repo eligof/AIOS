@@ -573,6 +573,10 @@ def test_06_apply_builds_gen2_with_a_new_package(machine: Machine) -> None:
     assert "reboot to activate gen-0002" in applied, applied
     assert "aios: sentinel: persistence-write: severity medium \u2192 low" in applied, applied
     assert_no_aios_mounts(shell, "apply leaked mounts under /run/aios")
+    # The tree that was planned and built is committed, and the repo is clean again.
+    repo = "git -C /persist/aios/config"
+    assert shell.check(f"{repo} status --porcelain") == ""
+    assert shell.check(f"{repo} log -1 --format=%s") == "aios: manifest for gen-0002"
     wait_for_output(shell, "sentinel status", "gen-0002")
 
     shell = machine.reboot()
@@ -621,11 +625,21 @@ def test_08_a_failing_generation_falls_back_after_three_boots(machine: Machine) 
 
 
 def test_09_a_second_apply_without_rebooting_succeeds_and_leaks_no_mounts(machine: Machine) -> None:
-    """No stale state (mounts, candidate, lock) from the earlier applies blocks a new one."""
+    """No stale state (mounts, candidate, lock) from the earlier applies blocks a new one.
+    It also brings systemd-boot up to date: both copies on the ESP first get another version,
+    which breaks their signatures too, so the firmware would refuse them. test_12 then
+    reboots with Secure Boot on and unlocks with the TPM (PCR 7), through the new copy."""
     shell = machine.shell
     assert shell is not None
     assert_no_aios_mounts(shell, "mounts left in the host namespace")
+    loaders = "/efi/EFI/systemd/systemd-bootx64.efi /efi/EFI/BOOT/BOOTX64.EFI"
+    versions = f"grep -aoh 'LoaderInfo: systemd-boot [^ ]*' {loaders} | sort -u"
+    current = shell.check(versions)
+    shell.check(f"sed -i 's/LoaderInfo: systemd-boot ./LoaderInfo: systemd-boot 0/' {loaders}")
+    assert shell.check(versions) != current
     assert "reboot to activate gen-" in shell.check(apply("--yes --upgrade"), APPLY_TIMEOUT)
+    assert shell.check(versions) == current
+    assert shell.check("find /efi -name '*.tmp'") == ""
     assert_no_aios_mounts(shell, "the second apply leaked mounts")
 
 

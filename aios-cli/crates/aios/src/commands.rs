@@ -1,5 +1,5 @@
 use crate::cli::{Command, EnrollCommand, GenCommand, HomeCommand, KeysCommand};
-use crate::context::Context;
+use crate::context::{Context, MANIFEST_FILE};
 use crate::failure::Failure;
 use crate::passphrase;
 use aios_exec::{apply, keystore, ops, ApplyCtx, Mode};
@@ -111,6 +111,7 @@ fn plan(cx: &Context) -> Result<(), Failure> {
     let plan = ops::plan(
         cx.runner(),
         &cx.layout,
+        &cx.layout.config,
         &manifest,
         &facts,
         SystemTime::now(),
@@ -120,15 +121,18 @@ fn plan(cx: &Context) -> Result<(), Failure> {
 }
 
 /// Show the plan, confirm and build. "no changes" ends here unless `upgrade`: then the
-/// same manifest is built again, which upgrades every package (`pacman -Syu`).
+/// same manifest is built again, which upgrades every package (`pacman -Syu`). The plan, the
+/// build and the commit all come from the manifest tree fixed at the start, so an edit made
+/// while the question waits is left for the next apply.
 fn apply_cmd(cx: &Context, yes: bool, upgrade: bool) -> Result<(), Failure> {
     let _lock = cx.lock(true)?;
-    let manifest = cx.load_manifest()?;
+    let (tree, manifest) = cx.freeze_manifest(MANIFEST_FILE.as_ref())?;
     let facts = cx.facts(None)?;
     let booted = cx.booted()?;
     let plan = ops::plan(
         cx.runner(),
         &cx.layout,
+        &tree.dir,
         &manifest,
         &facts,
         SystemTime::now(),
@@ -149,6 +153,7 @@ fn apply_cmd(cx: &Context, yes: bool, upgrade: bool) -> Result<(), Failure> {
     let outcome = apply(&ApplyCtx {
         runner: cx.runner(),
         layout: &cx.layout,
+        tree: &tree,
         manifest: &manifest,
         facts: &facts,
         now: SystemTime::now(),
@@ -324,11 +329,15 @@ fn bootstrap(
     l.home = target.join("@home");
     l.log = target.join("@log");
     let _lock = cx.lock(true)?;
-    let manifest = cx.load_manifest_at(manifest)?;
+    let name = manifest
+        .file_name()
+        .ok_or_else(|| Failure::op("aios: --manifest names no file"))?;
+    let (tree, manifest) = cx.freeze_manifest(name)?;
     let facts = cx.facts(Some(luks_uuid))?;
     let outcome = apply(&ApplyCtx {
         runner: cx.runner(),
         layout: &cx.layout,
+        tree: &tree,
         manifest: &manifest,
         facts: &facts,
         now: SystemTime::now(),

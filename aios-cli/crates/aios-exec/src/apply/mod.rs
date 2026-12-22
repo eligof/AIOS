@@ -5,6 +5,7 @@
 mod etc;
 mod finalize;
 mod image;
+mod loader;
 mod packages;
 mod pkgdirs;
 mod prepare;
@@ -12,8 +13,8 @@ mod sentinel;
 mod services;
 mod uki;
 
-use crate::{btrfs, run_ok, Cmd, CommandRunner, ExecError, Layout, MachineFacts, Output};
-use crate::{Step, StepError};
+use crate::{btrfs, run_ok, Cmd, CommandRunner, ExecError, Layout, MachineFacts, ManifestTree};
+use crate::{Output, Step, StepError};
 use aios_gen::{GenId, UkiName};
 use aios_manifest::Manifest;
 use std::collections::BTreeMap;
@@ -41,6 +42,9 @@ pub enum Mode {
 pub struct ApplyCtx<'a> {
     pub runner: &'a dyn CommandRunner,
     pub layout: &'a Layout,
+    /// The manifest repo's files, fixed before the plan was made (`freeze_manifest`):
+    /// `manifest` was loaded from them, and every source is read from them.
+    pub tree: &'a ManifestTree,
     pub manifest: &'a Manifest,
     pub facts: &'a MachineFacts,
     /// Clock for `generation.toml` (`created`) and shadow `lastchg`.
@@ -83,6 +87,8 @@ pub fn apply(ctx: &ApplyCtx) -> Result<ApplyOutcome, StepError> {
         usrhash: None,
         ukis: Vec::new(),
         esp_tmp: Vec::new(),
+        loader: Vec::new(),
+        loader_tmp: Vec::new(),
         pcr_bound: false,
         sbctl_bound: false,
         sentinel_rules: BTreeMap::new(),
@@ -131,6 +137,10 @@ struct Run<'a> {
     ukis: Vec<UkiName>,
     /// UKI copies on the ESP not yet renamed into place.
     esp_tmp: Vec<PathBuf>,
+    /// The copies of systemd-boot on the ESP to replace, from `sign`.
+    loader: Vec<PathBuf>,
+    /// Their replacements on the ESP not yet renamed into place.
+    loader_tmp: Vec<PathBuf>,
     /// The PCR key is bound into the candidate for ukify (`uki`).
     pcr_bound: bool,
     /// The Secure Boot keys are bound over `layout.sbctl` for sbctl (`sign`).
@@ -249,7 +259,7 @@ impl Run<'_> {
             let dir = l.gen_dir(self.gen);
             report(&self.gen.gens_dir(), btrfs::delete_recursive(runner, &dir));
         }
-        for tmp in &self.esp_tmp {
+        for tmp in self.esp_tmp.iter().chain(&self.loader_tmp) {
             match fs::remove_file(tmp) {
                 Err(e) if e.kind() != ErrorKind::NotFound => {
                     report("ESP", Err(ExecError::io(tmp, e)));

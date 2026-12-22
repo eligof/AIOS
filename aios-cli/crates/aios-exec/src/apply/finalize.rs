@@ -1,3 +1,4 @@
+use super::loader::tmp_name;
 use super::{mkdir, Mode, Run, CANDIDATES};
 use crate::ops::read_ukis;
 use crate::{btrfs, run_ok, Cmd, ExecError};
@@ -12,7 +13,9 @@ impl Run<'_> {
     /// candidate tree that is unmounted next. The image is made read-only and renamed from
     /// `@gens/.NNNN.tmp` to `@gens/NNNN`; `btrfs filesystem sync` then puts that rename and
     /// both image files on disk. Only then do the UKIs get their real names, so a bootable
-    /// UKI never exists without its generation, even after a power loss. Renaming the main
+    /// UKI never exists without its generation, even after a power loss. New copies of
+    /// systemd-boot get their names first, one after the other, so one is always whole; a
+    /// newer one boots the older generations too. Renaming the main
     /// UKI is the commit point: from then on gen-N+1 boots, so whatever fails after it is a
     /// warning (`after_commit`). Before it, a failure deletes `@gens/NNNN` again: without
     /// its main UKI it would never boot.
@@ -26,6 +29,11 @@ impl Run<'_> {
             self.esp_tmp.push(tmp.clone());
             copy_synced(&self.built_uki(name), &tmp)?;
         }
+        for target in &self.loader {
+            let tmp = tmp_name(target);
+            self.loader_tmp.push(tmp.clone());
+            copy_synced(&self.built_loader(), &tmp)?;
+        }
         btrfs::umount_recursive(runner, &l.cand)?;
         self.cand_mounted = false;
         let image = l.image_tmp(self.gen);
@@ -34,6 +42,11 @@ impl Run<'_> {
         self.image_tmp = false;
         self.gen_dir = true;
         btrfs::filesystem_sync(runner, &l.top)?;
+        for (target, tmp) in self.loader.iter().zip(&self.loader_tmp) {
+            rename(tmp, target)?;
+            runner.sync_dir(target.parent().unwrap_or(&l.esp))?;
+        }
+        self.loader_tmp.clear();
         // `uki` builds the main UKI first.
         let main = self
             .esp_tmp

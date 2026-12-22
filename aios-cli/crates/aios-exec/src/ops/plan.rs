@@ -6,16 +6,19 @@ use aios_gen::gen_from_cmdline;
 use aios_manifest::Manifest;
 use aios_plan::{build_plan, Inputs, Plan};
 use std::fs;
+use std::path::Path;
 use std::time::SystemTime;
 
 /// `aios plan`: diff the manifest against the booted generation. Its `/etc` comes from the
 /// booted, verified image (`/usr/lib/aios/generation/etc`, with no top-level mount; verified
 /// boot spec 2026-12-18 §4.4), packages and units from the running system. Renders with the
 /// booted generation's id, so a generation built from this exact manifest shows "no
-/// changes".
+/// changes". `repo_root` holds the manifest's sources: the repo itself, or the tree apply
+/// builds from.
 pub fn plan(
     runner: &dyn CommandRunner,
     layout: &Layout,
+    repo_root: &Path,
     manifest: &Manifest,
     facts: &MachineFacts,
     now: SystemTime,
@@ -36,7 +39,7 @@ pub fn plan(
     let probe = DirProbe::new(etc, runner, None);
     let inputs = Inputs {
         manifest,
-        repo_root: &layout.config,
+        repo_root,
         ctx: &ctx,
         hashes: &hashes,
         today_days: days_since_epoch(now),

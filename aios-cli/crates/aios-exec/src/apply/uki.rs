@@ -1,3 +1,4 @@
+use super::loader::sign_file;
 use super::{mkdir, Mode, Run};
 use crate::{btrfs, ops, parse_df_avail, run_ok, Cmd, ExecError};
 use aios_gen::{Flavor, UkiName};
@@ -174,7 +175,7 @@ impl Run<'_> {
         Ok(())
     }
 
-    fn build_dir(&self) -> PathBuf {
+    pub(super) fn build_dir(&self) -> PathBuf {
         self.ctx.layout.cand.join(BUILD_DIR.trim_start_matches('/'))
     }
 
@@ -183,17 +184,23 @@ impl Run<'_> {
         self.build_dir().join(name.entry_id())
     }
 
-    /// Sign each UKI on the host with the sbctl keys (spec §4.3 step 9).
-    /// Sign the UKIs with the unlocked Secure Boot keys, bound over `layout.sbctl` for the
-    /// duration only (spec 2026-12-18 §3.3).
+    /// Sign the UKIs, and (apply) systemd-boot where the ESP's copy needs replacing, on the
+    /// host with the unlocked Secure Boot keys, bound over `layout.sbctl` for the duration
+    /// only (spec §4.3 step 9, spec 2026-12-18 §3.3). Each signature is checked: a file
+    /// that didn't get one fails the step, before anything reaches the ESP. The installer
+    /// puts systemd-boot on the ESP itself, after bootstrap.
     pub(super) fn sign(&mut self) -> Result<(), ExecError> {
         let l = self.ctx.layout;
         mkdir(&l.sbctl)?;
         btrfs::bind(self.ctx.runner, &self.ctx.keys.join("sbctl"), &l.sbctl)?;
         self.sbctl_bound = true;
-        let signed = self.ukis.iter().try_for_each(|name| {
-            let cmd = Cmd::new("sbctl").arg("sign").arg_path(self.built_uki(name));
-            run_ok(self.ctx.runner, &cmd).map(drop)
+        let ukis = self
+            .ukis
+            .iter()
+            .try_for_each(|name| sign_file(self.ctx.runner, &self.built_uki(name)));
+        let signed = ukis.and_then(|()| match self.ctx.mode {
+            Mode::Apply { .. } => self.sign_loader(),
+            Mode::Bootstrap => Ok(()),
         });
         let unbound = self.unbind_sbctl();
         signed.and(unbound)
@@ -205,14 +212,15 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// The ESP needs 1.2 × the new UKIs' size free. If it doesn't have it, delete old
+    /// The ESP needs 1.2 × the size of the new UKIs (and systemd-boot copies) free. If it doesn't have it, delete old
     /// generations (`gc`, keep 5) and check again (spec §4.3 step 10).
     pub(super) fn esp_space(&mut self) -> Result<(), ExecError> {
         let l = self.ctx.layout;
         remove_stale_copies(&l.uki_dir())?;
         let mut total = 0;
-        for name in &self.ukis {
-            let path = self.built_uki(name);
+        let ukis = self.ukis.iter().map(|name| self.built_uki(name));
+        let loaders = self.loader.iter().map(|_| self.built_loader());
+        for path in ukis.chain(loaders) {
             total += fs::metadata(&path)
                 .map_err(|e| ExecError::io(&path, e))?
                 .len();

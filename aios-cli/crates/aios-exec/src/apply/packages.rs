@@ -119,7 +119,7 @@ impl Run<'_> {
             .ok_or_else(|| {
                 ExecError::new("bootstrap needs a [files] \"/etc/pacman.conf\" entry with a source")
             })?;
-        let path = self.ctx.layout.config.join(source);
+        let path = self.ctx.tree.dir.join(source);
         fs::read_to_string(&path).map_err(|e| ExecError::io(&path, e))
     }
 

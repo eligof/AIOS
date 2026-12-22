@@ -4,7 +4,7 @@
 
 use aios_exec::StepError;
 use aios_exec::{apply, ApplyCtx, ApplyOutcome, FakeRunner, Layout, MachineFacts, Mode, Output};
-use aios_exec::{generation_etc, skeleton};
+use aios_exec::{generation_etc, hardening_cmdline, skeleton, ManifestTree};
 use aios_gen::GenId;
 use aios_manifest::{parse, Manifest};
 use std::fs;
@@ -171,6 +171,22 @@ pub fn verity_format(hash: &str) -> String {
 /// What sentineld answers to a `LoadGeneration` it accepts.
 pub const SENTINEL_OK: &str = r#"{"parameters":{"ok":true,"changes":["+ exec-shm"]}}"#;
 
+/// The commit `HEAD` names in the manifest repo, and the tree it holds.
+pub const HEAD: &str = "3f9c2a1b5d7e9f00112233445566778899aabbcc";
+pub const HEAD_TREE: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f9001122334";
+
+/// A systemd-boot binary of `version`, as far as aios looks into it.
+pub fn loader(version: &str) -> String {
+    format!("MZ #### LoaderInfo: systemd-boot {version} #### code")
+}
+/// The version in the candidate, and in `Fixture::booted` on the ESP.
+pub const LOADER_VERSION: &str = "262.3-1-arch";
+pub const LOADERS: [&str; 2] = ["EFI/BOOT/BOOTX64.EFI", "EFI/systemd/systemd-bootx64.efi"];
+
+/// What `sbctl verify --json` prints for a signed file.
+pub const SIGNED: &str = r#"[{"file_name":"x","is_signed":1}]"#;
+pub const UNSIGNED: &str = r#"[{"file_name":"x","is_signed":0}]"#;
+
 /// 2026-11-03T21:14:05Z.
 pub fn now() -> SystemTime {
     UNIX_EPOCH + Duration::from_secs(1_793_740_445)
@@ -207,6 +223,8 @@ pub struct Fixture {
     pub dir: TempDir,
     pub layout: Layout,
     pub manifest: Manifest,
+    /// The manifest tree apply builds from: here the repo itself, clean.
+    pub tree: ManifestTree,
     pub facts: MachineFacts,
     pub runner: FakeRunner,
     pub mode: Mode,
@@ -245,6 +263,9 @@ impl Fixture {
             0o644,
         );
         mkdir(&skeleton(&l.usr).join("var/lib"));
+        for path in LOADERS {
+            write(&l.esp.join(path), &loader(LOADER_VERSION), 0o644);
+        }
         fx
     }
 
@@ -318,6 +339,12 @@ impl Fixture {
         mkdir(&modules.join("6.1.0-old/kernel"));
         // The root skeleton aios-base ships, which the next boot starts from.
         mkdir(&skeleton(&l.cand.join("usr")));
+        write(&hardening_cmdline(&l.cand.join("usr")), HARDENING, 0o644);
+        write(
+            &l.cand.join("usr/lib/systemd/boot/efi/systemd-bootx64.efi"),
+            &loader(LOADER_VERSION),
+            0o644,
+        );
         write(
             &l.cand.join("usr/lib/systemd/system/bluetooth.service"),
             "[Unit]\n",
@@ -352,11 +379,20 @@ impl Fixture {
                 &["veritysetup", "format"],
                 Output::ok(verity_format(USRHASH)),
             )
+            .respond(
+                &["sbctl", "--disable-landlock", "verify"],
+                Output::ok(SIGNED),
+            )
             .respond(&["df"], Output::ok("     Avail\n2000000000\n"))
             .respond(&["mountpoint"], Output::failed(32, ""));
         Fixture {
             trusted_uid: fs::metadata(dir.path()).unwrap().uid(),
             facts: facts(),
+            tree: ManifestTree {
+                dir: layout.config.clone(),
+                id: HEAD_TREE.to_string(),
+                head: Some((HEAD.to_string(), HEAD_TREE.to_string())),
+            },
             manifest,
             runner,
             mode,
@@ -402,6 +438,7 @@ impl Fixture {
         ApplyCtx {
             runner: &self.runner,
             layout: &self.layout,
+            tree: &self.tree,
             manifest: &self.manifest,
             facts: &self.facts,
             now: now(),

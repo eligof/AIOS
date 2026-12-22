@@ -451,7 +451,8 @@ impl FakeRunner {
     /// ([`CommandRunner::is_subvolume_root`]), a successful `btrfs subvolume create DST` or
     /// `snapshot SRC DST` creates the directory DST (empty; an existing DST is an error), and
     /// `delete --recursive PATH` removes PATH. Like btrfs-progs, which resolves PATH with
-    /// realpath(3), the delete follows a symlink at PATH and removes its target.
+    /// realpath(3), the delete follows a symlink at PATH and removes its target. Likewise
+    /// `git -C REPO ... checkout-index --all --prefix=DIR/` copies REPO's files to DIR.
     pub fn emulate_subvolumes(&mut self) -> &mut FakeRunner {
         self.emulate_subvolumes = true;
         self
@@ -524,6 +525,10 @@ impl FakeRunner {
                 let real = fs::canonicalize(path).map_err(|e| ExecError::io(Path::new(path), e))?;
                 fs::remove_dir_all(&real).map_err(|e| ExecError::io(&real, e))
             }
+            ["git", "-C", repo, .., "checkout-index", "--all", prefix] => {
+                let to = prefix.trim_start_matches("--prefix=");
+                copy_files(Path::new(repo), Path::new(to))
+            }
             _ => Ok(()),
         }
     }
@@ -551,6 +556,25 @@ impl FakeRunner {
         }
         Ok(())
     }
+}
+
+/// The files below `from`, `.git` aside, copied into the existing directory `to`.
+fn copy_files(from: &Path, to: &Path) -> Result<(), ExecError> {
+    let io = |e: std::io::Error| ExecError::io(from, e);
+    for entry in fs::read_dir(from).map_err(io)? {
+        let entry = entry.map_err(io)?;
+        let (source, target) = (entry.path(), to.join(entry.file_name()));
+        if entry.file_name() == ".git" {
+            continue;
+        }
+        if entry.file_type().map_err(io)?.is_dir() {
+            fs::create_dir(&target).map_err(io)?;
+            copy_files(&source, &target)?;
+        } else {
+            fs::copy(&source, &target).map_err(io)?;
+        }
+    }
+    Ok(())
 }
 
 impl CommandRunner for FakeRunner {

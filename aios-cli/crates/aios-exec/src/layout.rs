@@ -56,6 +56,9 @@ pub struct Layout {
     /// The TPM, through the kernel's resource manager: `aios tpm enroll` asks it whether it
     /// can load the PCR policy key. `AIOS_TPM`, default `/dev/tpmrm0`.
     pub tpm: PathBuf,
+    /// Where apply checks out the manifest tree it builds from: a tmpfs mounted in the
+    /// command's private mount namespace. `AIOS_MANIFEST_TREE`, default `/run/aios/manifest`.
+    pub manifest_tree: PathBuf,
 }
 
 impl Layout {
@@ -83,6 +86,7 @@ impl Layout {
             keys: path("AIOS_KEYS", "/run/aios/keys"),
             sbctl: path("AIOS_SBCTL", "/var/lib/sbctl"),
             tpm: path("AIOS_TPM", "/dev/tpmrm0"),
+            manifest_tree: path("AIOS_MANIFEST_TREE", "/run/aios/manifest"),
         }
     }
 
@@ -109,6 +113,7 @@ impl Layout {
             keys: root.join("keys"),
             sbctl: root.join("sbctl"),
             tpm: root.join("tpmrm0"),
+            manifest_tree: root.join("manifest-tree"),
         }
     }
 
@@ -194,4 +199,10 @@ pub(crate) fn generation_dir(usr: &Path) -> PathBuf {
 /// 2026-12-18 §4.1).
 pub fn skeleton(usr: &Path) -> PathBuf {
     usr.join("lib/aios/skeleton")
+}
+
+/// The hardening cmdline inside a `/usr`: `usr/lib/aios/cmdline-hardening`, shipped by
+/// `aios-base` (base ISO spec §5.3).
+pub fn hardening_cmdline(usr: &Path) -> PathBuf {
+    usr.join("lib/aios/cmdline-hardening")
 }

@@ -1014,17 +1014,21 @@ pub fn signal(ctx: LsmContext) -> i32 {
 
 /// task_kill(struct task_struct *p, struct kernel_siginfo *info, int sig, const struct cred *cred, ret@4).
 /// Only signals aimed at the daemon (the trust mark, S5 §1.1) are reported,
-/// which keeps the ring quiet.
+/// which keeps the ring quiet. One a user other than root aims at a
+/// quarantined process is refused without a report.
 unsafe fn try_signal(ctx: &LsmContext) -> Result<i32, i32> {
     let ret: i64 = ctx.arg(4);
     if ret != 0 {
         return Err(ret as c_int);
     }
     let target: *mut task_struct = ctx.arg(0);
+    let sig: u32 = ctx.arg(2);
     if !crate::guard::is_daemon(target) {
+        if sig != 0 && crate::guard::quarantined_from(target as *const c_void) {
+            return Err(-1); // -EPERM
+        }
         return Ok(0);
     }
-    let sig: u32 = ctx.arg(2);
     let target_tgid = shim::task_tgid(target as *const c_void).unwrap_or(0);
     // PID 1 too, unless it is systemd-shutdown (S5 §1.2): the manager
     // signals for `systemctl kill`; the unit's slice keeps it from stopping

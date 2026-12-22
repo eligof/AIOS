@@ -156,6 +156,12 @@ pub unsafe fn task_core(task: *const c_void) -> Option<TaskCore> {
     }
 }
 
+/// The cgroup v2 id of `task`.
+pub unsafe fn task_cgroup_id(task: *const c_void) -> Option<u64> {
+    let mut id = 0u64;
+    (shim_task_cgroup_id(task, &mut id) == 0).then_some(id)
+}
+
 /// Exec-file facts of a `linux_binprm*`.
 pub unsafe fn exec_info(bprm: *const c_void) -> Option<ExecInfo> {
     let mut o: ExecInfo = core::mem::zeroed();

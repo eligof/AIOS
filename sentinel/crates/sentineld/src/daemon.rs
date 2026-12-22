@@ -619,6 +619,35 @@ impl Daemon {
         }
     }
 
+    /// Raise a critical alert for released pids whose process ended around
+    /// its move (code scanning alert #113): another process may have had the
+    /// number by then, and sit in a cgroup whose user may freeze or kill it.
+    /// It is not moved again: it may as well belong there.
+    pub fn report_unproven_release(
+        &mut self,
+        q: &action::Quarantine,
+        pids: &[(u32, String)],
+        wall_ms: u64,
+    ) {
+        let list: Vec<String> = pids.iter().map(|(p, to)| format!("{p} in {to}")).collect();
+        let mut a = self.blank_alert("quarantine-release-race", "critical", "released");
+        a.ts = Self::format_ts(wall_ms);
+        a.action = "release".to_string();
+        a.message = format!(
+            "a process of quarantine {} was killed while it was released, and its pid may have \
+             gone to an unrelated process, moved in its place: check {}",
+            q.alert_id,
+            list.join(", ")
+        );
+        a.event = serde_json::json!({
+            "on": "quarantine",
+            "quarantine": q.alert_id,
+            "cgroup": q.cgroup,
+            "pids": pids.iter().map(|(p, _)| *p).collect::<Vec<u32>>(),
+        });
+        self.raise(a);
+    }
+
     /// Take over the quarantines a previous instance of this boot left (S5
     /// §2.3): every `aios-sentinel.slice/q-*` cgroup, from its record when
     /// there is one, deadline included. A cgroup without a record gets a

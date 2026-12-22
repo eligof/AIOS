@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::kernel::{Kernel, KernelError};
+use crate::kernel::{Kernel, KernelError, Returned};
 use crate::proc::ProcSource;
 use crate::table::Table;
 
@@ -116,13 +116,13 @@ impl Partial {
     /// Best effort by design: an error here cannot be surfaced without losing
     /// the original one, which is the error worth reporting.
     fn undo(mut self, k: &mut dyn Kernel) {
-        if self.mapped {
-            let _ = k.quarantine_remove(self.cgroup_id);
-        }
         for pid in &self.moved {
             if let Some(from) = self.original.get(pid) {
-                let _ = k.cgroup_attach(from, *pid);
+                let _ = k.cgroup_return(&self.cgroup, from, *pid);
             }
+        }
+        if self.mapped {
+            let _ = k.quarantine_remove(self.cgroup_id);
         }
         if self.froze {
             let _ = k.cgroup_freeze(&self.cgroup, false);
@@ -433,12 +433,25 @@ fn attach(k: &mut dyn Kernel, st: &mut Partial, pid: u32) -> Result<bool, Kernel
     Ok(true)
 }
 
-/// Unfreeze, drop the quarantine map entry, put every process back in its
-/// original cgroup and remove the quarantine cgroup (spec §6 `release`).
-pub fn release(k: &mut dyn Kernel, q: &Quarantine) -> Result<(), KernelError> {
+/// Put every process back in its original cgroup and drop the quarantine
+/// (spec §6 `release`). Adds to `unproven`, also when it fails later, the pids
+/// whose move could not be proven to have reached the quarantined process, with
+/// where they were sent: a retry would not see them again.
+///
+/// The processes move while the quarantine is frozen and mapped (code
+/// scanning alert #113): one that ran could exit at any moment, and its pid
+/// go to an unrelated process, which the move by number would put into the
+/// recorded origin -- a user-delegated cgroup, whose user may cgroup.kill
+/// it. A process moved out of a frozen cgroup thaws on the way. An error
+/// leaves every process not yet moved frozen in the quarantine, for a retry
+/// or a kill.
+pub fn release(
+    k: &mut dyn Kernel,
+    q: &Quarantine,
+    unproven: &mut Vec<(u32, String)>,
+) -> Result<(), KernelError> {
     // A quarantine adopted without a record (S5 §2.3) does not know where its
-    // processes came from: thawing them would leave them running inside the
-    // quarantine slice. Refuse before changing anything.
+    // processes came from. Refuse before changing anything.
     if q.original.is_empty() && !q.pids.is_empty() {
         return Err(KernelError(format!(
             "quarantine {} was adopted without a record of where its processes came from: \
@@ -446,22 +459,40 @@ pub fn release(k: &mut dyn Kernel, q: &Quarantine) -> Result<(), KernelError> {
             q.alert_id
         )));
     }
-    // Only the recorded processes the quarantine still holds, read while it
-    // is frozen and before anything changes (S5 §2 review, F3): a process
-    // killed in the freezer leaves a pid the kernel may give to an unrelated
-    // process, and moving that by number would put it into the recorded
-    // origin -- a user-delegated cgroup, whose user may cgroup.kill it.
-    let held = k.cgroup_procs(&q.cgroup)?;
-    k.quarantine_remove(q.cgroup_id)?;
-    k.cgroup_freeze(&q.cgroup, false)?;
-    for pid in q.pids.iter().filter(|p| held.contains(p)) {
-        if let Some(from) = q.original.get(pid) {
-            // A process that exits before it is moved cannot be; that is not
-            // a failure of the release.
-            let _ = k.cgroup_attach(from, *pid);
+    // What the quarantine holds now, not what was recorded: a process killed
+    // in the freezer leaves a pid that may be anyone's (S5 §2 review, F3).
+    // One without an origin of its own was forked by the tree while it was
+    // taken, and goes where the tree's root came from.
+    let known = |pid: &u32| q.original.get(pid).filter(|c| **c != q.cgroup);
+    let mut moves = Vec::new();
+    for pid in k.cgroup_procs(&q.cgroup)? {
+        let to = known(&pid).or_else(|| known(&q.root_pid)).ok_or_else(|| {
+            KernelError(format!(
+                "quarantine {}: where pid {pid} came from is unknown: kill it",
+                q.alert_id
+            ))
+        })?;
+        // systemd removes a scope the freeze emptied.
+        if k.cgroup_id(to).is_err() {
+            return Err(KernelError(format!(
+                "quarantine {}: {to}, where pid {pid} came from, is gone; its processes stay \
+                 frozen: kill it",
+                q.alert_id
+            )));
+        }
+        moves.push((pid, to.clone()));
+    }
+    for (pid, to) in moves {
+        if k.cgroup_return(&q.cgroup, &to, pid)? == Returned::Unproven {
+            unproven.push((pid, to));
         }
     }
+    // Fails, changing nothing, while the cgroup holds a process.
     k.cgroup_remove(&q.cgroup)?;
+    if let Err(e) = k.quarantine_remove(q.cgroup_id) {
+        // The cgroup is gone and its id is never given again.
+        eprintln!("sentineld: quarantine {} released: {e}", q.alert_id);
+    }
     Ok(())
 }
 
@@ -530,6 +561,7 @@ mod tests {
             k.pid_cgroups
                 .insert(pid, "/user.slice/session-2.scope".to_string());
         }
+        k.cgroups.insert(ORIGIN.to_string(), 77);
         (t, k, src)
     }
 
@@ -950,7 +982,7 @@ mod tests {
         let q = freeze(&mut k, &t, &src, "A4", 200, false, u64::MAX).unwrap();
         k.cgroup_pids.insert(q.cgroup.clone(), q.pids.clone());
         k.calls.clear();
-        release(&mut k, &q).expect("release succeeds");
+        release(&mut k, &q, &mut Vec::new()).expect("release succeeds");
         assert!(!k.frozen.contains(&q.cgroup));
         assert!(!k.quarantined.contains(&q.cgroup_id));
         assert!(
@@ -962,6 +994,79 @@ mod tests {
         assert!(k.calls.contains(&format!("cgroup_remove {}", q.cgroup)));
     }
 
+    /// Code scanning alert #113.
+    #[test]
+    fn release_moves_every_process_before_the_quarantine_goes_and_never_thaws_it() {
+        let (t, mut k, src) = setup();
+        let q = freeze(&mut k, &t, &src, "R1", 200, false, u64::MAX).unwrap();
+        k.cgroup_pids.insert(q.cgroup.clone(), q.pids.clone());
+        k.calls.clear();
+        let mut unproven = Vec::new();
+        release(&mut k, &q, &mut unproven).unwrap();
+        assert!(unproven.is_empty());
+        assert_eq!(
+            k.calls,
+            vec![
+                format!("cgroup_attach {ORIGIN} 200"),
+                format!("cgroup_attach {ORIGIN} 201"),
+                format!("cgroup_remove {}", q.cgroup),
+                format!("quarantine_remove {}", q.cgroup_id),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_release_that_cannot_finish_leaves_the_quarantine_frozen_and_mapped() {
+        // The origin is gone: nothing changes.
+        let (t, mut k, src) = setup();
+        let q = freeze(&mut k, &t, &src, "R2", 200, false, u64::MAX).unwrap();
+        k.cgroup_pids.insert(q.cgroup.clone(), q.pids.clone());
+        k.cgroups.remove(ORIGIN);
+        k.calls.clear();
+        let e = release(&mut k, &q, &mut Vec::new()).unwrap_err();
+        assert!(e.to_string().contains("is gone"), "{e}");
+        assert!(k.calls.is_empty(), "{:?}", k.calls);
+
+        // A move fails: the process stays, and a second release finishes.
+        k.cgroups.insert(ORIGIN.to_string(), 77);
+        let call = format!("cgroup_attach {ORIGIN} 201");
+        k.fail_on.insert(call.clone());
+        assert!(release(&mut k, &q, &mut Vec::new()).is_err());
+        assert!(k.frozen.contains(&q.cgroup) && k.quarantined.contains(&q.cgroup_id));
+        assert_eq!(k.cgroup_pids[&q.cgroup], vec![201]);
+        k.fail_on.remove(&call);
+        release(&mut k, &q, &mut Vec::new()).unwrap();
+        assert!(!k.quarantined.contains(&q.cgroup_id));
+    }
+
+    #[test]
+    fn release_names_a_move_it_cannot_prove_and_skips_a_process_that_is_gone() {
+        let (t, mut k, src) = setup();
+        let q = freeze(&mut k, &t, &src, "R3", 200, false, u64::MAX).unwrap();
+        k.cgroup_pids.insert(q.cgroup.clone(), q.pids.clone());
+        k.gone.insert(200);
+        k.reused.insert(201);
+        // The release then fails: the unproven move is named all the same.
+        k.fail_on.insert(format!("cgroup_remove {}", q.cgroup));
+        let mut unproven = Vec::new();
+        assert!(release(&mut k, &q, &mut unproven).is_err());
+        assert_eq!(unproven, vec![(201, ORIGIN.to_string())]);
+        assert!(!k.calls.contains(&format!("cgroup_attach {ORIGIN} 200")));
+    }
+
+    #[test]
+    fn release_sends_a_process_forked_in_the_quarantine_to_the_roots_origin() {
+        let (t, mut k, src) = setup();
+        let mut q = freeze(&mut k, &t, &src, "R4", 200, false, u64::MAX).unwrap();
+        // One the rescan recorded as born in the quarantine, one never recorded.
+        q.original.insert(300, q.cgroup.clone());
+        k.cgroup_pids.insert(q.cgroup.clone(), vec![200, 300, 301]);
+        release(&mut k, &q, &mut Vec::new()).unwrap();
+        for pid in [300, 301] {
+            assert!(k.calls.contains(&format!("cgroup_attach {ORIGIN} {pid}")));
+        }
+    }
+
     #[test]
     fn release_moves_only_the_recorded_processes_the_quarantine_still_holds() {
         let (t, mut k, src) = setup();
@@ -971,7 +1076,7 @@ mod tests {
         // unrelated process anywhere. The quarantine holds 201 only.
         k.cgroup_pids.insert(q.cgroup.clone(), vec![201]);
         k.calls.clear();
-        release(&mut k, &q).expect("release succeeds");
+        release(&mut k, &q, &mut Vec::new()).expect("release succeeds");
         assert!(
             k.calls
                 .contains(&"cgroup_attach /user.slice/session-2.scope 201".to_string()),
@@ -1072,7 +1177,7 @@ mod tests {
             frozen_at_ns: 0,
             deadline_ns: Some(1),
         };
-        let e = release(&mut k, &q).unwrap_err();
+        let e = release(&mut k, &q, &mut Vec::new()).unwrap_err();
         assert!(e.to_string().contains("without a record"), "{e}");
         assert!(
             k.calls.is_empty(),

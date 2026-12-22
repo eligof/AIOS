@@ -1,5 +1,5 @@
 use crate::pacman_conf::{self, Included};
-use crate::{build_code, mkinitcpio_conf, modprobe_conf};
+use crate::{build_code, extra_cmdline, mkinitcpio_conf, modprobe_conf};
 use crate::{
     locate_key, locate_section, locate_value, FileEntry, Manifest, ManifestError, CORE_UNITS,
     KNOWN_KERNELS,
@@ -116,36 +116,6 @@ const SYSTEM_TREES: &[&str] = &[
     "/var/lib/pacman",
 ];
 
-/// Kernel parameters aios puts on the command line itself (`aios-render`'s `cmdline`, the
-/// hardening file and `aios.usrhash=`, which apply adds to each UKI), and the ones
-/// systemd-veritysetup-generator acts on (`usrhash`, `roothash`, `systemd.verity`,
-/// `rd.systemd.verity`; verified boot spec 2026-12-18 §4.2). `kernel.extra_cmdline` may not
-/// set them. `installer/lib/config.sh` keeps the same list.
-const RESERVED_CMDLINE_KEYS: &[&str] = &[
-    "root",
-    "rootflags",
-    "rw",
-    "ro",
-    "mount.usr",
-    "mount.usrfstype",
-    "mount.usrflags",
-    "aios.usrhash",
-    "usrhash",
-    "roothash",
-    "systemd.verity",
-    "rd.systemd.verity",
-    "rd.luks.name",
-    "aios.gen",
-    "lockdown",
-    "lsm",
-    "init",
-    "rdinit",
-    "systemd.debug_shell",
-    "rd.systemd.debug_shell",
-    "apparmor",
-    "security",
-];
-
 /// kmod's configuration, which mkinitcpio's `modconf` hook copies into the initramfs (code
 /// scanning alert #107).
 const MODPROBE_D: &str = "/etc/modprobe.d";
@@ -257,10 +227,14 @@ impl Validator<'_> {
                     pos,
                     format!("extra_cmdline token {t:?} must be a single word"),
                 );
-            } else if is_reserved_cmdline_key(cmdline_key(t)) {
+            } else if !extra_cmdline::is_allowed(t) {
                 self.err(
                     pos,
-                    format!("extra_cmdline token {t:?} overrides a parameter AIOS sets"),
+                    format!(
+                        "extra_cmdline token {t:?} is not on the list of allowed kernel \
+                         parameters (aios-manifest's extra_cmdline.rs): hardware quirks and \
+                         console settings are; ask for a missing one in an AIOS issue"
+                    ),
                 );
             }
         }
@@ -792,19 +766,6 @@ fn valid_shell(shell: &str) -> bool {
 fn valid_home_key(key: &str) -> bool {
     let rel = key.strip_suffix('/').unwrap_or(key);
     !key.starts_with('/') && rel.split('/').all(|c| !matches!(c, "" | "." | ".."))
-}
-
-/// True if `key` is in [`RESERVED_CMDLINE_KEYS`]; the kernel treats `-` and `_` in names alike.
-fn is_reserved_cmdline_key(key: &str) -> bool {
-    let key = key.replace('-', "_");
-    RESERVED_CMDLINE_KEYS
-        .iter()
-        .any(|reserved| reserved.replace('-', "_") == key)
-}
-
-/// The parameter name of a cmdline token: the text before the first `=`, or the whole token.
-fn cmdline_key(token: &str) -> &str {
-    token.split_once('=').map_or(token, |(key, _)| key)
 }
 
 fn has_parent(p: &str) -> bool {

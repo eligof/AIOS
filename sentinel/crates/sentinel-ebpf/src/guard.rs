@@ -1085,6 +1085,22 @@ pub fn quarantined() -> bool {
     unsafe { crate::maps::QUARANTINE.get(&cg).is_some() }
 }
 
+/// True when `target` is quarantined and the current user is not root, so
+/// may not signal it (code scanning alert #113): a fatal signal ends a frozen
+/// process, and its user could time that to have a release move whoever gets
+/// its pid next. Root, and Sentinel's own `cgroup.kill`, still end it; so do
+/// signals the kernel raises itself (a hangup, a pid namespace's end), which
+/// `release` checks each move for.
+pub unsafe fn quarantined_from(target: *const c_void) -> bool {
+    if bpf_get_current_uid_gid() as u32 == 0 {
+        return false;
+    }
+    match crate::shim::task_cgroup_id(target) {
+        Some(cg) => crate::maps::QUARANTINE.get(&cg).is_some(),
+        None => false,
+    }
+}
+
 /// Count the denial and emit a Connect event with kverdict=Denied (zeroed
 /// destination). Always yields -EPERM; emission is best-effort.
 pub unsafe fn deny_quarantined(hook: u32) -> i32 {

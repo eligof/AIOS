@@ -1,6 +1,7 @@
 //! Parse and validate the AIOS system manifest (`manifest.toml`).
 
 mod build_code;
+mod extra_cmdline;
 mod locate;
 mod mkinitcpio_conf;
 mod model;

@@ -52,6 +52,28 @@ pub fn pidfd_open(pid: u32) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
 }
 
+/// Whether the process of `pidfd` still holds its pid: it runs, or it exited
+/// and nobody has reaped it.
+pub fn pidfd_exists(pidfd: &OwnedFd) -> io::Result<bool> {
+    // SAFETY: signal 0 sends nothing; a null siginfo is allowed.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd.as_raw_fd(),
+            0,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    };
+    if rc == 0 {
+        return Ok(true);
+    }
+    match io::Error::last_os_error() {
+        e if e.raw_os_error() == Some(libc::ESRCH) => Ok(false),
+        e => Err(e),
+    }
+}
+
 const BPF_OBJ_GET_INFO_BY_FD: libc::c_long = 15;
 const BPF_MAP_TYPE_ARRAY_OF_MAPS: u32 = 12;
 const BPF_MAP_TYPE_TASK_STORAGE: u32 = 29;
@@ -254,6 +276,25 @@ pub fn link_fd_by_id(id: u32) -> io::Result<OwnedFd> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Code scanning alert #113: a zombie still holds its pid; a reaped process does not.
+    #[test]
+    fn a_pidfd_exists_until_its_process_is_reaped() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let fd = pidfd_open(child.id()).unwrap();
+        assert!(pidfd_exists(&fd).unwrap());
+        child.kill().unwrap();
+        let stat = format!("/proc/{}/stat", child.id());
+        while !std::fs::read_to_string(&stat).unwrap().contains(") Z ") {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(pidfd_exists(&fd).unwrap(), "a zombie");
+        child.wait().unwrap();
+        assert!(!pidfd_exists(&fd).unwrap(), "reaped");
+    }
     use std::mem::{offset_of, size_of};
     use std::os::fd::AsFd;
 

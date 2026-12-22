@@ -494,7 +494,8 @@ Where the implementation settled what §4.1–§4.5 left open or got wrong
   `.NNNN.tmp` is deleted only by `aios gc` and by the next apply's prepare-candidate, never
   by the gc apply runs for ESP space.
 - `extra_cmdline` may not set `mount.usrfstype`, `aios.usrhash`, `usrhash`, `roothash`,
-  `systemd.verity` or `rd.systemd.verity`.
+  `systemd.verity` or `rd.systemd.verity`: only listed parameters are allowed (base ISO
+  design, code scanning alert #114).
 - `erofs-utils` is a core package; `aios-base` depends on `cryptsetup` and
   `device-mapper`, `aios-cli` on `erofs-utils` and `cryptsetup`; the installer's preflight
   wants `mkfs.erofs` and `veritysetup`.

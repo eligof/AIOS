@@ -41,7 +41,10 @@ DAEMON=$!
 wait_ready /tmp/fz/err
 grep -qF "sentineld: ready" /tmp/fz/err || { echo "ASSERT FAIL: not ready"; cat /tmp/fz/err; exit 1; }
 
-/tmp/marker 60 &
+# The victim is a user's, in a cgroup of its own (code scanning alert #113).
+ORIGIN=/sys/fs/cgroup/fz-origin
+mkdir "$ORIGIN"
+sh -c "echo \$\$ >$ORIGIN/cgroup.procs && exec setpriv --reuid=65534 --regid=65534 --clear-groups /tmp/marker 60" &
 VICTIM=$!
 sleep 3
 
@@ -67,11 +70,31 @@ CG="/sys/fs/cgroup/aios-sentinel.slice/q-$QID"
 grep -q 1 "$CG/cgroup.freeze" || { echo "ASSERT FAIL: cgroup not frozen"; exit 1; }
 grep -qw "$VICTIM" "$CG/cgroup.procs" || { echo "ASSERT FAIL: victim not in the cgroup"; cat "$CG/cgroup.procs"; exit 1; }
 
+# Its own user cannot end it while it is quarantined, which would free its pid.
+if setpriv --reuid=65534 --regid=65534 --clear-groups sh -c "kill -9 $VICTIM" 2>/tmp/fz/kill; then
+    echo "ASSERT FAIL: uid 65534 signalled its quarantined process"; exit 1
+fi
+grep -qw "$VICTIM" "$CG/cgroup.procs" || { echo "ASSERT FAIL: the victim died"; exit 1; }
+
+# With its origin gone, a release changes nothing: still frozen, still held.
+rmdir "$ORIGIN"
+if ./target/debug/sentinel --socket /tmp/fz/sock quarantine release "$QID" >/tmp/fz/rel0 2>&1; then
+    echo "ASSERT FAIL: released into a cgroup that is gone"; exit 1
+fi
+assert_contains /tmp/fz/rel0 "is gone"
+grep -q 1 "$CG/cgroup.freeze" || { echo "ASSERT FAIL: a failed release thawed it"; exit 1; }
+grep -qw "$VICTIM" "$CG/cgroup.procs" || { echo "ASSERT FAIL: a failed release moved it"; exit 1; }
+mkdir "$ORIGIN"
+
 ./target/debug/sentinel --socket /tmp/fz/sock quarantine release "$QID" >/tmp/fz/rel 2>&1 || {
     echo "ASSERT FAIL: release failed"; cat /tmp/fz/rel; exit 1; }
 assert_contains /tmp/fz/rel "released"
 [ -d "$CG" ] && { echo "ASSERT FAIL: cgroup survived the release"; exit 1; }
 
-kill -9 "$VICTIM" 2>/dev/null || true
+grep -qw "$VICTIM" "$ORIGIN/cgroup.procs" || { echo "ASSERT FAIL: not back in its origin"; exit 1; }
+grep -q "frozen 0" "$ORIGIN/cgroup.events" || { echo "ASSERT FAIL: still frozen"; exit 1; }
+# Released, it takes its user's signals again.
+setpriv --reuid=65534 --regid=65534 --clear-groups sh -c "kill -9 $VICTIM" || {
+    echo "ASSERT FAIL: a released process cannot be signalled"; exit 1; }
 kill -TERM "$DAEMON" 2>/dev/null || true
 echo "freeze: PASS"

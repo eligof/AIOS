@@ -9,15 +9,25 @@ use std::path::{Path, PathBuf};
 /// Where UKIs are built, as seen inside the candidate.
 const BUILD_DIR: &str = "/var/tmp/aios";
 
-/// How mkinitcpio runs (code scanning alert #107): in a mount namespace of its own, with an
-/// empty, read-only `/etc/systemd/system`. Its systemd hook adds every drop-in under
-/// `/etc/systemd/system/<unit>.d/` of each unit it puts in the initramfs, and takes a unit
-/// from there when `/usr` lacks it: a manifest file there (an `ExecStartPre=` for
-/// `systemd-udevd.service`) would run in the initramfs, before the root is unlocked and with
-/// the TPM able to unseal it. The initramfs's units and drop-ins come from the packages and
-/// the hooks alone. The namespace ends with mkinitcpio; nothing is left to unmount.
-const MKINITCPIO_SCRIPT: &str = "mount -t tmpfs -o ro,nosuid,nodev,noexec,mode=0755 \
-                                 aios-no-etc-units /etc/systemd/system && exec mkinitcpio \"$@\"";
+/// How mkinitcpio runs (code scanning alerts #107, #112): in a mount namespace of its own,
+/// whose `/etc` holds only copies of the files named here. mkinitcpio's hooks take much more
+/// from `/etc` when it is there: drop-ins and units (`systemd/system`), `fstab.initramfs`,
+/// `crypttab`, `udev/hwdb.bin`, and whatever a later version adds. A manifest file among them
+/// would act in the initramfs, before the root is unlocked and with the TPM able to unseal
+/// it. The files here are aios's own (`vconsole.conf`, without which the passphrase prompt
+/// would fall back to the US keymap, and the accounts), the packages' (`ld.so.cache`,
+/// `os-release`), or checked by aios-manifest (`mkinitcpio.conf`, `modprobe.d`). `cp` fails
+/// the build when one is missing. They are staged in [`BUILD_DIR`]: a candidate has no `/mnt`.
+/// The namespace ends with mkinitcpio; nothing is left to unmount.
+const MKINITCPIO_SCRIPT: &str = "mkdir -p /var/tmp/aios/etc \
+                                 && mount -t tmpfs -o nosuid,nodev,noexec,mode=0755 aios-etc /var/tmp/aios/etc \
+                                 && cd /etc \
+                                 && cp -a mkinitcpio.conf modprobe.d vconsole.conf passwd group \
+                                 nsswitch.conf ld.so.cache os-release /var/tmp/aios/etc \
+                                 && mount -o remount,bind,ro /var/tmp/aios/etc \
+                                 && mount --bind /var/tmp/aios/etc /etc \
+                                 && cd / \
+                                 && exec mkinitcpio \"$@\"";
 
 /// One kernel the `uki` step builds for.
 struct Kernel {

@@ -492,10 +492,14 @@ and `session-2.scope` are not). Adoption runs on every start, and the cgroup is 
 its id, and its pids from `cgroup.procs`, go into the record written back; a record whose
 cgroup is gone is removed. An orphan raises a critical `quarantine-orphan` and cannot be
 released, since where its processes came from is unknown: `Kill` or the deadline ends it.
-`Release` moves back only the recorded processes the quarantine still holds, read from its
-`cgroup.procs` while it is still frozen (§2 review): a process killed in the freezer
-leaves a pid the kernel may give to an unrelated process, which a release by number would
-have moved into its origin, a cgroup its user may `cgroup.kill`. Deadlines run on the
+`Release` moves back the processes the quarantine still holds, read from its
+`cgroup.procs`, while it is still frozen and mapped (§2 review, code scanning alert #113): a
+process that ends leaves a pid the kernel may give to an unrelated process, which a release
+by number would move into its origin, a cgroup its user may `cgroup.kill`. A pidfd proves each
+move: opened before it, and still answering after it, so the number named that process
+throughout. A move without that proof raises a critical `quarantine-release-race`. Until it is
+released, `task_kill` refuses a quarantined process every signal of a user other than root.
+A release that cannot finish leaves what it has not moved frozen in the quarantine. Deadlines run on the
 `upkeep` thread through the lock hand-over of §2.6; expiry raises `quarantine-expired`
 (high; critical when the kill fails, once).
 
@@ -1384,8 +1388,8 @@ run 2).
   leave the unit failed for every later row). systemd has no "refuse any stop" (plan
   amendment 13(b)).
 - **A scope's only process cannot be released.** A freeze empties the scope, systemd stops it
-  and removes its cgroup, and `Release` has nowhere to return the process: it thaws it, fails
-  to move it, and fails to remove the quarantine. The gauntlet's reverse shells are children
+  and removes its cgroup, and `Release` has nowhere to return the process: it says so and
+  leaves the quarantine as it is, for `Kill`. The gauntlet's reverse shells are children
   of their scope's first process, as from a terminal, so the row tests release where it
   works. Open product item: release into the origin's nearest existing ancestor, or make
   the scope again (plan amendment 13(c)).

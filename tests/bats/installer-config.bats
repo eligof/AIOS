@@ -234,14 +234,24 @@ EOF
     [[ "$output" == *"SIGNING_PASSPHRASE must differ from LUKS_PASSPHRASE"* ]]
 }
 
-@test "EXTRA_CMDLINE refuses parameters AIOS sets itself" {
+@test "EXTRA_CMDLINE takes only allowed parameters, judged as aios-manifest does" {
     run valid_extra_cmdline "console=ttyS0,115200 quiet aios.test.fail_health=1"
     [ "$status" -eq 0 ]
-    for bad in root=/dev/sda rw aios.gen=0002 rd.luks.name=x systemd.debug-shell mount.usrflags=ro lsm=bpf; do
-        run valid_extra_cmdline "quiet $bad"
-        [ "$status" -eq 1 ]
-        [[ "$output" == *"sets a parameter AIOS sets itself"* ]]
-    done
+    n=0
+    while read -r verdict word; do
+        [ "$verdict" = "#" ] && continue
+        run is_allowed_cmdline_word "$word"
+        case $verdict in
+            ok) [ "$status" -eq 0 ] || { echo "refused $word"; return 1; } ;;
+            no) [ "$status" -eq 1 ] || { echo "accepted $word"; return 1; } ;;
+            *) echo "bad corpus line: $verdict $word"; return 1 ;;
+        esac
+        n=$((n + 1))
+    done <"$BATS_TEST_DIRNAME/../cmdline-corpus.txt"
+    [ "$n" -gt 60 ]
+    run valid_extra_cmdline "quiet rd.systemd.break=pre-udev"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"is not on the list of allowed kernel parameters"* ]]
 }
 
 @test "EXTRA_CMDLINE refuses @, so it can never carry a manifest placeholder" {
@@ -267,12 +277,14 @@ EOF
     done
 }
 
-@test "the reserved parameter list matches aios-manifest" {
-    src="$BATS_TEST_DIRNAME/../../aios-cli/crates/aios-manifest/src/validate.rs"
-    rust=$(sed -n '/^const RESERVED_CMDLINE_KEYS/,/^];/p' "$src" | grep -o '"[^"]*"' | tr -d '"' | sort)
-
-    [ -n "$rust" ]
-    [ "$(printf '%s\n' "${AIOS_RESERVED_CMDLINE_KEYS[@]}" | sort)" = "$rust" ]
+@test "the allowed parameter lists match aios-manifest" {
+    src="$BATS_TEST_DIRNAME/../../aios-cli/crates/aios-manifest/src/extra_cmdline.rs"
+    for list in KEYS MODULES; do
+        rust=$(sed -n "/^const ALLOWED_CMDLINE_$list/,/^];/p" "$src" | grep -o '"[^"]*"' | tr -d '"' | sort)
+        [ -n "$rust" ]
+        declare -n sh="AIOS_ALLOWED_CMDLINE_$list"
+        [ "$(printf '%s\n' "${sh[@]}" | sort)" = "$rust" ]
+    done
 }
 
 @test "an unattended install needs WIPE=yes exactly" {

@@ -59,9 +59,9 @@ fn version(binary: &[u8]) -> Option<&[u8]> {
 impl Run<'_> {
     /// systemd-boot on the ESP follows the candidate's systemd package (base ISO spec §4.3
     /// step 9): each copy with another version, or without our valid signature, is to be
-    /// replaced by the candidate's, signed here. The keys must be bound. A file that isn't
-    /// systemd-boot (another system's fallback loader) or isn't there is left alone, as
-    /// `bootctl update` does. PCR 7 stays the same: it measures the key, not the binary.
+    /// replaced by the candidate's, signed here. The keys must be bound. A missing
+    /// main copy is put back. A file that isn't systemd-boot (another system's fallback
+    /// loader) is left alone, as `bootctl update` does, and so is a missing fallback. PCR 7 stays the same: it measures the key, not the binary.
     pub(super) fn sign_loader(&mut self) -> Result<(), ExecError> {
         let (runner, l) = (self.ctx.runner, self.ctx.layout);
         let source = l.cand.join(SOURCE);
@@ -71,16 +71,22 @@ impl Run<'_> {
         let mut stale = Vec::new();
         for target in TARGETS.map(|t| l.esp.join(t)) {
             remove_if_there(&tmp_name(&target))?;
+            let main = target.ends_with(TARGETS[1]);
             let old = match fs::read(&target) {
-                Ok(old) => Some(old),
-                Err(e) if e.kind() == ErrorKind::NotFound => None,
+                Ok(old) => old,
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    if main {
+                        stale.push(target);
+                    }
+                    continue;
+                }
                 Err(e) => return Err(ExecError::io(&target, e)),
             };
-            match old.as_deref().and_then(version) {
+            match version(&old) {
                 Some(v) if v == new_version && verify_signed(runner, &target).is_ok() => {}
                 Some(_) => stale.push(target),
-                None if target.ends_with(TARGETS[1]) => self.notices.push(format!(
-                    "{} is not systemd-boot, so aios does not update the boot loader",
+                None if main => self.notices.push(format!(
+                    "{} is not systemd-boot, so aios does not update it",
                     target.display()
                 )),
                 None => {}

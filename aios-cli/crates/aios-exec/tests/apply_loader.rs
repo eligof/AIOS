@@ -86,14 +86,17 @@ fn an_older_loader_is_replaced_by_the_candidates() {
 /// Of the right version, but not signed with our key, or damaged (sbctl then exits 1).
 #[test]
 fn a_loader_without_our_signature_is_replaced() {
-    for answer in [Output::ok(UNSIGNED), Output::failed(1, "incorrect digest")] {
-        let mut fx = Fixture::booted();
-        let bad = fx.layout.esp.join(LOADERS[1]);
-        write(&bad, &format!("{} bad", loader(LOADER_VERSION)), 0o644);
-        verify_says(&mut fx, &bad, answer);
-        fx.run().unwrap();
-        assert_eq!(on_esp(&fx, LOADERS[1]), loader(LOADER_VERSION));
-        assert!(!fx.calls().contains(&"fsync {esp}/EFI/BOOT".to_string()));
+    for path in LOADERS {
+        for answer in [Output::ok(UNSIGNED), Output::failed(1, "incorrect digest")] {
+            let mut fx = Fixture::booted();
+            let bad = fx.layout.esp.join(path);
+            write(&bad, &format!("{} bad", loader(LOADER_VERSION)), 0o644);
+            verify_says(&mut fx, &bad, answer);
+            fx.run().unwrap();
+            assert_eq!(on_esp(&fx, path), loader(LOADER_VERSION));
+            let synced = fx.calls().iter().filter(|c| c.starts_with("fsync")).count();
+            assert_eq!(synced, 2, "this loader's directory and EFI/Linux");
+        }
     }
 }
 
@@ -106,16 +109,45 @@ fn another_systems_fallback_loader_is_left_alone() {
     assert_eq!(on_esp(&fx, LOADERS[1]), loader(LOADER_VERSION));
 }
 
+/// The firmware's boot entry names the main copy.
 #[test]
-fn a_missing_loader_is_a_notice() {
+fn a_missing_main_loader_is_put_back_and_a_missing_fallback_is_not() {
     let fx = Fixture::booted();
-    fs::remove_file(fx.layout.esp.join(LOADERS[1])).unwrap();
+    fs::remove_dir_all(fx.layout.esp.join("EFI/systemd")).unwrap();
+    fs::remove_file(fx.layout.esp.join(LOADERS[0])).unwrap();
+    fx.run().unwrap();
+    assert_eq!(on_esp(&fx, LOADERS[1]), loader(LOADER_VERSION));
+    assert!(!fx.layout.esp.join(LOADERS[0]).exists());
+}
+
+#[test]
+fn a_main_loader_that_is_not_systemd_boot_is_a_notice() {
+    let fx = Fixture::booted();
+    write(&fx.layout.esp.join(LOADERS[1]), "MZ other", 0o644);
     let outcome = fx.run().unwrap();
     assert!(outcome
         .notices
         .iter()
-        .any(|n| n.contains("does not update the boot loader")));
-    assert!(!fx.layout.esp.join(LOADERS[1]).exists());
+        .any(|n| n.contains("is not systemd-boot")));
+    assert_eq!(on_esp(&fx, LOADERS[1]), "MZ other");
+}
+
+/// The fallback is replaced, then the ESP fails: the main copy is still the old, whole one,
+/// and gen-8 is not installed.
+#[test]
+fn a_failure_between_the_two_renames_leaves_both_loaders_whole() {
+    let mut fx = outdated();
+    let dir = fx.layout.esp.join("EFI/BOOT").display().to_string();
+    fx.runner.fail_on(&["fsync", &dir]);
+    assert_eq!(fx.run().unwrap_err().step, Step::Finalize);
+    assert_eq!(on_esp(&fx, LOADERS[0]), loader(LOADER_VERSION));
+    assert_eq!(on_esp(&fx, LOADERS[1]), loader(OLD));
+    assert_no_tmp(&fx);
+    assert!(!fx
+        .layout
+        .uki_dir()
+        .join("aios-gen-0008-cachyos+3.efi")
+        .exists());
 }
 
 /// `sbctl sign` said nothing was wrong; nothing may reach the ESP all the same.

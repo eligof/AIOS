@@ -2,7 +2,7 @@
 //! commits from the same tree, so an edit made while it runs (or waits for its answer)
 //! can't make the build differ from the plan shown (base ISO spec §4.3 step 1).
 
-use crate::{run_ok, Cmd, CommandRunner, ExecError, Layout};
+use crate::{run_ok, status_error, Cmd, CommandRunner, ExecError, Layout};
 use std::fs;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
@@ -100,15 +100,19 @@ fn freeze_into(
     let git = || git(repo).env("GIT_INDEX_FILE", dir.join("index").display().to_string());
     let rev = |rev: &str| git().args(["rev-parse", "--verify", "--quiet", rev]);
     let head = runner.run(&rev("HEAD"))?;
-    let head = if head.status == 0 {
+    // 1 is what `--verify --quiet` exits with when the branch has no commit yet.
+    if !matches!(head.status, 0 | 1) {
+        return Err(status_error(&rev("HEAD"), &head));
+    }
+    let head = if head.status == 1 {
+        None
+    } else {
         let commit = one_id(&head.stdout_text(), "git rev-parse HEAD")?;
         let tree = run_ok(runner, &rev(&format!("{commit}^{{tree}}")))?;
         let tree = one_id(&tree.stdout_text(), "git rev-parse HEAD^{tree}")?;
         // From HEAD, not from nothing: a tracked file that .gitignore names stays in.
         run_ok(runner, &git().args(["read-tree", &commit]))?;
         Some((commit, tree))
-    } else {
-        None
     };
     run_ok(runner, &git().args(["add", "-A"]))?;
     let id = run_ok(runner, &git().arg("write-tree"))?;
@@ -152,11 +156,24 @@ pub(crate) fn commit_manifest_tree(
                     .args(["update-ref", "HEAD", &commit, parent.unwrap_or("")]);
             run_ok(runner, &update).map_err(|e| {
                 ExecError(format!(
-                    "the manifest repo's HEAD moved since the plan was made; run the command \
-                     again: {e}"
+                    "cannot commit the manifest (if the repo got a commit since the plan was \
+                     made, run the command again): {e}"
                 ))
             })?;
-            run_ok(runner, &git().args(["read-tree", &commit]))?;
+            // An index left as it was would hold the reverse of this commit, and the next
+            // `git commit` someone runs would undo it. So without a new index there is no
+            // commit either.
+            if let Err(e) = run_ok(runner, &git().args(["read-tree", &commit])) {
+                let undo = git().args(IDENTITY).arg("update-ref");
+                let undo = match parent {
+                    Some(parent) => undo.args(["HEAD", parent, &commit]),
+                    None => undo.args(["-d", "HEAD", &commit]),
+                };
+                return Err(match run_ok(runner, &undo) {
+                    Ok(_) => e,
+                    Err(undo) => ExecError(format!("{e}; HEAD stays at {commit}: {undo}")),
+                });
+            }
             commit
         }
     };
@@ -314,8 +331,33 @@ mod tests {
         r.commit("someone else's");
         let head = r.git(&["rev-parse", "HEAD"]);
         let err = r.commit_tree(&tree).unwrap_err();
-        assert!(err.0.contains("HEAD moved"), "{err}");
+        assert!(err.0.contains("run the command again"), "{err}");
         assert_eq!(r.git(&["rev-parse", "HEAD"]), head);
+    }
+
+    /// An editor holds the index: no commit is left behind that the old index would undo.
+    #[test]
+    fn a_locked_index_leaves_head_where_it_was() {
+        for r in [Repo::committed(), Repo::new()] {
+            let refs = || r.git(&["for-each-ref"]);
+            let before = refs();
+            r.write("manifest.toml", "two\n");
+            let tree = r.freeze("t");
+            fs::write(r.path().join(".git/index.lock"), "").unwrap();
+            let err = r.commit_tree(&tree).unwrap_err();
+            assert!(err.0.contains("index.lock"), "{err}");
+            assert_eq!(refs(), before);
+        }
+    }
+
+    #[test]
+    fn a_repo_git_cannot_read_is_not_taken_for_an_empty_one() {
+        let r = Repo::committed();
+        fs::write(r.path().join(".git/HEAD"), "junk\n").unwrap();
+        let dir = r.root.path().join("t");
+        fs::create_dir(&dir).unwrap();
+        assert!(freeze_into(&RealRunner, &r.path(), &dir).is_err());
+        assert!(!dir.join("tree").exists());
     }
 
     #[test]

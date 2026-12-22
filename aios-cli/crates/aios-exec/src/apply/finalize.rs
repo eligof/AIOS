@@ -31,6 +31,7 @@ impl Run<'_> {
         }
         for target in &self.loader {
             let tmp = tmp_name(target);
+            mkdir(target.parent().unwrap_or(&l.esp))?;
             self.loader_tmp.push(tmp.clone());
             copy_synced(&self.built_loader(), &tmp)?;
         }

@@ -142,7 +142,11 @@ fn a_moved_head_fails_before_anything_is_built() {
     ));
     let err = fx.run().unwrap_err();
     assert_eq!(err.step, Step::CommitManifest);
-    assert!(err.detail.contains("HEAD moved"), "{}", err.detail);
+    assert!(
+        err.detail.contains("run the command again"),
+        "{}",
+        err.detail
+    );
     assert!(!fx.calls().iter().any(|c| c.starts_with("btrfs")));
 }
 

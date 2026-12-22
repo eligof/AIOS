@@ -20,11 +20,24 @@ AIOS_CONFIG_KEYS=(DISK HOSTNAME USERNAME USER_PASSWORD LUKS_PASSPHRASE SIGNING_P
     EXTRA_CMDLINE)
 AIOS_FWCFG_NAME=opt/aios/install.conf
 
-# Kernel parameters AIOS sets itself. Keep in sync with RESERVED_CMDLINE_KEYS in
-# aios-cli/crates/aios-manifest/src/validate.rs (a bats test compares the two).
-AIOS_RESERVED_CMDLINE_KEYS=(root rootflags rw ro mount.usr mount.usrfstype mount.usrflags
-    aios.usrhash usrhash roothash systemd.verity rd.systemd.verity rd.luks.name aios.gen
-    lockdown lsm init rdinit systemd.debug_shell rd.systemd.debug_shell apparmor security)
+# The kernel parameters EXTRA_CMDLINE may set: by full name, and as <module>.<parameter> of
+# a hardware driver. Keep in sync with aios-cli/crates/aios-manifest/src/extra_cmdline.rs,
+# which says why it is a list of allowed ones (a bats test compares the two).
+AIOS_ALLOWED_CMDLINE_KEYS=(
+    console consoleblank fbcon loglevel logo.nologo quiet splash vt.global_cursor_default
+    systemd.show_status rd.systemd.show_status udev.log_level rd.udev.log_level nomodeset
+    video nvidia.NVreg_DynamicPowerManagement nvidia.NVreg_EnableGpuFirmware
+    nvidia.NVreg_PreserveVideoMemoryAllocations acpi_backlight acpi_osi acpi_sleep amd_pstate
+    clocksource cpufreq.default_governor intel_idle.max_cstate intel_pstate mem_sleep_default
+    nmi_watchdog nowatchdog pcie_aspm pcie_port_pm processor.max_cstate reboot tsc
+    usbcore.autosuspend preempt threadirqs transparent_hugepage rootdelay rootwait
+    aios.test.fail_health
+)
+AIOS_ALLOWED_CMDLINE_MODULES=(
+    amdgpu ath10k_core ath11k ath12k atkbd btusb hid_apple i8042 i915 iwlmvm iwlwifi mt7921e
+    nouveau nvidia_drm nvidia_modeset nvme nvme_core psmouse r8169 radeon rtw88_core rtw88_pci
+    rtw89_core rtw89_pci snd_hda_intel thinkpad_acpi xe
+)
 
 declare -gA CFG=()
 
@@ -125,10 +138,16 @@ valid_secret() {
     fi
 }
 
-is_reserved_cmdline_key() {
-    local key=${1//-/_} r
-    for r in "${AIOS_RESERVED_CMDLINE_KEYS[@]}"; do
-        [[ $key == "${r//-/_}" ]] && return 0
+# is_allowed_cmdline_word WORD: the kernel and systemd treat "-" and "_" in a name alike.
+is_allowed_cmdline_word() {
+    local key=${1%%=*} k
+    key=${key//-/_}
+    for k in "${AIOS_ALLOWED_CMDLINE_KEYS[@]}"; do
+        [[ $key == "$k" ]] && return 0
+    done
+    [[ $key =~ ^[^.]+\.[A-Za-z0-9_]+$ ]] || return 1
+    for k in "${AIOS_ALLOWED_CMDLINE_MODULES[@]}"; do
+        [[ ${key%%.*} == "$k" ]] && return 0
     done
     return 1
 }
@@ -144,8 +163,8 @@ valid_extra_cmdline() {
             log "error: EXTRA_CMDLINE word ${w@Q} may only hold letters, digits and . _ , : = / + -"
             return 1
         fi
-        if is_reserved_cmdline_key "${w%%=*}"; then
-            log "error: EXTRA_CMDLINE word $w sets a parameter AIOS sets itself"
+        if ! is_allowed_cmdline_word "$w"; then
+            log "error: EXTRA_CMDLINE word $w is not on the list of allowed kernel parameters"
             return 1
         fi
     done

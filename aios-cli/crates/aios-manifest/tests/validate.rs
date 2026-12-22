@@ -518,52 +518,34 @@ fn extra_cmdline_token_must_be_a_single_word() {
     }
 }
 
+/// Code scanning alert #114. The installer's bats tests read the same corpus.
 #[test]
-fn extra_cmdline_token_may_not_override_aios_parameters() {
-    for t in [
-        "root=/dev/sda2",
-        "rootflags=subvol=@",
-        "rw",
-        "ro",
-        "mount.usr=/dev/sda3",
-        "mount.usrflags=rw",
-        "rd.luks.name=0b6c2e7f-5d0a-4c2e-9a71-3f1d2c4b5a69=evil",
-        "aios.gen=0001",
-        "lockdown=none",
-        "lsm=",
-        "init=/bin/sh",
-        "ro=1",
-        "systemd.debug_shell",
-        "systemd.debug_shell=1",
-        "systemd.debug-shell=1",
-        "rd.systemd.debug_shell",
-        "rd.systemd.debug-shell=1",
-        "rdinit=/bin/sh",
-        "apparmor=0",
-        "security=none",
-        // Verified boot spec 2026-12-18 §4.2: the verified /usr, and what
-        // systemd-veritysetup-generator would act on.
-        "mount.usrfstype=ext4",
-        "aios.usrhash=4392712c1a9e0f8d7b6a5c4e3d2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f",
-        "usrhash=4392712c1a9e0f8d7b6a5c4e3d2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f",
-        "roothash=4392712c1a9e0f8d7b6a5c4e3d2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f",
-        "systemd.verity=0",
-        "rd.systemd.verity=no",
-    ] {
-        let raw = with_extra_cmdline(&format!("\"{t}\""));
-        assert_error(
-            &raw,
-            &format!("extra_cmdline token {t:?} overrides a parameter AIOS sets"),
-        );
-    }
-}
-
-#[test]
-fn ordinary_extra_cmdline_tokens_accepted() {
-    let raw = with_extra_cmdline(
-        "\"console=ttyS0,115200\", \"aios.test.fail_health=1\", \"rootwait\", \"initrd_debug\", \"quiet\"",
+fn extra_cmdline_takes_only_allowed_parameters() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../tests/cmdline-corpus.txt"
     );
-    assert_eq!(errors(&raw), Vec::<String>::new());
+    let corpus = std::fs::read_to_string(path).unwrap();
+    let (mut ok, mut no) = (0, 0);
+    for line in corpus.lines().filter(|l| !l.starts_with('#')) {
+        let (verdict, t) = line.split_once(' ').unwrap();
+        let raw = with_extra_cmdline(&format!("\"{t}\""));
+        match verdict {
+            "ok" => {
+                assert_eq!(errors(&raw), Vec::<String>::new(), "{t}");
+                ok += 1;
+            }
+            "no" => {
+                assert_error(
+                    &raw,
+                    &format!("extra_cmdline token {t:?} is not on the list of allowed"),
+                );
+                no += 1;
+            }
+            _ => panic!("bad corpus line {line:?}"),
+        }
+    }
+    assert!(ok > 10 && no > 50, "{ok} ok, {no} no");
 }
 
 #[test]

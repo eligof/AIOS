@@ -229,7 +229,7 @@ shell  = "/usr/bin/zsh"
 - `timezone` not present under `/usr/share/zoneinfo`.
 - A shell that isn't absolute or contains `:`, whitespace or a control character.
 - `locale` outside `[A-Za-z0-9_.@-]+`, or `keymap` outside `[A-Za-z0-9_.-]+`.
-- An `extra_cmdline` entry that isn't a single word (empty, whitespace, control character or `"`), or that sets one of the 22 parameters AIOS sets itself or reserves: `root`, `rootflags`, `rw`, `ro`, `mount.usr`, `mount.usrfstype`, `mount.usrflags`, `aios.usrhash`, `usrhash`, `roothash`, `systemd.verity`, `rd.systemd.verity`, `rd.luks.name`, `aios.gen`, `lockdown`, `lsm`, `init`, `rdinit`, `systemd.debug_shell`, `rd.systemd.debug_shell`, `apparmor`, `security` (`usrhash`, `roothash` and the two `systemd.verity` keys: systemd-veritysetup-generator would act on them beside AIOS's own verity device).
+- An `extra_cmdline` entry that isn't a single word (empty, whitespace, control character or `"`), or that isn't on the list of allowed kernel parameters in aios-manifest's `extra_cmdline.rs` (code scanning alert #114): console, display, power and platform settings by full name, and `<module>.<parameter>` for named hardware drivers. Everything else is refused, because systemd, PID 1's arguments and environment (`--`, unknown words) and `sysctl.*` all read the command line too. The installer keeps the same lists; `tests/cmdline-corpus.txt` checks both.
 
 ### 4.2 Commands
 

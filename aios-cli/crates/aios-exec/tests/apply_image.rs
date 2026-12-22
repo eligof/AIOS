@@ -26,7 +26,7 @@ fn the_image_is_built_after_services_and_before_the_ukis() {
             cp -a -T {cand}/etc {cand}/usr/lib/aios/generation/etc
             mkfs.erofs -zzstd {top}/@gens/.0008.tmp/usr.erofs {cand}/usr
             veritysetup format {top}/@gens/.0008.tmp/usr.erofs {top}/@gens/.0008.tmp/usr.verity
-            arch-chroot {cand} unshare --mount --propagation private sh -c 'mount -t tmpfs -o ro,nosuid,nodev,noexec,mode=0755 aios-no-etc-units /etc/systemd/system && exec mkinitcpio \"$@\"' mkinitcpio -k 7.3.0-4-cachyos -g /var/tmp/aios/initramfs-cachyos.img
+            arch-chroot {cand} unshare --mount --propagation private sh -c 'mount -t tmpfs -o nosuid,nodev,noexec,mode=0755 aios-etc /mnt && cd /etc && cp -a mkinitcpio.conf modprobe.d vconsole.conf passwd group nsswitch.conf ld.so.cache os-release /mnt && mount -o remount,bind,ro /mnt && mount --bind /mnt /etc && cd / && exec mkinitcpio \"$@\"' mkinitcpio -k 7.3.0-4-cachyos -g /var/tmp/aios/initramfs-cachyos.img
             "
         )
     );

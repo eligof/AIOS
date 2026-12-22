@@ -87,6 +87,12 @@ const BUILD_CODE: &[(&str, &str)] = &[
          ca-certificates pacman hook runs",
     ),
     (
+        "/etc/udev/hwdb.d",
+        "systemd's pacman hook compiles these into /usr/lib/udev/hwdb.bin, which mkinitcpio \
+         copies into the initramfs, where they set device properties before the root is \
+         unlocked",
+    ),
+    (
         "/etc/dkms",
         "dkms sources its framework.conf here as shell when its pacman hook builds modules",
     ),
@@ -162,6 +168,12 @@ mod tests {
             below.starts_with("not allowed under /etc/initcpio: "),
             "{below}"
         );
+        // Code scanning alert #112.
+        let hwdb = refusal("/etc/udev/hwdb.d/90-x.hwdb", &file()).unwrap();
+        assert!(
+            hwdb.starts_with("not allowed under /etc/udev/hwdb.d: "),
+            "{hwdb}"
+        );
         let above = refusal("/etc/pacman.d", &symlink("/persist/aios/repo")).unwrap();
         assert!(
             above.starts_with("may not be a symlink: it decides where /etc/pacman.d/hooks leads"),
@@ -193,6 +205,7 @@ mod tests {
             "/etc/systemd/system/x.service",
             "/etc/ssl/certs/x.pem",
             "/etc/kernelx",
+            "/etc/udev/rules.d/70-x.rules",
         ] {
             assert_eq!(refusal(path, &file()), None, "{path}");
         }

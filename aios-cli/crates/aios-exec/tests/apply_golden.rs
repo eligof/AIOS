@@ -45,8 +45,8 @@ btrfs subvolume create {top}/@gens/.0008.tmp
 cp -a -T {cand}/etc {cand}/usr/lib/aios/generation/etc
 mkfs.erofs -zzstd {top}/@gens/.0008.tmp/usr.erofs {cand}/usr
 veritysetup format {top}/@gens/.0008.tmp/usr.erofs {top}/@gens/.0008.tmp/usr.verity
-arch-chroot {cand} unshare --mount --propagation private sh -c 'mount -t tmpfs -o ro,nosuid,nodev,noexec,mode=0755 aios-no-etc-units /etc/systemd/system && exec mkinitcpio \"$@\"' mkinitcpio -k 7.3.0-4-cachyos -g /var/tmp/aios/initramfs-cachyos.img
-arch-chroot {cand} unshare --mount --propagation private sh -c 'mount -t tmpfs -o ro,nosuid,nodev,noexec,mode=0755 aios-no-etc-units /etc/systemd/system && exec mkinitcpio \"$@\"' mkinitcpio -k 6.18.55-2-cachyos-lts -g /var/tmp/aios/initramfs-lts.img
+arch-chroot {cand} unshare --mount --propagation private sh -c 'mount -t tmpfs -o nosuid,nodev,noexec,mode=0755 aios-etc /mnt && cd /etc && cp -a mkinitcpio.conf modprobe.d vconsole.conf passwd group nsswitch.conf ld.so.cache os-release /mnt && mount -o remount,bind,ro /mnt && mount --bind /mnt /etc && cd / && exec mkinitcpio \"$@\"' mkinitcpio -k 7.3.0-4-cachyos -g /var/tmp/aios/initramfs-cachyos.img
+arch-chroot {cand} unshare --mount --propagation private sh -c 'mount -t tmpfs -o nosuid,nodev,noexec,mode=0755 aios-etc /mnt && cd /etc && cp -a mkinitcpio.conf modprobe.d vconsole.conf passwd group nsswitch.conf ld.so.cache os-release /mnt && mount -o remount,bind,ro /mnt && mount --bind /mnt /etc && cd / && exec mkinitcpio \"$@\"' mkinitcpio -k 6.18.55-2-cachyos-lts -g /var/tmp/aios/initramfs-lts.img
 mount --bind {keys}/pcr {cand}/var/tmp/aios/keys
 mount -o remount,bind,ro {cand}/var/tmp/aios/keys
 arch-chroot {cand} ukify build --linux=/usr/lib/modules/7.3.0-4-cachyos/vmlinuz --initrd=/var/tmp/aios/initramfs-cachyos.img --cmdline=@/var/tmp/aios/cmdline --os-release=@/usr/lib/os-release --pcr-private-key=/var/tmp/aios/keys/tpm2-pcr-private-key.pem --pcr-public-key=/var/tmp/aios/keys/tpm2-pcr-public-key.pem --phases=enter-initrd --output=/var/tmp/aios/aios-gen-0008-cachyos.efi
@@ -102,8 +102,8 @@ btrfs subvolume create {top}/@gens/.0001.tmp
 cp -a -T {cand}/etc {cand}/usr/lib/aios/generation/etc
 mkfs.erofs -zzstd {top}/@gens/.0001.tmp/usr.erofs {cand}/usr
 veritysetup format {top}/@gens/.0001.tmp/usr.erofs {top}/@gens/.0001.tmp/usr.verity
-arch-chroot {cand} unshare --mount --propagation private sh -c 'mount -t tmpfs -o ro,nosuid,nodev,noexec,mode=0755 aios-no-etc-units /etc/systemd/system && exec mkinitcpio \"$@\"' mkinitcpio -k 7.3.0-4-cachyos -g /var/tmp/aios/initramfs-cachyos.img
-arch-chroot {cand} unshare --mount --propagation private sh -c 'mount -t tmpfs -o ro,nosuid,nodev,noexec,mode=0755 aios-no-etc-units /etc/systemd/system && exec mkinitcpio \"$@\"' mkinitcpio -k 6.18.55-2-cachyos-lts -g /var/tmp/aios/initramfs-lts.img
+arch-chroot {cand} unshare --mount --propagation private sh -c 'mount -t tmpfs -o nosuid,nodev,noexec,mode=0755 aios-etc /mnt && cd /etc && cp -a mkinitcpio.conf modprobe.d vconsole.conf passwd group nsswitch.conf ld.so.cache os-release /mnt && mount -o remount,bind,ro /mnt && mount --bind /mnt /etc && cd / && exec mkinitcpio \"$@\"' mkinitcpio -k 7.3.0-4-cachyos -g /var/tmp/aios/initramfs-cachyos.img
+arch-chroot {cand} unshare --mount --propagation private sh -c 'mount -t tmpfs -o nosuid,nodev,noexec,mode=0755 aios-etc /mnt && cd /etc && cp -a mkinitcpio.conf modprobe.d vconsole.conf passwd group nsswitch.conf ld.so.cache os-release /mnt && mount -o remount,bind,ro /mnt && mount --bind /mnt /etc && cd / && exec mkinitcpio \"$@\"' mkinitcpio -k 6.18.55-2-cachyos-lts -g /var/tmp/aios/initramfs-lts.img
 mount --bind {keys}/pcr {cand}/var/tmp/aios/keys
 mount -o remount,bind,ro {cand}/var/tmp/aios/keys
 arch-chroot {cand} ukify build --linux=/usr/lib/modules/7.3.0-4-cachyos/vmlinuz --initrd=/var/tmp/aios/initramfs-cachyos.img --cmdline=@/var/tmp/aios/cmdline --os-release=@/usr/lib/os-release --pcr-private-key=/var/tmp/aios/keys/tpm2-pcr-private-key.pem --pcr-public-key=/var/tmp/aios/keys/tpm2-pcr-public-key.pem --phases=enter-initrd --output=/var/tmp/aios/aios-gen-0001-cachyos.efi

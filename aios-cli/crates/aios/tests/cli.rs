@@ -125,12 +125,34 @@ impl Machine {
     /// emulated wherever a reader mounts it, and its directories counted as subvolumes.
     fn script(&self, respond: &str, fail_on: &str) {
         let top = self.path("top");
+        let respond = respond
+            .trim_start()
+            .replacen('[', &format!("[{},", self.git_answers()), 1);
         let script = format!(
             r#"{{"respond": {respond}, "fail_on": {fail_on}, "emulate_top": "{}",
                 "emulate_subvolumes": true}}"#,
             top.display()
         );
         self.write("fake.json", &script, 0o644);
+    }
+
+    /// Script entries for a manifest repo (the installed one, or bootstrap's) with nothing
+    /// to commit.
+    fn git_answers(&self) -> String {
+        let mut entries = Vec::new();
+        for repo in ["config", "target/@persist/aios/config"] {
+            for (sub, id) in [("rev-parse", "3f9c2a1"), ("write-tree", "3f9c2a1")] {
+                entries.push(format!(
+                    r#"{{"argv": ["git", "-C", "{}",
+                        "--attr-source=4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+                        "-c", "core.attributesFile=/dev/null", "-c", "core.hooksPath=/dev/null",
+                        "-c", "core.fsmonitor=false", "-c", "commit.gpgsign=false",
+                        "{sub}"], "stdout": "{id}\n"}}"#,
+                    self.path(repo).display()
+                ));
+            }
+        }
+        entries.join(",")
     }
 
     fn path(&self, rel: &str) -> PathBuf {
@@ -184,6 +206,7 @@ impl Machine {
             ("AIOS_KEYS", "keys"),
             ("AIOS_SBCTL", "sbctl"),
             ("AIOS_TPM", "tpmrm0"),
+            ("AIOS_MANIFEST_TREE", "manifest-tree"),
         ] {
             cmd.env(var, self.path(rel));
         }
@@ -278,18 +301,23 @@ impl Machine {
             0o644,
         );
         self.write("cand/var/tmp/aios/aios-gen-0002-cachyos.efi", "UKI", 0o644);
-        let config = self.path("config").display().to_string();
+        self.write("cand/usr/lib/aios/cmdline-hardening", "quiet\n", 0o644);
+        for loader in [
+            "cand/usr/lib/systemd/boot/efi/systemd-bootx64.efi",
+            "esp/EFI/systemd/systemd-bootx64.efi",
+        ] {
+            let binary = "MZ #### LoaderInfo: systemd-boot 262.3-1-arch ####";
+            self.write(loader, binary, 0o644);
+        }
+        let git = self.git_answers();
         let script = format!(
             r#"{{"respond": [
                     {{"argv": ["findmnt"], "stdout": "7A1B-2C3D\n"}},
                     {{"argv": ["pacman", "-Qqe"], "stdout": "zsh\n"}},
                     {{"argv": ["systemctl", "is-enabled"], "stdout": "enabled\n"}},
-                    {{"argv": ["git", "-C", "{config}",
-                               "--attr-source=4b825dc642cb6eb9a060e54bf8d69288fbee4904",
-                               "-c", "core.attributesFile=/dev/null",
-                               "-c", "core.hooksPath=/dev/null",
-                               "-c", "core.fsmonitor=false", "-c", "commit.gpgsign=false",
-                               "rev-parse"], "stdout": "3f9c2a1\n"}},
+                    {git},
+                    {{"argv": ["sbctl", "--disable-landlock", "verify"],
+                      "stdout": "[{{\"is_signed\":1}}]"}},
                     {{"argv": ["mountpoint"], "status": 32}},
                     {{"argv": ["veritysetup", "format"], "stdout": "Root hash: {USRHASH}\n"}},
                     {{"argv": ["df"], "stdout": "Avail\n2000000000\n"}}
@@ -664,7 +692,7 @@ fn apply_builds_gen_2_and_reports_post_commit_failures_as_warnings() {
          GIT_CEILING_DIRECTORIES={} git -C {} \
          --attr-source=4b825dc642cb6eb9a060e54bf8d69288fbee4904 \
          -c core.attributesFile=/dev/null -c core.hooksPath=/dev/null \
-         -c core.fsmonitor=false -c commit.gpgsign=false rev-parse --short HEAD\n",
+         -c core.fsmonitor=false -c commit.gpgsign=false rev-parse --short 3f9c2a1\n",
         m.dir.path().display(),
         m.path("config").display()
     );

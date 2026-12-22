@@ -1,6 +1,6 @@
 use super::{lines, mkdir, Mode, Run};
 use crate::{days_since_epoch, etcfs, read_etc_entry, read_hashes, rfc3339_utc, run_ok};
-use crate::{sha256_hex, Cmd, DirProbe, ExecError};
+use crate::{hardening_cmdline, sha256_hex, Cmd, DirProbe, ExecError, MachineFacts};
 use aios_gen::GenerationMeta;
 use aios_plan::{desired_etc, EtcEntry, Inputs, GENERATION_TOML, MANAGED_FILES};
 use aios_render::{home_binds, parse_managed_list, persist_dirs, RULES_DIR, SENTINEL_TOML};
@@ -48,11 +48,11 @@ impl Run<'_> {
     pub(super) fn render_etc(&mut self) -> Result<(), ExecError> {
         let (runner, l, m) = (self.ctx.runner, self.ctx.layout, self.ctx.manifest);
         let etc = l.cand.join("etc");
-        let render = self.ctx.facts.render_ctx(self.gen)?;
+        let render = self.candidate_facts()?.render_ctx(self.gen)?;
         let hashes = read_hashes(l, m)?;
         let inputs = Inputs {
             manifest: m,
-            repo_root: &l.config,
+            repo_root: &self.ctx.tree.dir,
             ctx: &render,
             hashes: &hashes,
             today_days: days_since_epoch(self.ctx.now),
@@ -122,6 +122,17 @@ impl Run<'_> {
             self.home_dirs()?;
         }
         Ok(())
+    }
+
+    /// The machine facts, with the hardening cmdline of the candidate's own `aios-base`
+    /// (spec §4.3 step 5): the running system's belongs to the generation before.
+    fn candidate_facts(&self) -> Result<MachineFacts, ExecError> {
+        let path = hardening_cmdline(&self.ctx.layout.cand.join("usr"));
+        let text = fs::read_to_string(&path).map_err(|e| ExecError::io(&path, e))?;
+        Ok(MachineFacts {
+            hardening_cmdline: text,
+            ..self.ctx.facts.clone()
+        })
     }
 
     fn write_generation_toml(&self, etc: &Path) -> Result<(), ExecError> {

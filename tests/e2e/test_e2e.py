@@ -240,6 +240,20 @@ class Machine:
         return self.shell.check(f"runuser -u {USER} -- sh -c '{cmd}'")
 
 
+def umount_tree(shell: Shell, path: str) -> None:
+    """`umount -R PATH`, retried for 10 s while something holds it: sentineld opens every
+    managed home path for a moment whenever a mount changes, the previous umount included.
+    Fails with the processes that have a file, directory or root open below PATH."""
+    deadline = time.monotonic() + 10
+    while (result := shell.run(f"umount -R {path}")).rc != 0:
+        holders = shell.run(f"ls -l /proc/[0-9]*/fd /proc/[0-9]*/cwd /proc/[0-9]*/root 2>/dev/null"
+                            f" | grep -e '^/proc' -e '-> {path}' | grep -B1 -e '-> {path}'").output
+        print(f"umount -R {path}: {result.output}\nheld by:\n{holders}")
+        assert "target is busy" in result.output, result.output
+        assert time.monotonic() < deadline, f"{path} stays busy:\n{holders}"
+        time.sleep(0.5)
+
+
 def wait_for_output(shell: Shell, cmd: str, needle: str, timeout: float = 30) -> str:
     """Run `cmd` once a second until its output holds `needle`; returns that output. Fails
     with the last output when `timeout` seconds pass (the daemon is asynchronous)."""
@@ -423,7 +437,7 @@ def test_03_runtime_state_is_ephemeral_and_declared_state_persists(machine: Mach
         assert "Device or resource busy" in moved.output, moved.output
     # What a user could still do between two boots (from another OS, say): root takes the
     # pin and its binds away, then the user moves ~/.ssh and plants the symlink.
-    shell.check(f"umount -R /home/{USER}/.ssh")
+    umount_tree(shell, f"/home/{USER}/.ssh")
     machine.as_user(
         f"cd /home/{USER} && mv .ssh .ssh-moved && mkdir -m 0700 .ssh"
         " && ln -s /etc/nftables.conf .ssh/authorized_keys"
@@ -431,7 +445,7 @@ def test_03_runtime_state_is_ephemeral_and_declared_state_persists(machine: Mach
     # Code scanning alert #95, what runtime root could leave for the next boot: ~/.config
     # a read-only btrfs subvolume holding a planted autostart entry, whose owner nothing
     # can set; and ~/.local immutable, so nothing in it can be made or renamed.
-    shell.check(f"umount -R /home/{USER}/.config")
+    umount_tree(shell, f"/home/{USER}/.config")
     shell.check(
         f"cd /home/{USER} && mv .config .config-e2e && btrfs subvolume create .config"
         " && mkdir -p .config/autostart && echo '[Desktop Entry]' >.config/autostart/aios-e2e.desktop"
@@ -573,6 +587,10 @@ def test_06_apply_builds_gen2_with_a_new_package(machine: Machine) -> None:
     assert "reboot to activate gen-0002" in applied, applied
     assert "aios: sentinel: persistence-write: severity medium \u2192 low" in applied, applied
     assert_no_aios_mounts(shell, "apply leaked mounts under /run/aios")
+    # The tree that was planned and built is committed, and the repo is clean again.
+    repo = "git -C /persist/aios/config"
+    assert shell.check(f"{repo} status --porcelain") == ""
+    assert shell.check(f"{repo} log -1 --format=%s") == "aios: manifest for gen-0002"
     wait_for_output(shell, "sentinel status", "gen-0002")
 
     shell = machine.reboot()
@@ -621,11 +639,21 @@ def test_08_a_failing_generation_falls_back_after_three_boots(machine: Machine) 
 
 
 def test_09_a_second_apply_without_rebooting_succeeds_and_leaks_no_mounts(machine: Machine) -> None:
-    """No stale state (mounts, candidate, lock) from the earlier applies blocks a new one."""
+    """No stale state (mounts, candidate, lock) from the earlier applies blocks a new one.
+    It also brings systemd-boot up to date: both copies on the ESP first get another version,
+    which breaks their signatures too, so the firmware would refuse them. test_12 then
+    reboots with Secure Boot on and unlocks with the TPM (PCR 7), through the new copy."""
     shell = machine.shell
     assert shell is not None
     assert_no_aios_mounts(shell, "mounts left in the host namespace")
+    loaders = "/efi/EFI/systemd/systemd-bootx64.efi /efi/EFI/BOOT/BOOTX64.EFI"
+    versions = f"grep -aoh 'LoaderInfo: systemd-boot [^ ]*' {loaders} | sort -u"
+    current = shell.check(versions)
+    shell.check(f"sed -i 's/LoaderInfo: systemd-boot ./LoaderInfo: systemd-boot 0/' {loaders}")
+    assert shell.check(versions) != current
     assert "reboot to activate gen-" in shell.check(apply("--yes --upgrade"), APPLY_TIMEOUT)
+    assert shell.check(versions) == current
+    assert shell.check("find /efi -name '*.tmp'") == ""
     assert_no_aios_mounts(shell, "the second apply leaked mounts")
 
 

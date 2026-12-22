@@ -27,6 +27,7 @@ fn defaults_follow_the_spec() {
         (&l.keys, "/run/aios/keys"),
         (&l.sbctl, "/var/lib/sbctl"),
         (&l.tpm, "/dev/tpmrm0"),
+        (&l.manifest_tree, "/run/aios/manifest"),
     ];
     for (field, path) in expected {
         assert_eq!(field, Path::new(path));
@@ -55,6 +56,7 @@ fn every_path_has_an_env_override() {
         "AIOS_KEYS",
         "AIOS_SBCTL",
         "AIOS_TPM",
+        "AIOS_MANIFEST_TREE",
     ];
     let vars: BTreeMap<&str, OsString> = names
         .iter()
@@ -81,6 +83,7 @@ fn every_path_has_an_env_override() {
         &l.keys,
         &l.sbctl,
         &l.tpm,
+        &l.manifest_tree,
     ];
     for (name, field) in names.iter().zip(fields) {
         assert_eq!(field, &PathBuf::from(format!("/t/{name}")));
@@ -100,6 +103,7 @@ fn under_puts_everything_below_one_root() {
     assert_eq!(l.keys, Path::new("/tmp/x/keys"));
     assert_eq!(l.sbctl, Path::new("/tmp/x/sbctl"));
     assert_eq!(l.tpm, Path::new("/tmp/x/tpmrm0"));
+    assert_eq!(l.manifest_tree, Path::new("/tmp/x/manifest-tree"));
 }
 
 #[test]

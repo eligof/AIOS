@@ -61,7 +61,14 @@ fn synced() -> Fixture {
 }
 
 fn run_plan(fx: &Fixture) -> Result<aios_plan::Plan, aios_exec::ExecError> {
-    plan(&fx.runner, &fx.layout, &fx.manifest, &fx.facts, now())
+    plan(
+        &fx.runner,
+        &fx.layout,
+        &fx.layout.config,
+        &fx.manifest,
+        &fx.facts,
+        now(),
+    )
 }
 
 #[test]

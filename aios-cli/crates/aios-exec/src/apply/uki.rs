@@ -17,14 +17,15 @@ const BUILD_DIR: &str = "/var/tmp/aios";
 /// it. The files here are aios's own (`vconsole.conf`, without which the passphrase prompt
 /// would fall back to the US keymap, and the accounts), the packages' (`ld.so.cache`,
 /// `os-release`), or checked by aios-manifest (`mkinitcpio.conf`, `modprobe.d`). `cp` fails
-/// the build when one is missing. The namespace ends with mkinitcpio; nothing is left to
-/// unmount.
-const MKINITCPIO_SCRIPT: &str = "mount -t tmpfs -o nosuid,nodev,noexec,mode=0755 aios-etc /mnt \
+/// the build when one is missing. They are staged in [`BUILD_DIR`]: a candidate has no `/mnt`.
+/// The namespace ends with mkinitcpio; nothing is left to unmount.
+const MKINITCPIO_SCRIPT: &str = "mkdir -p /var/tmp/aios/etc \
+                                 && mount -t tmpfs -o nosuid,nodev,noexec,mode=0755 aios-etc /var/tmp/aios/etc \
                                  && cd /etc \
                                  && cp -a mkinitcpio.conf modprobe.d vconsole.conf passwd group \
-                                 nsswitch.conf ld.so.cache os-release /mnt \
-                                 && mount -o remount,bind,ro /mnt \
-                                 && mount --bind /mnt /etc \
+                                 nsswitch.conf ld.so.cache os-release /var/tmp/aios/etc \
+                                 && mount -o remount,bind,ro /var/tmp/aios/etc \
+                                 && mount --bind /var/tmp/aios/etc /etc \
                                  && cd / \
                                  && exec mkinitcpio \"$@\"";
 

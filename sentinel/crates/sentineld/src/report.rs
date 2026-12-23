@@ -15,9 +15,10 @@ pub fn priority(severity: &str) -> u8 {
     }
 }
 
-/// Which severities are broadcast to the TTYs (spec §9).
-pub fn broadcasts(severity: &str) -> bool {
-    matches!(severity, "high" | "critical")
+/// Is `a` broadcast to the TTYs (spec §9)? A high or critical one is, once: not
+/// when it says again what they were told a moment ago (`crate::repeats`).
+pub fn broadcasts(a: &Alert) -> bool {
+    matches!(a.severity.as_str(), "high" | "critical") && a.repeat_of.is_empty()
 }
 
 /// Encode journald native-protocol fields. A value with a newline in it uses
@@ -49,9 +50,13 @@ pub fn summary(a: &Alert) -> String {
 }
 
 fn summary_raw(a: &Alert) -> String {
+    let again = match a.repeat {
+        0 => String::new(),
+        n => format!(", repeat {n}"),
+    };
     match &a.process {
         Some(p) => format!(
-            "sentinel: {} [{}] {} — pid {} {} (uid {})",
+            "sentinel: {} [{}] {}{again} — pid {} {} (uid {})",
             a.rule, a.severity, a.outcome, p.pid, p.exe, p.uid
         ),
         None => {
@@ -60,7 +65,10 @@ fn summary_raw(a: &Alert) -> String {
             } else {
                 format!(" — {}", a.message)
             };
-            format!("sentinel: {} [{}] {}{tail}", a.rule, a.severity, a.outcome)
+            format!(
+                "sentinel: {} [{}] {}{again}{tail}",
+                a.rule, a.severity, a.outcome
+            )
         }
     }
 }
@@ -136,20 +144,23 @@ impl Sink for SystemSink {
     fn emit(&mut self, a: &Alert) {
         let prio = priority(&a.severity).to_string();
         let msg = summary(a);
-        let payload = encode_fields(&[
-            ("MESSAGE", &msg),
+        let mut fields = vec![
+            ("MESSAGE", msg.as_str()),
             ("PRIORITY", &prio),
             ("SYSLOG_IDENTIFIER", "sentineld"),
             ("AIOS_SENTINEL_ALERT", &a.id),
             ("AIOS_SENTINEL_RULE", &a.rule),
             ("AIOS_SENTINEL_OUTCOME", &a.outcome),
-        ]);
+        ];
+        if !a.repeat_of.is_empty() {
+            fields.push(("AIOS_SENTINEL_REPEAT_OF", &a.repeat_of));
+        }
         if let Some(s) = &self.journal {
             // A failed journal write must never take the daemon down; the
             // store and the TTYs still have the alert (spec §12).
-            let _ = s.send(&payload);
+            let _ = s.send(&encode_fields(&fields));
         }
-        if broadcasts(&a.severity) {
+        if broadcasts(a) {
             let line = format!("\r\n{}\r\n", terminal_lines(a));
             for t in Self::ttys() {
                 if let Ok(mut f) = open_tty(&t) {
@@ -195,7 +206,7 @@ impl Sink for FakeSink {
     fn emit(&mut self, a: &Alert) {
         let msg = summary(a);
         self.journal.push(msg);
-        if broadcasts(&a.severity) {
+        if broadcasts(a) {
             self.tty.push(terminal_lines(a));
         }
     }
@@ -257,10 +268,38 @@ mod tests {
 
     #[test]
     fn broadcast_covers_high_and_critical_only() {
-        assert!(broadcasts("critical"));
-        assert!(broadcasts("high"));
-        assert!(!broadcasts("medium"));
-        assert!(!broadcasts("low"));
+        let told = |severity| broadcasts(&alert_at("A1", "r", severity, "alerted"));
+        assert!(told("critical"));
+        assert!(told("high"));
+        assert!(!told("medium"));
+        assert!(!told("low"));
+    }
+
+    /// Spec 2026-12-23 alert grouping §5: the terminals were told of the first one.
+    #[test]
+    fn a_repeat_reaches_the_journal_and_no_terminal() {
+        let mut a = alert_at("A2", "self-guard", "critical", "denied");
+        a.repeat_of = "A1".to_string();
+        a.repeat = 12;
+        let mut s = FakeSink::default();
+        s.emit(&a);
+        assert!(s.tty.is_empty(), "{:?}", s.tty);
+        assert_eq!(
+            s.journal,
+            ["sentinel: self-guard [critical] denied, repeat 12"]
+        );
+
+        // The journal's own fields name the first; a medium one is sent nowhere else.
+        a.severity = "medium".to_string();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("socket");
+        let journal = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+        SystemSink::to_journal(path.to_str().unwrap()).emit(&a);
+        let mut buf = [0; 4096];
+        let n = journal.recv(&mut buf).unwrap();
+        let sent = String::from_utf8_lossy(&buf[..n]);
+        assert!(sent.contains("AIOS_SENTINEL_ALERT=A2\n"), "{sent}");
+        assert!(sent.contains("AIOS_SENTINEL_REPEAT_OF=A1\n"), "{sent}");
     }
 
     fn alert_at(id: &str, rule: &str, severity: &str, outcome: &str) -> crate::alert::Alert {

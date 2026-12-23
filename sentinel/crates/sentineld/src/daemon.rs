@@ -45,6 +45,8 @@ pub struct Daemon {
     pub table: Table,
     /// What happened in the last minutes, for the alerts to come.
     pub context: crate::context::Ring,
+    /// The alerts of the last minutes, for those that say the same again.
+    repeats: crate::repeats::Repeats,
     /// This boot's id, which every alert carries (spec 2026-12-23 §3.6).
     pub boot: String,
     /// Exec records were lost, and `/proc` has not been asked since what the
@@ -212,6 +214,7 @@ impl Daemon {
             config,
             table: Table::default(),
             context: crate::context::Ring::default(),
+            repeats: crate::repeats::Repeats::default(),
             boot: String::new(),
             refresh_due: false,
             refreshed_ns: None,
@@ -479,9 +482,33 @@ impl Daemon {
         })
     }
 
+    /// Raise one alert. One that says again what another said a moment ago is
+    /// marked, and most of a flood of those is only counted
+    /// (`crate::repeats`): the id returned is then in no record.
+    pub fn raise(&mut self, mut a: Alert) -> String {
+        if !self.repeats.mark(&mut a) {
+            return a.id;
+        }
+        self.record(a)
+    }
+
+    /// [`Daemon::raise`] for an alert about `r`, with what led to it. That is
+    /// looked up only for one that is stored: a flood must not keep the
+    /// daemon from its events.
+    fn raise_about(&mut self, mut a: Alert, r: &Resolved) {
+        if !self.repeats.mark(&mut a) {
+            return;
+        }
+        let before = self.context.before(r);
+        a.context = before.entries;
+        a.context_left_out = before.left_out;
+        a.context_incomplete = before.incomplete;
+        self.record(a);
+    }
+
     /// Store, remember and emit one alert. A store failure is recorded for
     /// `Status` but never stops the journal or the TTYs (spec §12).
-    pub fn raise(&mut self, mut a: Alert) -> String {
+    fn record(&mut self, mut a: Alert) -> String {
         // Read the chain head before the append: that is what this record is
         // sealed onto, so the in-memory copy can mirror the on-disk one
         // without re-reading the log to find its predecessor.
@@ -933,7 +960,7 @@ impl Daemon {
         event["guard"] = reason.name().into();
         a.event = event;
         self.tell(&mut a, r, self.started_ns(r, k));
-        self.raise(a);
+        self.raise_about(a, r);
     }
 
     /// Starting with a guard switched off is itself a critical alert (S5
@@ -1287,14 +1314,10 @@ impl Daemon {
     }
 
     /// Put into `a` who `r` is about -- a process that started at `started_ns`
-    /// ([`Daemon::started_ns`]) --, what is above it and what led here.
+    /// ([`Daemon::started_ns`]) -- and what is above it.
     fn tell(&self, a: &mut Alert, r: &Resolved, started_ns: u64) {
         a.process = self.process_ref(r).map(|p| ProcRef { started_ns, ..p });
         a.ancestors = self.ancestor_refs(r);
-        let before = self.context.before(r);
-        a.context = before.entries;
-        a.context_left_out = before.left_out;
-        a.context_incomplete = before.incomplete;
     }
 
     /// Build the alert for one decision on one resolved event.
@@ -1614,7 +1637,7 @@ impl Daemon {
             // Keep the alert id and the cgroup name in step.
             a.id = id;
         }
-        self.raise(a);
+        self.raise_about(a, r);
         if let Some(q) = quarantine {
             self.add_quarantine(q, k);
         }
@@ -1661,7 +1684,7 @@ impl Daemon {
         if quarantine.is_some() {
             a.id = id;
         }
-        self.raise(a);
+        self.raise_about(a, r);
         if let Some(q) = quarantine {
             self.add_quarantine(q, k);
         }
@@ -1777,6 +1800,91 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
         let a = d.blank_alert(Builtin::StoreRecovered, "critical", "alerted");
         let id = d.raise(a);
         assert_eq!(sub.rx.try_recv().expect("the subscriber got it").id, id);
+    }
+
+    /// A sink whose records the test keeps a hold of.
+    #[derive(Default, Clone)]
+    struct Told(std::sync::Arc<std::sync::Mutex<FakeSink>>);
+
+    impl Sink for Told {
+        fn emit(&mut self, a: &Alert) {
+            self.0.lock().unwrap().emit(a);
+        }
+    }
+
+    /// Spec 2026-12-23 alert grouping §3.1, §5: all of them are stored, sealed and handed to
+    /// watchers, each with its number; the terminals are told once.
+    #[test]
+    fn an_alert_that_comes_again_is_marked_and_told_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        let told = Told::default();
+        d.sink = Box::new(told.clone());
+        let hub = d.watch.clone();
+        let sub = hub.subscribe(false).unwrap();
+        let refused = |reason, ms: u64| {
+            let mut ev = guard_event(EventKind::Bpf, 200, reason, true);
+            ev.hdr.ts_ns = ms * 1_000_000;
+            ev
+        };
+        d.on_event(&refused(GuardReason::BpfLoad, 1), k.as_mut());
+        d.on_event(&connect_at(200, 2), k.as_mut());
+        d.on_event(&refused(GuardReason::BpfLoad, 3), k.as_mut());
+        d.on_event(&refused(GuardReason::BpfLoad, 4), k.as_mut());
+        d.on_event(&refused(GuardReason::BpfFd, 5), k.as_mut());
+
+        let view = d.read_view();
+        assert_eq!(view.chain, Ok(4));
+        let first = view.alerts[0].id.clone();
+        let marks: Vec<(&str, u64)> = view
+            .alerts
+            .iter()
+            .map(|a| (a.repeat_of.as_str(), a.repeat))
+            .collect();
+        assert_eq!(marks, [("", 0), (&*first, 2), (&*first, 3), ("", 0)]);
+        assert_eq!(
+            view.alerts[1].context.len(),
+            view.alerts[0].context.len() + 2,
+            "a repeat has a context of its own: the first one and the connection"
+        );
+        let watched: Vec<u64> = sub.rx.try_iter().map(|a| a.repeat).collect();
+        assert_eq!(watched, [0, 2, 3, 0]);
+        let told = told.0.lock().unwrap();
+        assert_eq!(told.journal.len(), 4);
+        assert_eq!(told.tty.len(), 2, "{:?}", told.tty);
+        assert!(told.tty[0].ends_with(&first));
+    }
+
+    /// Spec 2026-12-23 alert grouping §4, §5: what is not stored is told nowhere, and the log
+    /// stays whole.
+    #[test]
+    fn a_flood_leaves_the_log_and_the_journal_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        let told = Told::default();
+        d.sink = Box::new(told.clone());
+        let load = guard_event(EventKind::Bpf, 200, GuardReason::BpfLoad, true);
+        for _ in 0..1_000 {
+            d.on_event(&load, k.as_mut());
+        }
+        let numbers: Vec<u64> = d
+            .store
+            .read_all()
+            .unwrap()
+            .iter()
+            .map(|a| a.repeat)
+            .collect();
+        assert_eq!(numbers.len(), 103);
+        assert_eq!(numbers[99..], [100, 200, 400, 800]);
+        assert_eq!(d.store.verify().unwrap(), 103);
+        assert_eq!(told.0.lock().unwrap().journal.len(), 103);
+        assert_eq!(d.recent.len(), 103);
+        // Nothing else is held back.
+        d.on_event(
+            &guard_event(EventKind::Signal, 200, GuardReason::Signal, true),
+            k.as_mut(),
+        );
+        assert_eq!(newest(&d, "self-guard").event["guard"], "signal");
     }
 
     fn exec_event(pid: u32) -> RawEvent {

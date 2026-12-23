@@ -395,6 +395,8 @@ def test_02_gen1_boots_with_secure_boot_and_plan_is_clean(machine: Machine) -> N
     for path in ("/", "/etc"):
         fs_options = shell.check(f"findmnt -no FS-OPTIONS {path}")
         assert re.search(r"(^|,)compress=zstd(:\d+)?(,|$)", fs_options), f"{path}: {fs_options!r}"
+    # What journalctl and git page with, and can scroll back in.
+    shell.check("command -v less")
     plan = shell.run("aios plan", 300)
     assert plan.rc == 0, plan.output
     assert "no changes" in plan.output

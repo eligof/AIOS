@@ -124,6 +124,14 @@ fn default_package_set_has_cachyos_keyring_and_aios_base() {
     }
 }
 
+/// journalctl, systemctl and git open `less`. Without it they fall back to `more`, which
+/// cannot scroll back.
+#[test]
+fn default_packages_include_a_pager_that_scrolls_back() {
+    let m = parse_ok(&substitute(&template(), ""));
+    assert!(m.package_set().contains(&"less".to_string()));
+}
+
 fn default_file(name: &str) -> String {
     let path = default_manifest_dir().join("files").join(name);
     fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))

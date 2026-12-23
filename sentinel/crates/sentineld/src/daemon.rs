@@ -4,6 +4,7 @@ use sentinel_common::event::{Action, EventKind};
 use sentinel_common::wire::{GuardReason, KVerdict, RawEvent};
 use sentinel_rules::builtin::Builtin;
 use sentinel_rules::config::SentinelConfig;
+use sentinel_rules::record::format_ts;
 
 use crate::action::{self, Registry};
 use crate::alert::{Alert, ProcRef, Store};
@@ -379,7 +380,7 @@ impl Daemon {
             let commit = commit.filter(|c| !c.is_empty());
             let now = self.last_wall_ms;
             let mut a = self.blank_alert(Builtin::ConfigChanged, "critical", "alerted");
-            a.ts = Self::format_ts(now);
+            a.ts = format_ts(now);
             a.message = match commit {
                 Some(c) => {
                     format!("Sentinel configuration changed by {generation} (manifest commit {c})")
@@ -402,7 +403,7 @@ impl Daemon {
     /// detection has no process to freeze.
     pub fn raise_dns(&mut self, hit: crate::engine::DetectorHit, now_ms: u64) {
         let mut a = self.blank_alert(hit.rule, &hit.severity, "alerted");
-        a.ts = Self::format_ts(now_ms);
+        a.ts = format_ts(now_ms);
         a.event = hit.event;
         self.raise(a);
     }
@@ -446,37 +447,6 @@ impl Daemon {
     pub fn seed_table(&mut self) {
         let src = &*self.procs;
         self.table.seed(src);
-    }
-
-    /// RFC 3339 UTC with millisecond precision, from a wall-clock millisecond
-    /// count. Written by hand because the dependency set has no date crate.
-    fn format_ts(ms: u64) -> String {
-        let secs = (ms / 1000) as i64;
-        let millis = ms % 1000;
-        // Days since the Unix epoch, converted with the civil-from-days
-        // algorithm (Howard Hinnant's, public domain).
-        let days = secs.div_euclid(86_400);
-        let rem = secs.rem_euclid(86_400);
-        let z = days + 719_468;
-        let era = z.div_euclid(146_097);
-        let doe = z.rem_euclid(146_097);
-        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-        let y = yoe + era * 400;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let d = doy - (153 * mp + 2) / 5 + 1;
-        let m = if mp < 10 { mp + 3 } else { mp - 9 };
-        let y = if m <= 2 { y + 1 } else { y };
-        format!(
-            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
-            y,
-            m,
-            d,
-            rem / 3600,
-            (rem % 3600) / 60,
-            rem % 60,
-            millis
-        )
     }
 
     /// The process an alert names. An exec's check record (S5 §3.2) judges
@@ -629,7 +599,7 @@ impl Daemon {
                 ),
             };
             let mut a = self.blank_alert(Builtin::QuarantineExpired, severity, outcome);
-            a.ts = Self::format_ts(k.wall_ms());
+            a.ts = format_ts(k.wall_ms());
             a.action = "kill".to_string();
             a.message = message;
             a.event = serde_json::json!({
@@ -661,7 +631,7 @@ impl Daemon {
             .map(|(p, to)| format!("{p} in {to:?}"))
             .collect();
         let mut a = self.blank_alert(Builtin::QuarantineReleaseRace, "critical", "released");
-        a.ts = Self::format_ts(wall_ms);
+        a.ts = format_ts(wall_ms);
         a.action = "release".to_string();
         a.message = format!(
             "a process of quarantine {} was killed while it was released, and its pid may have \
@@ -760,7 +730,7 @@ impl Daemon {
             );
             if orphan {
                 let mut a = self.blank_alert(Builtin::QuarantineOrphan, "critical", "frozen");
-                a.ts = Self::format_ts(k.wall_ms());
+                a.ts = format_ts(k.wall_ms());
                 a.message = format!(
                     "quarantine cgroup {} had no record: adopted; it cannot be released (where \
                      its processes came from is unknown) and is killed at its deadline, in {}, \
@@ -856,7 +826,7 @@ impl Daemon {
         // What was applied before the failure must survive a restart too.
         self.save_snapshot(None, None);
         let mut a = self.blank_alert(Builtin::LiveConfigFailed, "critical", "failed");
-        a.ts = Self::format_ts(self.last_wall_ms);
+        a.ts = format_ts(self.last_wall_ms);
         a.message = format!(
             "{generation}: a stricter [sentinel] setting could not be put in force ({e}); \
              the load was refused, and what was applied before the failure stays in force"
@@ -898,7 +868,7 @@ impl Daemon {
     /// crash cannot lower the protection.
     pub fn raise_restart_ignored(&mut self, fields: &[&str], now_ms: u64) {
         let mut a = self.blank_alert(Builtin::RestartConfigIgnored, "critical", "alerted");
-        a.ts = Self::format_ts(now_ms);
+        a.ts = format_ts(now_ms);
         a.message = format!(
             "this restart was told other settings than the first start of this boot ({}); \
              it runs from that start's snapshot, and the change takes a reboot",
@@ -912,7 +882,7 @@ impl Daemon {
     /// own settings, CONFIG kept no looser than the pinned kernel side.
     pub fn raise_snapshot_missing(&mut self, why: &str, now_ms: u64) {
         let mut a = self.blank_alert(Builtin::RestartSnapshotMissing, "critical", "alerted");
-        a.ts = Self::format_ts(now_ms);
+        a.ts = format_ts(now_ms);
         a.message = format!(
             "this restart found no usable snapshot of the boot's first start ({why}): it runs \
              from its own command line and /etc, with CONFIG no looser than the pinned one"
@@ -956,7 +926,7 @@ impl Daemon {
             _ => (Builtin::SelfGuard, "critical"),
         };
         let mut a = self.blank_alert(rule, severity, outcome);
-        a.ts = Self::format_ts(now_ms);
+        a.ts = format_ts(now_ms);
         a.action = if refused { "deny" } else { "alert" }.to_string();
         a.message = guard_message(reason).to_string();
         let mut event = r.detail.clone();
@@ -982,7 +952,7 @@ impl Daemon {
             return;
         }
         let mut a = self.blank_alert(Builtin::UnguardedStart, "critical", "alerted");
-        a.ts = Self::format_ts(now_ms);
+        a.ts = format_ts(now_ms);
         a.message = format!("sentineld started with {}", off.join(" and "));
         a.event = serde_json::json!({
             "on": "start",
@@ -995,7 +965,7 @@ impl Daemon {
     /// The previous instance of this boot died without a clean exit (S5 §2.2).
     pub fn raise_unclean_restart(&mut self, since_beat_ms: u64, now_ms: u64) {
         let mut a = self.blank_alert(Builtin::UncleanRestart, "critical", "alerted");
-        a.ts = Self::format_ts(now_ms);
+        a.ts = format_ts(now_ms);
         a.message = format!(
             "the previous sentineld of this boot stopped without a clean exit; its last \
              heartbeat was {:.1} s ago",
@@ -1026,7 +996,7 @@ impl Daemon {
     /// hangs on changed (S5 §1.2): critical, as every self-guard event.
     pub fn raise_bpffs(&mut self, what: &str, now_ms: u64) {
         let mut a = self.blank_alert(Builtin::BpffsTamper, "critical", "alerted");
-        a.ts = Self::format_ts(now_ms);
+        a.ts = format_ts(now_ms);
         a.message = what.to_string();
         a.event = serde_json::json!({ "on": "mount", "guard": "umount" });
         self.raise(a);
@@ -1128,7 +1098,7 @@ impl Daemon {
     /// The critical `exe-on-not-root` (S5 §3.1).
     pub fn raise_exe_on_not_root(&mut self, path: &str, rules: &[String], now_ms: u64) {
         let mut a = self.blank_alert(Builtin::ExeOnNotRoot, "critical", "alerted");
-        a.ts = Self::format_ts(now_ms);
+        a.ts = format_ts(now_ms);
         a.message = format!(
             "exe_on path {path} is not the root of a filesystem (a mount of one, or a btrfs \
              subvolume): its rules would cover the whole filesystem it is on, so they are left \
@@ -1145,7 +1115,7 @@ impl Daemon {
     /// the daemon stops, and an alert on every reboot is fatigue.
     pub fn raise_exe_on_root_gone(&mut self, path: &str, rules: &[String], now_ms: u64) {
         let mut a = self.blank_alert(Builtin::ExeOnRootGone, "low", "alerted");
-        a.ts = Self::format_ts(now_ms);
+        a.ts = format_ts(now_ms);
         a.message = format!(
             "exe_on path {path} is no longer the root of a filesystem (it was unmounted, or its \
              subvolume removed): its rules match nothing there until it is one again"
@@ -1158,7 +1128,7 @@ impl Daemon {
     /// mount ids, which a namespace copy renews.
     pub fn raise_usr_identity(&mut self, why: &str, now_ms: u64) {
         let mut a = self.blank_alert(Builtin::UsrIdentity, "critical", "alerted");
-        a.ts = Self::format_ts(now_ms);
+        a.ts = format_ts(now_ms);
         a.message = format!(
             "the lockdown cannot trust /usr's filesystem identity ({why}); it allows exec only \
              from /usr's mount, as before S5 §3"
@@ -1176,7 +1146,7 @@ impl Daemon {
             return;
         }
         let mut a = self.blank_alert(Builtin::GuardDecoy, "medium", "alerted");
-        a.ts = Self::format_ts(now_ms);
+        a.ts = format_ts(now_ms);
         let list = ids
             .iter()
             .map(u32::to_string)
@@ -1229,7 +1199,7 @@ impl Daemon {
 
     fn raise_overflow(&mut self, ring: &str, what: &str, lost: u64, total: u64, now_ms: u64) {
         let mut a = self.blank_alert(Builtin::SensorOverflow, "high", "alerted");
-        a.ts = Self::format_ts(now_ms);
+        a.ts = format_ts(now_ms);
         a.message = format!("{lost} {what} dropped by a full ring buffer");
         a.event = serde_json::json!({
             "on": "sensor",
@@ -1344,7 +1314,7 @@ impl Daemon {
         };
         let mut a = Alert {
             id: ulid::Ulid::generate().to_string(),
-            ts: Self::format_ts(now_ms),
+            ts: format_ts(now_ms),
             boot: self.boot.clone(),
             rule: d.rule_id.clone(),
             desc: d.desc.clone(),
@@ -1562,7 +1532,7 @@ impl Daemon {
         if self.brake.trip(now_ms) {
             if self.brake.just_engaged() {
                 let mut a = self.blank_alert(Builtin::StormBrake, "critical", "alerted");
-                a.ts = Self::format_ts(now_ms);
+                a.ts = format_ts(now_ms);
                 a.message = format!(
                     "storm brake engaged: more than {} automatic actions in a minute",
                     self.config.storm_brake
@@ -1683,7 +1653,7 @@ impl Daemon {
         }
 
         let mut a = self.blank_alert(hit.rule, &hit.severity, outcome.as_str());
-        a.ts = Self::format_ts(now_ms);
+        a.ts = format_ts(now_ms);
         a.action = Self::action_name(hit.action).to_string();
         a.message = message;
         a.event = hit.event;
@@ -1698,7 +1668,6 @@ impl Daemon {
     }
 }
 
-/// `Daemon::format_ts`, for callers outside the type.
 /// Where `aios apply` writes the booted generation's metadata.
 pub const GENERATION_FILE: &str = "/etc/aios/generation.toml";
 
@@ -1716,10 +1685,6 @@ pub fn parse_generation(text: &str) -> Result<String, String> {
         return Err(format!("generation id {} out of range", m.id));
     }
     Ok(format!("gen-{:04}", m.id))
-}
-
-pub fn format_ts_pub(ms: u64) -> String {
-    Daemon::format_ts(ms)
 }
 
 #[cfg(test)]
@@ -3354,21 +3319,6 @@ match = { dest = ["10.0.2.99/32"], port = [9] }
             )
             .unwrap_err();
         assert!(errs[0].contains("cannot read rules directory"));
-    }
-
-    #[test]
-    fn timestamps_are_rfc3339_utc() {
-        // Checked against `date -u -d @1763000571` -> 2025-11-13T02:22:51.
-        assert_eq!(
-            Daemon::format_ts(1_763_000_571_123),
-            "2025-11-13T02:22:51.123Z"
-        );
-        // `date -u -d @1709164800` -> 2024-02-29T00:00:00 (a leap day).
-        assert_eq!(
-            Daemon::format_ts(1_709_164_800_000),
-            "2024-02-29T00:00:00.000Z"
-        );
-        assert_eq!(Daemon::format_ts(0), "1970-01-01T00:00:00.000Z");
     }
 
     #[test]

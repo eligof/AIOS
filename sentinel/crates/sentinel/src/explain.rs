@@ -8,6 +8,7 @@
 //! [`words`]: crate::words
 
 use sentinel_common::wire::GuardReason;
+use sentinel_rules::record::parse_ts;
 use sentinel_rules::text::terminal_safe;
 use serde_json::Value;
 
@@ -264,34 +265,6 @@ fn when(ts: &str, now_ms: u64) -> String {
         // The clock was set back since.
         None => shown,
     }
-}
-
-/// `2026-12-23T14:02:11.123Z`, as the daemon writes it, in ms.
-fn parse_ts(ts: &str) -> Option<u64> {
-    let shape = ts.len() == 24
-        && ts.bytes().enumerate().all(|(i, c)| match i {
-            4 | 7 => c == b'-',
-            10 => c == b'T',
-            13 | 16 => c == b':',
-            19 => c == b'.',
-            23 => c == b'Z',
-            _ => c.is_ascii_digit(),
-        });
-    if !shape {
-        return None;
-    }
-    let n = |from: usize, to: usize| ts[from..to].parse::<i64>().ok();
-    let (y, mo, d) = (n(0, 4)?, n(5, 7)?, n(8, 10)?);
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) {
-        return None;
-    }
-    // Days from the civil date, as `format_ts` turns them back.
-    let y = if mo <= 2 { y - 1 } else { y };
-    let (era, yoe) = (y.div_euclid(400), y.rem_euclid(400));
-    let doy = (153 * ((mo + 9) % 12) + 2) / 5 + d - 1;
-    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
-    let s = days * 86_400 + n(11, 13)? * 3_600 + n(14, 16)? * 60 + n(17, 19)?;
-    u64::try_from(s * 1_000 + n(20, 23)?).ok()
 }
 
 /// The alert's own event, in the shape of a context entry.
@@ -1144,18 +1117,7 @@ Everything recorded: sentinel show 01KDABCDEFGHJKMNPQRSTVWXYZ
     }
 
     #[test]
-    fn a_time_is_read_as_the_daemon_writes_it() {
-        for ms in [0, 951_782_400_123, 1_798_034_531_123, 4_102_444_799_999] {
-            assert_eq!(parse_ts(&crate::client::format_ts(ms)), Some(ms));
-        }
-        for bad in [
-            "",
-            "2026-12-23",
-            "2026-13-01T00:00:00.000Z",
-            "2026-12-23T14:02:11.12éZ",
-        ] {
-            assert_eq!(parse_ts(bad), None, "{bad}");
-        }
+    fn when_an_alert_was_raised() {
         assert_eq!(when("", 0), "at an unknown time");
         assert_eq!(
             when("2026-12-23T14:02:11.123Z", 5),

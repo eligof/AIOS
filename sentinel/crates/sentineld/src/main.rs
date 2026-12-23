@@ -568,7 +568,7 @@ fn main() -> Result<()> {
     if let Some(g) = gap {
         let now = kernel.lock().map(|k| k.wall_ms()).unwrap_or(0);
         let mut a = daemon.blank_alert(Builtin::LockdownGap, "critical", "alerted");
-        a.ts = sentineld::daemon::format_ts_pub(now);
+        a.ts = sentinel_rules::record::format_ts(now);
         a.message = g.message();
         a.event = g.event();
         daemon.raise(a);
@@ -576,7 +576,7 @@ fn main() -> Result<()> {
     if degraded {
         let now = kernel.lock().map(|k| k.wall_ms()).unwrap_or(0);
         let mut a = daemon.blank_alert(Builtin::Degraded, "critical", "alerted");
-        a.ts = sentineld::daemon::format_ts_pub(now);
+        a.ts = sentinel_rules::record::format_ts(now);
         a.message = sentineld::loader::degraded_message(&attached);
         let (on, off) = sentineld::loader::lsm_attached(&attached);
         a.event = serde_json::json!({ "on": "start", "attached": on, "missing": off });
@@ -587,7 +587,7 @@ fn main() -> Result<()> {
         // writes through the other link; only reads through it remain.
         let now = kernel.lock().map(|k| k.wall_ms()).unwrap_or(0);
         let mut a = daemon.blank_alert(Builtin::AlertStoreLinks, "medium", "alerted");
-        a.ts = sentineld::daemon::format_ts_pub(now);
+        a.ts = sentinel_rules::record::format_ts(now);
         a.message = w;
         daemon.raise(a);
     }

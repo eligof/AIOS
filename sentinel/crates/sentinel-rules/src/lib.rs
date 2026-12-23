@@ -11,6 +11,7 @@ pub mod config;
 pub mod diff;
 pub mod matcher;
 pub mod model;
+pub mod record;
 pub mod text;
 pub mod window;
 

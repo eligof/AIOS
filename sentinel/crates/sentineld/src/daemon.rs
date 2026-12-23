@@ -465,6 +465,7 @@ impl Daemon {
         if r.kind == EventKind::Exec && !r.commit && !r.exe.is_empty() {
             if let Some(p) = p.as_mut() {
                 p.exe = r.exe.clone();
+                p.system = r.system;
             }
         }
         p
@@ -480,6 +481,7 @@ impl Daemon {
             argv: p.argv.clone(),
             uid: p.uid,
             unit: p.unit.clone(),
+            system: p.system,
             ..ProcRef::default()
         })
     }
@@ -1390,22 +1392,28 @@ impl Daemon {
         self.last_wall_ms = now_ms;
         // The executable is resolved against what the table holds for the
         // pid before this exec (`/proc/self/exe` re-runs it).
-        let (exe, resolved, exited) = {
+        let (exe, resolved, before, exited) = {
             let src = &*self.procs;
-            let prev = self.table.get_any(c.hdr.pid).map(|p| p.exe.clone());
-            let (exe, resolved) = crate::resolve::commit_exe(c, src, prev.as_deref());
+            let before = self
+                .table
+                .get_any(c.hdr.pid)
+                .map(|p| (p.exe.clone(), p.system));
+            let prev = before.as_ref().map(|(exe, _)| exe.as_str());
+            let (exe, resolved) = crate::resolve::commit_exe(c, src, prev);
+            let system = crate::resolve::commit_is_system(c, &exe, resolved);
             let argv = crate::resolve::commit_argv(c);
             let exited = self.table.on_commit(
                 c.hdr.pid,
                 c.hdr.ppid,
                 src,
-                (!exe.is_empty()).then_some(exe.as_str()),
+                (!exe.is_empty()).then_some((exe.as_str(), system)),
                 &argv,
                 c.hdr.ts_ns,
             );
-            (exe, resolved, exited)
+            (exe, resolved, before, exited)
         };
-        let r = Resolved::from_commit_with(c, &exe, resolved, &self.table);
+        let before = before.as_ref().map(|(exe, system)| (exe.as_str(), *system));
+        let r = Resolved::from_commit_with(c, &exe, resolved, before, &self.table);
         self.check_journald(r.pid);
         self.table.record_context(r.pid, r.detail.clone(), now_ms);
         let decisions = self.rules.decide(&r, &self.policy, now_ms);
@@ -1668,7 +1676,7 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
             unit: "session-2.scope".to_string(),
             system_unit: true,
             cgroup_id: 77,
-            kthread: false,
+            ..Proc::default()
         }
     }
 

@@ -107,7 +107,8 @@ impl Table {
     /// Build the table from a full `/proc` scan (spec §4: at start).
     pub fn seed(&mut self, src: &dyn ProcSource) {
         for pid in src.pids() {
-            if let Some(p) = src.read(pid) {
+            if let Some(mut p) = src.read(pid) {
+                p.system = src.runs_usr(pid);
                 self.insert(p);
             }
         }
@@ -206,8 +207,9 @@ impl Table {
     /// keeps what its fork recorded, and one never seen takes the record's
     /// parent, so even a short-lived program is in the table. `exe` (the
     /// kernel's path, canonicalised; `None` for a memfd or deleted image, or
-    /// a relative path) and `argv` come from the record and win over
-    /// `/proc`, which may be stale or empty by now.
+    /// a relative path), with whether it is a file of the generation's
+    /// `/usr` (`resolve::is_system`), and `argv` come from the record and win
+    /// over `/proc`, which may be stale or empty by now.
     ///
     /// The parent stays the one the table recorded while the table still
     /// holds it, alive or a tombstone (code scanning alert #77). Once the
@@ -232,7 +234,7 @@ impl Table {
         pid: u32,
         ppid: u32,
         src: &dyn ProcSource,
-        exe: Option<&str>,
+        exe: Option<(&str, bool)>,
         argv: &str,
         ts_ns: u64,
     ) -> bool {
@@ -257,8 +259,11 @@ impl Table {
         // user-mode helper forked from a kworker kept its flag in the copy
         // (code scanning alert #94).
         p.kthread = false;
-        if let Some(exe) = exe {
+        // Whose an image is, only its record says: without one, not known.
+        p.system = false;
+        if let Some((exe, system)) = exe {
             p.exe = exe.to_string();
+            p.system = system;
         }
         if !argv.is_empty() {
             p.argv = argv.to_string();
@@ -530,7 +535,7 @@ mod tests {
             unit: "session-2.scope".to_string(),
             system_unit: true,
             cgroup_id: 77,
-            kthread: false,
+            ..Proc::default()
         }
     }
 
@@ -549,6 +554,28 @@ mod tests {
         let (t, _) = seeded();
         assert_eq!(t.len(), 3);
         assert_eq!(t.get(200).unwrap().exe, "/usr/bin/bash");
+    }
+
+    /// Spec 2026-12-23 §3.4: whose an image is follows it: from `/proc` at the start, through
+    /// a fork, and from the record at a commit.
+    #[test]
+    fn whose_program_a_process_runs_follows_the_image() {
+        let (_, mut src) = seeded();
+        src.usr.insert(200);
+        let mut t = Table::default();
+        t.seed(&src);
+        let system = |t: &Table, pid: u32| t.get(pid).unwrap().system;
+        assert!(system(&t, 200) && !system(&t, 100), "as /proc says");
+        t.on_fork_at(200, 300, 1);
+        assert!(system(&t, 300), "a copy runs its parent's image");
+        t.on_commit(300, 200, &src, Some(("/home/u/x", false)), "", 2);
+        assert!(!system(&t, 300));
+        t.on_fork_at(300, 301, 3);
+        assert!(!system(&t, 301));
+        t.on_commit(301, 300, &src, Some(("/usr/bin/id", true)), "", 4);
+        assert!(system(&t, 301));
+        t.on_commit(301, 300, &src, None, "", 5);
+        assert!(!system(&t, 301), "an image nobody could name is not known");
     }
 
     #[test]
@@ -590,7 +617,14 @@ mod tests {
     #[test]
     fn the_commit_events_image_and_argv_win_over_proc() {
         let (mut t, src) = seeded();
-        t.on_commit(200, 100, &src, Some("/usr/bin/true"), "/usr/bin/true x", 0);
+        t.on_commit(
+            200,
+            100,
+            &src,
+            Some(("/usr/bin/true", true)),
+            "/usr/bin/true x",
+            0,
+        );
         let p = t.get(200).unwrap();
         assert_eq!(p.exe, "/usr/bin/true");
         assert_eq!(p.argv, "/usr/bin/true x");
@@ -600,7 +634,14 @@ mod tests {
     fn a_process_gone_from_proc_keeps_its_fork_entry() {
         let (mut t, src) = seeded();
         t.on_fork(200, 201); // 201 has no /proc entry
-        t.on_commit(201, 200, &src, Some("/usr/bin/true"), "/usr/bin/true", 0);
+        t.on_commit(
+            201,
+            200,
+            &src,
+            Some(("/usr/bin/true", true)),
+            "/usr/bin/true",
+            0,
+        );
         let p = t.get(201).unwrap();
         assert_eq!(p.ppid, 200);
         assert_eq!(p.exe, "/usr/bin/true");
@@ -609,7 +650,7 @@ mod tests {
     #[test]
     fn a_commit_of_an_unknown_pid_takes_the_events_parent() {
         let (mut t, src) = seeded();
-        t.on_commit(4242, 200, &src, Some("/usr/bin/true"), "", 0);
+        t.on_commit(4242, 200, &src, Some(("/usr/bin/true", true)), "", 0);
         assert_eq!(t.get(4242).unwrap().ppid, 200);
     }
 
@@ -620,13 +661,13 @@ mod tests {
         let (mut t, src) = seeded();
         t.on_fork_at(200, 300, 10);
         t.on_exit_at(300, 30);
-        assert!(t.on_commit(300, 200, &src, Some("/usr/bin/true"), "", 20));
+        assert!(t.on_commit(300, 200, &src, Some(("/usr/bin/true", true)), "", 20));
         t.retire(300);
         assert!(t.get_any(300).is_none(), "no entry is left behind");
         // A new process given the pid is not the one that exited: its
         // commit is stamped after the exit.
         t.on_fork_at(200, 300, 40);
-        assert!(!t.on_commit(300, 200, &src, Some("/usr/bin/true"), "", 50));
+        assert!(!t.on_commit(300, 200, &src, Some(("/usr/bin/true", true)), "", 50));
         assert_eq!(t.get(300).unwrap().exe, "/usr/bin/true");
         t.check();
     }
@@ -649,7 +690,14 @@ mod tests {
     #[test]
     fn a_late_fork_keeps_the_commit_that_overtook_it() {
         let (mut t, src) = seeded();
-        assert!(!t.on_commit(300, 200, &src, Some("/usr/bin/true"), "/usr/bin/true x", 20));
+        assert!(!t.on_commit(
+            300,
+            200,
+            &src,
+            Some(("/usr/bin/true", true)),
+            "/usr/bin/true x",
+            20
+        ));
         t.on_fork_at(200, 300, 10);
         let p = t.get(300).unwrap();
         assert_eq!(p.exe, "/usr/bin/true", "the commit's image stays");
@@ -663,7 +711,7 @@ mod tests {
     #[test]
     fn an_exit_drops_what_the_pids_commit_noted() {
         let (mut t, src) = seeded();
-        t.on_commit(300, 200, &src, Some("/usr/bin/true"), "", 20);
+        t.on_commit(300, 200, &src, Some(("/usr/bin/true", true)), "", 20);
         t.on_exit_at(300, 30);
         assert!(t.get_any(300).is_none());
         // The entry and its commit's stamp go together: a fork of the pid,
@@ -781,7 +829,7 @@ mod tests {
         t.on_fork(200, 201);
         t.on_exit(200);
         src.add(p(201, 1, "/usr/bin/curl"));
-        t.on_commit(201, 1, &src, Some("/usr/bin/curl"), "", 0);
+        t.on_commit(201, 1, &src, Some(("/usr/bin/curl", true)), "", 0);
         let me = t.get(201).unwrap();
         assert_eq!(me.exe, "/usr/bin/curl", "the exec is taken in");
         assert_eq!(me.ppid, 200, "the parent is the one that forked it");
@@ -949,7 +997,7 @@ mod tests {
         assert!(t.ancestors(orphan(0)).is_empty());
         // ...nor the reaper an exec finds in /proc (code scanning alert #77).
         src.add(p(orphan(0), 1, "/usr/bin/true"));
-        t.on_commit(orphan(0), 1, &src, Some("/usr/bin/true"), "", 0);
+        t.on_commit(orphan(0), 1, &src, Some(("/usr/bin/true", true)), "", 0);
         assert_eq!(t.get(orphan(0)).unwrap().ppid, UNKNOWN_PARENT);
         assert!(t.ancestors(orphan(0)).is_empty());
         t.check();
@@ -963,7 +1011,7 @@ mod tests {
         t.on_fork(tip, 9000);
         t.on_exit(tip);
         src.add(p(9000, 1, "/usr/bin/curl"));
-        t.on_commit(9000, 1, &src, Some("/usr/bin/curl"), "", 0);
+        t.on_commit(9000, 1, &src, Some(("/usr/bin/curl", true)), "", 0);
         assert_eq!(t.get(9000).unwrap().ppid, tip);
         let pids: Vec<u32> = t.ancestors(9000).iter().map(|a| a.pid).collect();
         let want: Vec<u32> = (tip + 1 - MAX_ANCESTORS as u32..=tip).rev().collect();

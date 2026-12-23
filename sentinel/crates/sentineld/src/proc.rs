@@ -20,6 +20,10 @@ pub struct Proc {
     /// `exe` (code scanning alert #94): a user process's `exe` can read
     /// empty too.
     pub kthread: bool,
+    /// `exe` is a file of the generation's verified `/usr` (spec 2026-12-23
+    /// §3.4). Follows the image: [`ProcSource::runs_usr`] at the start, a
+    /// fork's parent, an exec's record. `false` when not known.
+    pub system: bool,
 }
 
 /// `PF_KTHREAD` (`include/linux/sched.h`): the task is a kernel thread.
@@ -37,6 +41,12 @@ pub trait ProcSource: Send {
     /// rounded down to a clock tick; `None` when that cannot be read (gone).
     fn start_boot_ns(&self, _pid: u32) -> Option<u64> {
         None
+    }
+    /// Does the live process `pid` run a file of the generation's `/usr`
+    /// (spec 2026-12-23 §3.4)? For the processes older than the daemon: a
+    /// later one's exec record says it.
+    fn runs_usr(&self, _pid: u32) -> bool {
+        false
     }
     /// The canonical form of an absolute path (symlinks and `..` resolved),
     /// or `None` if it cannot be resolved (gone, unreadable). Exec rules
@@ -239,6 +249,11 @@ pub fn ld_outside_usr(env: &[u8]) -> bool {
 /// file handle (`fileid::own_name`); failing both, the name shown, which a
 /// caller that checks the image's identity refuses.
 pub fn exe_name(pid: u32) -> Option<String> {
+    vouched_exe_name(pid).map(|(name, _)| name)
+}
+
+/// [`exe_name`], and whether the name is the image's here (not only shown).
+fn vouched_exe_name(pid: u32) -> Option<(String, bool)> {
     use sentinel_sys::fileid;
     use std::os::fd::AsFd;
     let (link, shown) = exe_link_of(pid)?;
@@ -257,7 +272,21 @@ pub fn exe_name(pid: u32) -> Option<String> {
                     .and_then(|p| vouched(&p))
             })
         });
-    Some(named.unwrap_or(shown).to_string_lossy().into_owned())
+    let vouched = named.is_some();
+    let name = named.unwrap_or(shown).to_string_lossy().into_owned();
+    Some((name, vouched))
+}
+
+/// The filesystem `/usr` is on, read once: the booted generation's does not
+/// change while it runs.
+fn usr_fs() -> Option<sentinel_common::wire::FsId> {
+    static USR: std::sync::OnceLock<Option<sentinel_common::wire::FsId>> =
+        std::sync::OnceLock::new();
+    *USR.get_or_init(|| {
+        sentinel_sys::fileid::of_path(std::path::Path::new("/usr"))
+            .ok()
+            .map(|id| id.fs())
+    })
 }
 
 /// The `exe` link of `pid` that reads, and what it shows. Once the thread
@@ -376,6 +405,15 @@ impl ProcSource for RealProc {
                 .ok()
                 .and_then(|s| flags_from_stat(&s))
                 .is_some_and(|f| f & PF_KTHREAD != 0),
+            system: false,
+        })
+    }
+
+    fn runs_usr(&self, pid: u32) -> bool {
+        // The name is the image's own here, under `/usr`, and on `/usr`'s
+        // filesystem: something mounted below `/usr` is not the generation's.
+        vouched_exe_name(pid).is_some_and(|(exe, vouched)| {
+            vouched && exe.starts_with("/usr/") && usr_fs().is_some_and(|fs| self.is_on(&exe, &fs))
         })
     }
 
@@ -440,6 +478,8 @@ pub struct FakeProc {
     pub files: HashMap<String, sentinel_common::wire::FileId>,
     /// pid -> when it started, for `start_boot_ns`.
     pub starts: HashMap<u32, u64>,
+    /// The pids that run a file of `/usr`, for `runs_usr`.
+    pub usr: std::collections::HashSet<u32>,
 }
 
 impl FakeProc {
@@ -462,6 +502,9 @@ impl ProcSource for FakeProc {
     }
     fn exe_link(&self, pid: u32) -> Option<String> {
         self.exes.get(&pid).cloned()
+    }
+    fn runs_usr(&self, pid: u32) -> bool {
+        self.usr.contains(&pid)
     }
     fn is_file(&self, path: &str, id: &sentinel_common::wire::FileId) -> bool {
         self.files.get(path) == Some(id)
@@ -744,11 +787,34 @@ mod tests {
             unit: "session-2.scope".to_string(),
             system_unit: true,
             cgroup_id: 77,
-            kthread: false,
+            ..Proc::default()
         });
         assert_eq!(p.read(4242).unwrap().exe, "/usr/bin/bash");
         assert!(p.read(9999).is_none());
         assert_eq!(p.pids(), vec![4242]);
+    }
+
+    /// Spec 2026-12-23 §3.4, for a process older than the daemon.
+    #[test]
+    fn a_running_program_is_the_systems_by_its_file() {
+        let run = |path: &std::path::Path| {
+            let mut child = std::process::Command::new(path)
+                .arg("30")
+                .spawn()
+                .expect("the program starts");
+            // spawn returns once the exec happened, so /proc shows the new image.
+            let system = RealProc.runs_usr(child.id());
+            let _ = child.kill();
+            let _ = child.wait();
+            system
+        };
+        let sleep = std::fs::canonicalize("/usr/bin/sleep").expect("coreutils");
+        assert!(run(&sleep), "{}", sleep.display());
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join("sleep");
+        std::fs::copy(&sleep, &copy).unwrap();
+        assert!(!run(&copy), "a copy elsewhere, whatever its name");
+        assert!(!RealProc.runs_usr(u32::MAX), "no such process");
     }
 
     #[test]

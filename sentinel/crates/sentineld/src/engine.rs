@@ -822,7 +822,7 @@ match = { exe_deleted = true }
             unit: unit.to_string(),
             system_unit: true,
             cgroup_id: 77,
-            kthread: false,
+            ..Proc::default()
         }
     }
 

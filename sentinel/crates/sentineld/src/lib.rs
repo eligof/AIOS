@@ -30,6 +30,7 @@ pub mod lockdown;
 pub mod pinwatch;
 pub mod plan;
 pub mod proc;
+pub mod repeats;
 pub mod report;
 pub mod resolve;
 pub mod rundir;

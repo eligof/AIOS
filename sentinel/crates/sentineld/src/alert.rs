@@ -63,6 +63,13 @@ pub struct Alert {
     /// action failure, a sensor overflow, a configuration change.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub message: String,
+    /// The id of the first alert that said what this one says again
+    /// (`crate::repeats`). Empty on a first.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub repeat_of: String,
+    /// Which of them this is, 2 for the second. 0 on a first.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub repeat: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process: Option<ProcRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

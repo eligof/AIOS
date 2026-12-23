@@ -102,8 +102,9 @@ alert is a first.
 - An alert that names no process, `sensor-overflow` aside: a configuration change, a tampered bpffs,
   a DNS tunnel. None of them was seen to repeat, and most of them must be read one by one.
 
-`braked` alerts, which the brake turns freezes into, can repeat: without that, a loop of them would
-fill the log.
+Every other outcome can repeat. That includes `braked`, which the brake turns freezes into, and what a
+rule on trial would have done: nothing else bounds their number, and a loop of them would fill the
+log.
 
 ### 3.4 In the daemon
 

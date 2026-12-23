@@ -21,6 +21,7 @@ pub mod context;
 pub mod daemon;
 pub mod dns;
 pub mod engine;
+pub mod errands;
 pub mod handover;
 pub mod heartbeat;
 pub mod kernel;
@@ -177,6 +178,7 @@ fn fork_of(ev: &sentinel_common::wire::RawEvent) -> Option<action::Fork> {
         parent: ev.hdr.pid,
         child: p.child_pid,
         ts_ns: ev.hdr.ts_ns,
+        cgroup_id: ev.hdr.cgroup_id,
     })
 }
 
@@ -263,6 +265,10 @@ fn next_commit(
     }
 }
 
+/// How often lost records are looked for while the rings never run empty: a
+/// flood is when they are lost.
+const CHECK_DROPS_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Drain the `EVENTS` ring until `stop`. Blocks in `poll` on the ring fd, so
 /// an idle daemon costs nothing (spec §13: under 1 % of one core). `commits`
 /// is the exec-commit ring (S5 §3.2), polled with `ring`; the two are merged
@@ -297,6 +303,7 @@ pub fn drain(
         || commits.as_deref_mut().and_then(next_commit),
     ));
     let mut quiet_rounds = 0u32;
+    let mut checked = std::time::Instant::now();
     while !stop.load(Ordering::Relaxed) {
         wedge_if(wedge_on.as_deref());
         let mut pfd = [
@@ -330,6 +337,10 @@ pub fn drain(
                     threads::fatal(POISONED);
                 };
                 let t0 = std::time::Instant::now();
+                if checked.elapsed() >= CHECK_DROPS_EVERY {
+                    checked = t0;
+                    d.check_drops(k.as_mut());
+                }
                 // An action looks at the forks queued behind its record
                 // (code scanning alert #81); `next_record` hands them out
                 // after.
@@ -347,9 +358,10 @@ pub fn drain(
             more = n > 0;
         }
         quiet_rounds += 1;
-        // Roughly every 4 s of polling, or sooner under load.
+        // Roughly every 4 s of polling.
         if quiet_rounds >= 16 {
             quiet_rounds = 0;
+            checked = std::time::Instant::now();
             handover.yield_to_waiters();
             let (Ok(mut d), Ok(mut k)) = (daemon.lock(), kernel.lock()) else {
                 threads::fatal(POISONED);
@@ -504,6 +516,7 @@ mod tests {
         let mut e = event_at(ts_ns);
         e.hdr.kind = sentinel_common::event::EventKind::Fork as u8;
         e.hdr.pid = parent;
+        e.hdr.cgroup_id = 77;
         e.payload = sentinel_common::wire::EventPayload {
             proc_: sentinel_common::wire::ProcPayload {
                 child_pid: child,
@@ -568,12 +581,14 @@ mod tests {
                 action::Fork {
                     parent: 200,
                     child: 300,
-                    ts_ns: 2
+                    ts_ns: 2,
+                    cgroup_id: 77
                 },
                 action::Fork {
                     parent: 300,
                     child: 301,
-                    ts_ns: 5
+                    ts_ns: 5,
+                    cgroup_id: 77
                 },
             ]
         );

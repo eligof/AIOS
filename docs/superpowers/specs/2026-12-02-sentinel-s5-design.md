@@ -193,7 +193,8 @@ writes systemd's realize and daemon-reload make (limits, `cgroup.procs`), not
 lands in the destination, not the daemon's cgroup, so a migration guard judges the move
 itself: `cgroup_procs_write_start` (fexit) names the task, and the write check without an
 open (`inode_permission`) is refused for a move of any of the daemon's tasks, PID 1
-included. Child cgroups and `CLONE_INTO_CGROUP` into the daemon's cgroup are refused. A
+included -- and, with the guard off too, for a move of a quarantined process (core spec
+§6). Child cgroups and `CLONE_INTO_CGROUP` into the daemon's cgroup are refused. A
 cgroup v1 hierarchy cannot be mounted while the guard is up: its writes pass no hook; a
 move into one mounted earlier is reported (`cgroup-v1`). The daemon's scheduling (policy,
 affinity, nice, I/O priority, `/proc` `autogroup` and `timerslack_ns`) and its rlimits are
@@ -909,7 +910,11 @@ A write-open of an existing, cached name goes from `lookup_fast_for_open` straig
 `do_open` and meets the mount only in `vfs_open` → `do_dentry_open`, whose `-EROFS` the
 `vfs_open` fexit reports with `path->mnt`, still held. A write-open of an uncached name is
 refused by both; the daemon takes a thread's second record for the same mount root within
-1 ms as the same refusal: one `persistence-write` per refused write. `HOME_BINDS`
+1 ms as the same refusal: one `persistence-write` per refused write. Since Linux 7.4
+`do_open` calls `vfs_open_consume` instead, which gives the path away before it asks the
+mount. `vfs_open` is still there, so nothing failed, and no write to an existing file was
+reported (2026-12-23). There an fentry stands in for the fexit: a file opened for writing on
+a read-only mount is about to be refused. `HOME_BINDS`
 (64 entries) holds the `FileId` of each `--home-binds` target that is a mount root now
 (`fileid::bind_root`: `statx` with `AT_SYMLINK_NOFOLLOW`, so the bind in place, never what
 a planted symlink names) -- the bind's source, which `vfsmount.mnt_root` names in every
@@ -1184,8 +1189,8 @@ outside shutdown. A gauntlet row asserts it.
   printed; a would-deny row asserts the marker printed; a freeze row asserts
   `cgroup.freeze` reads 1, then `release` thaws and `kill` empties it.
 - **Global invariants after every row** (until the SysRq row): `NRestarts=0`, the
-  daemon's MainPID and start time unchanged, and no `unclean-restart`, `sensor-overflow`
-  or `lockdown-gap` alert since the gauntlet started.
+  daemon's MainPID and start time unchanged, and no `unclean-restart`, `sensor-overflow`,
+  `kept-waiting` or `lockdown-gap` alert since the gauntlet started.
 - **Lockdown probes** exec a `/usr` binary from a writable path's copy and connect to the
   host, each with a positive control before the lockdown and an exact errno after.
 - **Failure dump.** `sentinel alerts --json`, `sentinel status` and the journal since the
@@ -1276,7 +1281,7 @@ system, which the VM suite could not see, and what their fixes leave open.
   `/run` was refused. Outside a lockdown the same service shape matches `exec-tmp` from its
   `/tmp` and raises nothing from `/usr`.
 - **The global invariants** (`NRestarts=0`, the same `MainPID` and start time, no
-  `unclean-restart`, `sensor-overflow` or `lockdown-gap`) are checked in every row's
+  `unclean-restart`, `sensor-overflow`, `kept-waiting` or `lockdown-gap`) are checked in every row's
   teardown until the SysRq row; a breach fails that row once. The quiet start sets them and
   starts the beacon before it reports the boot's alerts, so a loud boot fails that row
   alone.

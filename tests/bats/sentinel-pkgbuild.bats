@@ -152,6 +152,14 @@ stop_lines() {
     grep -Eqx 'OOMScoreAdjust=-1000' "$UNIT"
 }
 
+@test "aios-sentinel.service is started again however often it dies" {
+    # By default systemd gives up after five deaths in ten seconds, and the
+    # kernel side stays locked down until a reboot. The setting counts only in
+    # [Unit]: systemd ignores it in [Service].
+    grep -Eqx 'Restart=always' "$UNIT"
+    sed -n '/^\[Unit\]$/,/^\[Service\]$/p' "$UNIT" | grep -Eqx 'StartLimitIntervalSec=0'
+}
+
 @test "aios-sentinel.service starts after the ld.so.cache rebuild it would refuse" {
     grep -Eq '^After=.*\bldconfig\.service\b' "$UNIT"
 }

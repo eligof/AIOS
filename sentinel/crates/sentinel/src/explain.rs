@@ -618,6 +618,7 @@ fn guard_words(r: GuardReason) -> &'static str {
         GuardReason::CgroupV1 => "moved Sentinel to where it can be frozen unseen",
         GuardReason::CgroupV1Mount => "tried to set up a way to freeze Sentinel unseen",
         GuardReason::BpfProbe => "tested which kernel programs it may load",
+        GuardReason::Quarantine => "tried to move a frozen program out of its quarantine",
     }
 }
 

@@ -132,7 +132,10 @@ fn escaped(c: char) -> String {
         ' ' => HARD_SPACE.to_string(),
         '!'..='~' => c.to_string(),
         c if readable(c) => c.to_string(),
-        c => format!("\\u{{{:x}}}", c as u32),
+        c => match sentinel_common::stand_in::byte(c) {
+            Some(byte) => format!("\\x{byte:02x}"),
+            None => format!("\\u{{{:x}}}", c as u32),
+        },
     }
 }
 
@@ -259,6 +262,9 @@ mod tests {
                 r#""x\u{201d} \u{2028}\u{3000}""#,
             ),
             ("/home/u/é-ж", "\"/home/u/é-ж\""),
+            // A byte that is no text, and one spelled out.
+            ("/x\u{10f7ff}", r#""/x\xff""#),
+            (r"/x\xff", r#""/x\\xff""#),
             ("", r#""""#),
         ] {
             assert_eq!(W.quoted(text).replace(HARD_SPACE, " "), want);

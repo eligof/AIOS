@@ -74,6 +74,7 @@ unsafe extern "C" {
     fn shim_exec_info(bprm: *const c_void, out: *mut ExecInfo) -> i32;
     fn shim_file_fs(file: *const c_void, fs: *mut FsId, mnt_id: *mut u32) -> i32;
     fn shim_file_dev(file: *const c_void, out: *mut FileDev) -> i32;
+    fn shim_refuses_write(path: *const c_void, file: *const c_void) -> i32;
     fn shim_path_parts(
         path: *const c_void,
         mnt: *mut *const c_void,
@@ -95,6 +96,7 @@ unsafe extern "C" {
     fn shim_bpf_prog_type(attr: *const c_void, out: *mut u32) -> i32;
     fn shim_task_tgid(task: *const c_void, out: *mut u32) -> i32;
     fn shim_task_cgroup_id(task: *const c_void, out: *mut u64) -> i32;
+    fn shim_live_cgroup_id(task: *const c_void, out: *mut u64) -> i32;
     fn shim_task_exit_code(task: *const c_void, out: *mut i32) -> i32;
     fn shim_task_is_leader(task: *const c_void) -> i32;
     fn shim_task_group_dead(task: *const c_void) -> i32;
@@ -156,10 +158,15 @@ pub unsafe fn task_core(task: *const c_void) -> Option<TaskCore> {
     }
 }
 
-/// The cgroup v2 id of `task`.
-pub unsafe fn task_cgroup_id(task: *const c_void) -> Option<u64> {
+/// The cgroup v2 id of what runs of `task`'s process: `Ok(None)` when all of
+/// it has exited, an error when that cannot be told.
+pub unsafe fn live_cgroup_id(task: *const c_void) -> Result<Option<u64>, ()> {
     let mut id = 0u64;
-    (shim_task_cgroup_id(task, &mut id) == 0).then_some(id)
+    match shim_live_cgroup_id(task, &mut id) {
+        0 => Ok(Some(id)),
+        1 => Ok(None),
+        _ => Err(()),
+    }
 }
 
 /// Exec-file facts of a `linux_binprm*`.
@@ -278,6 +285,12 @@ pub unsafe fn path_parts(path: *const c_void) -> Option<(*const c_void, *const c
     } else {
         None
     }
+}
+
+/// Whether the mount of a `struct path*` refuses to have its file opened for
+/// writing, as a `struct file*` asks.
+pub unsafe fn refuses_write(path: *const c_void, file: *const c_void) -> bool {
+    shim_refuses_write(path, file) == 1
 }
 
 /// `(f_path.mnt, f_path.dentry, f_mode)` of a `struct file*`.

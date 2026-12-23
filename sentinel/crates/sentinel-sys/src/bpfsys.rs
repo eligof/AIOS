@@ -55,12 +55,22 @@ pub fn pidfd_open(pid: u32) -> io::Result<OwnedFd> {
 /// Whether the process of `pidfd` still holds its pid: it runs, or it exited
 /// and nobody has reaped it.
 pub fn pidfd_exists(pidfd: &OwnedFd) -> io::Result<bool> {
-    // SAFETY: signal 0 sends nothing; a null siginfo is allowed.
+    // Signal 0 sends nothing.
+    pidfd_signal(pidfd, 0)
+}
+
+/// Kill the process of `pidfd`; `false` when it is gone.
+pub fn pidfd_kill(pidfd: &OwnedFd) -> io::Result<bool> {
+    pidfd_signal(pidfd, libc::SIGKILL)
+}
+
+fn pidfd_signal(pidfd: &OwnedFd, signal: libc::c_int) -> io::Result<bool> {
+    // SAFETY: a live fd; a null siginfo is allowed.
     let rc = unsafe {
         libc::syscall(
             libc::SYS_pidfd_send_signal,
             pidfd.as_raw_fd(),
-            0,
+            signal,
             std::ptr::null::<libc::siginfo_t>(),
             0,
         )

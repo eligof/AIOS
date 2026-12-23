@@ -469,6 +469,17 @@ fn builtin(b: Builtin) -> Guide {
             act: "If not, look at the other alerts from that time.",
             commands: &["sentinel alerts --since 1h"],
         },
+        Builtin::KeptWaiting => Guide {
+            means: "A program can hold up the kernel when Sentinel asks about it. So many do \
+                    now that Sentinel cannot ask about others. It still sees what they do, but \
+                    a rule that goes by a program's name can miss one. An attacker can cause \
+                    this on purpose.",
+            check: "Does a network drive, or another folder that is not on this computer, hang? \
+                    Then the programs that use it hang as well.",
+            harmless: &[],
+            act: "If not, stop those programs: whoever started them wants something hidden.",
+            commands: &["sentinel alerts --since 1h"],
+        },
         Builtin::StormBrake => Guide {
             means: "Sentinel froze or killed so many programs within a minute that it stopped \
                     doing so by itself. New alerts are only reported for now.",

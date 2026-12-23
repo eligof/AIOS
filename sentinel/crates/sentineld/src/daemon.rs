@@ -52,6 +52,10 @@ pub struct Daemon {
     /// Exec records were lost, and `/proc` has not been asked since what the
     /// processes run.
     refresh_due: bool,
+    /// Since when programs keep the daemon waiting, and when `kept-waiting` was
+    /// last raised.
+    stuck_since_ns: Option<u64>,
+    kept_waiting_ns: Option<u64>,
     /// When it was last asked, `CLOCK_MONOTONIC` ns.
     refreshed_ns: Option<u64>,
     pub procs: Box<dyn ProcSource>,
@@ -124,6 +128,12 @@ pub enum RuleSource {
 /// exec records keep getting lost: it takes the daemon's lock.
 const REFRESH_EVERY_NS: u64 = 30_000_000_000;
 
+/// How long programs keep the daemon waiting before that is told -- on a
+/// computer that is short of memory everything takes long for a moment -- and
+/// how often, at most.
+const KEPT_WAITING_AFTER_NS: u64 = 10_000_000_000;
+const KEPT_WAITING_EVERY_NS: u64 = 600_000_000_000;
+
 /// How many alerts stay in memory for watchers.
 const RECENT_CAP: usize = 256;
 
@@ -188,6 +198,10 @@ pub fn guard_message(reason: GuardReason) -> &'static str {
             "refused: mounting a cgroup v1 hierarchy (its cgroup.procs writes pass no hook: a v1 \
              freezer would stop sentineld)"
         }
+        GuardReason::Quarantine => {
+            "refused: moving a quarantined process to another cgroup, where it would run again \
+             (systemd does that for a process's own user who asks it to)"
+        }
     }
 }
 
@@ -217,6 +231,8 @@ impl Daemon {
             repeats: crate::repeats::Repeats::default(),
             boot: String::new(),
             refresh_due: false,
+            stuck_since_ns: None,
+            kept_waiting_ns: None,
             refreshed_ns: None,
             procs,
             sink,
@@ -369,7 +385,7 @@ impl Daemon {
         // S5 §3.1: what the new rules' exe_on paths name, said once; S5
         // §3.3: the binds in place.
         if let Ok(mut k) = kernel.lock() {
-            self.check_exe_on(k.as_ref());
+            self.check_exe_on(k.as_mut());
             self.refresh_binds(k.as_mut());
         }
         if let Some(new) = new_config {
@@ -446,10 +462,12 @@ impl Daemon {
         });
     }
 
-    /// The start-up `/proc` scan (spec §4).
+    /// The start-up `/proc` scan (spec §4). What a program that took too long
+    /// to answer cost others is asked for again soon.
     pub fn seed_table(&mut self) {
         let src = &*self.procs;
         self.table.seed(src);
+        self.refresh_due = self.table.has_nameless();
     }
 
     /// The process an alert names. An exec's check record (S5 §3.2) judges
@@ -1042,12 +1060,10 @@ impl Daemon {
     }
 
     /// Look at what every `exe_on` path of the loaded rules names now (S5
-    /// §3.1). A path that newly names no filesystem root is a critical
-    /// `exe-on-not-root`: the planner leaves it out of the kernel tables,
-    /// so its rules cannot widen to the filesystem it sits on. True when
-    /// anything differs from the last look (a mount-table change swaps the
-    /// rules in again then).
-    pub fn check_exe_on(&mut self, k: &dyn Kernel) -> bool {
+    /// §3.1), after a load. A path that newly names no filesystem root is a
+    /// critical `exe-on-not-root`: the planner leaves it out of the kernel
+    /// tables, so its rules cannot widen to the filesystem it sits on.
+    pub fn check_exe_on(&mut self, k: &mut dyn Kernel) {
         self.look_at_exe_on(k, ExeOnLook::Load)
     }
 
@@ -1057,7 +1073,13 @@ impl Daemon {
     /// at every shutdown -- which is a low `exe-on-root-gone`; a path
     /// that is no root at a load, or never was one, is the critical
     /// `exe-on-not-root`. Either way its rules match nothing there.
-    fn look_at_exe_on(&mut self, k: &dyn Kernel, look: ExeOnLook) -> bool {
+    ///
+    /// When a path stands for something else in the tables in force, the same
+    /// rules are swapped in again, and the planner looks once more: a load
+    /// that could not tell what a path is must not leave its rules out for as
+    /// long as nothing is mounted. After a failed swap the next look tries
+    /// again.
+    fn look_at_exe_on(&mut self, k: &mut dyn Kernel, look: ExeOnLook) {
         use crate::plan::ExeOn;
         let now: std::collections::BTreeMap<String, ExeOn> = self
             .rules
@@ -1082,31 +1104,27 @@ impl Daemon {
                 self.raise_exe_on_not_root(&path, &rules, now_ms);
             }
         }
-        let changed = now != self.exe_on;
+        let differs = now.iter().any(|(p, r)| k.exe_on_in_force(p) != *r);
         self.exe_on = now;
-        changed
-    }
-
-    /// The mount table changed (S5 §3.1): re-resolve every `exe_on` path and
-    /// swap the same rules in again when one names something else -- the
-    /// planner re-resolves on the swap -- and re-check `/usr`. A failed
-    /// swap keeps the old tables and the old view, so the next change tries
-    /// again. Called by the pin watch, which wakes on every change of the
-    /// daemon's mount table and every 5 s.
-    pub fn filesystems_changed(&mut self, k: &mut dyn Kernel) {
-        let before = self.exe_on.clone();
-        if self.look_at_exe_on(&*k, ExeOnLook::MountChange) {
-            match k.swap_rules(&self.rules.tables) {
-                Ok(at) => {
-                    self.kernel_rules.loaded(at, &self.rules);
-                    eprintln!("sentineld: exe_on re-resolved after a mount change");
-                }
-                Err(e) => {
-                    self.exe_on = before;
-                    eprintln!("sentineld: exe_on re-resolve failed, the old tables stay: {e}");
-                }
+        if !differs {
+            return;
+        }
+        match k.swap_rules(&self.rules.tables) {
+            Ok(at) => {
+                self.kernel_rules.loaded(at, &self.rules);
+                eprintln!("sentineld: exe_on re-resolved: a path names something else now");
+            }
+            Err(e) => {
+                eprintln!("sentineld: exe_on re-resolve failed, the old tables stay: {e}");
             }
         }
+    }
+
+    /// The mount table changed (S5 §3.1): re-resolve every `exe_on` path, and
+    /// re-check `/usr`. Called by the pin watch, which wakes on every change of
+    /// the daemon's mount table and every 5 s.
+    pub fn filesystems_changed(&mut self, k: &mut dyn Kernel) {
+        self.look_at_exe_on(k, ExeOnLook::MountChange);
         match k.refresh_usr() {
             Ok(Some(why)) => {
                 let now = k.wall_ms();
@@ -1234,6 +1252,44 @@ impl Daemon {
             self.refresh_due = false;
             self.refreshed_ns = Some(now_ns);
         }
+        self.check_stuck(now_ns, k.wall_ms());
+    }
+
+    /// The high `kept-waiting` (spec §4): programs that never let go of what
+    /// the kernel needs to answer a question about them have taken every
+    /// thread that asks such questions. Nobody is asked now, and a rule that
+    /// goes by a name may miss a program that is no program of `/usr/bin`.
+    fn check_stuck(&mut self, now_ns: u64, now_ms: u64) {
+        let Some(pids) = self.procs.stuck() else {
+            self.stuck_since_ns = None;
+            return;
+        };
+        let since = *self.stuck_since_ns.get_or_insert(now_ns);
+        let told = |at: u64| now_ns.saturating_sub(at) < KEPT_WAITING_EVERY_NS;
+        if now_ns.saturating_sub(since) < KEPT_WAITING_AFTER_NS
+            || self.kept_waiting_ns.is_some_and(told)
+        {
+            return;
+        }
+        self.kept_waiting_ns = Some(now_ns);
+        let programs: Vec<serde_json::Value> = pids
+            .iter()
+            .map(|pid| {
+                let p = self.table.get_any(*pid);
+                let exe = p.map(|p| p.exe.as_str()).unwrap_or_default();
+                serde_json::json!({ "pid": pid, "exe": exe, "uid": p.map(|p| p.uid) })
+            })
+            .collect();
+        let list: Vec<String> = pids.iter().map(u32::to_string).collect();
+        let mut a = self.blank_alert(Builtin::KeptWaiting, "high", "alerted");
+        a.ts = format_ts(now_ms);
+        a.message = format!(
+            "programs keep Sentinel waiting when it asks what they are, so many that it can ask \
+             about no other: pid {}",
+            list.join(", ")
+        );
+        a.event = serde_json::json!({ "on": "sensor", "programs": programs });
+        self.raise(a);
     }
 
     fn raise_overflow(&mut self, ring: &str, what: &str, lost: u64, total: u64, now_ms: u64) {
@@ -1585,7 +1641,11 @@ impl Daemon {
         // this later: never a process of the event's tree left out. The
         // queued forks' stamps move the same way.
         let to_boot = k.boottime_ns().saturating_sub(k.monotonic_ns());
-        let born_by_ns = r.ts_ns.saturating_add(to_boot);
+        let on = action::Trigger {
+            pid: r.pid,
+            born_by_ns: r.ts_ns.saturating_add(to_boot),
+            cgroup_id: r.cgroup_id,
+        };
         let mut ahead_boot = || -> Vec<action::Fork> {
             ahead()
                 .into_iter()
@@ -1595,16 +1655,7 @@ impl Daemon {
                 })
                 .collect()
         };
-        match action::freeze_with(
-            k,
-            &self.table,
-            src,
-            id,
-            r.pid,
-            kill,
-            born_by_ns,
-            &mut ahead_boot,
-        ) {
+        match action::freeze_with(k, &self.table, src, id, on, kill, &mut ahead_boot) {
             Ok(q) => (
                 if kill {
                     Outcome::Killed
@@ -2986,9 +3037,10 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
 
     #[test]
     fn every_guard_reason_has_a_message() {
-        for v in 1..=18u8 {
+        for v in 1..=19u8 {
             assert!(!guard_message(GuardReason::from_u8(v).unwrap()).is_empty());
         }
+        assert!(guard_message(GuardReason::Quarantine).starts_with("refused: "));
         assert!(guard_message(GuardReason::CgroupV1Mount).starts_with("refused: "));
         // A refusal says so; what could not be refused does not.
         assert!(guard_message(GuardReason::Sched).starts_with("refused: "));
@@ -3588,6 +3640,7 @@ match = { dest = ["10.0.2.99/32"], port = [9] }
             parent: 200,
             child: 300,
             ts_ns: c.hdr.ts_ns + 1,
+            cgroup_id: 0,
         }];
         d.on_record_with(&crate::Record::Commit(c), k.as_mut(), &mut || {
             queued.clone()
@@ -3604,6 +3657,21 @@ match = { dest = ["10.0.2.99/32"], port = [9] }
         let q = d.quarantines.get(&hit.id).expect("registered");
         assert_eq!(q.pids, vec![300]);
         assert!(k.frozen.contains(&q.cgroup));
+    }
+
+    /// Nothing of the tree is there to be looked up: the record says where it was.
+    #[test]
+    fn a_freeze_holds_the_cgroup_the_record_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(dir.path());
+        k.pid_cgroups.clear();
+        k.cgroups.insert("/where/it/was".to_string(), 78);
+        let mut c = commit_event(200);
+        c.hdr.cgroup_id = 78;
+        d.on_commit(&c, k.as_mut());
+        let held = "cgroup_freeze /where/it/was on".to_string();
+        assert!(k.calls.contains(&held), "{:?}", k.calls);
+        assert_eq!(newest(&d, "reverse-shell").outcome, "failed", "all gone");
     }
 
     /// Code scanning alert #96: journald's pid is never acted on while the
@@ -3885,6 +3953,84 @@ match = { dest = ["10.0.2.99/32"], port = [9] }
         );
     }
 
+    /// Programs that hold up the kernel when it is asked about them can take every thread that
+    /// asks. That is told, and again after a while as long as it lasts.
+    #[test]
+    fn programs_that_keep_the_daemon_waiting_are_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(dir.path());
+        let told = |d: &Daemon| -> Vec<Alert> {
+            let all = d.store.read_all().unwrap();
+            all.into_iter()
+                .filter(|a| a.rule == "kept-waiting")
+                .collect()
+        };
+        d.check_drops(k.as_mut());
+        assert!(told(&d).is_empty());
+        d.procs = Box::new(FakeProc {
+            stuck: Some(vec![200, 4242]),
+            ..FakeProc::default()
+        });
+        d.check_drops(k.as_mut());
+        k.advance_ms(KEPT_WAITING_AFTER_NS / 1_000_000 - 1);
+        d.check_drops(k.as_mut());
+        assert!(told(&d).is_empty(), "it may be over in a moment");
+        for _ in 0..3 {
+            k.advance_ms(1);
+            d.check_drops(k.as_mut());
+        }
+        let all = told(&d);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].severity, "high");
+        assert!(all[0].message.ends_with("pid 200, 4242"), "{:?}", all[0]);
+        assert_eq!(
+            all[0].event["programs"],
+            serde_json::json!([
+                { "pid": 200, "exe": "/usr/bin/bash", "uid": 1000 },
+                { "pid": 4242, "exe": "", "uid": null },
+            ])
+        );
+        k.advance_ms(KEPT_WAITING_EVERY_NS / 1_000_000);
+        d.check_drops(k.as_mut());
+        assert_eq!(told(&d).len(), 2);
+        // It is over, and starts again.
+        d.procs = Box::new(FakeProc::default());
+        k.advance_ms(KEPT_WAITING_EVERY_NS / 1_000_000);
+        d.check_drops(k.as_mut());
+        d.procs = Box::new(FakeProc {
+            stuck: Some(vec![]),
+            ..FakeProc::default()
+        });
+        d.check_drops(k.as_mut());
+        assert_eq!(told(&d).len(), 2);
+    }
+
+    /// What could not be found out at the start is looked for again.
+    #[test]
+    fn a_program_without_a_name_is_looked_at_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(dir.path());
+        let with = |exe: &str| {
+            let mut src = FakeProc::default();
+            src.add(p(500, 1, ""));
+            if !exe.is_empty() {
+                src.exes.insert(500, exe.to_string());
+            }
+            Box::new(src)
+        };
+        d.procs = with("");
+        d.seed_table();
+        d.procs = with("/usr/bin/late");
+        d.check_drops(k.as_mut());
+        assert_eq!(d.table.get(500).unwrap().exe, "/usr/bin/late");
+        // With all of them known there is no need.
+        d.seed_table();
+        d.procs = with("/usr/bin/other");
+        k.advance_ms(REFRESH_EVERY_NS / 1_000_000);
+        d.check_drops(k.as_mut());
+        assert_eq!(d.table.get(500).unwrap().exe, "/usr/bin/late");
+    }
+
     #[test]
     fn a_ring_drop_raises_one_sensor_overflow_alert() {
         let dir = tempfile::tempdir().unwrap();
@@ -4061,15 +4207,11 @@ match = { exe_on = ["/home/x/dl", "/dev/shm"] }
     #[test]
     fn an_exe_on_path_that_is_no_filesystem_root_is_one_critical_alert() {
         let tmp = tempfile::tempdir().unwrap();
-        let (mut d, k) = dl_daemon(tmp.path());
-        assert!(
-            d.check_exe_on(k.as_ref()),
-            "the first look changes everything"
-        );
-        assert!(
-            !d.check_exe_on(k.as_ref()),
-            "the same answer again changes nothing"
-        );
+        let (mut d, mut k) = dl_daemon(tmp.path());
+        d.check_exe_on(k.as_mut());
+        assert_eq!(k.rule_swaps, 1, "nothing was in force");
+        d.check_exe_on(k.as_mut());
+        assert_eq!(k.rule_swaps, 1, "the same answer again changes nothing");
         let hits: Vec<_> = d
             .store
             .read_all()
@@ -4088,19 +4230,12 @@ match = { exe_on = ["/home/x/dl", "/dev/shm"] }
     fn a_path_that_becomes_a_root_and_stops_being_one_is_reported_again() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut d, mut k) = dl_daemon(tmp.path());
-        d.check_exe_on(k.as_ref());
-        k.exe_on.insert(
-            "/home/x/dl".to_string(),
-            crate::plan::ExeOn::Fs(sentinel_common::wire::FsId {
-                kind: sentinel_common::wire::FILE_ID_DEV,
-                dev: 11,
-                id: 11,
-            }),
-        );
-        assert!(d.check_exe_on(k.as_ref()));
+        d.check_exe_on(k.as_mut());
+        k.exe_on.insert("/home/x/dl".to_string(), shm(11));
+        d.check_exe_on(k.as_mut());
         k.exe_on
             .insert("/home/x/dl".to_string(), crate::plan::ExeOn::NotRoot);
-        assert!(d.check_exe_on(k.as_ref()));
+        d.check_exe_on(k.as_mut());
         let n = d
             .store
             .read_all()
@@ -4132,7 +4267,7 @@ match = { exe_on = ["/home/x/dl", "/dev/shm"] }
     fn a_mount_change_that_moves_an_exe_on_path_swaps_the_rules_in_again() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut d, mut k) = dl_daemon(tmp.path());
-        d.check_exe_on(k.as_ref()); // the start's look
+        d.check_exe_on(k.as_mut()); // the start's look
         let swaps = k.rule_swaps;
         d.filesystems_changed(k.as_mut());
         assert_eq!(k.rule_swaps, swaps, "nothing moved: no swap");
@@ -4148,11 +4283,30 @@ match = { exe_on = ["/home/x/dl", "/dev/shm"] }
         assert_eq!(k.rule_swaps, swaps + 1, "the planner re-resolves on a swap");
     }
 
+    /// The load could not tell what /dev/shm is, and the first look after it could. Nothing
+    /// changed after that, so no rule on /dev/shm was in force for the whole boot.
+    #[test]
+    fn a_look_that_differs_from_the_loads_swaps_the_rules_in_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = dl_daemon(tmp.path());
+        k.swap_rules(&d.rules.tables).unwrap();
+        k.exe_on_in_force
+            .insert("/dev/shm".to_string(), crate::plan::ExeOn::Missing);
+        let (swaps, known) = (k.rule_swaps, d.kernel_rules.len());
+        d.check_exe_on(k.as_mut());
+        assert_eq!(k.rule_swaps, swaps + 1);
+        assert_eq!(k.exe_on_in_force["/dev/shm"], shm(10));
+        assert_eq!(d.kernel_rules.len(), known + 1, "hits are read by them");
+        d.check_exe_on(k.as_mut());
+        d.filesystems_changed(k.as_mut());
+        assert_eq!(k.rule_swaps, swaps + 1);
+    }
+
     #[test]
     fn a_failed_re_resolve_is_tried_again_at_the_next_change() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut d, mut k) = dl_daemon(tmp.path());
-        d.check_exe_on(k.as_ref());
+        d.check_exe_on(k.as_mut());
         k.exe_on
             .insert("/dev/shm".to_string(), crate::plan::ExeOn::Missing);
         k.fail_all_prefixed = Some("swap_rules".to_string());
@@ -4432,7 +4586,7 @@ match = { managed_home = true }
         // Review F5: tmp.mount stops before the daemon at every shutdown.
         let tmp = tempfile::tempdir().unwrap();
         let (mut d, mut k) = dl_daemon(tmp.path());
-        d.check_exe_on(k.as_ref()); // the start: /home/x/dl is no root
+        d.check_exe_on(k.as_mut()); // the start: /home/x/dl is no root
         assert_eq!(count_rule(&d, "exe-on-not-root").len(), 1);
         k.exe_on
             .insert("/dev/shm".to_string(), crate::plan::ExeOn::NotRoot);
@@ -4468,7 +4622,7 @@ match = { managed_home = true }
         let (mut d, mut k) = dl_daemon(tmp.path());
         k.exe_on
             .insert("/dev/shm".to_string(), crate::plan::ExeOn::Missing);
-        d.check_exe_on(k.as_ref());
+        d.check_exe_on(k.as_mut());
         k.exe_on
             .insert("/dev/shm".to_string(), crate::plan::ExeOn::NotRoot);
         d.filesystems_changed(k.as_mut());

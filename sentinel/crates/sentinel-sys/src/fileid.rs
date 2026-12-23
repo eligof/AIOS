@@ -32,6 +32,10 @@ pub(crate) fn statx_at(
 ) -> io::Result<libc::statx> {
     // SAFETY: statx writes only into `sx`, a zeroed plain C struct.
     let mut sx: libc::statx = unsafe { std::mem::zeroed() };
+    // A file system over the network, or a user's own, is not asked but
+    // answers from what the kernel has of it: it may never answer. What this
+    // is for, a file's identity, does not change.
+    let flags = flags | libc::AT_STATX_DONT_SYNC;
     // SAFETY: `path` is NUL-terminated and outlives the call; `sx` is a valid out-pointer.
     let rc = unsafe { libc::statx(dirfd, path.as_ptr(), flags, mask, &mut sx) };
     if rc != 0 {
@@ -60,6 +64,47 @@ pub fn open_path(path: &Path) -> io::Result<OwnedFd> {
     Ok(f.into())
 }
 
+/// [`open_path`] for a path that a user may have a say in: `ELOOP` when it
+/// goes through a link of `/proc` that leads into a process (`/proc/<pid>/cwd`,
+/// `exe`, `fd/N`), as any symlink of a user's can. To follow one is to wait
+/// for as long as that process likes (`sentineld::errands`).
+pub fn open_named(path: &Path) -> io::Result<OwnedFd> {
+    open_by(path, libc::RESOLVE_NO_MAGICLINKS)
+}
+
+/// [`open_named`], answered at once: `EAGAIN` for a path with a part that the
+/// kernel does not have at hand, so that it would have to ask a disk, a server,
+/// or a process.
+pub fn open_at_once(path: &Path) -> io::Result<OwnedFd> {
+    open_by(path, libc::RESOLVE_NO_MAGICLINKS | libc::RESOLVE_CACHED)
+}
+
+fn open_by(path: &Path, resolve: u64) -> io::Result<OwnedFd> {
+    let path = cpath(path)?;
+    // SAFETY: a plain C struct; all-zero is a valid value.
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (libc::O_PATH | libc::O_CLOEXEC) as u64;
+    how.resolve = resolve;
+    // SAFETY: a C string and a struct of the size given, both live.
+    let raw = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            &how,
+            std::mem::size_of::<libc::open_how>(),
+        )
+    };
+    fd_of(raw as libc::c_int)
+}
+
+/// The canonical path of what `fd` refers to, as the kernel has it. In one
+/// step: `realpath` asks for each part of a path in turn, which takes seconds
+/// for one that a user made long and winding.
+pub fn path_of(fd: BorrowedFd<'_>) -> io::Result<std::path::PathBuf> {
+    std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+}
+
 /// The `FileId` of what `fd` refers to: what the kernel's `shim_file_id`
 /// computes from the same inode.
 ///
@@ -67,13 +112,19 @@ pub fn open_path(path: &Path) -> io::Result<OwnedFd> {
 /// the kernel's (S5 §1 spike row f), so identities of files that must match
 /// the kernel's must live on btrfs, tmpfs or another non-overlay fs.
 pub fn of_fd(fd: BorrowedFd<'_>) -> io::Result<FileId> {
-    let magic = fs_magic(fd)?;
     let sx = statx_at(
         fd.as_raw_fd(),
         c"",
         libc::AT_EMPTY_PATH,
         libc::STATX_INO | libc::STATX_SUBVOL,
     )?;
+    // Asked which file system it is, one over the network, or a user's own,
+    // asks its server, which may never answer. None of those has subvolumes.
+    let magic = if sx.stx_mask & libc::STATX_SUBVOL != 0 {
+        fs_magic(fd)?
+    } else {
+        0
+    };
     FileId::from_statx(
         magic,
         sx.stx_mask,
@@ -82,12 +133,7 @@ pub fn of_fd(fd: BorrowedFd<'_>) -> io::Result<FileId> {
         sx.stx_dev_minor,
         sx.stx_ino,
     )
-    .ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::Unsupported,
-            "statx reported no inode number, or no subvolume id for a btrfs file (kernel older than 6.10?)",
-        )
-    })
+    .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "statx reported no inode number"))
 }
 
 /// `statfs.f_type` of overlayfs.
@@ -97,7 +143,12 @@ const OVERLAYFS_SUPER_MAGIC: u64 = 0x794c_7630;
 /// of a regular file is not the one `statx` reports (S5 §1 spike row f): an
 /// executable there never earns its exec-time trust mark.
 pub fn on_overlayfs(path: &Path) -> io::Result<bool> {
-    Ok(fs_magic(open_path(path)?.as_fd())? == OVERLAYFS_SUPER_MAGIC)
+    is_overlayfs(open_path(path)?.as_fd())
+}
+
+/// [`on_overlayfs`], for an open file.
+pub fn is_overlayfs(fd: BorrowedFd<'_>) -> io::Result<bool> {
+    Ok(fs_magic(fd)? == OVERLAYFS_SUPER_MAGIC)
 }
 
 /// The `FileId` of `path`, following symlinks — so `/proc/self/exe` names
@@ -174,7 +225,7 @@ pub fn is_root_of_identity(
 /// kernel computes for every file below it, overlayfs included: `statx` of
 /// a directory reports the overlay superblock's device (§1 spike row f).
 pub fn fs_root(path: &Path) -> io::Result<Option<FsId>> {
-    let fd = open_path(path)?;
+    let fd = open_named(path)?;
     let magic = fs_magic(fd.as_fd())?;
     let sx = statx_at(
         fd.as_raw_fd(),
@@ -296,7 +347,7 @@ pub fn open_cgroup(root: &Path, id: u64) -> io::Result<OwnedFd> {
 /// any: the kernel tells none that is longer than a page.
 pub fn path_above(mut dir: OwnedFd) -> io::Result<std::path::PathBuf> {
     loop {
-        match std::fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd())) {
+        match path_of(dir.as_fd()) {
             Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => {}
             r => return r,
         }
@@ -376,13 +427,11 @@ pub fn own_name(fd: BorrowedFd<'_>) -> io::Result<Option<std::path::PathBuf>> {
         }
         // SAFETY: `raw` is a fresh fd nothing else owns.
         let f = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw) };
-        let Ok(p) = std::fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())) else {
+        let Ok(p) = path_of(f.as_fd()) else {
             continue;
         };
-        if let Ok(c) = std::fs::canonicalize(&p) {
-            if same_file(fd, &c) {
-                return Ok(Some(c));
-            }
+        if same_file(fd, &p) {
+            return Ok(Some(p));
         }
     }
     Ok(None)
@@ -394,10 +443,15 @@ pub fn own_name(fd: BorrowedFd<'_>) -> io::Result<Option<std::path::PathBuf>> {
 /// refusing mount's root in every namespace's copy. `Ok(None)` when it is
 /// no mount root: not mounted (yet), or a planted symlink.
 pub fn bind_root(path: &Path) -> io::Result<Option<FileId>> {
-    let c = cpath(path)?;
+    let name = |p: Option<&std::ffi::OsStr>| p.map(|n| cpath(Path::new(n)));
+    let (Some(dir), Some(name)) = (path.parent(), name(path.file_name())) else {
+        return Ok(None);
+    };
+    // The folders on the way are a user's.
+    let dir = open_named(dir)?;
     let sx = statx_at(
-        libc::AT_FDCWD,
-        &c,
+        dir.as_raw_fd(),
+        &name?,
         libc::AT_SYMLINK_NOFOLLOW,
         libc::STATX_INO,
     )?;
@@ -406,7 +460,7 @@ pub fn bind_root(path: &Path) -> io::Result<Option<FileId>> {
         return Ok(None);
     }
     // A mount root is never a symlink: following it opens the same inode.
-    of_path(path).map(Some)
+    of_fd(open_named(path)?.as_fd()).map(Some)
 }
 
 #[cfg(test)]
@@ -417,6 +471,22 @@ mod tests {
 
     fn on_btrfs(p: &Path) -> bool {
         fs_magic(open_path(p).unwrap().as_fd()).unwrap() == BTRFS_SUPER_MAGIC
+    }
+
+    /// What is on the way decides who has to answer: for a link of `/proc` into a process, that
+    /// process.
+    #[test]
+    fn a_path_that_a_process_answers_for_is_not_followed() {
+        let errno = |r: io::Result<OwnedFd>| r.err().and_then(|e| e.raw_os_error());
+        let link = Path::new("/proc/self/exe");
+        assert_eq!(errno(open_at_once(link)), Some(libc::EAGAIN));
+        assert_eq!(errno(open_named(link)), Some(libc::ELOOP));
+        let me = path_of(open_path(link).unwrap().as_fd()).unwrap();
+        assert_eq!(me, std::env::current_exe().unwrap());
+        for open in [open_at_once, open_named, open_path] {
+            assert_eq!(path_of(open(&me).unwrap().as_fd()).unwrap(), me);
+            assert_eq!(errno(open(Path::new("/nonexistent"))), Some(libc::ENOENT));
+        }
     }
 
     #[test]

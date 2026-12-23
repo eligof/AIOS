@@ -20,7 +20,7 @@ pub enum Sigterm {
     Ignored,
 }
 
-/// `cgroup.kill` every `q-*` cgroup directly under `slice`, read from the
+/// Kill what is in every `q-*` cgroup directly under `slice`, read from the
 /// filesystem rather than the daemon's registry: no lock is taken, so a
 /// daemon wedged holding its own lock still clears the way. Returns one
 /// line per failure.
@@ -37,9 +37,9 @@ pub fn kill_quarantines(slice: &Path) -> Vec<String> {
         if !is_dir || !name.to_str().is_some_and(|n| n.starts_with("q-")) {
             continue;
         }
-        let kill = e.path().join("cgroup.kill");
-        if let Err(err) = std::fs::write(&kill, "1") {
-            failed.push(format!("{}: {err}", kill.display()));
+        let path = e.path();
+        if let Err(err) = crate::loader::kill_all_in(&path.to_string_lossy()) {
+            failed.push(format!("{}: {err}", path.join("cgroup.kill").display()));
         }
     }
     failed

@@ -388,7 +388,8 @@ class Gauntlet:
             assert res.rc == 0, f"systemd does not move the user's own process:\n{res.output}"
             assert self.shell.check(f"cat /proc/{own}/cgroup").endswith(group)
             res = attach(q.pid)
-            assert res.rc != 0 and "Operation not permitted" in res.output, res.output
+            # What sd-bus makes of the kernel's EPERM.
+            assert res.rc != 0 and "Access denied" in res.output, res.output
             self.assert_frozen(q, service=False)
             refused = Expect("self-guard", "denied", {"guard": "quarantine"}, lambda a: a["process"]["pid"] == 1)
             self.watch.wait(row, [refused])

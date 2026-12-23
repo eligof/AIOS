@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::kernel::{ActiveSet, Kernel, KernelError, Returned, NHOOKS};
 use crate::plan::{apply_tables, ExeOn, TableSink};
+use crate::proc::{living_thread, process_of, threads_of};
 use sentinel_common::rule::{cidr_slot, fs_key, port_slot, rule_slot, uid_slot, KRule};
 use sentinel_common::wire::{CidrEntry, FsId, PortRange};
 use sentinel_sys::marks::FileIdKey;
@@ -388,6 +389,85 @@ fn note_held(q: &str, name: &std::ffi::CStr, held: &[String]) -> std::io::Result
     sentinel_sys::xattr::set(&names::path_of(q), name, &note)
 }
 
+/// How long a freeze may hold what it holds, all of a user's programs most of
+/// the time, without getting on.
+pub const LONGEST_HOLD: std::time::Duration = std::time::Duration::from_secs(2);
+static HOLD: Hold = Hold::new();
+
+/// What a freeze holds now. A thread of its own lets go of it when the freeze
+/// hangs, whatever it is waiting for: the thread that handles the events may be
+/// stuck in the kernel, and a user's programs must not stand still with it. One
+/// that takes a tree of thousands gets on all the while, and is not disturbed:
+/// what is let go of could run away.
+struct Hold {
+    /// When the freeze last got on, and what it holds.
+    since: std::sync::Mutex<Option<(std::time::Instant, Vec<String>)>>,
+    changed: std::sync::Condvar,
+}
+
+impl Hold {
+    const fn new() -> Hold {
+        Hold {
+            since: std::sync::Mutex::new(None),
+            changed: std::sync::Condvar::new(),
+        }
+    }
+
+    /// These are held; none, once a freeze has let go.
+    fn is(&self, held: &[String]) {
+        let Ok(mut at) = self.since.lock() else {
+            return;
+        };
+        *at = (!held.is_empty()).then(|| (std::time::Instant::now(), held.to_vec()));
+        self.changed.notify_all();
+    }
+
+    /// The freeze gets on.
+    fn gets_on(&self) {
+        if let Ok(mut at) = self.since.lock() {
+            if let Some((since, _)) = at.as_mut() {
+                *since = std::time::Instant::now();
+            }
+        }
+    }
+
+    /// Wait until a freeze that holds something has not got on for `longest`;
+    /// it holds nothing any longer, then.
+    fn too_long(&self, longest: std::time::Duration) -> Vec<String> {
+        let Ok(mut at) = self.since.lock() else {
+            return Vec::new();
+        };
+        loop {
+            let left = match at.as_ref() {
+                Some((start, _)) => longest.saturating_sub(start.elapsed()),
+                // Until there is something.
+                None => std::time::Duration::from_secs(3_600),
+            };
+            if left.is_zero() {
+                return at.take().map(|(_, held)| held).unwrap_or_default();
+            }
+            let Ok((now, _)) = self.changed.wait_timeout(at, left) else {
+                return Vec::new();
+            };
+            at = now;
+        }
+    }
+}
+
+/// Start the thread that lets go for a freeze that hangs: that has not got on
+/// for `longest`, [`LONGEST_HOLD`].
+pub fn watch_hold(longest: std::time::Duration) -> std::io::Result<()> {
+    crate::threads::start("let-go", move || loop {
+        for cg in HOLD.too_long(longest) {
+            match std::fs::write(cgroup_file(&cg, "cgroup.freeze"), "0") {
+                Ok(()) => eprintln!("sentineld: let go of {cg:?}: the freeze that held it hangs"),
+                Err(e) => eprintln!("sentineld: {cg:?} stays frozen, the freeze hangs: {e}"),
+            }
+        }
+    })
+    .map(|_| ())
+}
+
 /// Thaw what an instance that died in the middle of a freeze held: most of the
 /// time all of a user's programs. Before anything that can fail: a daemon that
 /// cannot start must not leave them so.
@@ -467,6 +547,62 @@ pub fn child_dirs(dir: &Path) -> std::io::Result<Vec<String>> {
     }
     v.sort();
     Ok(v)
+}
+
+/// The cgroup of the thread `tid` of `pid`.
+fn thread_cgroup(pid: u32, tid: u32) -> Option<String> {
+    let body = names::read(format!("/proc/{pid}/task/{tid}/cgroup")).ok()?;
+    Some(cgroup_path(&cgroup_rel(&body)))
+}
+
+/// Whether `pid` runs in the cgroup `path`. A main thread that has ended stays
+/// behind in the cgroup it was in, so any thread will do.
+fn is_inside(pid: u32, path: &str) -> bool {
+    let inside = |tid: u32| thread_cgroup(pid, tid).is_some_and(|c| c == path);
+    inside(pid) || threads_of(pid).into_iter().any(inside)
+}
+
+/// The processes in the cgroup `path`. `cgroup.procs` has only those whose main
+/// thread is in there, and one that has ended does not come along when its
+/// process is moved in. A program without one could neither be frozen for good
+/// nor released.
+fn members(path: &str) -> std::io::Result<Vec<u32>> {
+    let read = |file: &str| {
+        let body = std::fs::read_to_string(cgroup_file(path, file))?;
+        Ok::<_, std::io::Error>(parse_procs(&body))
+    };
+    let mut pids = read("cgroup.procs")?;
+    let mut known: std::collections::HashSet<u32> =
+        pids.iter().flat_map(|pid| threads_of(*pid)).collect();
+    for tid in read("cgroup.threads")? {
+        if known.contains(&tid) {
+            continue;
+        }
+        if let Some(pid) = process_of(tid) {
+            pids.push(pid);
+            known.extend(threads_of(pid));
+        }
+    }
+    Ok(pids)
+}
+
+/// Kill all that is in the cgroup `path`. The `cgroup.kill` of an older kernel,
+/// the LTS one's 6.18, goes by the processes whose main thread is in there, and
+/// so spares one that has ended that (`members`). What is left is killed one by
+/// one.
+pub fn kill_all_in(path: &str) -> std::io::Result<()> {
+    use sentinel_sys::bpfsys::{pidfd_kill, pidfd_open};
+    std::fs::write(cgroup_file(path, "cgroup.kill"), "1")?;
+    for pid in members(path).unwrap_or_default() {
+        // Asked once the pidfd is there: the number may have gone to another
+        // process, and that one is not in here.
+        if let Ok(fd) = pidfd_open(pid) {
+            if is_inside(pid, path) {
+                pidfd_kill(&fd)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The pids of a `cgroup.procs` body, one per line.
@@ -765,6 +901,7 @@ pub struct RealKernel {
     usr: UsrCheck,
     /// For an `exe_on` path that cannot be looked at.
     exe_on_seen: std::cell::RefCell<ExeOnSeen>,
+    binds_seen: BindsSeen,
     /// The single-instance lock on the pin directory, held for the
     /// daemon's lifetime (taken again when the pins move to a new bpffs).
     _instance_lock: std::os::fd::OwnedFd,
@@ -805,6 +942,11 @@ impl RealKernel {
             system.run_dir,
             system.root_dir,
         );
+        // A thread from before the mark is not the daemon's (S5 §1.1), and
+        // whoever takes control of that has the daemon.
+        if threads_of(std::process::id()).len() != 1 {
+            return ke("a thread was started before the daemon marked itself");
+        }
         // The bpffs guard keeps the mounts the pins hang on in the system's
         // mount table; in a private mount namespace it would keep a copy,
         // or a fresh bpffs that holds none of them (S5 §1.2).
@@ -1050,6 +1192,7 @@ impl RealKernel {
             usr_dir: st.usr_dir.clone(),
             usr: st.usr.clone(),
             exe_on_seen: std::cell::RefCell::default(),
+            binds_seen: BindsSeen::default(),
             trust_warning: trust_warning(st.on_overlayfs),
             decoys: sides.decoys,
             _instance_lock: lock,
@@ -1275,6 +1418,7 @@ impl RealKernel {
             usr_dir: st.usr_dir.clone(),
             usr: st.usr.clone(),
             exe_on_seen,
+            binds_seen: BindsSeen::default(),
             trust_warning: trust_warning(st.on_overlayfs),
             decoys: sides.decoys,
             _instance_lock: lock,
@@ -2941,12 +3085,29 @@ fn rcu_barrier(bpf: &aya::Ebpf) -> Result<(), KernelError> {
         .map_err(|e| KernelError(format!("RCU_BARRIER: {e}")))
 }
 
+/// What `look` finds at `path`, `TimedOut` when that takes too long. These
+/// looks are made under the daemon's lock, and a part of the path may be a
+/// user's: a symlink there can lead to a disk or a server that never answers.
+fn in_time<T: Send + 'static>(
+    path: &str,
+    look: fn(&Path) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    use crate::errands::{Budget, Errands, PATIENCE};
+    static TIME: std::sync::Mutex<Budget> =
+        std::sync::Mutex::new(Budget::new(PATIENCE.saturating_mul(2)));
+    static LOOKS: Errands<String> = Errands::new(&TIME);
+    let at = PathBuf::from(path);
+    LOOKS
+        .ask(path.to_string(), move || look(&at))
+        .unwrap_or_else(|| Err(std::io::ErrorKind::TimedOut.into()))
+}
+
 /// What an `exe_on` path names now (S5 §3.1): the root of a filesystem
 /// identity, a directory inside one, or nothing. An error when that cannot be
 /// told.
 pub fn resolve_exe_on_path(path: &str) -> std::io::Result<ExeOn> {
     use std::io::ErrorKind::{NotADirectory, NotFound};
-    match sentinel_sys::fileid::fs_root(Path::new(path)) {
+    match in_time(path, sentinel_sys::fileid::fs_root) {
         Ok(Some(fs)) => Ok(ExeOn::Fs(fs)),
         Ok(None) => Ok(ExeOn::NotRoot),
         Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Ok(ExeOn::Missing),
@@ -2981,6 +3142,43 @@ impl ExeOnSeen {
                 last
             }
         }
+    }
+}
+
+/// Which identity the bind at each home target had when that could last be
+/// told.
+#[derive(Default)]
+struct BindsSeen(std::collections::HashMap<String, sentinel_common::wire::FileId>);
+
+impl BindsSeen {
+    /// The identity of the bind at `target`, `now` being the answer of
+    /// `fileid::bind_root`; `None` when there is none. No answer in time is no
+    /// answer: its user can cause that, and what the bind refuses would be
+    /// nobody's.
+    fn look(
+        &mut self,
+        target: &str,
+        now: std::io::Result<Option<sentinel_common::wire::FileId>>,
+    ) -> Option<sentinel_common::wire::FileId> {
+        use std::io::ErrorKind::{NotFound, TimedOut};
+        match now {
+            Ok(Some(id)) => {
+                self.0.insert(target.to_string(), id);
+            }
+            Err(e) if e.kind() == TimedOut => {
+                eprintln!("sentineld: home bind {target}: {e}: taken for what it was");
+            }
+            Ok(None) => {
+                self.0.remove(target);
+            }
+            Err(e) => {
+                if e.kind() != NotFound {
+                    eprintln!("sentineld: home bind {target}: {e}");
+                }
+                self.0.remove(target);
+            }
+        }
+        self.0.get(target).copied()
     }
 }
 
@@ -3067,12 +3265,8 @@ impl Kernel for RealKernel {
         use sentinel_common::wire::MAX_HOME_BINDS;
         let mut found = Vec::new();
         for t in targets {
-            match sentinel_sys::fileid::bind_root(Path::new(t)) {
-                Ok(Some(id)) => found.push((t.clone(), id)),
-                Ok(None) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => eprintln!("sentineld: home bind {t}: {e}"),
-            }
+            let now = in_time(t, sentinel_sys::fileid::bind_root);
+            found.extend(self.binds_seen.look(t, now).map(|id| (t.clone(), id)));
         }
         if found.len() > MAX_HOME_BINDS {
             eprintln!(
@@ -3205,7 +3399,9 @@ impl Kernel for RealKernel {
     }
 
     fn cgroup_attach(&mut self, path: &str, pid: u32) -> Result<bool, KernelError> {
-        match std::fs::write(cgroup_file(path, "cgroup.procs"), pid.to_string()) {
+        let wrote = std::fs::write(cgroup_file(path, "cgroup.procs"), pid.to_string());
+        HOLD.gets_on();
+        match wrote {
             Ok(()) => Ok(true),
             Err(e) if e.raw_os_error() == Some(libc::ESRCH) => Ok(false),
             Err(e) => Err(KernelError(format!("cgroup_attach {path} {pid}: {e}"))),
@@ -3223,8 +3419,8 @@ impl Kernel for RealKernel {
         // A process keeps its number until it is reaped, and a pidfd's process
         // exists until then: whatever is asked of the number before the pidfd
         // still answers was asked of that process.
-        let here = self.cgroup_of(pid);
-        if !pidfd_exists(&fd).map_err(failed)? || here.is_ok_and(|c| c != from) {
+        let here = is_inside(pid, from);
+        if !pidfd_exists(&fd).map_err(failed)? || !here {
             return Ok(Returned::Gone);
         }
         let wrote = std::fs::write(cgroup_file(to, "cgroup.procs"), pid.to_string());
@@ -3233,7 +3429,6 @@ impl Kernel for RealKernel {
         match wrote {
             Ok(()) if exists => Ok(Returned::Moved),
             Ok(()) => Ok(Returned::Unproven),
-            // ESRCH for a zombie too: it exited, and only waits to be reaped.
             Err(e) if e.raw_os_error() == Some(libc::ESRCH) => Ok(Returned::Gone),
             Err(e) => Err(failed(e)),
         }
@@ -3267,14 +3462,13 @@ impl Kernel for RealKernel {
     }
 
     fn cgroup_kill(&mut self, path: &str) -> Result<(), KernelError> {
-        std::fs::write(cgroup_file(path, "cgroup.kill"), "1")
-            .map_err(|e| KernelError(format!("cgroup_kill {path}: {e}")))
+        kill_all_in(path).map_err(|e| KernelError(format!("cgroup_kill {path}: {e}")))
     }
 
     fn cgroup_of(&self, pid: u32) -> Result<String, KernelError> {
-        let body = names::read(format!("/proc/{pid}/cgroup"))
-            .map_err(|e| KernelError(format!("cgroup_of {pid}: {e}")))?;
-        Ok(cgroup_path(&cgroup_rel(&body)))
+        let found = living_thread(pid).and_then(|tid| thread_cgroup(pid, tid));
+        HOLD.gets_on();
+        found.ok_or_else(|| KernelError(format!("cgroup_of {pid}: it is gone")))
     }
 
     fn cgroup_by_id(&self, id: u64) -> Option<String> {
@@ -3289,6 +3483,7 @@ impl Kernel for RealKernel {
     }
 
     fn cgroup_note_held(&mut self, q: &str, held: &[String]) -> Result<(), KernelError> {
+        HOLD.is(held);
         note_held(q, HELD, held).map_err(|e| KernelError(format!("cgroup_note_held {q}: {e}")))
     }
 
@@ -3298,9 +3493,7 @@ impl Kernel for RealKernel {
     }
 
     fn cgroup_procs(&self, path: &str) -> Result<Vec<u32>, KernelError> {
-        std::fs::read_to_string(cgroup_file(path, "cgroup.procs"))
-            .map(|b| parse_procs(&b))
-            .map_err(|e| KernelError(format!("cgroup_procs {path}: {e}")))
+        members(path).map_err(|e| KernelError(format!("cgroup_procs {path}: {e}")))
     }
 
     fn cgroup_id(&self, path: &str) -> Result<u64, KernelError> {
@@ -3311,7 +3504,19 @@ impl Kernel for RealKernel {
     }
 
     fn destroy_sockets(&mut self, pids: &[u32]) -> Result<usize, KernelError> {
-        crate::sockdestroy::destroy_for_pids(pids)
+        use crate::errands::{Budget, Errands, PATIENCE};
+        use crate::sockdestroy::{destroy_for_pids, PASS_DEADLINE};
+        /// No more than a freeze takes: there are few of those.
+        static TIME: std::sync::Mutex<Budget> =
+            std::sync::Mutex::new(Budget::new(std::time::Duration::from_secs(3_600)));
+        static CLOSING: Errands = Errands::new(&TIME);
+        let pids = pids.to_vec();
+        // The pass ends in time by itself, unless the kernel waits for a call
+        // of the program on one of them to end.
+        let pass = move || destroy_for_pids(&pids);
+        CLOSING
+            .run(PASS_DEADLINE + PATIENCE, pass)
+            .unwrap_or_else(|| ke("closing them takes too long"))
     }
 
     fn check_pins(&mut self) -> Result<Option<String>, KernelError> {
@@ -4232,6 +4437,96 @@ mod tests {
         assert_eq!(owned_alone(root, "/elsewhere", me).as_deref(), Some(root));
     }
 
+    /// A freeze that hangs holds nobody for longer than that. One that gets on has the time it
+    /// needs, and one that is done holds nothing.
+    #[test]
+    fn a_hold_ends_when_the_freeze_hangs() {
+        let ms = std::time::Duration::from_millis;
+        let hold: &'static Hold = Box::leak(Box::new(Hold::new()));
+        let (a, b) = ("/a".to_string(), "/b".to_string());
+        hold.gets_on();
+        let watch = std::thread::spawn(move || {
+            let held = hold.too_long(std::time::Duration::from_millis(500));
+            (held, std::time::Instant::now())
+        });
+        let start = std::time::Instant::now();
+        hold.is(std::slice::from_ref(&a));
+        hold.is(&[a.clone(), b.clone()]);
+        // It gets on for longer than it may hang.
+        let mut last = start;
+        while start.elapsed() < ms(1_000) {
+            std::thread::sleep(ms(50));
+            last = std::time::Instant::now();
+            hold.gets_on();
+        }
+        let (held, at) = watch.join().unwrap();
+        assert_eq!(held, [a.clone(), b]);
+        assert!(at.duration_since(last) >= ms(500), "since it hangs");
+        assert!(at.duration_since(last) < ms(5_000));
+
+        // One that has let go hangs no more, however long that is ago, and the next one has all of
+        // its time.
+        let watch = std::thread::spawn(move || {
+            let held = hold.too_long(std::time::Duration::from_millis(200));
+            (held, std::time::Instant::now())
+        });
+        hold.is(std::slice::from_ref(&a));
+        hold.is(&[]);
+        hold.gets_on();
+        std::thread::sleep(ms(500));
+        assert!(!watch.is_finished());
+        let start = std::time::Instant::now();
+        hold.is(std::slice::from_ref(&a));
+        let (held, at) = watch.join().unwrap();
+        assert_eq!(held, [a]);
+        assert!(at.duration_since(start) >= ms(200));
+    }
+
+    /// A user can have the way to a bind of theirs lead to a disk that never answers. The bind is
+    /// where it was, and what it refuses is still its own.
+    #[test]
+    fn a_bind_that_cannot_be_looked_at_in_time_is_where_it_was() {
+        use sentinel_common::wire::FileId;
+        let (a, b) = (FileId::dev(0, 30, 7), FileId::dev(0, 30, 8));
+        let error = |kind: std::io::ErrorKind| Err(std::io::Error::from(kind));
+        let late = || error(std::io::ErrorKind::TimedOut);
+        let mut seen = BindsSeen::default();
+        assert_eq!(seen.look("/home/u/.a", late()), None, "never seen");
+        assert_eq!(seen.look("/home/u/.a", Ok(Some(a))), Some(a));
+        assert_eq!(seen.look("/home/u/.a", late()), Some(a));
+        assert_eq!(seen.look("/home/u/.b", late()), None);
+        assert_eq!(seen.look("/home/u/.a", Ok(Some(b))), Some(b));
+        for gone in [
+            Ok(None),
+            error(std::io::ErrorKind::NotFound),
+            error(std::io::ErrorKind::PermissionDenied),
+        ] {
+            assert_eq!(seen.look("/home/u/.a", Ok(Some(a))), Some(a));
+            assert_eq!(seen.look("/home/u/.a", gone), None);
+            assert_eq!(seen.look("/home/u/.a", late()), None, "it was gone");
+        }
+    }
+
+    /// Nobody waits for a look at a path that never comes back, nor looks there again meanwhile.
+    #[test]
+    fn a_look_at_a_path_has_only_so_long() {
+        fn never(_: &Path) -> std::io::Result<()> {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(3_600));
+            }
+        }
+        let start = std::time::Instant::now();
+        for _ in 0..100 {
+            let e = in_time("/a-look-that-hangs", never).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        }
+        assert!(start.elapsed() < 5 * crate::errands::PATIENCE);
+        assert_eq!(
+            in_time("/another", |p| Ok(p.to_path_buf())).unwrap(),
+            Path::new("/another")
+        );
+    }
+
     /// The daemon died with all of a user's programs standing still. The next one lets go of
     /// them first of all, and of what it could not thaw at its next start.
     #[test]
@@ -4299,11 +4594,13 @@ mod tests {
             ExeOn::Missing
         );
         assert_eq!(
-            resolve_exe_on_path("/proc/self/exe/x").unwrap(),
+            resolve_exe_on_path("/etc/passwd/x").unwrap(),
             ExeOn::Missing
         );
         let long = format!("/{}", "x".repeat(300));
         assert!(resolve_exe_on_path(&long).is_err());
+        // Nor is one that leads through a process, which may take its time.
+        assert!(resolve_exe_on_path("/proc/self/root/tmp").is_err());
     }
 
     #[test]
@@ -4314,6 +4611,68 @@ mod tests {
         std::fs::write(d.path().join("cgroup.procs"), "").unwrap();
         assert_eq!(child_dirs(d.path()).unwrap(), vec!["q-A", "q-B"]);
         assert!(child_dirs(&d.path().join("missing")).is_err());
+    }
+
+    /// A program may end its main thread and go on in another one. The kernel then leaves that
+    /// main thread in the cgroup the program was moved out of, and lists no process where it is.
+    #[test]
+    fn a_program_is_where_a_thread_of_it_runs() {
+        // SAFETY: no arguments, cannot fail.
+        let tid = || unsafe { libc::gettid() } as u32;
+        let (tell, told) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let other = std::thread::spawn(move || {
+            tell.send(tid()).unwrap();
+            let _ = wait.recv();
+        });
+        let (me, here, there) = (std::process::id(), tid(), told.recv().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        for (procs, threads, want) in [
+            (vec![], vec![], vec![]),
+            (vec![me], vec![me, here, there], vec![me]),
+            (vec![], vec![there], vec![me]),
+            (vec![], vec![here, there], vec![me]),
+            (vec![1], vec![1, there], vec![1, me]),
+            (vec![], vec![u32::MAX], vec![]),
+        ] {
+            for (file, ids) in [("cgroup.procs", &procs), ("cgroup.threads", &threads)] {
+                let body: String = ids.iter().map(|id| format!("{id}\n")).collect();
+                std::fs::write(dir.path().join(file), body).unwrap();
+            }
+            assert_eq!(members(path).unwrap(), want, "{procs:?} {threads:?}");
+        }
+        assert!(members("/nonexistent").is_err());
+
+        let own = thread_cgroup(me, there).unwrap();
+        assert!(is_inside(me, &own));
+        assert!(!is_inside(me, &format!("{own}/below")));
+        assert!(!is_inside(u32::MAX, &own));
+        drop(go);
+        other.join().unwrap();
+    }
+
+    /// Only what is in there is killed, whatever number the list has.
+    #[test]
+    fn a_kill_spares_what_is_elsewhere() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        for file in ["cgroup.procs", "cgroup.threads"] {
+            std::fs::write(dir.path().join(file), child.id().to_string()).unwrap();
+        }
+        kill_all_in(dir.path().to_str().unwrap()).unwrap();
+        let written = std::fs::read_to_string(dir.path().join("cgroup.kill")).unwrap();
+        assert_eq!(written, "1");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(child.try_wait().unwrap().is_none(), "it is not in there");
+        let fd = sentinel_sys::bpfsys::pidfd_open(child.id()).unwrap();
+        assert!(sentinel_sys::bpfsys::pidfd_kill(&fd).unwrap());
+        child.wait().unwrap();
+        assert!(!sentinel_sys::bpfsys::pidfd_kill(&fd).unwrap(), "gone");
+        assert!(kill_all_in("/nonexistent").is_err());
     }
 
     #[test]

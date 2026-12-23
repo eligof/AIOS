@@ -112,8 +112,8 @@ pub trait Kernel: Send {
     fn cgroup_create(&mut self, path: &str) -> Result<u64, KernelError>;
     fn cgroup_remove(&mut self, path: &str) -> Result<(), KernelError>;
     /// Move `pid` into the cgroup `path`; `false` when there is no such
-    /// process any more. One that has ended and was not waited for yet counts
-    /// as moved, and is in no cgroup's list.
+    /// process any more. One that has just ended may count as moved: what a
+    /// cgroup holds, `cgroup_procs` says.
     fn cgroup_attach(&mut self, path: &str, pid: u32) -> Result<bool, KernelError>;
     /// Move `pid` from the cgroup `from` to `to`, proving it is the process
     /// `from` holds and not a later one given the same number (code scanning
@@ -146,7 +146,8 @@ pub trait Kernel: Send {
     /// the `q-*` quarantines a previous instance left). A missing `path`
     /// is an error the caller reads as "none".
     fn cgroup_children(&self, path: &str) -> Result<Vec<String>, KernelError>;
-    /// The pids in `path`'s `cgroup.procs`.
+    /// The processes that run in `path`, those that ended their main thread
+    /// included.
     fn cgroup_procs(&self, path: &str) -> Result<Vec<u32>, KernelError>;
     /// A cgroup's id (its inode): the key of the `QUARANTINE` map.
     fn cgroup_id(&self, path: &str) -> Result<u64, KernelError>;

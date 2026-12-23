@@ -290,18 +290,23 @@ pub fn check_exe(x: &ExecPayload, h: &EventHeader, src: &dyn ProcSource) -> Opti
 /// (review F3: `execveat(AT_EMPTY_PATH)` arrives as `/dev/fd/N`, and
 /// followed in the daemon that named the daemon's own fd). `prev` is the
 /// image the table holds for the pid: what `/proc/self/exe` re-runs. Every
-/// candidate is checked against the image's `FileId`, when the kernel read
-/// one:
-/// 1. the name of the image the process runs (`ProcSource::exe_link`),
+/// candidate is checked against the image's `FileId`:
+/// 1. the path as spelled, followed here, unless it names the reader's own
+///    files (a symlink to one fails the check). Of nearly every exec it is the
+///    one, and the kernel tells at once;
+/// 2. the name of the image the process runs (`ProcSource::exe_link`),
 ///    when it is that image here: `/proc/<pid>/exe` always is, but the name
 ///    it shows can be a bind mount's in a mount namespace of the process's
-///    own (code scanning alert #87);
-/// 2. the path as spelled, followed here, unless it names the reader's own
-///    files (a symlink to one fails the check);
-/// 3. `prev`.
+///    own (code scanning alert #87). The process may keep it waiting, or be
+///    gone;
+/// 3. `prev`;
+/// 4. the program of `/usr/bin` with that inode: no process has a say in it.
+///
+/// When the kernel read no `FileId` nothing can be checked, and the process
+/// knows better than the path.
 ///
 /// A memfd or deleted image keeps the kernel's string: there is no path,
-/// and the facts say what it is. Otherwise, past the three, the kernel's
+/// and the facts say what it is. Otherwise, past all of them, the kernel's
 /// string is kept and marked unresolved.
 pub fn commit_exe(c: &ExecCommit, src: &dyn ProcSource, prev: Option<&str>) -> (String, bool) {
     let raw = field_str(&c.exe, c.exe_len as usize);
@@ -310,25 +315,26 @@ pub fn commit_exe(c: &ExecCommit, src: &dyn ProcSource, prev: Option<&str>) -> (
         return (raw, true);
     }
     let id = c.exe_id;
-    let is_it = |path: &str| !id.is_set() || src.is_file(path, &id);
-    if let Some(p) = src.exe_link(c.hdr.pid) {
-        if is_it(&p) {
-            return (p, true);
-        }
+    let spelled = || {
+        let ours = raw.starts_with('/') && !reader_relative(&raw);
+        ours.then(|| src.canonical_path(&raw)).flatten()
+    };
+    let runs = || src.exe_link(c.hdr.pid);
+    let found = if id.is_set() {
+        let is_it = |p: &String| src.is_file(p, &id);
+        let prev = || prev.filter(|p| p.starts_with('/')).map(str::to_string);
+        spelled()
+            .filter(is_it)
+            .or_else(|| runs().filter(is_it))
+            .or_else(|| prev().filter(is_it))
+            .or_else(|| src.program_of(&id).filter(is_it))
+    } else {
+        runs().or_else(spelled)
+    };
+    match found {
+        Some(p) => (p, true),
+        None => (raw, false),
     }
-    if raw.starts_with('/') && !reader_relative(&raw) {
-        if let Some(p) = src.canonical_path(&raw) {
-            if is_it(&p) {
-                return (p, true);
-            }
-        }
-    }
-    if id.is_set() {
-        if let Some(p) = prev.filter(|p| p.starts_with('/') && src.is_file(p, &id)) {
-            return (p.to_string(), true);
-        }
-    }
-    (raw, false)
 }
 
 /// Is the image an exec names a file of the generation's `/usr` (spec
@@ -1577,6 +1583,82 @@ mod tests {
         let r = Resolved::from_commit(&c, &t, &src);
         assert_eq!(r.exe, "/usr/bin/bash");
         assert_eq!(r.detail["exe_unresolved"], false);
+    }
+
+    /// A program that keeps the daemon waiting, or that has ended by now, cannot hide which of
+    /// the system's it is: `cd /usr/bin; ./bash` is no way around a rule on /usr/bin/bash.
+    #[test]
+    fn a_program_of_the_system_is_known_without_its_process() {
+        let (t, mut src) = fixture();
+        src.programs.insert(42, "/usr/bin/python3".to_string());
+        src.files.insert("/usr/bin/python3".to_string(), image(42));
+        for raw in ["./python3", "/dev/fd/7", "/tmp/a-bind-mount-of-its-own"] {
+            let mut c = test_commit(200, raw, b"", true);
+            c.exe_id = image(42);
+            let r = Resolved::from_commit(&c, &t, &src);
+            assert_eq!(r.exe, "/usr/bin/python3", "{raw}");
+            assert_eq!(r.detail["exe_unresolved"], false, "{raw}");
+            assert!(r.system, "{raw}");
+            // Every file system has a file with that inode.
+            c.exe_id = FileId::dev(0, 31, 42);
+            let r = Resolved::from_commit(&c, &t, &src);
+            assert_eq!(r.exe, raw);
+            assert_eq!(r.detail["exe_unresolved"], true, "{raw}");
+            assert!(!r.system, "{raw}");
+        }
+        // Of two names of one file, the process knows which it is.
+        src.exes.insert(200, "/usr/bin/python3.14".to_string());
+        src.files
+            .insert("/usr/bin/python3.14".to_string(), image(42));
+        let mut c = test_commit(200, "./python3.14", b"", true);
+        c.exe_id = image(42);
+        let r = Resolved::from_commit(&c, &t, &src);
+        assert_eq!(r.exe, "/usr/bin/python3.14");
+    }
+
+    /// To ask a process what it runs can take long, and nearly every program is started by a
+    /// path that says it. Without the image's identity the path proves nothing.
+    #[test]
+    fn a_process_is_asked_only_when_its_path_is_not_enough() {
+        struct Asked(FakeProc, std::sync::atomic::AtomicBool);
+        impl ProcSource for Asked {
+            fn read(&self, pid: u32) -> Option<crate::proc::Proc> {
+                self.0.read(pid)
+            }
+            fn pids(&self) -> Vec<u32> {
+                self.0.pids()
+            }
+            fn canonical_path(&self, path: &str) -> Option<String> {
+                self.0.canonical_path(path)
+            }
+            fn is_file(&self, path: &str, id: &FileId) -> bool {
+                self.0.is_file(path, id)
+            }
+            fn exe_link(&self, pid: u32) -> Option<String> {
+                self.1.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.0.exe_link(pid)
+            }
+        }
+        let (_, mut src) = fixture();
+        src.canonical
+            .insert("/bin/sh".to_string(), "/usr/bin/bash".to_string());
+        src.files.insert("/usr/bin/bash".to_string(), image(42));
+        src.exes.insert(200, "/usr/bin/dash".to_string());
+        src.files.insert("/usr/bin/dash".to_string(), image(43));
+        let src = Asked(src, false.into());
+        for (id, exe, asked) in [
+            (image(42), "/usr/bin/bash", false),
+            (image(43), "/usr/bin/dash", true),
+            (FileId::NONE, "/usr/bin/dash", true),
+        ] {
+            let mut c = test_commit(200, "/bin/sh", b"", false);
+            c.exe_id = id;
+            assert_eq!(commit_exe(&c, &src, None), (exe.to_string(), true));
+            assert_eq!(
+                src.1.swap(false, std::sync::atomic::Ordering::Relaxed),
+                asked
+            );
+        }
     }
 
     /// A check record of pid 200 (thread 201) spelling `path`, on `fs`.

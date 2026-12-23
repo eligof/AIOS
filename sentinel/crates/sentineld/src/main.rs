@@ -125,6 +125,11 @@ struct Cli {
     #[cfg(debug_assertions)]
     #[arg(long, hide = true)]
     test_skip_attach: Option<String>,
+    /// Debug builds only: how long a freeze may go without getting on before
+    /// it counts as hung, in ms. For the VM scenario of one that takes longer.
+    #[cfg(debug_assertions)]
+    #[arg(long, hide = true)]
+    test_longest_hold_ms: Option<u64>,
 }
 
 /// Where PID 1's files are on the system (S5 §1.2).
@@ -185,6 +190,21 @@ fn system_paths(_cli: &Cli) -> SystemFiles {
         usr_dir: PathBuf::from(sentineld::loader::USR_DIR),
         skip_attach: None,
     }
+}
+
+/// How long a freeze may hang: as the flag says in a debug build, never in a release one.
+#[cfg(debug_assertions)]
+fn longest_hold(cli: &Cli) -> std::time::Duration {
+    let ms = cli.test_longest_hold_ms;
+    ms.map_or(
+        sentineld::loader::LONGEST_HOLD,
+        std::time::Duration::from_millis,
+    )
+}
+
+#[cfg(not(debug_assertions))]
+fn longest_hold(_cli: &Cli) -> std::time::Duration {
+    sentineld::loader::LONGEST_HOLD
 }
 
 /// The drain's wedge trigger: the flag in a debug build, never in a release one.
@@ -445,6 +465,7 @@ fn main() -> Result<()> {
     let kconfig = real
         .kconfig()
         .map_err(|e| anyhow::anyhow!("cannot read CONFIG back: {e}"))?;
+    sentineld::loader::watch_hold(longest_hold(&cli))?;
     // systemd-shutdown's identity, for the SIGTERM thread and the pin watch.
     let shutdown_id = real.shutdown_exe;
     {
@@ -856,6 +877,17 @@ mod tests {
         assert_eq!(parsed.is_ok(), cfg!(debug_assertions));
         let none = Cli::try_parse_from(["sentineld"]).unwrap();
         assert_eq!(system_paths(&none).skip_attach, None);
+    }
+
+    #[test]
+    fn the_longest_hold_can_be_told_only_in_debug_builds() {
+        let parsed = Cli::try_parse_from(["sentineld", "--test-longest-hold-ms", "7"]);
+        assert_eq!(parsed.is_ok(), cfg!(debug_assertions));
+        if let Ok(cli) = parsed {
+            assert_eq!(longest_hold(&cli).as_millis(), 7);
+        }
+        let none = Cli::try_parse_from(["sentineld"]).unwrap();
+        assert_eq!(longest_hold(&none), sentineld::loader::LONGEST_HOLD);
     }
 
     #[test]

@@ -16,6 +16,9 @@
 # hundreds of forks. After each, everything else of the user's runs on. So it
 # does
 #   7. after a daemon was killed at ten moments of a freeze, once the next runs.
+# And a chain is frozen
+#   8. with two thousand processes of its own around it. That takes longer than a
+#      freeze may hang before a thread of the daemon's lets go for it, here.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 SENTINEL=$(cd "$HERE/../../.." && pwd)
@@ -40,6 +43,7 @@ match    = { exe = ["/tmp/hd/chain"] }
 TOML
 printf 'storm_brake = 1000\nlockdown_after = "30s"\n' >$D/sentinel.toml
 gcc -O2 -static -o $D/chain tests/vm/payloads/fork_chain.c
+gcc -O2 -static -o $D/crowd tests/vm/payloads/crowd.c
 
 fail() { echo "ASSERT FAIL: $1"; [ -z "${2:-}" ] || cat "$2"; exit 1; }
 cli() { timeout 20 ./target/debug/sentinel --socket $SOCK "$@"; }
@@ -47,7 +51,7 @@ cli() { timeout 20 ./target/debug/sentinel --socket $SOCK "$@"; }
 # The daemon is killed below, which the self-guard would refuse.
 start() {
     ./target/debug/sentineld --no-selfguard --config $D/sentinel.toml --rules $D/rules \
-        --alerts $D/alerts --socket $SOCK --state $D/state >$D/out 2>$D/err &
+        --alerts $D/alerts --socket $SOCK --state $D/state "$@" >$D/out 2>$D/err &
     DAEMON=$!
     wait_ready $D/err
 }
@@ -154,11 +158,12 @@ for a in json.load(sys.stdin):
         print(a["id"])'
 }
 # chain GROUP [PAUSE]: a chain in the user's GROUP, which the daemon hears of
-# hundreds of forks later.
+# hundreds of forks later. CROWD is how many processes it has besides.
+CROWD=
 chain() {
     counter $D/n
     kill -STOP $DAEMON
-    python3 $D/as_user.py "$1" $D/chain $D/n ${2:+"$2"} &
+    python3 $D/as_user.py "$1" ${CROWD:+$D/crowd $CROWD} $D/chain $D/n ${2:+"$2"} &
     until [ "$(count $D/n)" -gt 300 ]; do sleep 0.01; done
     kill -CONT $DAEMON
 }
@@ -275,6 +280,13 @@ sleep 0.2
 [ "$(count $D/other.n)" -gt "$o" ] || fail "the user's other program stands still"
 echo "killed 10 times, $held of them while it held the user's programs"
 [ "$held" -gt 0 ] || fail "it was never killed in the middle"
+
+kill -9 $DAEMON
+wait $DAEMON 2>/dev/null || true
+start --test-longest-hold-ms 100
+CROWD=2000
+caught "with two thousand processes" app.slice/a.service 200
+! grep "let go of" $D/err || fail "the daemon let go of it in the middle"
 
 cli verify
 echo "hold: PASS"

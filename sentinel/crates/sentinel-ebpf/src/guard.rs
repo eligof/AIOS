@@ -1124,11 +1124,14 @@ pub unsafe fn quarantined_from(target: *const c_void) -> bool {
     bpf_get_current_uid_gid() as u32 != 0 && in_quarantine(target)
 }
 
-/// True when `task`'s cgroup v2 id is in QUARANTINE.
+/// True when what runs of `task`'s process is in a cgroup that is in
+/// QUARANTINE, and when that cannot be told: only a process that ended its
+/// main thread and keeps hundreds of others from being reaped is like that.
 unsafe fn in_quarantine(task: *const c_void) -> bool {
-    match crate::shim::task_cgroup_id(task) {
-        Some(cg) => crate::maps::QUARANTINE.get(&cg).is_some(),
-        None => false,
+    match crate::shim::live_cgroup_id(task) {
+        Ok(Some(cg)) => crate::maps::QUARANTINE.get(&cg).is_some(),
+        Ok(None) => false,
+        Err(()) => true,
     }
 }
 

@@ -56,6 +56,50 @@ int shim_task_cgroup_id(const void *task, unsigned long long *out) {
     return BPF_CORE_READ_INTO(out, t, cgroups, dfl_cgrp, kn, id);
 }
 
+/* task->flags: past the start of do_exit. */
+#define PF_EXITING 0x00000004
+/* How many threads of a process are asked, at most, whether they live. One
+ * that has exited is gone at once, but for the main one and those traced. */
+#define THREADS_ASKED 512
+
+/* The cgroup v2 id of what runs of `task`'s process. When a process is moved,
+ * a main thread that has exited stays behind in the cgroup it was in, and it
+ * is the one its number names; so for a task that has exited this is the
+ * cgroup of the first thread of its process that lives. 0 with *out set; 1
+ * when none lives; negative when unread, or none was found among so many. */
+int shim_live_cgroup_id(const void *task, unsigned long long *out) {
+    const struct task_struct *t = task;
+    const struct list_head *head, *at;
+    struct signal_struct *sig = 0;
+    unsigned int flags = 0;
+
+    if (BPF_CORE_READ_INTO(&flags, t, flags))
+        return -1;
+    if (!(flags & PF_EXITING))
+        return shim_task_cgroup_id(t, out);
+    if (BPF_CORE_READ_INTO(&sig, t, signal) || !sig)
+        return -1;
+    head = (const void *)((const char *)sig +
+                          bpf_core_field_offset(((struct signal_struct *)0)->thread_head));
+    at = head;
+    for (int i = 0; i < THREADS_ASKED; i++) {
+        struct list_head *next = 0;
+
+        if (BPF_CORE_READ_INTO(&next, at, next) || !next)
+            return -1;
+        if (next == head)
+            return 1;
+        at = next;
+        t = (const void *)((const char *)at -
+                           bpf_core_field_offset(((struct task_struct *)0)->thread_node));
+        if (BPF_CORE_READ_INTO(&flags, t, flags))
+            return -1;
+        if (!(flags & PF_EXITING))
+            return shim_task_cgroup_id(t, out);
+    }
+    return -1;
+}
+
 /* Code scanning alert #63: 1 when `task` leads its thread group -- a new
  * process -- and 0 for a thread clone(CLONE_THREAD) made; negative when
  * unread. sched_process_fork fires for both. */

@@ -307,16 +307,53 @@ impl Tree {
     }
 }
 
-/// The pids of `tree` whose process is the one the tree knows: a pid that
-/// has since gone to a process started later is someone else's, and moving
-/// it by number would freeze -- or kill -- an unrelated process (code
-/// scanning alert #54). An unreadable start means the pid is gone, and
-/// `attach` skips it anyway.
-fn still_theirs(src: &dyn ProcSource, tree: &[(u32, u64)]) -> Vec<u32> {
-    tree.iter()
-        .filter(|(pid, born_by)| !src.start_boot_ns(*pid).is_some_and(|s| s > *born_by))
-        .map(|(pid, _)| *pid)
-        .collect()
+/// The pids of `tree` whose process is the one the tree knows, and the cgroups
+/// they are in, with those of `origins`, where the tree's events happened. A
+/// pid that has since gone to a process started later is someone else's, and
+/// moving it by number would freeze -- or kill -- an unrelated process (code
+/// scanning alert #54).
+///
+/// A start that does not come tells nothing: a program can hold it up. Such a
+/// process is the tree's when it runs where the tree does, in what a freeze
+/// would hold for a process of it that is certain. No user gets one of theirs
+/// out of there, and root has easier ways to start one apart from a tree.
+fn still_theirs(
+    k: &dyn Kernel,
+    src: &dyn ProcSource,
+    tree: &[(u32, u64)],
+    mut origins: HashSet<String>,
+) -> (Vec<u32>, HashSet<String>) {
+    let mut pids = Vec::new();
+    let mut unsure = Vec::new();
+    for (pid, born_by) in tree {
+        let start = src.start_boot_ns(*pid);
+        if start.is_some_and(|s| s > *born_by) {
+            continue;
+        }
+        // One that is gone is in none.
+        let Ok(from) = k.cgroup_of(*pid) else {
+            continue;
+        };
+        if start.is_some() {
+            pids.push(*pid);
+            origins.insert(from);
+        } else {
+            unsure.push((*pid, from));
+        }
+    }
+    let mut held: HashMap<String, Option<String>> = HashMap::new();
+    let mut held_for = |cgroup: &String| {
+        let of = held.entry(cgroup.clone());
+        of.or_insert_with(|| k.cgroup_of_root(cgroup)).clone()
+    };
+    let theirs: HashSet<String> = origins.iter().filter_map(&mut held_for).collect();
+    for (pid, from) in unsure {
+        if theirs.is_empty() || held_for(&from).is_some_and(|c| theirs.contains(&c)) {
+            pids.push(pid);
+            origins.insert(from);
+        }
+    }
+    (pids, origins)
 }
 
 /// Whether a freeze may hold `cgroup` while it takes its tree: never a
@@ -394,13 +431,8 @@ fn take_tree(
     let mut seen = HashSet::new();
     let mut look = |k: &dyn Kernel| {
         let (tree, cgroups) = tree.with(&ahead());
-        let pids = still_theirs(src, &tree);
-        let mut origins: HashSet<String> = cgroups
-            .iter()
-            .filter_map(|id| k.cgroup_by_id(*id))
-            .collect();
-        origins.extend(pids.iter().filter_map(|pid| k.cgroup_of(*pid).ok()));
-        (pids, origins)
+        let events = cgroups.iter().filter_map(|id| k.cgroup_by_id(*id));
+        still_theirs(k, src, &tree, events.collect())
     };
     let (mut pids, mut origins) = look(k);
     for _ in 0..ORIGIN_ROUNDS {
@@ -461,8 +493,11 @@ fn take_tree(
     // The quarantine holds the tree, frozen: everything else may run again.
     st.let_go(k);
     // New connections are already denied by the LSM hooks; this closes the
-    // ones that were open before (spec §17.2).
-    k.destroy_sockets(&st.inside)?;
+    // ones that were open before (spec §17.2). Frozen, the tree cannot use
+    // them either: one that stays open is no reason to let it go.
+    if let Err(e) = k.destroy_sockets(&st.inside) {
+        eprintln!("sentineld: {}: connections stay open: {e}", st.cgroup);
+    }
 
     if kill {
         k.cgroup_kill(&st.cgroup)?;
@@ -717,6 +752,50 @@ mod tests {
         );
     }
 
+    /// A program can keep the daemon from reading when it started. It is the tree's when it runs
+    /// where that does, and a service that has the pid by now is not.
+    #[test]
+    fn a_pid_whose_start_cannot_be_read_is_the_trees_where_the_tree_runs() {
+        const USER: &str = "/user.slice/user-1000.slice";
+        for (elsewhere, theirs) in [
+            (format!("{USER}/session-2.scope"), true),
+            (format!("{USER}/user@1000.service/app.slice/x"), true),
+            ("/system.slice/cups.service".to_string(), false),
+        ] {
+            let (t, mut k, mut src) = setup();
+            let home = format!("{USER}/session-2.scope");
+            for (n, cg) in [&home, &elsewhere].into_iter().enumerate() {
+                k.cgroups.insert(cg.clone(), 80 + n as u64);
+                k.pid_cgroups.insert(200 + n as u32, cg.clone());
+                if cg.starts_with(USER) {
+                    k.users.insert(cg.clone(), USER.to_string());
+                }
+            }
+            src.starts.insert(200, 5_000);
+            // Its parent has ended, or the rescan would take it as a child.
+            src.add(p(201, 1));
+            let mut pids = freeze(&mut k, &t, &src, "R3", 200, false, 6_000)
+                .unwrap()
+                .pids;
+            pids.sort_unstable();
+            let want = if theirs { vec![200, 201] } else { vec![200] };
+            assert_eq!(pids, want, "{elsewhere}");
+
+            // The event says where the tree runs, though no start can be read.
+            src.starts.clear();
+            k.calls.clear();
+            let on = Trigger {
+                pid: 200,
+                born_by_ns: 6_000,
+                cgroup_id: 80,
+            };
+            let q = freeze_with(&mut k, &t, &src, "R4", on, false, &mut Vec::new);
+            let mut pids = q.unwrap().pids;
+            pids.sort_unstable();
+            assert_eq!(pids, want, "{elsewhere}, by the event");
+        }
+    }
+
     /// A process that started by the event's time, to the tick, is the one the
     /// table holds.
     #[test]
@@ -748,9 +827,9 @@ mod tests {
     fn a_failed_freeze_puts_every_process_back_and_drops_the_cgroup() {
         let (t, mut k, src) = setup();
         let cgroup = "/sys/fs/cgroup/aios-sentinel.slice/q-A3b";
-        // The sockets go once every process is in.
-        k.fail_all_prefixed = Some("destroy_sockets".to_string());
-        freeze(&mut k, &t, &src, "A3b", 200, false, u64::MAX).unwrap_err();
+        // The last step, once every process is in.
+        k.fail_on.insert(format!("cgroup_kill {cgroup}"));
+        freeze(&mut k, &t, &src, "A3b", 200, true, u64::MAX).unwrap_err();
         // Spec §6: the process is then neither frozen nor killed -- and not
         // left sitting in a cgroup nothing holds a record of either.
         for pid in [200u32, 201] {
@@ -1142,6 +1221,15 @@ mod tests {
         let q = freeze(&mut k, &t, &src, "F16", 200, false, u64::MAX).unwrap();
         assert_eq!(q.pids, vec![200]);
         assert!(!q.original.contains_key(&201));
+    }
+
+    /// Its connections could not be closed, as when a call on one never ends. It stays frozen.
+    #[test]
+    fn a_socket_that_stays_open_undoes_nothing() {
+        let (t, mut k, src) = setup();
+        k.fail_all_prefixed = Some("destroy_sockets".to_string());
+        let q = freeze(&mut k, &t, &src, "F20", 200, false, u64::MAX).unwrap();
+        assert!(k.frozen.contains(&q.cgroup) && k.quarantined.contains(&q.cgroup_id));
     }
 
     /// The kernel takes the number of a process that has ended and moves nothing. The live one

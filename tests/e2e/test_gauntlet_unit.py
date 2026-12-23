@@ -1001,7 +1001,7 @@ def test_helpers_and_drivers_run_from_the_assets_image() -> None:
 
 def test_a_user_row_runs_in_a_scope_of_the_users_own_manager() -> None:
     assert rows.user_cmd("tester", ["/run/gauntlet/bin/marker", "g 1"]) == (
-        "systemd-run --user --machine=tester@ --quiet --collect --pipe --wait -- "
+        "systemd-run --user --machine=tester@ --quiet --collect --pipe --wait --setenv=PAGER=cat -- "
         "systemd-run --user --scope --quiet --collect -- /run/gauntlet/bin/marker 'g 1' </dev/null"
     )
     assert rows.user_cmd("tester", ["/tmp/b"], unit="g213-ab", wait=False) == (
@@ -1016,7 +1016,7 @@ def test_a_system_row_is_a_transient_service_and_units_are_queried_by_property()
     assert rows.system_unit_cmd(
         ["/usr/bin/sh", "-c", "a && b"], unit="g303-ab", properties=["PrivateTmp=yes"], wait=True
     ) == (
-        "systemd-run --quiet --collect --unit=g303-ab --property=PrivateTmp=yes --pipe --wait -- "
+        "systemd-run --quiet --collect --unit=g303-ab --property=PrivateTmp=yes --pipe --wait --setenv=PAGER=cat -- "
         "/usr/bin/sh -c 'a && b' </dev/null"
     )
     assert rows.system_unit_cmd(

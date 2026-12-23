@@ -721,9 +721,10 @@ def test_213_the_simulated_beacon_raises_exec_tmp_and_the_beacon_detector(g: Gau
 
 
 def test_214_what_explain_suggests_works_and_raises_nothing(g: Gauntlet) -> None:
-    """Every fixed command of `sentinel explain`'s guides, run by the user, or by root
-    where it has a run0 (spec 2026-12-23 §4.6, §6): each succeeds, says something, and together they raise no alert of severity
-    medium or above. A guide must not send anyone chasing the alerts of its own advice."""
+    """Every fixed command of `sentinel explain`'s guides, run by the user, or by root where it
+    has a run0 (spec 2026-12-23 §4.6, §6): each succeeds, says something, and together they
+    raise no alert of severity medium or above. A guide must not send anyone chasing the alerts
+    of its own advice."""
     row = g.begin("214")
     lines = GUIDE_COMMANDS.read_text().splitlines()
     commands = [line for line in lines if line and not line.startswith("#")]

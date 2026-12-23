@@ -68,7 +68,7 @@ pub struct Daemon {
     last_commit_drops: u64,
     /// Alerts kept in memory for `WatchAlerts` subscribers (Task 17).
     pub recent: std::collections::VecDeque<Alert>,
-    /// The `WatchAlerts` subscribers: every raised alert goes to them.
+    /// The `WatchAlerts` subscribers: every stored alert goes to them.
     pub watch: std::sync::Arc<crate::watch::WatchHub>,
     /// Set when the store is failing, for `Status` (spec §12).
     pub store_failing: Option<String>,
@@ -489,7 +489,7 @@ impl Daemon {
     /// marked, and most of a flood of those is only counted
     /// (`crate::repeats`): the id returned is then in no record.
     pub fn raise(&mut self, mut a: Alert) -> String {
-        if !self.repeats.mark(&mut a) {
+        if !self.is_worth_a_record(&mut a) {
             return a.id;
         }
         self.record(a)
@@ -499,7 +499,7 @@ impl Daemon {
     /// looked up only for one that is stored: a flood must not keep the
     /// daemon from its events.
     fn raise_about(&mut self, mut a: Alert, r: &Resolved) {
-        if !self.repeats.mark(&mut a) {
+        if !self.is_worth_a_record(&mut a) {
             return;
         }
         let before = self.context.before(r);
@@ -507,6 +507,12 @@ impl Daemon {
         a.context_left_out = before.left_out;
         a.context_incomplete = before.incomplete;
         self.record(a);
+    }
+
+    /// Mark `a` if it is a repeat; `false` if it is only counted.
+    fn is_worth_a_record(&mut self, a: &mut Alert) -> bool {
+        let now_ms = crate::loader::boottime_ns_now() / 1_000_000;
+        self.repeats.mark(a, now_ms)
     }
 
     /// Store, remember and emit one alert. A store failure is recorded for
@@ -524,6 +530,9 @@ impl Daemon {
                 recovered = self.store_failing.take();
             }
             Err(e) => {
+                // The terminals name an alert that no log has: the next one
+                // like it must be a first, and told as well.
+                self.repeats.forget(&a.id);
                 self.store_failing = Some(e.to_string());
             }
         }
@@ -1891,6 +1900,59 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
             k.as_mut(),
         );
         assert_eq!(newest(&d, "self-guard").event["guard"], "signal");
+    }
+
+    /// Spec 2026-12-23 alert grouping §3.4: with no log to look into, a terminal is told each
+    /// time.
+    #[test]
+    fn an_alert_the_store_refused_has_no_repeats() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        let told = Told::default();
+        d.sink = Box::new(told.clone());
+        let load = guard_event(EventKind::Bpf, 200, GuardReason::BpfLoad, true);
+        d.on_event(&load, k.as_mut());
+        std::fs::remove_dir_all(tmp.path().join("alerts")).unwrap();
+        for _ in 0..3 {
+            d.on_event(&load, k.as_mut());
+        }
+        assert!(d.store_failing.is_some());
+        let told = told.0.lock().unwrap();
+        // They repeat one that was stored, and that the terminals were told of.
+        assert_eq!(told.journal.len(), 4);
+        assert_eq!(told.tty.len(), 1, "{:?}", told.tty);
+        drop(told);
+        // A new one that is refused is a first, and so is the one after it.
+        let told = Told::default();
+        d.sink = Box::new(told.clone());
+        let signal = guard_event(EventKind::Signal, 200, GuardReason::Signal, true);
+        for _ in 0..3 {
+            d.on_event(&signal, k.as_mut());
+        }
+        assert_eq!(told.0.lock().unwrap().tty.len(), 3);
+    }
+
+    /// Spec 2026-12-23 alert grouping §3.3: a shell that should have been frozen and was not runs
+    /// on. Each is told, however many went before it.
+    #[test]
+    fn a_shell_the_brake_let_go_is_never_a_repeat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        d.brake = StormBrake::new(0);
+        let told = Told::default();
+        d.sink = Box::new(told.clone());
+        for _ in 0..120 {
+            let c = crate::resolve::test_commit(200, "/usr/bin/bash", b"", true);
+            d.on_commit(&c, k.as_mut());
+        }
+        let shells = count_rule(&d, "reverse-shell");
+        assert_eq!(shells.len(), 120);
+        assert!(shells
+            .iter()
+            .all(|a| a.outcome == "braked" && a.repeat == 0));
+        let told = told.0.lock().unwrap();
+        let lines = told.tty.iter().filter(|l| l.contains("reverse-shell"));
+        assert_eq!(lines.count(), 120);
     }
 
     fn exec_event(pid: u32) -> RawEvent {

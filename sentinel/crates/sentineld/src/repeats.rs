@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 
-use sentinel_rules::record::{parse_ts, ALL_STORED};
+use sentinel_rules::record::ALL_STORED;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -16,7 +16,7 @@ const MAX_PAUSE_MS: u64 = 60_000;
 const MAX_SPAN_MS: u64 = 600_000;
 /// How many groups are followed at once.
 const MAX_GROUPS: usize = 1024;
-/// How many programs or modules are remembered of one group.
+/// How many programs, modules or processes one group may show.
 const MAX_SHOWN: usize = 200;
 
 /// The rule of the default pack that is about a library, whatever program that
@@ -48,13 +48,16 @@ struct Group {
 }
 
 impl Group {
-    /// Does an alert at `at_ms` still belong to it?
+    /// Is it not over at `at_ms`?
     fn goes_on(&self, at_ms: u64) -> bool {
-        // Before the last one: the clock was set back.
-        at_ms
-            .checked_sub(self.last_ms)
-            .is_some_and(|pause| pause <= MAX_PAUSE_MS)
-            && at_ms - self.since_ms <= MAX_SPAN_MS
+        at_ms.saturating_sub(self.last_ms) <= MAX_PAUSE_MS
+            && at_ms.saturating_sub(self.since_ms) <= MAX_SPAN_MS
+    }
+
+    /// Does an alert that shows `shown` still find room? What is new after so
+    /// much else starts a group of its own: told again, never dropped.
+    fn has_room(&self, shown: u64) -> bool {
+        self.shown.len() < MAX_SHOWN || self.shown.contains(&shown)
     }
 
     /// Count one more, and say whether to store it: all up to [`ALL_STORED`],
@@ -62,7 +65,7 @@ impl Group {
     fn add(&mut self, at_ms: u64, shown: u64) -> bool {
         self.last_ms = at_ms;
         self.count += 1;
-        let new = self.shown.len() < MAX_SHOWN && self.shown.insert(shown);
+        let new = self.shown.insert(shown);
         let doubled =
             self.count.is_multiple_of(ALL_STORED) && (self.count / ALL_STORED).is_power_of_two();
         new || self.count <= ALL_STORED || doubled
@@ -70,16 +73,19 @@ impl Group {
 }
 
 impl Repeats {
-    /// Mark `a` when it is a repeat, and say whether to store it. One that is
-    /// not stored is counted: a later number tells of it.
-    pub fn mark(&mut self, a: &mut Alert) -> bool {
-        let Some(at_ms) = parse_ts(&a.ts).filter(|_| can_repeat(a)) else {
+    /// Mark `a`, raised at `at_ms`, when it is a repeat, and say whether to
+    /// store it. One that is not stored is counted: a later number tells of
+    /// it. `at_ms` is the kernel's clock: root could hold back the wall clock,
+    /// and with it the end of a group.
+    pub fn mark(&mut self, a: &mut Alert, at_ms: u64) -> bool {
+        if !can_repeat(a) {
             return true;
-        };
+        }
         let shown = self.hasher.hash_one(shown(a));
         let keys = keys(a);
         for key in &keys {
-            if let Some(g) = self.groups.get_mut(key).filter(|g| g.goes_on(at_ms)) {
+            let group = self.groups.get_mut(key);
+            if let Some(g) = group.filter(|g| g.goes_on(at_ms) && g.has_room(shown)) {
                 let store = g.add(at_ms, shown);
                 a.repeat_of = g.first.clone();
                 a.repeat = g.count;
@@ -96,6 +102,12 @@ impl Repeats {
         };
         self.groups.insert(keys[0], first);
         true
+    }
+
+    /// The alert `id`, which was a first, is in no log: whatever comes after it
+    /// is not told of as its repeat.
+    pub fn forget(&mut self, id: &str) {
+        self.groups.retain(|_, g| g.first != id);
     }
 
     /// Room for one more group: those that are over go, then the one that
@@ -115,10 +127,10 @@ impl Repeats {
     }
 }
 
-/// Can `a` come again at will? Not one about processes that were acted on, or
-/// got away: each waits for a decision, and the storm brake bounds how many
-/// there are. Of the alerts about no process only lost records repeat
-/// (spec §3.3).
+/// Can `a` be the same again (spec §3.3)? Not when Sentinel acted on its
+/// process, or should have and did not: each of those is for the user to
+/// decide on. Nor when it does not say which program it is about, but for lost
+/// records, which are about none.
 fn can_repeat(a: &Alert) -> bool {
     let outcomes = [
         "alerted",
@@ -126,31 +138,37 @@ fn can_repeat(a: &Alert) -> bool {
         "would-deny",
         "would-freeze",
         "would-kill",
-        "suppressed",
-        "braked",
     ];
-    outcomes.contains(&a.outcome.as_str()) && (a.process.is_some() || a.event["on"] == "sensor")
+    let program = a.process.as_ref().is_some_and(|p| !p.exe.is_empty());
+    outcomes.contains(&a.outcome.as_str()) && (program || a.event["on"] == "sensor")
 }
 
-/// Is `a` about a library, and does it say which?
+/// Is `a` about a library, and is it certain which? Not when a part of the
+/// environment could not be read, nor by a name that is another file for
+/// another program: a relative one, or one with `$ORIGIN` in it.
 fn is_library(a: &Alert) -> bool {
+    let one_file = |l: &Value| {
+        l.as_str()
+            .is_some_and(|l| l.starts_with('/') && !l.contains(['$', char::REPLACEMENT_CHARACTER]))
+    };
     let libraries = a.event["ld_libraries"].as_array();
-    a.rule == LIBRARY_RULE && libraries.is_some_and(|l| !l.is_empty())
+    a.rule == LIBRARY_RULE
+        && a.event["env_truncated"] != true
+        && libraries.is_some_and(|l| !l.is_empty() && l.iter().all(one_file))
 }
 
-/// What an alert shows that others of its group may not have: the program, if
-/// it is about a library, or the module.
-fn shown(a: &Alert) -> &str {
-    let program = a.process.as_ref().filter(|_| is_library(a));
-    let module = || {
-        a.event["name"]
-            .as_str()
-            .filter(|_| a.event["on"] == "module")
-    };
-    program
-        .map(|p| p.exe.as_str())
-        .or_else(module)
-        .unwrap_or("")
+/// What an alert shows that others of its group may not have, and its page
+/// lists: the program, if it is about a library, the module, or the process
+/// that was attached to.
+fn shown(a: &Alert) -> String {
+    if is_library(a) {
+        return a.process.as_ref().map_or("", |p| &p.exe).to_string();
+    }
+    match a.event["on"].as_str() {
+        Some("module") => a.event["name"].to_string(),
+        Some("ptrace") => a.event["target_pid"].to_string(),
+        _ => String::new(),
+    }
 }
 
 /// The event's fields that may differ in a repeat. What is not named here is
@@ -179,7 +197,8 @@ fn may_differ(a: &Alert) -> &'static [&'static str] {
 /// The keys of the groups `a` may belong to, its own first. An alert about a
 /// library has more: the program it was loaded into may have been started by
 /// one the library was loaded into before, so any end of the chain above it
-/// may be the whole chain above that one.
+/// may be the whole chain above that one. Nothing at all above it is not such
+/// an end: that would be the end of every chain.
 fn keys(a: &Alert) -> Vec<Key> {
     let library = is_library(a);
     // It serialises: see `Alert::compute_hash`.
@@ -215,7 +234,7 @@ fn keys(a: &Alert) -> Vec<Key> {
         end = digest(&end, p);
         ends.push(end);
     }
-    let candidates = if library { ends.len() } else { 1 };
+    let candidates = if library { ends.len().max(2) - 1 } else { 1 };
     let whole = |end: &Key| Sha256::digest([*end, rest].concat()).into();
     ends.iter().rev().take(candidates).map(whole).collect()
 }
@@ -239,10 +258,7 @@ fn digest(above: &Key, v: &Value) -> Key {
 mod tests {
     use super::*;
     use crate::alert::ProcRef;
-    use sentinel_rules::record::format_ts;
     use serde_json::json;
-
-    const START: u64 = 1_798_034_531_123;
 
     /// A record with every field there is.
     fn alert(event: Value) -> Alert {
@@ -251,7 +267,8 @@ mod tests {
                    "uid": 1000, "unit": "u.scope", "started_ns": 5})
         };
         serde_json::from_value(json!({
-            "id": "A", "ts": format_ts(START), "boot": "b", "rule": "a-rule", "desc": "its words",
+            "id": "A", "ts": "2026-12-23T14:02:11.123Z", "boot": "b", "rule": "a-rule",
+            "desc": "its words",
             "severity": "high", "action": "alert", "mode": "enforce", "outcome": "alerted",
             "message": "2 events dropped", "process": program("/usr/bin/x", 7),
             "ancestors": [program("/usr/bin/sh", 6), program("/usr/lib/systemd/systemd", 1)],
@@ -259,13 +276,6 @@ mod tests {
             "context_incomplete": true, "prev_hash": "p", "hash": "h",
         }))
         .unwrap()
-    }
-
-    fn at(a: &Alert, ms: u64) -> Alert {
-        Alert {
-            ts: format_ts(START + ms),
-            ..a.clone()
-        }
     }
 
     /// A program start as the commit record tells it, with a library to load.
@@ -280,8 +290,12 @@ mod tests {
 
     /// What `r` makes of `a`: its number, 0 for a first, and whether it is stored.
     fn mark(r: &mut Repeats, a: &Alert) -> (u64, bool) {
+        mark_at(r, a, 0)
+    }
+
+    fn mark_at(r: &mut Repeats, a: &Alert, at_ms: u64) -> (u64, bool) {
         let mut a = a.clone();
-        let store = r.mark(&mut a);
+        let store = r.mark(&mut a, at_ms);
         assert_eq!(a.repeat == 0, a.repeat_of.is_empty(), "{a:?}");
         (a.repeat, store)
     }
@@ -313,6 +327,7 @@ mod tests {
     fn a_repeat_differs_only_in_what_is_listed() {
         let of_one = [
             "/id",
+            "/ts",
             "/context/0/on",
             "/context_left_out",
             "/context_incomplete",
@@ -401,7 +416,7 @@ mod tests {
             values(&whole, "", &mut all);
             assert!(all.len() > 30, "{all:?}");
             assert!(repeats(&a, &a), "{rule}: the same again");
-            for path in all.iter().filter(|p| *p != "/ts") {
+            for path in &all {
                 let mut other = whole.clone();
                 let v = other.pointer_mut(path).unwrap();
                 *v = match &*v {
@@ -471,14 +486,39 @@ mod tests {
         assert!(repeats(&a, &a));
         assert!(!repeats(&a, &other("/tmp/b", &["/sh", "/systemd"])));
         assert!(!repeats(&a, &other("/tmp/a", &["/x", "/sh", "/systemd"])));
-        // As it is when no library is named: the environment was too long to read.
-        let unread = |exe| {
-            let mut a = into(exe, &["/steam", "/systemd"]);
-            a.event["ld_libraries"] = json!([]);
+        // A first whose own start was lost has nothing above it, as every chain ends in.
+        let lost = into("/reaper", &[]);
+        assert!(repeats(&lost, &lost));
+        assert!(!repeats(&lost, &into("/game", &["/steam", "/systemd"])));
+    }
+
+    /// Spec §3.2: that is so only for a library that is certainly the same file.
+    #[test]
+    fn a_library_that_may_be_another_file_goes_by_its_program() {
+        let into = |exe: &str, libraries: Value, unread: bool| {
+            let mut a = alert(start());
+            a.rule = "ld-preload".to_string();
+            a.process.as_mut().unwrap().exe = exe.to_string();
+            a.event["ld_libraries"] = libraries;
+            a.event["env_truncated"] = unread.into();
             a
         };
-        assert!(repeats(&unread("/a"), &unread("/a")));
-        assert!(!repeats(&unread("/a"), &unread("/b")));
+        for (libraries, unread, certain) in [
+            (json!(["/home/u/a.so", "/home/u/b.so"]), false, true),
+            // ld.so may load one that the record does not have.
+            (json!(["/home/u/a.so"]), true, false),
+            (json!([]), true, false),
+            (json!(["a.so"]), false, false),
+            (json!(["./a.so"]), false, false),
+            (json!(["/home/u/a.so", "$ORIGIN/b.so"]), false, false),
+            (json!(["/home/u/${ORIGIN}/b.so"]), false, false),
+            (json!(["/home/u/\u{fffd}.so"]), false, false),
+        ] {
+            let one = into("/usr/bin/a", libraries.clone(), unread);
+            let other = into("/usr/bin/b", libraries, unread);
+            assert!(repeats(&one, &one), "{}", one.event);
+            assert_eq!(repeats(&one, &other), certain, "{}", one.event);
+        }
     }
 
     /// Spec §3.3.
@@ -502,11 +542,9 @@ mod tests {
             Failed,
         ] {
             let again = match outcome {
-                // Nothing bounds how many of these there can be.
-                Alerted | Denied | WouldDeny | WouldFreeze | WouldKill | Suppressed | Braked => {
-                    true
-                }
-                Frozen | Killed | Failed => false,
+                Alerted | Denied | WouldDeny | WouldFreeze | WouldKill => true,
+                // It was acted on, or should have been and runs on.
+                Frozen | Killed | Failed | Suppressed | Braked => false,
             };
             let a = told(outcome.as_str());
             assert_eq!(repeats(&a, &a), again, "{outcome:?}");
@@ -514,6 +552,10 @@ mod tests {
         for outcome in ["released", "", "a later one"] {
             assert!(!repeats(&told(outcome), &told(outcome)), "{outcome}");
         }
+        // Nobody knows whether two unknown programs are one.
+        let mut unknown = told("denied");
+        unknown.process.as_mut().unwrap().exe = String::new();
+        assert!(!repeats(&unknown, &unknown));
         // About nobody: only lost records come again and again.
         let host = |on: &str| Alert {
             process: None,
@@ -535,7 +577,7 @@ mod tests {
     fn a_group_ends_with_a_pause_and_after_ten_minutes() {
         let a = alert(json!({"on": "exec"}));
         let mut r = Repeats::default();
-        let mut number = |ms| mark(&mut r, &at(&a, ms)).0;
+        let mut number = |ms| mark_at(&mut r, &a, ms).0;
         assert_eq!(number(0), 0);
         assert_eq!(number(60_000), 2);
         assert_eq!(number(120_001), 0, "a pause of more than a minute");
@@ -543,12 +585,30 @@ mod tests {
             assert_eq!(number(120_001 + n * 60_000), n + 1);
         }
         assert_eq!(number(720_002), 0, "ten minutes after the first");
-        assert_eq!(number(720_001), 0, "the clock was set back");
-        assert_eq!(number(720_001), 2);
+        assert_eq!(number(720_003), 2);
+    }
 
-        let mut undated = a.clone();
-        undated.ts = "yesterday".to_string();
-        assert!(!repeats(&undated, &undated));
+    /// The terminals may have been told of a first alert that no log has.
+    #[test]
+    fn what_follows_a_forgotten_first_is_told_again() {
+        let a = alert(json!({"on": "exec"}));
+        let other = alert(json!({"on": "listen"}));
+        let mut r = Repeats::default();
+        assert_eq!(mark(&mut r, &a).0, 0);
+        assert_eq!(
+            mark(
+                &mut r,
+                &Alert {
+                    id: "B".to_string(),
+                    ..other.clone()
+                }
+            )
+            .0,
+            0
+        );
+        r.forget("A");
+        assert_eq!(mark(&mut r, &a).0, 0);
+        assert_eq!(mark(&mut r, &other).0, 2, "of its own group");
     }
 
     /// Spec §4: all of the first hundred, then ever fewer.
@@ -573,10 +633,10 @@ mod tests {
         assert_eq!(mark(&mut r, &other), (2, true));
     }
 
-    /// Spec §4: what a flood shows for the first time is stored, but that is no way to flood
-    /// the log either.
+    /// Spec §4: whatever a flood shows for the first time is stored. When it has shown very much
+    /// the group ends, and what is new begins another one: it could be hidden otherwise.
     #[test]
-    fn a_new_module_or_program_is_stored_amid_a_flood() {
+    fn what_is_new_amid_a_flood_is_never_dropped() {
         let module = |name: &str| alert(json!({"on": "module", "name": name}));
         let into = |exe: &str| {
             let mut a = alert(start());
@@ -584,18 +644,23 @@ mod tests {
             a.process.as_mut().unwrap().exe = exe.to_string();
             a
         };
-        for one in [&module as &dyn Fn(&str) -> Alert, &into] {
+        let attach = |pid: &str| {
+            let pid = pid.bytes().fold(0, |n, b| n * 256 + u64::from(b));
+            alert(json!({"on": "ptrace", "target_pid": pid, "target_exe": "/usr/bin/y"}))
+        };
+        for one in [&module as &dyn Fn(&str) -> Alert, &into, &attach] {
             let mut r = Repeats::default();
             for _ in 0..150 {
                 mark(&mut r, &one("noise"));
             }
-            assert_eq!(mark(&mut r, &one("telling")), (151, true));
-            assert_eq!(mark(&mut r, &one("telling")), (152, false), "once");
-            let stored = (0..10_000)
-                .filter(|n| mark(&mut r, &one(&format!("n{n}"))).1)
-                .count();
-            // 198 names it had room for, and numbers 400, 800, 1600, 3200 and 6400.
-            assert_eq!(stored, 198 + 5);
+            assert_eq!(mark(&mut r, &one("new")), (151, true));
+            assert_eq!(mark(&mut r, &one("new")), (152, false), "once");
+            for n in 0..198 {
+                assert_eq!(mark(&mut r, &one(&format!("n{n}"))), (153 + n, true));
+            }
+            assert_eq!(mark(&mut r, &one("n7")), (351, false), "it is still open");
+            assert_eq!(mark(&mut r, &one("telling")), (0, true), "told anew");
+            assert_eq!(mark(&mut r, &one("n7")), (2, true), "that is the group now");
         }
     }
 
@@ -606,20 +671,16 @@ mod tests {
         let nth = |n: usize| alert(json!({"on": "exec", "n": n}));
         let mut r = Repeats::default();
         for n in 0..MAX_GROUPS {
-            assert_eq!(mark(&mut r, &at(&nth(n), n as u64)), (0, true));
+            assert_eq!(mark_at(&mut r, &nth(n), n as u64), (0, true));
         }
-        assert_eq!(
-            mark(&mut r, &at(&nth(0), 2_000)).0,
-            2,
-            "0 is the latest now"
-        );
-        assert_eq!(mark(&mut r, &at(&nth(MAX_GROUPS), 2_000)).0, 0);
+        assert_eq!(mark_at(&mut r, &nth(0), 2_000).0, 2, "0 is the latest now");
+        assert_eq!(mark_at(&mut r, &nth(MAX_GROUPS), 2_000).0, 0);
         assert_eq!(r.groups.len(), MAX_GROUPS);
-        assert_eq!(mark(&mut r, &at(&nth(0), 2_000)).0, 3);
-        assert_eq!(mark(&mut r, &at(&nth(2), 2_000)).0, 2, "still there");
-        assert_eq!(mark(&mut r, &at(&nth(1), 2_000)).0, 0, "told again");
+        assert_eq!(mark_at(&mut r, &nth(0), 2_000).0, 3);
+        assert_eq!(mark_at(&mut r, &nth(2), 2_000).0, 2, "still there");
+        assert_eq!(mark_at(&mut r, &nth(1), 2_000).0, 0, "told again");
         // Those that are over go first, all at once.
-        assert_eq!(mark(&mut r, &at(&nth(9_999), 200_000)).0, 0);
+        assert_eq!(mark_at(&mut r, &nth(9_999), 200_000).0, 0);
         assert_eq!(r.groups.len(), 1);
     }
 

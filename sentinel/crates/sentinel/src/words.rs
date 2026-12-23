@@ -4,6 +4,8 @@
 
 use std::net::IpAddr;
 
+use sentinel_rules::text::terminal_safe;
+
 /// A space inside quotes, until the page is written. No line is broken there:
 /// words a program chose must not start a line, where Sentinel's commands
 /// stand. No text brings one itself, as `quoted` escapes it.
@@ -72,6 +74,21 @@ impl Words {
         self.quoted(exe)
     }
 
+    /// A message of the daemon's. What it quotes, a control group's name for
+    /// one, may be a user's choice, and is shown as any other such text.
+    pub fn message(&self, s: &str) -> String {
+        let mut out = String::new();
+        let mut rest = s;
+        while let Some((own, chosen)) = rest.split_once('"') {
+            let end = closing_quote(chosen).unwrap_or(chosen.len());
+            out.push_str(&terminal_safe(own));
+            out.push_str(&self.quoted(&chosen[..end]));
+            rest = chosen.get(end + 1..).unwrap_or("");
+        }
+        out.push_str(&terminal_safe(rest));
+        out
+    }
+
     /// An address as a person writes it, and where that is.
     pub fn address(&self, s: &str) -> (String, &'static str) {
         match s.trim_matches(['[', ']']).parse::<IpAddr>() {
@@ -94,6 +111,19 @@ fn in_quotes(chars: &[String]) -> String {
     } else {
         format!("\"{text}\"")
     }
+}
+
+/// Where the quotes opened before `s` close: at the first one that no
+/// backslash escapes.
+fn closing_quote(s: &str) -> Option<usize> {
+    let mut escaped = false;
+    s.char_indices()
+        .find(|(_, c)| {
+            let closes = *c == '"' && !escaped;
+            escaped = *c == '\\' && !escaped;
+            closes
+        })
+        .map(|(i, _)| i)
 }
 
 fn escaped(c: char) -> String {

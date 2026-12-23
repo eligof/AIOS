@@ -611,7 +611,7 @@ impl Store {
     }
 
     /// Remove the oldest rotated files past [`KEEP_ROTATED`] (code scanning
-    /// alert #68). The journal holds its own copy of every alert (spec §9).
+    /// alert #68). The journal holds its own copy of each record (spec §9).
     /// Each one's mark goes with it, and the marker's fd to it (code scanning
     /// alert #106): held open, a removed file kept its blocks until the
     /// daemon exited, and alerts any user can provoke filled the filesystem
@@ -678,21 +678,21 @@ impl Snapshot {
     /// Every record, oldest first (see [`Snapshot::walk`]).
     pub fn read_all(self) -> Result<Vec<Alert>, StoreError> {
         let mut out = Vec::new();
-        self.walk(|a| {
+        self.walk(|a, _| {
             out.push(a);
             std::ops::ControlFlow::Continue(())
         })?;
         Ok(out)
     }
 
-    /// Hand `f` every record, oldest first, one at a time, until it breaks
-    /// (code scanning alert #71: a read never needs the whole store in
-    /// memory). The last file's final line may be half written -- an append
+    /// Hand `f` every record and how many bytes it takes, oldest first, one at
+    /// a time, until it breaks (code scanning alert #71: a read never needs
+    /// the whole store in memory). The last file's final line may be half written -- an append
     /// in flight -- and is left out when it has no newline and does not
     /// parse; anywhere else a bad line is an error.
     pub fn walk(
         self,
-        mut f: impl FnMut(Alert) -> std::ops::ControlFlow<()>,
+        mut f: impl FnMut(Alert, usize) -> std::ops::ControlFlow<()>,
     ) -> Result<(), StoreError> {
         #[cfg(test)]
         if let Some(hook) = READ_HOOK.take() {
@@ -714,7 +714,7 @@ impl Snapshot {
                 }
                 match serde_json::from_slice::<Alert>(&line) {
                     Ok(a) => {
-                        if f(a).is_break() {
+                        if f(a, line.len()).is_break() {
                             return Ok(());
                         }
                     }
@@ -774,7 +774,7 @@ impl ChainCheck {
 pub fn verify_snapshot(snap: Snapshot) -> Result<usize, StoreError> {
     let mut check = ChainCheck::new(snap.pruned);
     let mut bad = None;
-    snap.walk(|a| match check.push(&a) {
+    snap.walk(|a, _| match check.push(&a) {
         Ok(()) => std::ops::ControlFlow::Continue(()),
         Err(e) => {
             bad = Some(e);
@@ -1054,7 +1054,7 @@ mod tests {
         let mut seen = Vec::new();
         s.snapshot()
             .unwrap()
-            .walk(|a| {
+            .walk(|a, _| {
                 seen.push(a.id);
                 if seen.len() == 2 {
                     ControlFlow::Break(())
@@ -1069,7 +1069,7 @@ mod tests {
         let mut bad = None;
         s.snapshot()
             .unwrap()
-            .walk(|a| match check.push(&a) {
+            .walk(|a, _| match check.push(&a) {
                 Ok(()) => ControlFlow::Continue(()),
                 Err(e) => {
                     bad = Some(e);

@@ -108,8 +108,8 @@ impl SystemSink {
     /// scanning alert #97): a datagram socket blocks a send while the
     /// receiver's queue is full, and journald stopped -- or stopped reading
     /// -- would hold the event loop, and the daemon's lock, in that send for
-    /// good. A send that would block is dropped; the store and the TTYs still
-    /// have the alert.
+    /// good. A send that would block is dropped; the store still has the
+    /// alert, and the TTYs what is told there.
     pub fn to_journal(path: &str) -> SystemSink {
         let journal = std::os::unix::net::UnixDatagram::unbound()
             .ok()
@@ -157,7 +157,7 @@ impl Sink for SystemSink {
         }
         if let Some(s) = &self.journal {
             // A failed journal write must never take the daemon down; the
-            // store and the TTYs still have the alert (spec §12).
+            // store still has the alert, and the TTYs are next (spec §12).
             let _ = s.send(&encode_fields(&fields));
         }
         if broadcasts(a) {

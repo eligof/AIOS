@@ -50,8 +50,8 @@ pub fn is_timeout(e: &anyhow::Error) -> bool {
 
 /// The largest reply frame the client reads (S5 §3.7, review finding F10).
 /// A reply that grows past it without its NUL is an error of its own, not a
-/// wait until the timeout. The daemon caps requests at 1 MiB; no reply it
-/// builds comes near this.
+/// wait until the timeout. The daemon caps requests at 1 MiB, and the
+/// records of a list at 8 MiB.
 pub const MAX_REPLY: usize = 16 << 20;
 
 /// A reply that arrived but cannot be used (review finding F10): the daemon

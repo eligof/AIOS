@@ -271,7 +271,8 @@ A path, an argument, a module or unit name and a domain are any user's choice. S
 | in quarantine, a service's | frozen, and killed in N s unless released (core §6) |
 | in quarantine, killed | killed |
 | same boot, and a live process has the number and the start | still running, with its number |
-| same boot, and none has, or nobody has the number | no longer running |
+| same boot, and none has, or nobody has the number | ended; what it started may still run |
+| still running, and in a quarantine another alert is the cause of | frozen because of another alert |
 | another boot | ended: the computer has restarted since |
 | somebody has the number and no start was recorded, no `/proc`, or a container's process numbers | not known |
 

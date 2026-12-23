@@ -165,19 +165,20 @@ fi
 # by the other set's rule at the same position (shift-mount for an exec
 # from /dev/shm, shift-net for a connect to 10.9.0.0/24) and dropped it when
 # that set had no such position. The two checks before the storm add one
-# of each. The store is read through ListAlerts once the drain caught up.
+# of each. The store's own files are read once the drain caught up: a list
+# holds a thousand alerts, and a slow machine makes more of them.
 refused=$(sed -n 's/^ran=0 refused=\([0-9]*\) other=0$/\1/p' $D/exec.out)
 eperm=$(sed -n 's/^eperm=\([0-9]*\) other=0$/\1/p' $D/connect.out)
 want_exec=$((refused + 2))
 want_conn=$((eperm + 2))
 tally() {
-    timeout 20 $CLI --socket $D/sock alerts --json >$D/alerts.json 2>&1 || {
-        echo "ASSERT FAIL: alerts failed"; head -5 $D/alerts.json; exit 1; }
-    python3 - $D/alerts.json >$D/tally <<'PY'
+    cat $D/alerts/*.jsonl >$D/alerts.jsonl
+    python3 - $D/alerts.jsonl >$D/tally <<'PY'
 import json
 import sys
 
-alerts = json.load(open(sys.argv[1]))
+# The last line may be half written.
+alerts = [json.loads(line) for line in open(sys.argv[1]) if line.endswith("\n")]
 n = dict.fromkeys(["exec", "exec_named", "conn", "conn_named", "misnamed", "unnamed"], 0)
 for a in alerts:
     ev, exe = a.get("event") or {}, (a.get("process") or {}).get("exe")

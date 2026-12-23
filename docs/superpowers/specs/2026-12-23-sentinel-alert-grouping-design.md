@@ -88,43 +88,51 @@ its user, its unit, and every program above it with its command line, user and u
 and one game start loads it into six. For this rule the program (`exe`, `system`, `argv`, and
 `argv`, `by`, `by_system`, `exe_id`, `outside_usr` of the event) may differ too, and more programs may
 stand between it and where the first came from: the chain above the first must be the end of the
-chain above this one. The list of libraries must be the same and not empty.
+chain above this one, and not be empty. The list of libraries must be the same, and it must be
+certain which files they are. It is not when the environment could not be read whole, nor for a
+relative name or one with `$ORIGIN` in it. Such an alert goes by its program, like any other.
 
 **Time.** A repeat comes at most 60 s after the one before and at most 10 minutes after the first.
 Then the next one is a first again, so something that goes on is told again. The longest pause
-inside a measured group was 23 s. The clock is the alert's own `ts`; if that was set back, the next
-alert is a first.
+inside a measured group was 23 s. The clock is the kernel's: root could hold back the wall clock,
+and with it the end of a group.
 
 ### 3.3 What is never a repeat
 
-- An alert whose outcome is `frozen`, `killed`, `failed` or `released`. Each is about processes that
-  wait for the user's decision or got away. The storm brake bounds how many there can be.
-- An alert that names no process, `sensor-overflow` aside: a configuration change, a tampered bpffs,
-  a DNS tunnel. None of them was seen to repeat, and most of them must be read one by one.
+- An alert about a process that Sentinel acted on (`frozen`, `killed`, `failed`, `released`), or should
+  have and did not (`braked` by the storm brake, `suppressed` for a protected program). The first
+  wait for the user's decision, the others run on: a hundred dead shells must not hide a live one.
+- An alert that does not say which program it is about. Nobody can say then that it is the same one.
+- An alert that is about no process, `sensor-overflow` aside: a configuration change, a tampered
+  bpffs, a DNS tunnel. None of them was seen to repeat, and most must be read one by one.
 
-Every other outcome can repeat. That includes `braked`, which the brake turns freezes into, and what a
-rule on trial would have done: nothing else bounds their number, and a loop of them would fill the
-log.
+What was only reported or refused can repeat, and what a rule on trial would have done.
 
 ### 3.4 In the daemon
 
-`Daemon::raise` is the one way every alert goes, and there the mark is made. The daemon keeps one
-entry per group: a SHA-256 over the canonical form of everything compared, the first alert's id, two
-times and the count. A digest instead of a copy bounds an entry whatever a program puts into its
-arguments. The digest of the chain is built from the outermost program inwards, so comparing every
-end of it for `ld-preload` costs one pass.
+`Daemon::raise`, and `raise_about` for an alert about an event, are the ways every alert goes, and
+there the mark is made. The daemon keeps one entry per group: a SHA-256 over the canonical form of
+everything compared, the first alert's id, two times, the count and what the group has shown. A
+digest instead of a copy bounds an entry whatever a program puts into its arguments. The digest of
+the chain is built from the outermost program inwards, so comparing every end of it for `ld-preload`
+costs one pass.
 
-At most 1024 groups are followed. When there is no room, groups that are over go first, then the
-one that repeated longest ago. Its next alert is then a first again: this errs towards telling.
-The entries are lost when the daemon stops, with the same effect.
+Whenever the daemon cannot be sure, the next alert is a first again, and told:
+
+- At most 1024 groups are followed. When there is no room, groups that are over go first, then the
+  one that repeated longest ago.
+- A first alert that the store refused is forgotten: the terminals named it, but no log has it.
+- The entries are lost when the daemon stops.
 
 ## 4. Floods
 
 The first 100 alerts of a group are all stored. After that, a repeat is stored only if
 
 - its number is 200, 400, 800 and so on, or
-- it shows a program (`ld-preload`) or a module that the group has not shown yet. The daemon
-  remembers up to 200 of them per group, so this cannot be turned into a flood either.
+- it shows something the group has not shown yet: a program (`ld-preload`), a module, or another
+  process that was attached to. A group that has shown 200 of them is over, and the next one begins
+  another. What is new is therefore always stored: 200 made-up module names must not hide the one
+  that an attack needs.
 
 The others are only counted. 100 is above the largest everyday burst measured (74). The alert's
 context is not built for one that is not stored, so a flood also costs the daemon less.
@@ -159,17 +167,25 @@ start, the path. The alert has those now, and the same flood leaves 0.6 MB.
   `times` beside `alerts`: how often, by the id of each alert that came more than once. If the first
   alert is not in the store any more, or `since` leaves it out, the earliest repeat that is there
   stands for the group.
-- `of: ID`: the alert ID and its repeats, oldest first.
+- `of: ID`: the first alert ID and its repeats, oldest first.
+
+A list also holds no more than 8 MiB of records, the newest that fit. A user can make one record of
+more than one MiB, with a deep chain of programs whose paths are long and full of control
+characters, and a client refuses a reply of more than 16 MiB: `sentinel explain` would then have
+failed on the very alert a terminal named.
 
 ### 6.2 `sentinel alerts` and `sentinel watch`
 
 ```
-01KD…  16:42:51  self-guard          critical  denied         ×74  pid 4242 /usr/bin/bpftool
-01KD…  16:43:07  exec-tmp            medium    would-deny   ×800+  pid 5151 /tmp/x
-01KD…  16:44:10  reverse-shell       high      frozen              pid 6060 /usr/bin/bash
+01KD…  16:42:51  self-guard          critical  denied         ×74  pid 4242 bpftool
+01KD…  16:43:07  exec-tmp            medium    would-deny   ×800+  pid 5151 "/tmp/x"
+01KD…  16:44:10  reverse-shell       high      frozen              pid 6060 bash
 ```
 
-- The number stands before the program's name, which the program chooses. `+` marks a minimum.
+- The number stands before the program, whose name anyone chooses. `+` marks a minimum.
+- Programs are named as on the page (explain design §4.3): the system's by name, others by their path
+  in quotes, cut when it is long. Broken at the terminal's edge, a path with many spaces in it could
+  otherwise pass for a line of its own, number included.
 - `--all` lists every record on a line of its own. `--of ID` lists the alert ID, first or repeat, with
   all of its group. `--json` prints every record, as before.
 - `watch` prints a repeat only if it has printed nothing of its group.
@@ -191,23 +207,28 @@ The page is that of the first alert, with these changes:
 
 - The first line says how many times.
 - `again` says how many more, within what time, and what they showed that the first did not: other
-  programs, other modules, other processes of the target. Up to six, then how many more.
-- `Right now` looks at each process of the group. It names those that still run, and the `kill`
-  command names them all. If not all alerts were stored, it says that it speaks of those only.
-- The last lines name `sentinel alerts --of ID`.
+  programs, other modules, other processes of the target. Up to six, then how many more. For lost
+  records it says how many were lost in all.
+- `Right now` looks at each process of the group, by the last alert about it: a process can run one
+  program after the other. It names those that still run, and those another alert had frozen. If not
+  all alerts were stored, it says that others may still run.
+- The last line names `sentinel alerts --of ID`.
 
 A `kill` command has only numbers, each of a process checked as the explain design demands (§4.4,
 §4.5): still the same one, not a system program running as root, not the session's manager. A line
-holds up to six.
+holds as many as the terminal shows without breaking it, as half a number is another process. After
+five lines the page says how many it named, and to run `sentinel explain` again for the others.
 
 ## 7. Limits
 
-- A program that changes something compared each time, its own name for instance, still fills the
-  log with first alerts. Follow-up 1.
-- What starts from `/tmp` is judged before it runs, and the kernel reports its path and file system
-  but not which file it is. A program that is replaced between two runs is therefore the same
-  program here. The two runs are both stored. The same goes for a preloaded library: the alert has
-  its path.
+- What changes something compared each time, its own name for instance, still fills the log with
+  first alerts. So does a loop of what Sentinel should have frozen, once the storm brake is on.
+  Follow-up 1.
+- What starts from `/tmp` or `/dev/shm` is judged before it runs. The kernel then reports its path and
+  file system, but not which file it is nor its arguments. A program that is replaced between two
+  runs, or run with other arguments from the same command line, is therefore the same one here, and
+  one started as `./x` that has ended by then is only known as that. A preloaded library, too, is
+  known by its path. Up to number 100 each run is stored.
 - The context of a repeat can hold something the first one's did not. The page shows the first's;
   `sentinel show` has each one's.
 - A group that ends below 100 is counted exactly. Above, the page gives the minimum.
@@ -216,10 +237,10 @@ holds up to six.
 
 | Layer | What |
 |---|---|
-| Unit, `sentineld` | every single value of a full record changed in turn: only those of §3.2 leave it a repeat; a field nobody has listed; the library rule, with a chain that ends the same and one that doesn't; the outcomes and alerts of §3.3; both time limits and a clock set back; which numbers a flood stores; a new module amid a flood, and no more after 200; a full table; two groups at once; one terminal message for a group; the chain verifies |
+| Unit, `sentineld` | every single value of a full record changed in turn: only those of §3.2 leave it a repeat; a field nobody has listed; the library rule, with a chain that ends the same and one that doesn't, and with libraries that may be another file; the outcomes and alerts of §3.3; both time limits; which numbers a flood stores; that nothing new amid a flood is dropped; a full table; a store that refuses; two groups at once; one terminal message for a group; the chain verifies |
 | Unit, varlink | groups, counts, `limit`, `since`, `of`, a first that is gone; without the parameters nothing changes |
-| Unit, `sentinel` | the lines; the page for a guard, a module, a library, a ptrace, a flood; which processes are named and killed; a hostile program name in a repeat |
-| VM `repeats` | real programs against the real daemon: `bpftool`, a loop in `/tmp`, a preloaded library; one message on a real terminal; the printed `kill` ends both processes; a 20 s flood by a user stores a bounded log while another program's alert is stored and told, and older alerts are still there |
+| Unit, `sentinel` | the lines; the page for a guard, a module, a library, a ptrace, a flood; which processes are named and killed, at any width; hostile program names in a repeat and in the list |
+| VM `repeats` | real programs against the real daemon: `bpftool`, a loop in `/tmp`, a preloaded library; one message on a real terminal; the printed `kill` ends both processes; a 20 s flood by a user stores a bounded log while another program's alert is stored and told, and older alerts are still there; twelve such loops at once |
 | E2E | on an installed system a program run three times is one line and one page |
 
 `swap_atomic` proves that every single denial is stored under the right rule. It keeps doing so with

@@ -1,5 +1,5 @@
-//! The `WatchAlerts` subscribers (spec §10.1): every alert the daemon raises
-//! is handed to each of them.
+//! The `WatchAlerts` subscribers (spec §10.1): every alert the daemon raises,
+//! but the repeats it only counts, is handed to each of them.
 //!
 //! Bounded (code scanning alert #50): each subscriber gets a queue of
 //! [`WATCH_QUEUE`] alerts, and one that falls that far behind is dropped

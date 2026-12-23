@@ -43,8 +43,17 @@ wait_ready $D/err
 
 fail() { echo "ASSERT FAIL: $1"; [ -z "${2:-}" ] || cat "$2"; exit 1; }
 cli() { timeout 30 ./target/debug/sentinel --socket $SOCK "$@"; }
-# The watcher stays until the scenario ends.
+# The watcher stays until the scenario ends. It is told of nothing until the
+# daemon has it on its list, however slow this machine is.
 ./target/debug/sentinel --socket $SOCK watch >$D/watch 2>&1 &
+cp /usr/bin/true $D/hello
+i=0
+until grep -qF "$D/hello" $D/watch; do
+    i=$((i + 1))
+    [ "$i" -le 100 ] || fail "the watcher is told of nothing" $D/watch
+    $D/hello
+    sleep 0.2
+done
 
 # group RULE EXE: wait until the newest group of RULE whose first program's path
 # ends in EXE has not grown for a second. ID is its first alert, N the highest
@@ -134,7 +143,7 @@ KILL=$(grep -E "^ +kill -9 [0-9 ]+$" $D/x | sed 's/^ *//')
 $KILL
 wait $SCRIPT 2>/dev/null || true
 explained
-assert_contains $D/flat "Right now none of them is still running "
+assert_contains $D/flat "Right now all of them have ended. What they started may still run. "
 grep -q "kill -9" $D/x && fail "still suggests a kill" $D/x
 
 # --- 3. One library, many programs -------------------------------------------
@@ -182,6 +191,7 @@ explained
 cat $D/x
 assert_contains $D/flat " · at least $N times "
 assert_contains $D/flat "(not each of them was stored)"
+assert_contains $D/flat "Others may still run: not each of these alerts was stored. "
 # What else happened amid it is there, and was told.
 group exec-shm /dev/shm/hidden
 [ "$N" -eq 1 ] || fail "$N alerts for one start from /dev/shm"

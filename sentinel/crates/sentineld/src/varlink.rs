@@ -183,6 +183,12 @@ impl StoreRead {
 /// (code scanning alert #71). A bigger or missing `limit` gets this many.
 pub const MAX_LIST_ALERTS: usize = 1000;
 
+/// And the most bytes of them, at least one record aside. A client takes a
+/// reply of 16 MiB, and a user can make one record of more than one: with a
+/// deep chain of programs whose paths are long and all control characters.
+/// `sentinel explain` then failed on the very alert a terminal named.
+pub const MAX_LIST_BYTES: usize = 8 << 20;
+
 /// `ListAlerts`' filter, from its parameters.
 struct ListQuery<'a> {
     min: u8,
@@ -232,14 +238,25 @@ fn group_id(a: &Alert) -> &str {
     }
 }
 
+/// The first match of a group, or a single alert.
+struct Row {
+    alert: Alert,
+    /// How many alerts its group has had by now.
+    times: u64,
+    /// The size of its record.
+    bytes: usize,
+}
+
 /// The newest matches of a `ListAlerts`, collected in one walk: a row each,
 /// or, grouped, a row for each group.
 struct Rows<'a> {
     q: &'a ListQuery<'a>,
-    /// The first match of a group, and how many alerts that has had by now.
-    rows: std::collections::VecDeque<(Alert, u64)>,
+    rows: std::collections::VecDeque<Row>,
+    /// What the rows' records take together.
+    bytes: usize,
     /// The newest group that had to make room. Ids are ULIDs, so an older
-    /// group's is smaller: none of those comes back with a late repeat.
+    /// group's is smaller, but for those of one millisecond or before a step
+    /// of the clock: none of those comes back with a late repeat.
     gone: String,
 }
 
@@ -248,35 +265,42 @@ impl<'a> Rows<'a> {
         Rows {
             q,
             rows: std::collections::VecDeque::with_capacity(q.limit),
+            bytes: 0,
             gone: String::new(),
         }
     }
 
-    /// Take in the next alert of the store.
-    fn add(&mut self, a: Alert) {
+    /// Take in the next alert of the store, whose record has so many `bytes`.
+    fn add(&mut self, a: Alert, bytes: usize) {
         if self.q.limit == 0 || !self.q.keeps(&a) {
             return;
         }
         if self.q.grouped && a.repeat > 0 {
             // A group ends within minutes, so its row is near the end.
             let mut newest_first = self.rows.iter_mut().rev();
-            if let Some((_, times)) = newest_first.find(|(r, _)| group_id(r) == a.repeat_of) {
-                *times = a.repeat;
+            if let Some(r) = newest_first.find(|r| group_id(&r.alert) == a.repeat_of) {
+                r.times = a.repeat;
                 return;
             }
             if a.repeat_of <= self.gone {
                 return;
             }
         }
-        if self.rows.len() == self.q.limit {
-            if let Some((r, _)) = self.rows.pop_front() {
-                if group_id(&r) > self.gone.as_str() {
-                    self.gone = group_id(&r).to_string();
-                }
+        while self.rows.len() == self.q.limit || self.bytes + bytes > MAX_LIST_BYTES {
+            let Some(r) = self.rows.pop_front() else {
+                break;
+            };
+            self.bytes -= r.bytes;
+            if group_id(&r.alert) > self.gone.as_str() {
+                self.gone = group_id(&r.alert).to_string();
             }
         }
-        let times = a.repeat.max(1);
-        self.rows.push_back((a, times));
+        self.bytes += bytes;
+        self.rows.push_back(Row {
+            times: a.repeat.max(1),
+            alert: a,
+            bytes,
+        });
     }
 }
 
@@ -323,23 +347,23 @@ impl ReadSource {
             "ListAlerts" => {
                 let q = ListQuery::of(params);
                 let mut newest = Rows::new(&q);
-                let read = snap.walk(|a| {
-                    newest.add(a);
+                let read = snap.walk(|a, bytes| {
+                    newest.add(a, bytes);
                     Continue(())
                 });
                 if read.is_ok() {
-                    for (a, times) in newest.rows {
-                        if q.grouped && times > 1 {
-                            view.times.insert(a.id.clone(), times);
+                    for r in newest.rows {
+                        if q.grouped && r.times > 1 {
+                            view.times.insert(r.alert.id.clone(), r.times);
                         }
-                        view.alerts.push(a);
+                        view.alerts.push(r.alert);
                     }
                 }
             }
             "GetAlert" => {
                 let id = params.get("id").and_then(|i| i.as_str()).unwrap_or("");
                 let mut found = None;
-                let read = snap.walk(|a| {
+                let read = snap.walk(|a, _| {
                     if a.id == id {
                         found = Some(a);
                         Break(())
@@ -1312,6 +1336,43 @@ mod tests {
         let (ids, times) = listed(&THREE[1..], json!({"grouped": true}));
         assert_eq!(ids, ["A2", "B1", "C1"]);
         assert_eq!(times, json!({"A2": 4, "C1": 2}));
+    }
+
+    /// Records any user can make huge must not make a list too long for its reader: then nothing
+    /// was listed at all.
+    #[test]
+    fn a_list_holds_the_newest_that_fit_a_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = crate::alert::Store::open(dir.path()).unwrap();
+        for n in 1..=30u64 {
+            s.append(crate::alert::Alert {
+                id: format!("A{n:02}"),
+                repeat_of: if n == 1 {
+                    String::new()
+                } else {
+                    "A01".to_string()
+                },
+                repeat: if n == 1 { 0 } else { n },
+                severity: "high".to_string(),
+                message: "\u{1b}".repeat(150_000),
+                event: serde_json::json!({}),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        let ask = |params: serde_json::Value| {
+            let view = source(&s).view_for("ListAlerts", &params);
+            let reply = dispatch_read("ListAlerts", &params, &view);
+            assert!(reply.len() < 9 << 20, "{} bytes", reply.len());
+            let ids: Vec<String> = ids(&view).iter().map(|i| i.to_string()).collect();
+            (ids, view.times)
+        };
+        // 0.9 MB each, in JSON.
+        let last: Vec<String> = (22..=30).map(|n| format!("A{n:02}")).collect();
+        assert_eq!(ask(serde_json::json!({"of": "A01"})).0, last);
+        assert_eq!(ask(serde_json::json!({})).0, last);
+        let (ids, times) = ask(serde_json::json!({"grouped": true}));
+        assert_eq!((ids, times["A01"]), (vec!["A01".to_string()], 30));
     }
 
     #[test]

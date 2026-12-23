@@ -3,6 +3,9 @@
 
 use anyhow::{bail, Result};
 use sentinel_rules::record::{format_ts, ALL_STORED};
+use sentinel_rules::text::terminal_safe;
+
+use crate::words::{Words, HARD_SPACE};
 
 pub use sentinel_client::SOCKET_PATH;
 
@@ -99,26 +102,29 @@ pub fn alert_line(a: &serde_json::Value, how_often: &str) -> String {
         .unwrap_or("")
         .trim_end_matches('Z');
     let time = time.split('.').next().unwrap_or(time);
+    // Printed to an operator's terminal: the exe and what a message quotes are any user's
+    // choice. As on the page of `sentinel explain` they stand in quotes, with whatever a
+    // terminal would act on escaped (code scanning alert #3), and are cut: broken at the
+    // terminal's edge, a path with many spaces in it could pass for a line of its own.
+    const CHOSEN: Words = Words::new(56);
     let who = match a.get("process") {
         Some(p) if p.is_object() => format!(
             "pid {} {}",
-            p.get("pid").and_then(|v| v.as_u64()).unwrap_or(0),
-            p.get("exe").and_then(|v| v.as_str()).unwrap_or("")
+            p["pid"].as_u64().unwrap_or(0),
+            CHOSEN.program(p["exe"].as_str().unwrap_or(""), p["system"] == true)
         ),
-        _ => s("message").to_string(),
+        _ => CHOSEN.message(s("message")),
     };
-    // Printed to an operator's terminal: the exe and the message are any user's choice,
-    // so whatever a terminal would act on is escaped (code scanning alert #3).
-    sentinel_rules::text::terminal_safe(&format!(
-        "{:<26}  {:<8}  {:<18}  {:<8}  {:<12}  {:>7}  {}",
+    let ours = terminal_safe(&format!(
+        "{:<26}  {:<8}  {:<18}  {:<8}  {:<12}  {:>7}",
         s("id"),
         time,
         s("rule"),
         s("severity"),
         s("outcome"),
         how_often,
-        who
-    ))
+    ));
+    format!("{ours}  {}", who.replace(HARD_SPACE, " "))
 }
 
 /// `v` as pretty JSON for an operator's terminal (code scanning alert #64). serde_json
@@ -287,11 +293,41 @@ mod tests {
             "process": {"pid": 7, "exe": "/tmp/x  ×9"}
         });
         let end = |how_often: &str| alert_line(&a, how_often).split_off(68);
-        assert_eq!(end(&times(1)), "denied                 pid 7 /tmp/x  ×9");
-        assert_eq!(end(&times(74)), "denied            ×74  pid 7 /tmp/x  ×9");
+        assert_eq!(
+            end(&times(1)),
+            r#"denied                 pid 7 "/tmp/x  \u{d7}9""#
+        );
+        assert_eq!(
+            end(&times(74)),
+            r#"denied            ×74  pid 7 "/tmp/x  \u{d7}9""#
+        );
         for (n, want) in [(0, ""), (99, "×99"), (100, "×100+"), (12_800, "×12800+")] {
             assert_eq!(times(n), want);
         }
+    }
+
+    /// A terminal breaks a long line at its edge. What a program chose is never so long that a
+    /// line drawn in it could stand there as one of ours.
+    #[test]
+    fn no_path_draws_a_line_of_its_own() {
+        let fake = "01JCZZ                      16:42:51  self-guard          critical  denied";
+        for pad in [0, 20, 54, 60, 500] {
+            let exe = format!("/tmp/x{}{fake}", " ".repeat(pad));
+            let mut a = serde_json::json!({"process": {"pid": 7, "exe": exe}});
+            let line = alert_line(&a, "");
+            assert!(!line.contains(fake), "{line}");
+            // What is inside quotes, in one piece.
+            for chosen in line.split('"').skip(1).step_by(2) {
+                assert!(chosen.chars().count() <= 50, "{chosen:?} in {line}");
+            }
+            a = serde_json::json!({"message": format!("check 7 in {exe:?}")});
+            assert!(!alert_line(&a, "").contains(fake));
+        }
+        // A program of the system's goes by its name.
+        let own = serde_json::json!({
+            "process": {"pid": 7, "exe": "/usr/bin/bpftool", "system": true}
+        });
+        assert!(alert_line(&own, "").ends_with("  pid 7 bpftool"));
     }
 
     #[test]
@@ -324,7 +360,7 @@ mod tests {
                 !line.chars().any(|c| c.is_control() || c == '\u{202e}'),
                 "{line:?}"
             );
-            assert!(line.contains(r"\x1b"), "{line}");
+            assert!(line.contains(r"\x1b") || line.contains(r"\u{1b}"), "{line}");
         }
     }
 

@@ -12,6 +12,8 @@ pub enum Now {
     /// In quarantine. Sentinel kills it in so many ms when nobody decides, if
     /// it holds a service's process (core spec §6).
     Frozen(Option<u64>),
+    /// In a quarantine that another alert is the cause of.
+    Held,
     /// In quarantine, and killed there.
     Killed,
     Running,
@@ -146,7 +148,17 @@ pub fn now(a: &Value, quarantines: &[Value], m: &dyn Machine) -> Now {
     match (m.holder(pid), process["started_ns"].as_u64()) {
         // Also when it ended before the daemon could note its start.
         (Holder::Nobody, _) => Now::Ended,
-        (Holder::StartedAt(at), Some(started)) if at == started => Now::Running,
+        (Holder::StartedAt(at), Some(started)) if at == started => {
+            let holds = |q: &Value| {
+                let pids = q["pids"].as_array();
+                pids.is_some_and(|p| p.contains(&process["pid"]))
+            };
+            if quarantines.iter().any(holds) {
+                Now::Held
+            } else {
+                Now::Running
+            }
+        }
         // The number is another process's by now.
         (Holder::StartedAt(_), Some(_)) => Now::Ended,
         (Holder::StartedAt(_), None) | (Holder::Unreadable, _) => Now::Unknown,
@@ -265,11 +277,11 @@ pub(crate) mod tests {
             let q = std::slice::from_ref(&service);
             assert_eq!(now(&a, q, &m), Now::Frozen(Some(left)));
         }
-        assert_eq!(
-            now(&a, &[q("A0", false)], &m),
-            Now::Running,
-            "released since"
-        );
+        // Released since; and frozen, but by what another alert found.
+        let mut other = q("A0", false);
+        assert_eq!(now(&a, std::slice::from_ref(&other), &m), Now::Held);
+        other["pids"] = json!([8]);
+        assert_eq!(now(&a, &[other], &m), Now::Running);
     }
 
     #[test]

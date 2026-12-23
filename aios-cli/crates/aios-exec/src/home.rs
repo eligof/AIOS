@@ -632,8 +632,10 @@ mod tests {
         REFUSED.with(|m| m.borrow().get(&i).map_or(Ok(()), |e| Err(*e)))
     }
 
+    /// Only `p` from now on: a directory refused before may be gone, and its number given to
+    /// another one (ext4 does).
     fn refuse(p: &Path, e: Errno) {
-        REFUSED.with(|m| m.borrow_mut().insert(path_id(p), e));
+        REFUSED.with(|m| *m.borrow_mut() = HashMap::from([(path_id(p), e)]));
     }
 
     /// Mounts as a record keyed by inode: a pinned directory and a bound target are

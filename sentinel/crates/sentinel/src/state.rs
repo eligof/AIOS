@@ -152,11 +152,7 @@ pub fn now(a: &Value, quarantines: &[Value], m: &dyn Machine) -> Now {
         // Also when it ended before the daemon could note its start.
         (Holder::Nobody, _) => Now::Ended,
         (Holder::StartedAt(at), Some(started)) if at == started => {
-            let holds = |q: &Value| {
-                let pids = q["pids"].as_array();
-                pids.is_some_and(|p| p.contains(&process["pid"]))
-            };
-            if quarantines.iter().any(holds) {
+            if held_by(a, quarantines).is_some() {
                 Now::Held
             } else {
                 Now::Running
@@ -166,6 +162,16 @@ pub fn now(a: &Value, quarantines: &[Value], m: &dyn Machine) -> Now {
         (Holder::StartedAt(_), Some(_)) => Now::Ended,
         (Holder::StartedAt(_), None) | (Holder::Unreadable, _) => Now::Unknown,
     }
+}
+
+/// The quarantine that holds the process alert `a` is about. One that was
+/// killed stays on the list, with numbers that other processes have by now.
+pub fn held_by<'a>(a: &Value, quarantines: &'a [Value]) -> Option<&'a Value> {
+    let pid = &a["process"]["pid"];
+    quarantines.iter().find(|q| {
+        let pids = q["pids"].as_array();
+        q["killed"] != true && pids.is_some_and(|p| p.contains(pid))
+    })
 }
 
 #[cfg(test)]
@@ -285,6 +291,8 @@ pub(crate) mod tests {
         assert_eq!(now(&a, std::slice::from_ref(&other), &m), Now::Held);
         other["pids"] = json!([8]);
         assert_eq!(now(&a, &[other], &m), Now::Running);
+        // Its number was one of a process that was killed in there.
+        assert_eq!(now(&a, &[q("A0", true)], &m), Now::Running);
     }
 
     #[test]

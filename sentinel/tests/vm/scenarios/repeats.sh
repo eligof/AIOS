@@ -191,7 +191,7 @@ explained
 cat $D/x
 assert_contains $D/flat " · at least $N times "
 assert_contains $D/flat "(not each of them was stored)"
-assert_contains $D/flat "Others may still run: not each of these alerts was stored. "
+assert_contains $D/flat "Others may still run: not each of these alerts is known here. "
 # What else happened amid it is there, and was told.
 group exec-shm /dev/shm/hidden
 [ "$N" -eq 1 ] || fail "$N alerts for one start from /dev/shm"

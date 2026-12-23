@@ -90,7 +90,8 @@ and one game start loads it into six. For this rule the program (`exe`, `system`
 stand between it and where the first came from: the chain above the first must be the end of the
 chain above this one, and not be empty. The list of libraries must be the same, and it must be
 certain which files they are. It is not when the environment could not be read whole, nor for a
-relative name or one with `$ORIGIN` in it. Such an alert goes by its program, like any other.
+relative name, one with `$ORIGIN` in it, or `/dev/fd/7`. Such an alert goes by its program, like any
+other.
 
 **Time.** A repeat comes at most 60 s after the one before and at most 10 minutes after the first.
 Then the next one is a first again, so something that goes on is told again. The longest pause
@@ -100,13 +101,14 @@ and with it the end of a group.
 ### 3.3 What is never a repeat
 
 - An alert about a process that Sentinel acted on (`frozen`, `killed`, `failed`, `released`), or should
-  have and did not (`braked` by the storm brake, `suppressed` for a protected program). The first
-  wait for the user's decision, the others run on: a hundred dead shells must not hide a live one.
+  have and did not (`braked` by the storm brake, `suppressed` for a protected program, `would-freeze`
+  and `would-kill` for a rule on trial). The first wait for the user's decision, the others run on: a
+  hundred dead shells must not hide a live one.
 - An alert that does not say which program it is about. Nobody can say then that it is the same one.
 - An alert that is about no process, `sensor-overflow` aside: a configuration change, a tampered
   bpffs, a DNS tunnel. None of them was seen to repeat, and most must be read one by one.
 
-What was only reported or refused can repeat, and what a rule on trial would have done.
+What was only reported or refused can repeat, and what a rule on trial would have refused.
 
 ### 3.4 In the daemon
 
@@ -129,8 +131,8 @@ Whenever the daemon cannot be sure, the next alert is a first again, and told:
 The first 100 alerts of a group are all stored. After that, a repeat is stored only if
 
 - its number is 200, 400, 800 and so on, or
-- it shows something the group has not shown yet: a program (`ld-preload`), a module, or another
-  process that was attached to. A group that has shown 200 of them is over, and the next one begins
+- it shows something the group has not shown yet: a program or a command line (`ld-preload`), a
+  module, or another process that was attached to. A group that has shown 200 of them is over, and the next one begins
   another. What is new is therefore always stored: 200 made-up module names must not hide the one
   that an attack needs.
 
@@ -163,16 +165,17 @@ start, the path. The alert has those now, and the same flood leaves 0.6 MB.
 
 `ListAlerts` takes two more optional parameters. Without them it answers as before.
 
-- `grouped: true`: each group once, by its first alert. `limit` counts groups. The reply has
-  `times` beside `alerts`: how often, by the id of each alert that came more than once. If the first
-  alert is not in the store any more, or `since` leaves it out, the earliest repeat that is there
-  stands for the group.
+- `grouped: true`: each group once, by its first alert, without its `ancestors` and `context`.
+  `limit` counts groups. The reply has `times` beside `alerts`: how often, by the id of each alert
+  that came more than once. If the first alert is not in the store any more, or `since` leaves it
+  out, the earliest repeat that is there stands for the group.
 - `of: ID`: the first alert ID and its repeats, oldest first.
 
 A list also holds no more than 8 MiB of records, the newest that fit. A user can make one record of
 more than one MiB, with a deep chain of programs whose paths are long and full of control
 characters, and a client refuses a reply of more than 16 MiB: `sentinel explain` would then have
-failed on the very alert a terminal named.
+failed on the very alert a terminal named. When older matches found no room, by number or by size,
+the reply says `cut: true`: nobody should be able to push an alert out of the list unnoticed.
 
 ### 6.2 `sentinel alerts` and `sentinel watch`
 
@@ -186,8 +189,9 @@ failed on the very alert a terminal named.
 - Programs are named as on the page (explain design §4.3): the system's by name, others by their path
   in quotes, cut when it is long. Broken at the terminal's edge, a path with many spaces in it could
   otherwise pass for a line of its own, number included.
-- `--all` lists every record on a line of its own. `--of ID` lists the alert ID, first or repeat, with
-  all of its group. `--json` prints every record, as before.
+- `--all` lists each time an alert came, as far as stored, on a line of its own. `--of ID` lists the
+  alert ID, first or repeat, with all of its group. `--json` prints the records, as before.
+- When older alerts found no room, a line on stderr says so.
 - `watch` prints a repeat only if it has printed nothing of its group.
 
 ### 6.3 `sentinel explain`
@@ -208,16 +212,17 @@ The page is that of the first alert, with these changes:
 - The first line says how many times.
 - `again` says how many more, within what time, and what they showed that the first did not: other
   programs, other modules, other processes of the target. Up to six, then how many more. For lost
-  records it says how many were lost in all.
+  records it says how many were lost by then. Alerts that were not stored, or that the page did not
+  get, are mentioned.
 - `Right now` looks at each process of the group, by the last alert about it: a process can run one
-  program after the other. It names those that still run, and those another alert had frozen. If not
-  all alerts were stored, it says that others may still run.
+  program after the other. It names those that still run, says how many another alert had frozen, and
+  leads to that alert. When it does not know every alert, it says that others may still run.
 - The last line names `sentinel alerts --of ID`.
 
 A `kill` command has only numbers, each of a process checked as the explain design demands (§4.4,
 §4.5): still the same one, not a system program running as root, not the session's manager. A line
 holds as many as the terminal shows without breaking it, as half a number is another process. After
-five lines the page says how many it named, and to run `sentinel explain` again for the others.
+five lines the page says how many it named. The command to look at the page again follows.
 
 ## 7. Limits
 

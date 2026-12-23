@@ -128,46 +128,45 @@ impl Repeats {
 }
 
 /// Can `a` be the same again (spec §3.3)? Not when Sentinel acted on its
-/// process, or should have and did not: each of those is for the user to
-/// decide on. Nor when it does not say which program it is about, but for lost
-/// records, which are about none.
+/// process, or should have and did not, or would have if its rule were not on
+/// trial: each of those is one to look at. Nor when it does not say which
+/// program it is about, but for lost records, which are about none.
 fn can_repeat(a: &Alert) -> bool {
-    let outcomes = [
-        "alerted",
-        "denied",
-        "would-deny",
-        "would-freeze",
-        "would-kill",
-    ];
+    let outcomes = ["alerted", "denied", "would-deny"];
     let program = a.process.as_ref().is_some_and(|p| !p.exe.is_empty());
     outcomes.contains(&a.outcome.as_str()) && (program || a.event["on"] == "sensor")
 }
 
-/// Is `a` about a library, and is it certain which? Not when a part of the
-/// environment could not be read, nor by a name that is another file for
-/// another program: a relative one, or one with `$ORIGIN` in it.
+/// Is `a` about a library, and is it certain which, and where it came from?
+/// Not when a part of the environment could not be read, nor by a name that is
+/// another file for another program: a relative one, one with `$ORIGIN` in it,
+/// or `/dev/fd/7`.
 fn is_library(a: &Alert) -> bool {
     let one_file = |l: &Value| {
-        l.as_str()
-            .is_some_and(|l| l.starts_with('/') && !l.contains(['$', char::REPLACEMENT_CHARACTER]))
+        l.as_str().is_some_and(|l| {
+            l.starts_with('/') && !l.contains('$') && !crate::resolve::reader_relative(l)
+        })
     };
     let libraries = a.event["ld_libraries"].as_array();
     a.rule == LIBRARY_RULE
         && a.event["env_truncated"] != true
+        && !a.ancestors.is_empty()
         && libraries.is_some_and(|l| !l.is_empty() && l.iter().all(one_file))
 }
 
-/// What an alert shows that others of its group may not have, and its page
-/// lists: the program, if it is about a library, the module, or the process
-/// that was attached to.
-fn shown(a: &Alert) -> String {
-    if is_library(a) {
-        return a.process.as_ref().map_or("", |p| &p.exe).to_string();
-    }
+/// What an alert shows that others of its group may not have: the program and
+/// its command line, if it is about a library, the module, or the process that
+/// was attached to.
+fn shown(a: &Alert) -> (String, String) {
+    let one = |field: &str| (a.event[field].to_string(), String::new());
     match a.event["on"].as_str() {
-        Some("module") => a.event["name"].to_string(),
-        Some("ptrace") => a.event["target_pid"].to_string(),
-        _ => String::new(),
+        _ if is_library(a) => {
+            let p = a.process.as_ref();
+            p.map_or_else(Default::default, |p| (p.exe.clone(), p.argv.clone()))
+        }
+        Some("module") => one("name"),
+        Some("ptrace") => one("target_pid"),
+        _ => Default::default(),
     }
 }
 
@@ -197,8 +196,8 @@ fn may_differ(a: &Alert) -> &'static [&'static str] {
 /// The keys of the groups `a` may belong to, its own first. An alert about a
 /// library has more: the program it was loaded into may have been started by
 /// one the library was loaded into before, so any end of the chain above it
-/// may be the whole chain above that one. Nothing at all above it is not such
-/// an end: that would be the end of every chain.
+/// may be the whole chain above that one. Nothing at all is not such an end:
+/// it would be the end of every chain.
 fn keys(a: &Alert) -> Vec<Key> {
     let library = is_library(a);
     // It serialises: see `Alert::compute_hash`.
@@ -234,7 +233,7 @@ fn keys(a: &Alert) -> Vec<Key> {
         end = digest(&end, p);
         ends.push(end);
     }
-    let candidates = if library { ends.len().max(2) - 1 } else { 1 };
+    let candidates = if library { ends.len() - 1 } else { 1 };
     let whole = |end: &Key| Sha256::digest([*end, rest].concat()).into();
     ends.iter().rev().take(candidates).map(whole).collect()
 }
@@ -490,6 +489,7 @@ mod tests {
         let lost = into("/reaper", &[]);
         assert!(repeats(&lost, &lost));
         assert!(!repeats(&lost, &into("/game", &["/steam", "/systemd"])));
+        assert!(!repeats(&lost, &into("/game", &[])), "from who knows where");
     }
 
     /// Spec §3.2: that is so only for a library that is certainly the same file.
@@ -512,7 +512,8 @@ mod tests {
             (json!(["./a.so"]), false, false),
             (json!(["/home/u/a.so", "$ORIGIN/b.so"]), false, false),
             (json!(["/home/u/${ORIGIN}/b.so"]), false, false),
-            (json!(["/home/u/\u{fffd}.so"]), false, false),
+            (json!(["/dev/fd/7"]), false, false),
+            (json!(["/proc/self/fd/7"]), false, false),
         ] {
             let one = into("/usr/bin/a", libraries.clone(), unread);
             let other = into("/usr/bin/b", libraries, unread);
@@ -542,9 +543,9 @@ mod tests {
             Failed,
         ] {
             let again = match outcome {
-                Alerted | Denied | WouldDeny | WouldFreeze | WouldKill => true,
-                // It was acted on, or should have been and runs on.
-                Frozen | Killed | Failed | Suppressed | Braked => false,
+                Alerted | Denied | WouldDeny => true,
+                // It was acted on, or it should have been and runs on.
+                Frozen | Killed | Failed | Suppressed | Braked | WouldFreeze | WouldKill => false,
             };
             let a = told(outcome.as_str());
             assert_eq!(repeats(&a, &a), again, "{outcome:?}");
@@ -644,11 +645,16 @@ mod tests {
             a.process.as_mut().unwrap().exe = exe.to_string();
             a
         };
+        let command = |argv: &str| {
+            let mut a = into("/usr/bin/bash");
+            a.process.as_mut().unwrap().argv = format!("sh -c {argv}");
+            a
+        };
         let attach = |pid: &str| {
             let pid = pid.bytes().fold(0, |n, b| n * 256 + u64::from(b));
             alert(json!({"on": "ptrace", "target_pid": pid, "target_exe": "/usr/bin/y"}))
         };
-        for one in [&module as &dyn Fn(&str) -> Alert, &into, &attach] {
+        for one in [&module as &dyn Fn(&str) -> Alert, &into, &command, &attach] {
             let mut r = Repeats::default();
             for _ in 0..150 {
                 mark(&mut r, &one("noise"));

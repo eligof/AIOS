@@ -26,10 +26,12 @@ const COLUMN: usize = 16;
 const MAX_ABOVE: usize = 6;
 /// How many a list names of what a group of alerts showed.
 const MAX_LISTED: usize = 6;
-/// How many lines of `kill` there are, and the most digits a number in them
-/// has (Linux gives out no more than 4194304).
-const MAX_KILLS: usize = 5;
+/// How many lines there are at most of one kind of command, and the most
+/// digits a process number has (Linux gives out no more than 4194304).
+const MAX_LINES: usize = 5;
 const PID_DIGITS: usize = 7;
+/// No group of alerts goes on for longer.
+const MAX_SPAN_MS: u64 = 600_000;
 
 /// A string field, or "" .
 pub fn text<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -100,7 +102,7 @@ pub fn explain(
         out.entry(&label, &with_repeats(said(w, e), e));
     }
     out.entry("  alert", &said(w, &own_event(a)));
-    out.entry("  again", &again(w, group));
+    out.entry("  again", &again(w, group, times));
     if number(a, "context_left_out") > 0 {
         let n = count(number(a, "context_left_out"), "more event");
         out.entry("", &[format!("({n} left out)")]);
@@ -114,12 +116,13 @@ pub fn explain(
         out.entry("Its command", &command_line(w, a));
         out.entry("Started from", &above(w, a));
     }
-    out.entry("Right now", &right_now(w, &processes, times));
+    let all_here = times <= group.len() as u64 && times < ALL_STORED;
+    out.entry("Right now", &right_now(w, &processes, all_here));
 
     let g = guide::of(a);
     out.gap();
     out.guide(&g);
-    for (what, command) in steps(a, &processes, m, width) {
+    for (what, command) in steps(a, &processes, quarantines, m, width) {
         out.entry("", &[what]);
         out.command(&command);
     }
@@ -294,25 +297,22 @@ fn at_least(times: u64) -> &'static str {
 }
 
 /// How often the first alert of `group` came again, how fast, and what the
-/// others showed that it did not.
-fn again(w: &Words, group: &[Value]) -> Vec<String> {
+/// others showed that it did not. `times`: how many there were in all.
+fn again(w: &Words, group: &[Value], times: u64) -> Vec<String> {
     let [a, others @ ..] = group else {
         return vec![];
     };
     let mut said = Vec::new();
     if let Some(last) = others.last() {
         said.push(how_often(a, last) + &also(w, a, others));
-        if number(last, "repeat") >= ALL_STORED {
-            said.push("(not each of them was stored)".to_string());
-        }
     }
-    // A log that is full gives up its oldest records.
-    let before = number(a, "repeat").saturating_sub(1);
-    if before > 0 {
-        let n = count(before, "alert");
-        said.push(format!(
-            "({n} like it before this one: no longer in the log)"
-        ));
+    let missing = times.saturating_sub(group.len() as u64);
+    if times >= ALL_STORED {
+        said.push("(not each of them was stored)".to_string());
+    } else if missing > 0 {
+        // Gone from a full log, refused by a full disk, or too long to list.
+        let are = if missing == 1 { "is" } else { "are" };
+        said.push(format!("({missing} of them {are} not shown here)"));
     }
     said
 }
@@ -322,15 +322,20 @@ fn how_often(a: &Value, last: &Value) -> String {
     let times = number(last, "repeat");
     let more = times.saturating_sub(number(a, "repeat").max(1));
     let mut s = format!("{}{}", at_least(times), count(more, "more time"));
-    if let (Some(from), Some(to)) = (parse_ts(text(a, "ts")), parse_ts(text(last, "ts"))) {
-        s.push_str(&format!(" within {}", span(to.saturating_sub(from))));
+    let ts = |a: &Value| parse_ts(text(a, "ts"));
+    let within = ts(last)
+        .zip(ts(a))
+        .and_then(|(to, from)| to.checked_sub(from));
+    // Any longer, or less than nothing: the clock was set in between.
+    if let Some(ms) = within.filter(|ms| *ms <= MAX_SPAN_MS) {
+        s.push_str(&format!(" within {}", span(ms)));
     }
     if a["event"]["on"] == "sensor" {
         // The message has what was lost up to the first.
         let (a, last) = (&a["event"], &last["event"]);
         let since = number(last, "total").saturating_sub(number(a, "total"));
         let lost = since.saturating_add(number(a, "dropped"));
-        s.push_str(&format!(", {lost} lost in all"));
+        s.push_str(&format!(", {}{lost} lost by then", at_least(times)));
     }
     s
 }
@@ -679,15 +684,16 @@ fn processes<'a>(
         .collect()
 }
 
-fn right_now(w: &Words, processes: &[(&Value, Now)], times: u64) -> Vec<String> {
+/// `all_here`: the page knows of every alert there was.
+fn right_now(w: &Words, processes: &[(&Value, Now)], all_here: bool) -> Vec<String> {
     let mut said = match processes {
         [] | [(_, Now::NoProgram)] => return vec![],
         [(a, now)] => vec![right_now_one(a, *now)],
         several => right_now_each(w, several),
     };
     let over = [Now::NeverRan, Now::EarlierBoot];
-    if times >= ALL_STORED && !processes.iter().all(|(_, now)| over.contains(now)) {
-        said.push("Others may still run: not each of these alerts was stored.".to_string());
+    if !all_here && !processes.iter().all(|(_, now)| over.contains(now)) {
+        said.push("Others may still run: not each of these alerts is known here.".to_string());
     }
     said
 }
@@ -762,6 +768,7 @@ fn right_now_each(w: &Words, processes: &[(&Value, Now)]) -> Vec<String> {
 fn steps(
     a: &Value,
     processes: &[(&Value, Now)],
+    quarantines: &[Value],
     m: &dyn Machine,
     width: usize,
 ) -> Vec<(String, String)> {
@@ -779,12 +786,24 @@ fn steps(
         ];
     }
     let mut steps = Vec::new();
-    if processes.iter().any(|(_, now)| *now == Now::Held) {
-        steps.push((
-            "To see what froze it (explain the alert with that id):".to_string(),
-            "sentinel quarantine list".to_string(),
-        ));
+
+    // A quarantine goes by the id of the alert that caused it.
+    let others: std::collections::BTreeSet<&str> = processes
+        .iter()
+        .filter(|(_, now)| *now == Now::Held)
+        .filter_map(|(a, _)| state::held_by(a, quarantines))
+        .map(|q| text(q, "id"))
+        .filter(|id| plain(id))
+        .collect();
+    let mut what = "To see why it was frozen, and decide on it:".to_string();
+    for id in others.iter().take(MAX_LINES) {
+        steps.push((std::mem::take(&mut what), format!("sentinel explain {id}")));
     }
+    if others.len() > MAX_LINES {
+        let what = format!("And {} more:", others.len() - MAX_LINES);
+        steps.push((what, "sentinel quarantine list".to_string()));
+    }
+
     let running: Vec<&Value> = processes
         .iter()
         .filter(|(_, now)| *now == Now::Running)
@@ -807,22 +826,28 @@ fn steps(
         .iter()
         .map(|p| number(p, "pid").to_string())
         .collect();
-    let shown = pids.len().min(per_line * MAX_KILLS);
+    let shown = pids.len().min(per_line * MAX_LINES);
     // Asked nicely, a hostile program may do as it likes.
-    let mut what = match (pids.len(), shown) {
-        (1, _) => "To stop it at once (then run sentinel explain again to see whether it is \
-                   gone):"
-            .to_string(),
-        (all, shown) if shown < all => format!(
-            "To stop {shown} of them at once (then run sentinel explain again for the others):"
+    let (mut what, then) = match pids.len() {
+        1 => (
+            "To stop it at once:".to_string(),
+            "Then see whether it is gone:",
         ),
-        _ => "To stop them at once (then run sentinel explain again to see whether they are \
-              gone):"
-            .to_string(),
+        all if shown < all => (
+            format!("To stop {shown} of them at once:"),
+            "Then see to the others:",
+        ),
+        _ => (
+            "To stop them at once:".to_string(),
+            "Then see whether they are gone:",
+        ),
     };
     for some in pids[..shown].chunks(per_line) {
         let line = format!("{kill} {}", some.join(" "));
         steps.push((std::mem::take(&mut what), line));
+    }
+    if plain(id) {
+        steps.push((then.to_string(), format!("sentinel explain {id}")));
     }
     steps
 }
@@ -1015,7 +1040,13 @@ Right now       it has ended. What it started may still run.
                 r["event"]["dropped"] = 1_000.into();
                 r["event"]["total"] = (5 + (n - 1) * 1_000).into();
             }),
-            "3 more times within 0.3 s, 3002 lost in all"
+            "3 more times within 0.3 s, 3002 lost by then"
+        );
+        let lost = json!({"on": "sensor", "ring": "events", "dropped": 2, "total": 5});
+        assert_eq!(
+            told(lost, 100, &|n, r| r["event"]["total"] = (5 + n).into()),
+            "at least 99 more times within 9.9 s, at least 102 lost by then (not each of them was \
+             stored)"
         );
         // A program that is another one only by its file is told apart from the system's.
         let start = json!({"on": "exec"});
@@ -1040,7 +1071,7 @@ Right now       it has ended. What it started may still run.
             ),
             "{told}"
         );
-        let caveat = "Others may still run: not each of these alerts was stored.\n";
+        let caveat = "Others may still run: not each of these alerts is known here.\n";
         let ended = "all of them have ended. What they started may still run.";
         assert!(
             told.contains(&format!("Right now       {ended}\n{:16}{caveat}", "")),
@@ -1112,9 +1143,12 @@ Right now       it has ended. What it started may still run.
         assert_eq!(told(all.clone()).1.len(), 5);
         let flat = all.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(flat.contains("33 of them are still running"), "{all}");
-        let first = "To stop 30 of them at once (then run sentinel explain again for the others): \
-                     kill -9 101 102 ";
-        assert!(flat.contains(first), "{all}");
+        assert!(
+            flat.contains("To stop 30 of them at once: kill -9 101 102 "),
+            "{all}"
+        );
+        let then = "Then see to the others: sentinel explain 01KDABCDEFGHJKMNPQRSTVWXYZ";
+        assert!(flat.contains(then), "{all}");
         // A process that runs one program after the other goes by what it ran last.
         let into = |last: &'static str, system: bool| {
             move |n: u64, r: &mut Value| {
@@ -1227,59 +1261,142 @@ Right now       it has ended. What it started may still run.
         }
     }
 
-    /// Frozen because of what another alert found: a `kill` past the quarantine is no advice.
+    /// Frozen because of what another alert found: a `kill` past the quarantine is no advice, but
+    /// that alert's page is. A service has only half a minute.
     #[test]
-    fn what_another_alert_froze_is_not_called_running() {
+    fn what_another_alert_froze_leads_to_that_alert() {
         let mut a = probe();
         a["process"] = json!({"pid": 100, "exe": "/tmp/x", "uid": 1000, "started_ns": 50});
-        let q = [json!({"id": "01KDOTHER", "killed": false, "pids": [100, 101]})];
-        let one = super::explain(std::slice::from_ref(&a), &q, &Running(&[100]), NOW, WIDTH);
+        let q = |n: u32, killed: bool| json!({"id": format!("01KDOTHER{n}"), "killed": killed, "pids": [99 + n]});
+        let after = |page: &str, what: &str| -> Vec<String> {
+            let (_, rest) = page.split_once(&format!("{what}\n")).expect(what);
+            let commands = rest
+                .lines()
+                .map_while(|l| l.strip_prefix("                  "));
+            commands.map(String::from).collect()
+        };
+        let what = "To see why it was frozen, and decide on it:";
+        let one = super::explain(
+            std::slice::from_ref(&a),
+            &[q(1, false)],
+            &Running(&[100]),
+            NOW,
+            WIDTH,
+        );
         assert_eq!(
             told(one.clone()),
             ("it is frozen because of another alert".to_string(), vec![])
         );
-        assert!(
-            one.contains("\n                  sentinel quarantine list\n"),
-            "{one}"
-        );
+        assert_eq!(after(&one, what), ["sentinel explain 01KDOTHER1"]);
+
+        // Seven of ten are frozen, each by an alert of its own; one more was killed there, and
+        // its number is another's by now.
         let mut group = vec![a.clone()];
-        for (n, pid) in [(2, 101), (3, 102), (4, 103)] {
+        for n in 2..=10u64 {
             let mut r = a.clone();
             r["repeat"] = n.into();
-            r["process"]["pid"] = pid.into();
+            r["process"]["pid"] = (99 + n).into();
             group.push(r);
         }
-        let page = super::explain(&group, &q, &Running(&[100, 101, 102]), NOW, WIDTH);
-        let now = r#"1 of them is still running: "/tmp/x" (process 102) 2 of them are frozen because of another alert"#;
+        let mut quarantines: Vec<Value> = (1..=7).map(|n| q(n, false)).collect();
+        quarantines.push(q(8, true));
+        let running = Running(&[100, 101, 102, 103, 104, 105, 106, 107]);
+        let page = super::explain(&group, &quarantines, &running, NOW, WIDTH);
         assert_eq!(
-            told(page),
-            (now.to_string(), vec!["kill -9 102".to_string()])
+            told(page.clone()),
+            (
+                "1 of them is still running: \"/tmp/x\" (process 107) 7 of them are frozen because \
+                 of another alert"
+                    .to_string(),
+                vec!["kill -9 107".to_string()]
+            )
         );
+        let ids: Vec<String> = (1..=5)
+            .map(|n| format!("sentinel explain 01KDOTHER{n}"))
+            .collect();
+        assert_eq!(after(&page, what), ids);
+        assert_eq!(after(&page, "And 2 more:"), ["sentinel quarantine list"]);
+
+        // One alert may have frozen many of them, and an id that is none is in no command.
+        let mut quarantines = [q(1, false), q(2, false), q(3, false)];
+        quarantines[0]["pids"] = json!([100, 102, 104]);
+        quarantines[2]["pids"] = json!([103]);
+        quarantines[2]["id"] = "x; rm -rf ~".into();
+        let page = super::explain(&group, &quarantines, &running, NOW, WIDTH);
+        assert_eq!(
+            after(&page, what),
+            ["sentinel explain 01KDOTHER1", "sentinel explain 01KDOTHER2"]
+        );
+        assert!(!page.contains("rm -rf"), "{page}");
     }
 
-    /// The oldest records of a group can be gone from a log that is full.
+    /// Records can be missing from a group of any size: gone from a full log, refused by a full
+    /// disk, or too long for one list. The page must not speak for them.
     #[test]
-    fn a_group_without_its_first_alerts_says_so() {
-        let mut group: Vec<Value> = (50..=74u64)
-            .map(|n| {
-                let mut r = probe();
-                r["repeat_of"] = "01KDGONE".into();
-                r["repeat"] = n.into();
-                r
-            })
-            .collect();
-        let page = super::explain(&group, &[], &Running(&[]), NOW, WIDTH);
-        assert!(page.contains("· 74 times\n"), "{page}");
-        let gone = "(49 alerts like it before this one: no longer in the log)\n";
-        let again = format!(
-            "  again         24 more times within 0.1 s\n{:16}{gone}",
-            ""
+    fn a_page_says_what_it_does_not_know_of() {
+        let told = |times: &[u64]| {
+            let group: Vec<Value> = times
+                .iter()
+                .map(|n| {
+                    let mut r = probe();
+                    r["repeat"] = if *n == 1 { Value::Null } else { (*n).into() };
+                    r["process"]["pid"] = (99 + n).into();
+                    r
+                })
+                .collect();
+            super::explain(&group, &[], &Running(&[]), NOW, WIDTH)
+        };
+        let caveat = "Others may still run: not each of these alerts is known here.\n";
+        // The first is there, five are not.
+        let page = told(&[1, 7, 8, 9, 10, 11, 12]);
+        assert!(
+            page.contains("· 12 times\n") && page.contains(caveat),
+            "{page}"
         );
-        assert!(page.contains(&again), "{page}");
-        group.truncate(1);
-        let page = super::explain(&group, &[], &Running(&[]), NOW, WIDTH);
-        assert!(page.contains("· 50 times\n"), "{page}");
-        assert!(page.contains(&format!("  again         {gone}")), "{page}");
+        let again = "  again         11 more times within 0.1 s\n                \
+                     (5 of them are not shown here)\n";
+        assert!(page.contains(again), "{page}");
+        // Only one is left of many.
+        let page = told(&[50]);
+        assert!(
+            page.contains("· 50 times\n") && page.contains(caveat),
+            "{page}"
+        );
+        assert!(
+            page.contains("  again         (49 of them are not shown here)\n"),
+            "{page}"
+        );
+        let page = told(&[1, 3]);
+        assert!(page.contains("(1 of them is not shown here)\n"), "{page}");
+        // From the hundredth on not each of them is stored: it need not be the last.
+        let every = |last: u64| told(&(1..=last).collect::<Vec<u64>>());
+        assert!(every(100).contains(caveat));
+        for whole in [told(&[1]), every(3), every(99)] {
+            assert!(
+                !whole.contains(caveat) && !whole.contains("shown here"),
+                "{whole}"
+            );
+        }
+    }
+
+    /// The clock was set while the alerts came: their times say nothing about how fast.
+    #[test]
+    fn a_time_between_alerts_that_cannot_be_is_not_told() {
+        for (ts, want) in [
+            ("2026-12-23T14:12:11.123Z", "1 more time within 10 min\n"),
+            ("2026-12-23T16:02:11.123Z", "1 more time\n"),
+            ("2026-12-23T14:02:10.123Z", "1 more time\n"),
+            ("yesterday", "1 more time\n"),
+        ] {
+            let mut last = probe();
+            last["repeat"] = 2.into();
+            last["ts"] = ts.into();
+            let page = super::explain(&[probe(), last], &[], &Running(&[]), NOW, WIDTH);
+            assert!(
+                page.contains(&format!("  again         {want}")),
+                "{ts}: {page}"
+            );
+        }
     }
 
     /// A download connects out and becomes a shell on that connection.

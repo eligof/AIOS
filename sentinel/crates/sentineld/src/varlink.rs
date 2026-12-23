@@ -155,6 +155,8 @@ pub struct ReadView {
     /// In a grouped list: how often each of `alerts` came, by its id, if it
     /// did more than once.
     pub times: std::collections::BTreeMap<String, u64>,
+    /// Older matches found no room in the list.
+    pub cut: bool,
     pub quarantines: Vec<serde_json::Value>,
     /// `Ok(record count)` or `Err(message)`.
     pub chain: Result<usize, String>,
@@ -260,6 +262,8 @@ struct Rows<'a> {
     /// group's is smaller, but for those of one millisecond or before a step
     /// of the clock: none of those comes back with a late repeat.
     gone: String,
+    /// Something had to make room.
+    cut: bool,
 }
 
 impl<'a> Rows<'a> {
@@ -269,11 +273,12 @@ impl<'a> Rows<'a> {
             rows: std::collections::VecDeque::with_capacity(q.limit),
             bytes: 0,
             gone: String::new(),
+            cut: false,
         }
     }
 
     /// Take in the next alert of the store, whose record has so many `bytes`.
-    fn add(&mut self, a: Alert, bytes: usize) {
+    fn add(&mut self, mut a: Alert, mut bytes: usize) {
         if self.q.limit == 0 || !self.q.keeps(&a) {
             return;
         }
@@ -288,10 +293,18 @@ impl<'a> Rows<'a> {
                 return;
             }
         }
+        if self.q.grouped {
+            // What makes a record long, and a list of many does not show: a
+            // few long ones could leave no room for the others.
+            a.ancestors = Vec::new();
+            a.context = Vec::new();
+            bytes = serde_json::to_vec(&a).map_or(bytes, |v| v.len());
+        }
         while self.rows.len() == self.q.limit || self.bytes + bytes > MAX_LIST_BYTES {
             let Some(r) = self.rows.pop_front() else {
                 break;
             };
+            self.cut = true;
             self.bytes -= r.bytes;
             if group_id(&r.alert) > self.gone.as_str() {
                 self.gone = group_id(&r.alert).to_string();
@@ -354,6 +367,7 @@ impl ReadSource {
                     Continue(())
                 });
                 if read.is_ok() {
+                    view.cut = newest.cut;
                     for r in newest.rows {
                         if q.grouped && r.times > 1 {
                             view.times.insert(r.alert.id.clone(), r.times);
@@ -438,6 +452,7 @@ impl Default for ReadView {
             status: None,
             alerts: Vec::new(),
             times: std::collections::BTreeMap::new(),
+            cut: false,
             quarantines: Vec::new(),
             chain: Ok(0),
         }
@@ -475,6 +490,9 @@ pub fn dispatch_read(method: &str, params: &serde_json::Value, v: &ReadView) -> 
             let mut reply = serde_json::json!({ "alerts": out });
             if q.grouped {
                 reply["times"] = serde_json::json!(v.times);
+            }
+            if v.cut {
+                reply["cut"] = true.into();
             }
             encode_reply(&reply, false)
         }
@@ -1366,15 +1384,56 @@ mod tests {
             let view = source(&s).view_for("ListAlerts", &params);
             let reply = dispatch_read("ListAlerts", &params, &view);
             assert!(reply.len() < 9 << 20, "{} bytes", reply.len());
+            assert_eq!(decode(&reply)["parameters"]["cut"] == true, view.cut);
             let ids: Vec<String> = ids(&view).iter().map(|i| i.to_string()).collect();
-            (ids, view.times)
+            (ids, view.times, view.cut)
         };
-        // 0.9 MB each, in JSON.
+        // 0.9 MB each, in JSON. That some are missing is said.
         let last: Vec<String> = (22..=30).map(|n| format!("A{n:02}")).collect();
-        assert_eq!(ask(serde_json::json!({"of": "A01"})).0, last);
-        assert_eq!(ask(serde_json::json!({})).0, last);
-        let (ids, times) = ask(serde_json::json!({"grouped": true}));
-        assert_eq!((ids, times["A01"]), (vec!["A01".to_string()], 30));
+        for params in [serde_json::json!({"of": "A01"}), serde_json::json!({})] {
+            let (ids, _, cut) = ask(params);
+            assert_eq!((ids, cut), (last.clone(), true));
+        }
+        let (ids, times, cut) = ask(serde_json::json!({"grouped": true}));
+        assert_eq!(
+            (ids, times["A01"], cut),
+            (vec!["A01".to_string()], 30, false)
+        );
+    }
+
+    /// A few records with a deep chain, which any user can make, leave the others their room.
+    #[test]
+    fn a_grouped_list_leaves_out_what_makes_records_long() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = crate::alert::Store::open(dir.path()).unwrap();
+        let telling = crate::alert::ProcRef {
+            pid: 7,
+            exe: "/tmp/telling".to_string(),
+            ..Default::default()
+        };
+        for n in 0..30 {
+            let above = crate::alert::ProcRef {
+                exe: "\u{1b}".repeat(4_096),
+                ..Default::default()
+            };
+            s.append(crate::alert::Alert {
+                id: format!("A{n:02}"),
+                severity: "high".to_string(),
+                process: Some(telling.clone()),
+                ancestors: if n == 0 { vec![] } else { vec![above; 40] },
+                context: vec![serde_json::json!({"on": "exec", "exe": "/x"})],
+                event: serde_json::json!({"on": "exec"}),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        let v = source(&s).view_for("ListAlerts", &serde_json::json!({"grouped": true}));
+        assert_eq!((v.alerts.len(), v.cut), (30, false), "the first one too");
+        let a = &v.alerts[1];
+        assert!(a.ancestors.is_empty() && a.context.is_empty());
+        assert_eq!(a.process.as_ref(), Some(&telling));
+        let v = source(&s).view_for("ListAlerts", &serde_json::json!({}));
+        assert!(v.cut && v.alerts.iter().all(|a| a.ancestors.len() == 40));
     }
 
     #[test]

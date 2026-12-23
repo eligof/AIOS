@@ -29,8 +29,8 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Recent alerts. One that came again and again is one line, with how
-    /// often (×74, or ×800+ for at least so many).
+    /// Recent alerts, at most the last thousand. One that came again and again
+    /// is one line, with how often (×74, or ×800+ for at least so many).
     Alerts {
         #[arg(long)]
         since: Option<String>,
@@ -38,13 +38,13 @@ enum Cmd {
         min_severity: Option<String>,
         #[arg(long)]
         limit: Option<u64>,
-        /// Every alert that is stored, on a line of its own.
+        /// Each time an alert came, as far as stored, on a line of its own.
         #[arg(long)]
         all: bool,
         /// The alert ID and every time it came again.
         #[arg(long, value_name = "ID")]
         of: Option<String>,
-        /// Every alert that is stored, in full.
+        /// The same in full, as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -143,6 +143,7 @@ fn main() -> Result<()> {
             if let Some(l) = limit {
                 params.insert("limit".to_string(), l.into());
             }
+            let limited = params.contains_key("limit");
             let grouped = !(all || json || of.is_some());
             if grouped {
                 params.insert("grouped".to_string(), true.into());
@@ -153,6 +154,9 @@ fn main() -> Result<()> {
             }
             let p = c.call("ListAlerts", serde_json::Value::Object(params))?;
             let alerts = list(&p, "alerts");
+            if p["cut"] == true && !limited {
+                eprintln!("(older alerts are not listed: --since and --min ask for fewer)");
+            }
             if json {
                 println!("{}", json_text(&serde_json::Value::Array(alerts))?);
             } else if alerts.is_empty() {
@@ -170,25 +174,24 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Explain { id } => {
-            let alert = match id {
-                Some(id) => c
-                    .call("GetAlert", serde_json::json!({ "id": id }))?
-                    .get("alert")
-                    .cloned(),
+            let id = match id {
+                Some(id) => id,
                 None => {
                     let newest = serde_json::json!({ "limit": 1, "grouped": true });
-                    list(&c.call("ListAlerts", newest)?, "alerts").pop()
+                    let newest = list(&c.call("ListAlerts", newest)?, "alerts").pop();
+                    let Some(newest) = newest else {
+                        println!("no alerts");
+                        return Ok(());
+                    };
+                    explain::text(&newest, "id").to_string()
                 }
             };
-            let Some(alert) = alert else {
-                println!("no alerts");
-                return Ok(());
-            };
+            let alert = c.call("GetAlert", serde_json::json!({ "id": id }))?["alert"].take();
             let of = serde_json::json!({ "of": group_id(&alert) });
             let mut group = list(&c.call("ListAlerts", of)?, "alerts");
-            if group.is_empty() {
-                // The oldest file of the store went in between.
-                group.push(alert);
+            if group.iter().all(|a| a["id"] != alert["id"]) {
+                // Its records are too long for one list: this one is in none.
+                group.insert(0, alert);
             }
             let quarantines = list(
                 &c.call("ListQuarantine", serde_json::json!({}))?,

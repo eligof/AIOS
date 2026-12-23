@@ -357,26 +357,37 @@ pub(crate) mod tests {
     /// bytes. The page could not tell whether such a program ran, and suggested no `kill`.
     #[test]
     fn a_program_whose_name_is_no_text_is_found() {
-        use std::os::unix::ffi::OsStrExt;
-        let dir = tempfile::tempdir().unwrap();
-        for name in [&b"x\xff"[..], "שלוםעולם".as_bytes()] {
-            let exe = dir.path().join(std::ffi::OsStr::from_bytes(name));
-            std::fs::copy("/usr/bin/sleep", &exe).unwrap();
-            let begun = std::time::Instant::now();
-            // Another test's fork may hold the copy open for writing a moment longer.
-            let mut child = loop {
-                match std::process::Command::new(&exe).arg("30").spawn() {
-                    Ok(c) => break c,
-                    Err(e) if begun.elapsed() > std::time::Duration::from_secs(10) => panic!("{e}"),
-                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+        for name in [c"x\xff", c"שלוםעולם"] {
+            // SAFETY: the child makes only system calls, and never returns here.
+            let child = unsafe { libc::fork() };
+            assert!(child >= 0, "fork");
+            if child == 0 {
+                // SAFETY: a name that ends in a NUL, as PR_SET_NAME wants it.
+                unsafe {
+                    libc::prctl(libc::PR_SET_NAME, name.as_ptr());
+                    libc::sleep(30);
+                    libc::_exit(0)
                 }
+            }
+            let pid = child as u32;
+            let begun = std::time::Instant::now();
+            let odd = loop {
+                let stat = std::fs::read(format!("/proc/{pid}/stat")).unwrap();
+                if std::str::from_utf8(&stat).is_err() {
+                    break true;
+                }
+                if begun.elapsed() > std::time::Duration::from_secs(10) {
+                    break false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
             };
-            wait_for_state(child.id(), "S");
-            let stat = std::fs::read(format!("/proc/{}/stat", child.id())).unwrap();
-            let holder = ThisMachine { same_pids: true }.holder(child.id());
-            let _ = child.kill();
-            let _ = child.wait();
-            assert!(std::str::from_utf8(&stat).is_err(), "its name is in there");
+            let holder = ThisMachine { same_pids: true }.holder(pid);
+            // SAFETY: our own child, killed and reaped.
+            unsafe {
+                libc::kill(child, libc::SIGKILL);
+                libc::waitpid(child, std::ptr::null_mut(), 0);
+            }
+            assert!(odd, "its name is in there: {name:?}");
             assert!(
                 matches!(holder, Holder::StartedAt(_)),
                 "{name:?}: {holder:?}"

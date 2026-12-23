@@ -80,13 +80,16 @@ pub struct Table {
     /// The latest exits, oldest first, as `(pid, stamp)`: the kernel's
     /// `ts_ns` of the exit.
     recent_exits: VecDeque<(u32, u64)>,
-    /// pid -> stamp of its latest exit, while that exit is in
-    /// `recent_exits`. A commit stamped before it is of the process that
-    /// exited; one stamped after, of a new process given the pid.
-    exited_at: HashMap<u32, u64>,
+    /// pid -> stamp of its latest exit and the serial of the process that
+    /// exited, while that exit is in `recent_exits`. A commit stamped before
+    /// it is of that process; one stamped after, of a new process given the
+    /// pid.
+    exited_at: HashMap<u32, (u64, u64)>,
     /// pid -> stamp of the commit that last set its image (review F4): a
     /// fork stamped before it is that process's own, surfacing late.
     committed_at: HashMap<u32, u64>,
+    /// The last [`Proc::serial`] given.
+    last_serial: u64,
 }
 
 impl Table {
@@ -125,7 +128,13 @@ impl Table {
         self.procs.get(&pid)
     }
 
-    pub fn insert(&mut self, p: Proc) {
+    /// Take `p` in, in place of any entry of its pid. Without a serial it is
+    /// a process the table has not met, and gets the next one.
+    pub fn insert(&mut self, mut p: Proc) {
+        if p.serial == 0 {
+            self.last_serial += 1;
+            p.serial = self.last_serial;
+        }
         let (pid, ppid) = (p.pid, p.ppid);
         let mut left = None;
         if let Some(old) = self.procs.get(&pid) {
@@ -185,6 +194,7 @@ impl Table {
         let mut p = self.procs.get(&parent).cloned().unwrap_or_default();
         p.pid = child;
         p.ppid = parent;
+        p.serial = 0;
         self.insert(p);
     }
 
@@ -224,7 +234,15 @@ impl Table {
         argv: &str,
         ts_ns: u64,
     ) -> bool {
-        let exited = self.exited_at.get(&pid).is_some_and(|e| *e >= ts_ns);
+        let ended = self.exited_at.get(&pid).filter(|(e, _)| *e >= ts_ns);
+        let exited = ended.is_some();
+        // An exec is the same process -- unless the entry is of one that had
+        // ended by then, and the fork that gave its pid on was never seen.
+        let serial = match (ended, self.procs.get(&pid)) {
+            (Some((_, serial)), _) => *serial,
+            (None, Some(old)) if !self.exited.contains_key(&pid) => old.serial,
+            (None, _) => 0,
+        };
         let fresh = if exited { None } else { src.read(pid) };
         let recorded = self
             .procs
@@ -245,6 +263,7 @@ impl Table {
         // user-mode helper forked from a kworker kept its flag in the copy
         // (code scanning alert #94).
         p.kthread = false;
+        p.serial = serial;
         // Whose an image is, only its record says: without one, not known.
         p.system = false;
         if let Some((exe, system)) = exe {
@@ -296,13 +315,14 @@ impl Table {
     /// Note an exit for the commits still to come (S5 §3.2), forgetting the
     /// oldest past [`MAX_RECENT_EXITS`].
     fn remember_exit(&mut self, pid: u32, ts_ns: u64) {
-        self.exited_at.insert(pid, ts_ns);
+        let serial = self.procs.get(&pid).map_or(0, |p| p.serial);
+        self.exited_at.insert(pid, (ts_ns, serial));
         self.recent_exits.push_back((pid, ts_ns));
         while self.recent_exits.len() > MAX_RECENT_EXITS {
             let Some((old, t)) = self.recent_exits.pop_front() else {
                 break;
             };
-            if self.exited_at.get(&old) == Some(&t) {
+            if self.exited_at.get(&old).is_some_and(|(at, _)| *at == t) {
                 self.exited_at.remove(&old);
             }
         }
@@ -437,6 +457,40 @@ impl Table {
         out
     }
 
+    /// Whether `chain`, as [`Table::ancestors`] gave it for `pid`, stops
+    /// before the top: past [`MAX_ANCESTORS`], or at a parent the table does
+    /// not hold. The top is pid 1, or `kthreadd` for what the kernel starts.
+    pub fn is_cut(&self, pid: u32, chain: &[Proc]) -> bool {
+        let top = chain.last().map_or(pid, |p| p.pid);
+        !matches!(top, 1 | 2) || !self.procs.contains_key(&top)
+    }
+
+    /// Exec records were lost: a process may run another program than its
+    /// entry says. Take none for the system's until [`Table::refresh`].
+    pub fn distrust(&mut self) {
+        for p in self.procs.values_mut() {
+            p.system = false;
+        }
+    }
+
+    /// Ask `/proc` what every live process runs, after exec records were
+    /// lost.
+    pub fn refresh(&mut self, src: &dyn ProcSource) {
+        for (pid, p) in &mut self.procs {
+            if p.kthread || self.exited.contains_key(pid) {
+                continue;
+            }
+            let Some(exe) = src.exe_link(*pid) else {
+                continue;
+            };
+            if exe != p.exe {
+                p.exe = exe;
+                p.argv = src.read(*pid).map(|now| now.argv).unwrap_or_default();
+            }
+            p.system = src.runs_usr(*pid);
+        }
+    }
+
     /// `pid` and every live descendant of it (spec §6: what a freeze takes).
     /// The walk goes *through* tombstones but never reports one: a dead pid
     /// cannot be moved into a quarantine cgroup, while the live orphans below
@@ -498,6 +552,109 @@ mod tests {
         let (t, _) = seeded();
         assert_eq!(t.len(), 3);
         assert_eq!(t.get(200).unwrap().exe, "/usr/bin/bash");
+    }
+
+    /// Review B: a pid is given again, a serial is not.
+    #[test]
+    fn a_process_keeps_its_serial_and_a_pid_does_not() {
+        let (mut t, src) = seeded();
+        let serial = |t: &Table, pid: u32| t.get_any(pid).unwrap().serial;
+        let mut seen = std::collections::HashSet::from([0]);
+        assert!([1, 100, 200]
+            .iter()
+            .all(|pid| seen.insert(serial(&t, *pid))));
+
+        t.on_fork_at(200, 300, 10);
+        let first = serial(&t, 300);
+        assert!(seen.insert(first), "a child is another process");
+        t.on_commit(300, 200, &src, Some(("/usr/bin/true", true)), "", 20);
+        assert_eq!(serial(&t, 300), first, "an exec is the same one");
+        t.on_exit_at(300, 30);
+
+        t.on_fork_at(200, 300, 40);
+        let second = serial(&t, 300);
+        assert!(seen.insert(second), "the next with its pid is not it");
+        t.on_exit_at(300, 50);
+        // The fork record was lost: the commit is a third process's.
+        t.on_commit(300, 200, &src, Some(("/usr/bin/true", true)), "", 60);
+        assert!(seen.insert(serial(&t, 300)));
+        // While a child lives, its dead parent's entry stays, and a commit
+        // that surfaces after the exit is still that parent's.
+        let third = serial(&t, 300);
+        t.on_fork_at(300, 301, 70);
+        t.on_exit_at(300, 90);
+        assert!(t.on_commit(300, 200, &src, Some(("/usr/bin/id", true)), "", 80));
+        assert_eq!(serial(&t, 300), third);
+        t.retire(300);
+        assert_eq!(serial(&t, 300), third, "kept for the child's chain");
+        // And one after it is not, whatever entry is still there.
+        assert!(!t.on_commit(300, 200, &src, Some(("/usr/bin/id", true)), "", 100));
+        assert!(seen.insert(serial(&t, 300)));
+    }
+
+    /// Whether a chain, as the table gives it, reaches the top.
+    #[test]
+    fn a_chain_that_stops_early_is_cut() {
+        let (mut t, _) = seeded();
+        let cut = |t: &Table, pid: u32| t.is_cut(pid, &t.ancestors(pid));
+        assert!(!cut(&t, 200) && !cut(&t, 1));
+        t.on_fork(4_000, 4_001);
+        assert!(cut(&t, 4_001), "its parent is not known");
+        assert!(cut(&t, 5_000), "nor is this process");
+        // kthreadd and its children hang from no process either.
+        t.insert(p(2, 0, ""));
+        t.insert(p(50, 2, ""));
+        assert!(!cut(&t, 50));
+        let mut parent = 200;
+        for pid in 1_000..1_061 {
+            t.on_fork(parent, pid);
+            parent = pid;
+        }
+        assert_eq!(t.ancestors(parent).len(), 63);
+        assert!(!cut(&t, parent));
+        t.on_fork(parent, 2_000);
+        assert!(!cut(&t, 2_000), "64 above it, pid 1 the last");
+        t.on_fork(2_000, 2_001);
+        assert!(cut(&t, 2_001));
+    }
+
+    /// Review C: a lost exec record leaves an entry naming the program before,
+    /// and whose that was. `/proc` still knows.
+    #[test]
+    fn after_lost_starts_proc_says_again_what_runs() {
+        let (mut t, mut src) = seeded();
+        src.usr.insert(100);
+        t.on_commit(200, 100, &src, Some(("/usr/bin/bash", true)), "bash", 1);
+        t.on_commit(100, 1, &src, Some(("/usr/bin/sshd", true)), "sshd", 1);
+        t.on_fork_at(200, 300, 2);
+        let serial = t.get(300).unwrap().serial;
+        // 300 became /home/u/x, and nobody said so.
+        src.add(Proc {
+            argv: "x -v".to_string(),
+            ..p(300, 200, "/home/u/x")
+        });
+        src.exes.insert(100, "/usr/bin/sshd".to_string());
+        src.exes.insert(300, "/home/u/x".to_string());
+        t.distrust();
+        assert!([100, 200, 300]
+            .iter()
+            .all(|pid| !t.get(*pid).unwrap().system));
+
+        t.refresh(&src);
+        let now = t.get(300).unwrap();
+        assert_eq!(
+            (now.exe.as_str(), now.argv.as_str(), now.system),
+            ("/home/u/x", "x -v", false)
+        );
+        assert_eq!((now.ppid, now.serial), (200, serial), "the same process");
+        let sshd = t.get(100).unwrap();
+        assert_eq!(
+            (sshd.argv.as_str(), sshd.system),
+            ("sshd", true),
+            "unchanged, and vouched for"
+        );
+        // Gone from /proc: what it ran is no longer known to be the system's.
+        assert!(!t.get(200).unwrap().system);
     }
 
     /// Spec 2026-12-23 §3.4: whose an image is follows it: from `/proc` at the start, through

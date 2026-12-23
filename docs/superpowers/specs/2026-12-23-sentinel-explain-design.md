@@ -97,13 +97,17 @@ Every entry has `on`, `pid`, `exe`, `system` and `ago_ms`. A flag that does not 
 The context is what came before the alert: the alert's own event is `event` and is not repeated.
 It covers the process, its ancestors, and every program it started, directly or not. That
 includes programs that have ended since. Until now an ended child took its events with it, so a
-script that had run `curl` a moment earlier did not show it.
+script that had run `curl` a moment earlier did not show it. Whose an event is goes by a serial
+number the process table gives each process, not by its process number: a loop of forks brings a
+number round again well within five minutes, and what the process before did is not the new
+one's.
 
 ### 3.2 Time
 
 `ago_ms` is how long before the alert's own event the entry happened. Both ends are the
 kernel's stamps (`ts_ns`), so neither a busy daemon nor a clock step changes them. The window
-stays five minutes, now counted on the same clock.
+stays five minutes, now counted on the same clock. The beacon detector counts on it too, so a
+backlog handled in a burst does not change how often a program is said to connect.
 
 ### 3.3 Limits, and saying so
 
@@ -118,8 +122,15 @@ be able to push the telling one out by making noise:
 
 The daemon keeps the events of the last five minutes in one queue per kind, each bounded to
 4 MiB, 32 MiB in all (core §13; the old bound, 200 000 events of any size, allowed more). A flood
-of one kind therefore cannot push out another. When the size bound, not age, removes an event
-that an alert's five minutes would have covered, the alert says so: `context_overflow: true`.
+of one kind therefore cannot push out another.
+
+An alert says when its context may miss something else: `context_incomplete: true`. That is so
+when, within its five minutes,
+
+- the size bound, not age, removed an event of any queue;
+- the kernel had no room for a record (the `sensor-overflow` alert);
+- an event could not be placed. Ancestries are followed 64 deep, so nobody can say whether a
+  program buried deeper under others belongs to the alert's family.
 
 Building a context costs one pass over the queues and holds at most 512 entries per kind and
 side (its own and its ancestors', or its descendants'), whatever the flood.
@@ -134,6 +145,13 @@ generation's verified `/usr`. It is decided by the file, not the name:
 - for a process older than the daemon: `/proc/<pid>/exe` resolves to a file under `/usr/` that
   is on `/usr`'s filesystem;
 - for a fork: as its parent.
+
+For the check record of a refused or audited start, which names no file but only a file system,
+"that very file" is a file at that path on that file system.
+
+When the kernel loses records of program starts, a process may run another program than the
+daemon thinks. No program is then taken for the system's until `/proc` has been asked again what
+each process runs: at once, and at most every 30 s while the losses go on.
 
 Missing means "no, or not known". It says where the file is from, not that what it does is
 harmless: a shell from `/usr` runs an attacker's script just as well.
@@ -151,7 +169,8 @@ A process number is reused, so a number alone cannot say whether a program still
 put into a `kill`. Every alert carries `boot` (the kernel's boot id), and one about a process
 carries `started_ns` on `process`: its start on `CLOCK_BOOTTIME`, as `/proc/<pid>/stat` gives
 it. A process that started after the event is another one, so nothing is recorded (as a freeze
-already checks, core §6). Number, start and boot together name one process.
+already checks, core §6). It is read before the alert's action, which may leave no process to
+read it from. Number, start and boot together name one process.
 
 ### 3.7 The rule's own words
 
@@ -289,7 +308,7 @@ The journal message is unchanged.
 
 | Layer | What |
 |---|---|
-| Unit, `sentineld` | the table of §3.1 row by row; `ago_ms` from kernel stamps with a late daemon and a clock step; merging; each trimming rule, and a flood of one kind against one telling entry; the ring's size bound and its flag; `system` for a commit, a fork, an older process and a look-alike path; `by` for a fork and exec and for an exec in place; `started_ns` when the number was reused |
+| Unit, `sentineld` | the table of §3.1 row by row; `ago_ms` from kernel stamps with a late daemon and a clock step; merging; each trimming rule, and a flood of one kind against one telling entry; a number given again; a program buried too deep; lost records; the size bound and the flag; `system` for a commit, a fork, an older process and a look-alike path; `by` for a fork and exec and for an exec in place; `started_ns` when the number was reused |
 | Unit, records | a record from before this change keeps its hash; a record with unknown fields verifies |
 | Unit, `explain` | a golden text per alert type; hostile names, arguments, units and domains (quotes, line breaks, escape codes, bidirectional controls, a path ending in `" (a system program)`); every state of §4.4; every command matches the allowlist; malformed records do not panic |
 | VM scenarios (`sentinel/tests/vm`) | `alert_context`: the real daemon records a staged story and a flood. `harmless`: every harmless cause in the guides, done with the real program. `explain`: a frozen shell and a running program, stopped with the commands `explain` printed |

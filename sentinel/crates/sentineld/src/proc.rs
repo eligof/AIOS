@@ -24,6 +24,10 @@ pub struct Proc {
     /// §3.4). Follows the image: [`ProcSource::runs_usr`] at the start, a
     /// fork's parent, an exec's record. `false` when not known.
     pub system: bool,
+    /// Which process this is, in the process table's own count
+    /// ([`crate::table::Table::insert`]): a pid is given again, a serial is
+    /// not. 0 outside a table.
+    pub serial: u64,
 }
 
 /// `PF_KTHREAD` (`include/linux/sched.h`): the task is a kernel thread.
@@ -412,7 +416,7 @@ impl ProcSource for RealProc {
                 .ok()
                 .and_then(|s| flags_from_stat(&s))
                 .is_some_and(|f| f & PF_KTHREAD != 0),
-            system: false,
+            ..Proc::default()
         })
     }
 
@@ -804,23 +808,20 @@ mod tests {
     /// Spec 2026-12-23 §3.4, for a process older than the daemon.
     #[test]
     fn a_running_program_is_the_systems_by_its_file() {
-        let run = |path: &std::path::Path| {
-            let mut child = std::process::Command::new(path)
-                .arg("30")
-                .spawn()
-                .expect("the program starts");
-            // spawn returns once the exec happened, so /proc shows the new image.
-            let system = RealProc.runs_usr(child.id());
-            let _ = child.kill();
-            let _ = child.wait();
-            system
-        };
         let sleep = std::fs::canonicalize("/usr/bin/sleep").expect("coreutils");
-        assert!(run(&sleep), "{}", sleep.display());
-        let dir = tempfile::tempdir().unwrap();
-        let copy = dir.path().join("sleep");
-        std::fs::copy(&sleep, &copy).unwrap();
-        assert!(!run(&copy), "a copy elsewhere, whatever its name");
+        let mut child = std::process::Command::new(&sleep)
+            .arg("30")
+            .spawn()
+            .expect("sleep starts");
+        // `spawn` returns once the exec has happened.
+        let system = RealProc.runs_usr(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(system, "{}", sleep.display());
+        assert!(
+            !RealProc.runs_usr(std::process::id()),
+            "this test, built in the workspace"
+        );
         assert!(!RealProc.runs_usr(u32::MAX), "no such process");
     }
 

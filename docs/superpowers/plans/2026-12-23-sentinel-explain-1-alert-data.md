@@ -267,3 +267,12 @@ fn started_ns(&self, r: &Resolved, k: &dyn Kernel) -> u64 {
 - [ ] Core spec: §1 (2d points to the new spec), §7 (context), §9 (fields and an example), §13
   (the context bound), §17.12 (this change).
 - [ ] `make check` from the repository root; PR; CI; alerts; e2e; merge.
+
+### Review (2026-12-23)
+
+An independent review of tasks 1 to 5 found six weaknesses against a hostile user, all fixed with
+tests before the pull request: programs buried deeper than 64 were left out without a word; a
+process number given again brought the past of the process before; after lost start records a
+program kept its parent's `system`; `started_ns` was read after a kill; the beacon's interval used
+the daemon's clock; and events later than the alert's own could be shown as before it.
+`context_overflow` became `context_incomplete`, and `Proc` gained a `serial`.

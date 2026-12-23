@@ -107,18 +107,22 @@ fn entry(r: &Resolved, guard: Option<GuardReason>) -> Value {
 /// One event, kept.
 #[derive(Debug)]
 struct Kept {
-    pid: u32,
     ts_ns: u64,
-    /// The processes above it at the time. Its place in the family stays
-    /// known after it has ended, when the process table has forgotten it.
-    ancestors: Box<[u32]>,
+    /// Whose it is, and which processes were above that one at the time, by
+    /// serial: a pid comes round again within the window. Its place in the
+    /// family stays known after it has ended, when the process table has
+    /// forgotten it.
+    serial: u64,
+    above: Box<[u64]>,
+    /// There may be more above it.
+    cut: bool,
     /// [`entry`]'s text: keys sorted, so equal events have equal texts.
     json: Box<str>,
 }
 
 impl Kept {
     fn cost(&self) -> usize {
-        EVENT_COST + self.json.len() + std::mem::size_of_val(&*self.ancestors)
+        EVENT_COST + self.json.len() + std::mem::size_of_val(&*self.above)
     }
 }
 
@@ -156,8 +160,10 @@ pub struct Context {
     pub entries: Vec<Value>,
     /// How many events the limit left out.
     pub left_out: u64,
-    /// Events of the last five minutes were gone already.
-    pub overflow: bool,
+    /// Events of the last five minutes may be missing: a flood pushed them
+    /// out, the kernel had no room for them, or a program is so deep under
+    /// others that nobody can say whose it was.
+    pub incomplete: bool,
 }
 
 /// Equal events of one process, as one entry.
@@ -175,6 +181,8 @@ struct Line<'a> {
 #[derive(Debug, Default)]
 pub struct Ring {
     queues: [Queue; SLOTS],
+    /// When the kernel was last found to have lost records.
+    lost_ns: Option<u64>,
 }
 
 impl Ring {
@@ -185,52 +193,25 @@ impl Ring {
             return;
         };
         self.queues[slot as usize].push(Kept {
-            pid: r.pid,
             ts_ns: r.ts_ns,
-            ancestors: r.ancestor_pids.clone().into(),
+            serial: r.serial,
+            above: r.ancestor_serials.clone().into(),
+            cut: r.chain_cut,
             json: entry(r, guard).to_string().into(),
         });
+    }
+
+    /// Records were found lost at `now_ns` (`CLOCK_MONOTONIC`): the contexts
+    /// of the next minutes may miss what they said.
+    pub fn lost(&mut self, now_ns: u64) {
+        self.lost_ns = Some(now_ns);
     }
 
     /// What `r`'s process, its ancestors and the programs it started did in
     /// the five minutes before `r`, those that have ended included.
     pub fn before(&self, r: &Resolved) -> Context {
-        let mut near: HashSet<u32> = r.ancestor_pids.iter().copied().collect();
-        near.insert(r.pid);
         let mut cx = Context::default();
-        let mut lines: Vec<Line> = Vec::new();
-        for (slot, q) in self.queues.iter().enumerate() {
-            let recent = |ts_ns: u64| r.ts_ns.saturating_sub(ts_ns) <= WINDOW_NS;
-            cx.overflow |= q.cut_ns.is_some_and(recent);
-            let mut at: HashMap<&str, usize> = HashMap::new();
-            let mut room = [MAX_LINES; 2];
-            // Newest first: what finds no room is the oldest.
-            for k in q.events.iter().rev().filter(|k| recent(k.ts_ns)) {
-                let own = near.contains(&k.pid);
-                if !own && !k.ancestors.contains(&r.pid) {
-                    continue;
-                }
-                if let Some(&i) = at.get(&*k.json) {
-                    let l = &mut lines[i];
-                    l.times += 1;
-                    l.first_ns = l.first_ns.min(k.ts_ns);
-                    l.last_ns = l.last_ns.max(k.ts_ns);
-                } else if room[usize::from(own)] > 0 {
-                    room[usize::from(own)] -= 1;
-                    at.insert(&k.json, lines.len());
-                    lines.push(Line {
-                        slot,
-                        own,
-                        first_ns: k.ts_ns,
-                        last_ns: k.ts_ns,
-                        times: 1,
-                        json: &k.json,
-                    });
-                } else {
-                    cx.left_out += 1;
-                }
-            }
-        }
+        let mut lines = self.weigh(r, &mut cx);
         cx.left_out += trim(&mut lines);
         lines.sort_by_key(|l| (l.first_ns, l.last_ns));
         let ago_ms = |ts_ns: u64| r.ts_ns.saturating_sub(ts_ns) / 1_000_000;
@@ -248,6 +229,60 @@ impl Ring {
             })
             .collect();
         cx
+    }
+
+    /// The events a context of `r` has to choose from, equal ones as one, at
+    /// most [`MAX_LINES`] of a queue and side. Into `cx` goes what that leaves
+    /// out, and whether something may be missing.
+    fn weigh(&self, r: &Resolved, cx: &mut Context) -> Vec<Line<'_>> {
+        let near: HashSet<u64> = r
+            .ancestor_serials
+            .iter()
+            .copied()
+            .chain([r.serial])
+            .filter(|s| *s != 0)
+            .collect();
+        let counts = |ts_ns: u64| r.ts_ns.saturating_sub(ts_ns) <= WINDOW_NS;
+        cx.incomplete = r.chain_cut || self.lost_ns.is_some_and(counts);
+        let mut lines: Vec<Line> = Vec::new();
+        for (slot, q) in self.queues.iter().enumerate() {
+            cx.incomplete |= q.cut_ns.is_some_and(counts);
+            let mut at: HashMap<(u64, &str), usize> = HashMap::new();
+            let mut room = [MAX_LINES; 2];
+            let recent = q
+                .events
+                .iter()
+                .filter(|k| k.ts_ns <= r.ts_ns && counts(k.ts_ns));
+            // Newest first: what finds no room is the oldest.
+            for k in recent.rev() {
+                let own = near.contains(&k.serial);
+                if !own && !k.above.contains(&r.serial) {
+                    // Whose it was cannot be told: perhaps this family's.
+                    cx.incomplete |= k.cut;
+                    continue;
+                }
+                if let Some(&i) = at.get(&(k.serial, &*k.json)) {
+                    let l = &mut lines[i];
+                    l.times += 1;
+                    l.first_ns = l.first_ns.min(k.ts_ns);
+                    l.last_ns = l.last_ns.max(k.ts_ns);
+                } else if room[usize::from(own)] > 0 {
+                    room[usize::from(own)] -= 1;
+                    at.insert((k.serial, &k.json), lines.len());
+                    lines.push(Line {
+                        slot,
+                        own,
+                        first_ns: k.ts_ns,
+                        last_ns: k.ts_ns,
+                        times: 1,
+                        json: &k.json,
+                    });
+                } else {
+                    cx.left_out += 1;
+                }
+            }
+        }
+        lines
     }
 }
 
@@ -286,7 +321,7 @@ mod tests {
     use crate::proc::FakeProc;
     use crate::resolve::{test_commit, HomeBinds};
     use crate::table::Table;
-    use sentinel_common::facts::{F_MEMFD, G_FLAGS};
+    use sentinel_common::facts::{F_MEMFD, F_OUTSIDE_USR, G_FLAGS};
     use sentinel_common::wire::{EventPayload, FileId, RawEvent, MODULE_REQUEST};
 
     /// The root of the home bind these tests know.
@@ -347,8 +382,14 @@ mod tests {
 
         /// `parent` starts `exe` as `pid`.
         fn start(&mut self, parent: u32, pid: u32, exe: &str) {
-            self.table.on_fork(parent, pid);
+            self.ms += 1;
+            self.table.on_fork_at(parent, pid, self.ms * 1_000_000);
             self.becomes(pid, exe, exe);
+        }
+
+        fn end(&mut self, pid: u32) {
+            self.ms += 1;
+            self.table.on_exit_at(pid, self.ms * 1_000_000);
         }
 
         /// `pid` replaces the program it runs with `exe`.
@@ -461,6 +502,40 @@ mod tests {
             kept(EventKind::Module, module),
             Some(serde_json::json!({"on": "module", "name": "tun", "source": "request"}))
         );
+        for (class, name) in [
+            (1, "camera"),
+            (2, "mic"),
+            (3, "input"),
+            (4, "uinput"),
+            (5, "hidraw"),
+        ] {
+            let mut w = World::new();
+            w.open_device(100, class);
+            assert_eq!(w.context(100).entries[0]["device"], name);
+        }
+        let elsewhere = {
+            let mut w = World::new();
+            w.event(EventKind::Module, 100, |ev| {
+                ev.hdr.facts[G_FLAGS] |= F_OUTSIDE_USR;
+            });
+            w.context(100).entries.pop().unwrap()
+        };
+        assert_eq!(elsewhere["outside_usr"], true);
+        for kind in [
+            EventKind::Connect,
+            EventKind::Listen,
+            EventKind::Open,
+            EventKind::Ptrace,
+        ] {
+            let mut w = World::new();
+            w.event(kind, 100, |ev| {
+                ev.hdr.kverdict = KVerdict::Denied as u8;
+                if kind == EventKind::Open {
+                    unsafe { &mut ev.payload.open }.dev_class = 1;
+                }
+            });
+            assert_eq!(w.context(100).entries[0]["denied"], true, "{kind:?}");
+        }
         for kind in [
             EventKind::Fork,
             EventKind::Exit,
@@ -526,13 +601,14 @@ mod tests {
             (EventKind::Bpf, GuardReason::BpfLoad),
             (EventKind::Signal, GuardReason::Signal),
             (EventKind::Bpf, GuardReason::BpfProbe),
+            (EventKind::Ptrace, GuardReason::Ptrace),
         ] {
             let r = w.resolve(kind, 100, |ev| ev.hdr.kverdict = KVerdict::Denied as u8);
             w.ring.record(&r, Some(guard));
         }
         let cx = w.context(100);
         let guards: Vec<&Value> = cx.entries.iter().map(|e| &e["guard"]).collect();
-        assert_eq!(guards, vec!["bpf-load", "signal"]);
+        assert_eq!(guards, vec!["bpf-load", "signal", "ptrace"]);
     }
 
     /// Both ends of an entry's age are kernel stamps.
@@ -558,8 +634,8 @@ mod tests {
         w.start(200, 201, "/usr/bin/curl");
         w.start(201, 202, "/usr/bin/id");
         w.connect(201, 1, 80);
-        w.table.on_exit(202);
-        w.table.on_exit(201);
+        w.end(202);
+        w.end(201);
         assert!(w.table.get_any(201).is_none(), "the table has let go of it");
         // An ancestor's own doing.
         w.connect(100, 2, 443);
@@ -579,7 +655,7 @@ mod tests {
                 ("connect", 100)
             ]
         );
-        assert_eq!((cx.left_out, cx.overflow), (0, false));
+        assert_eq!((cx.left_out, cx.incomplete), (0, false));
         // Its sibling sees the shell above them both, and nothing of it.
         assert_eq!(kinds(&w.context(300)), vec!["exec", "connect", "connect"]);
     }
@@ -629,7 +705,7 @@ mod tests {
         assert!(kinds(&cx)[2..].iter().all(|k| *k == "connect"));
         assert_eq!(cx.entries[19]["ago_ms"], 1, "the newest of the flood stays");
         assert_eq!(cx.left_out, 5_000 - 18);
-        assert!(!cx.overflow);
+        assert!(!cx.incomplete);
     }
 
     /// Starts tell the most, and a script floods them easily.
@@ -639,7 +715,7 @@ mod tests {
         w.start(100, 200, "/home/u/x");
         for pid in 1_000..6_000 {
             w.start(200, pid, "/usr/bin/true");
-            w.table.on_exit(pid);
+            w.end(pid);
         }
         let cx = w.context(200);
         assert_eq!(cx.entries.len(), MAX_CONTEXT);
@@ -681,7 +757,7 @@ mod tests {
         assert_eq!(kinds(&w.context(100)), Vec::<&str>::new());
         // Age is not a flood.
         w.connect(100, 2, 443);
-        assert!(!w.context(100).overflow);
+        assert!(!w.context(100).incomplete);
         assert_eq!(w.ring.queues[Slot::Connect as usize].events.len(), 1);
     }
 
@@ -700,23 +776,105 @@ mod tests {
         assert!(q.bytes <= MAX_QUEUE_BYTES, "{}", q.bytes);
         assert_eq!(q.bytes, q.events.iter().map(Kept::cost).sum::<usize>());
         let cx = w.context(200);
-        assert!(cx.overflow, "the first connect is gone, and it says so");
+        assert!(cx.incomplete, "the first connect is gone, and it says so");
         assert_eq!(kinds(&cx)[0], "exec", "the other queues are untouched");
         // Five minutes on, nothing of the window is missing.
         w.ms += WINDOW_NS / 1_000_000;
-        assert!(!w.context(200).overflow);
+        assert!(!w.context(200).incomplete);
     }
 
-    /// PID 1 is above everything, so its context weighs every event kept.
+    /// What a context weighs is bounded, whatever a flood holds: its own and
+    /// what it started, apart.
     #[test]
-    fn an_alert_costs_little_in_a_flood() {
+    fn a_context_weighs_a_bounded_number_of_entries() {
         let mut w = World::new();
-        for i in 0..12_000u32 {
+        w.start(100, 200, "/home/u/x");
+        for i in 0..2_000u32 {
             w.connect(100, (i % 250) as u8, (i / 250) as u16 + 1);
+            w.connect(200, (i % 250) as u8, (i / 250) as u16 + 1);
         }
-        let t = std::time::Instant::now();
-        assert_eq!(w.context(1).entries.len(), MAX_CONTEXT);
-        let took = t.elapsed();
-        assert!(took < std::time::Duration::from_secs(1), "{took:?}");
+        let r = w.resolve(EventKind::Listen, 100, |_| {});
+        let mut cx = Context::default();
+        let lines = w.ring.weigh(&r, &mut cx);
+        assert_eq!(lines.len(), 2 * MAX_LINES + 1, "and one start");
+        assert_eq!(cx.left_out, 4_000 - 2 * MAX_LINES as u64);
+        assert_eq!(w.context(100).left_out, 4_001 - MAX_CONTEXT as u64);
+    }
+
+    /// Review A: an ancestry is followed 64 deep. What a program buried
+    /// deeper did cannot be placed, and the alert says something is missing.
+    #[test]
+    fn a_program_buried_too_deep_is_not_missed_in_silence() {
+        for (depth, found) in [(60, true), (70, false)] {
+            let mut w = World::new();
+            w.start(100, 200, "/home/u/x");
+            let mut parent = 200;
+            for pid in 1_000..1_000 + depth {
+                w.table.on_fork(parent, pid);
+                parent = pid;
+            }
+            w.open_device(parent, 3);
+            let cx = w.context(200);
+            assert_eq!(kinds(&cx).contains(&"open"), found, "{depth} deep");
+            assert_eq!(cx.incomplete, !found, "{depth} deep");
+            // Nor does the buried one know all that is above it.
+            assert_eq!(w.context(parent).incomplete, !found, "{depth} deep");
+        }
+        // Everything on a quiet machine is placed.
+        let mut w = World::new();
+        w.start(100, 200, "/home/u/x");
+        assert!(!w.context(200).incomplete);
+    }
+
+    /// Review B: a fork loop brings a pid round again well within the window.
+    /// What the process before did is not the new one's, nor its children's
+    /// theirs.
+    #[test]
+    fn a_pid_given_again_brings_no_past() {
+        let mut w = World::new();
+        w.start(100, 200, "/home/u/x");
+        w.connect(200, 7, 4444);
+        w.start(200, 201, "/usr/bin/curl");
+        w.connect(201, 8, 80);
+        w.end(201);
+        w.end(200);
+        w.start(100, 200, "/home/u/x");
+        w.connect(200, 7, 4444);
+        let cx = w.context(200);
+        assert_eq!(kinds(&cx), vec!["exec", "connect"], "{:?}", cx.entries);
+        assert!(cx.entries.iter().all(|e| e.get("times").is_none()));
+        // The shell started both, and they are two.
+        assert_eq!(w.context(100).entries.len(), 6);
+    }
+
+    /// Review F: records of two rings can be handled out of order.
+    #[test]
+    fn what_happened_after_the_alerts_event_is_not_before_it() {
+        let mut w = World::new();
+        w.connect(100, 1, 443);
+        let r = w.resolve(EventKind::Listen, 100, |_| {});
+        w.connect(100, 2, 443);
+        assert_eq!(w.ring.before(&r).entries.len(), 1);
+    }
+
+    /// Records the kernel had no room for are missing here too.
+    #[test]
+    fn lost_records_make_a_context_incomplete_for_as_long_as_they_would_count() {
+        let mut w = World::new();
+        assert!(!w.context(100).incomplete);
+        w.ring.lost(w.ms * 1_000_000);
+        assert!(w.context(100).incomplete);
+        w.ms += WINDOW_NS / 1_000_000;
+        assert!(!w.context(100).incomplete);
+    }
+
+    /// A process the table never saw start: its events are nobody's.
+    #[test]
+    fn an_unknown_process_shares_no_events_with_another() {
+        let mut w = World::new();
+        w.connect(5_000, 1, 443);
+        w.connect(6_000, 2, 443);
+        let cx = w.context(6_000);
+        assert_eq!((cx.entries.len(), cx.incomplete), (0, true));
     }
 }

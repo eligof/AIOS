@@ -107,6 +107,12 @@ pub struct Resolved {
     /// `exe` is a file of the generation's verified `/usr` (spec 2026-12-23
     /// §3.4); `false` when not known.
     pub system: bool,
+    /// Which process this is, and which were above it, nearest first
+    /// ([`crate::proc::Proc::serial`]); 0 when the table does not know it.
+    pub serial: u64,
+    pub ancestor_serials: Vec<u64>,
+    /// The chain stops before the top ([`Table::is_cut`]): more may be above.
+    pub chain_cut: bool,
     pub path: String,
     pub managed_home: bool,
     /// Destination of a connect or listen, as `(address, port)`.
@@ -408,6 +414,7 @@ impl Resolved {
         let parent_exe = chain.first().map(|p| p.exe.clone()).unwrap_or_default();
         let ancestors: Vec<String> = chain.iter().map(|p| p.exe.clone()).collect();
         let ancestor_pids: Vec<u32> = chain.iter().map(|p| p.pid).collect();
+        let serial = table.get_any(h.pid).map_or(0, |p| p.serial);
 
         let mut detail = serde_json::json!({ "on": kind_name(kind) });
         let mut path = String::new();
@@ -587,6 +594,9 @@ impl Resolved {
             system_unit,
             kthread,
             system,
+            serial,
+            ancestor_serials: chain.iter().map(|p| p.serial).collect(),
+            chain_cut: table.is_cut(h.pid, &chain),
             path,
             managed_home,
             net,
@@ -684,6 +694,9 @@ impl Resolved {
             system_unit,
             kthread: false,
             system,
+            serial: me.map_or(0, |p| p.serial),
+            ancestor_serials: chain.iter().map(|p| p.serial).collect(),
+            chain_cut: table.is_cut(h.pid, &chain),
             path: String::new(),
             managed_home: false,
             net: None,

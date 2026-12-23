@@ -75,9 +75,10 @@ pub struct Alert {
     /// How many of those events the context's limit left out (spec 2026-12-23 §3.3).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub context_left_out: u64,
-    /// Some of them were gone before the alert: a flood pushed them out (§3.3).
+    /// Some may be missing for another reason: a flood pushed them out before
+    /// the alert, or whose they were could not be told (§3.3).
     #[serde(default, skip_serializing_if = "is_false")]
-    pub context_overflow: bool,
+    pub context_incomplete: bool,
     pub prev_hash: String,
     pub hash: String,
     /// The fields this version does not know. A later one wrote them, and generations roll

@@ -25,7 +25,7 @@ Sentinel data never leaves the machine (vision §2).
 
 - **2b `rat-check` sweep:** persistence baseline/diff of `/persist`, `/home` and the manifest, YARA-X, abuse.ch IOC feeds, the cross-view hidden-process check, running processes whose executable was deleted after start.
 - **2c interactive:** app-firewall prompts for new outbound connections and live HUD indicators. Both need the Cockpit (sub-project 3).
-- **2d AI triage:** local-model incident summaries and multi-event correlation (sequences). Lands with the agent runtime (sub-project 4).
+- **2d readable alerts:** `sentinel explain`, a timeline, a guide and safe commands for every alert, in plain code (`2026-12-23-sentinel-explain-design.md`; it replaces the local-model summaries first planned here, for the reasons in its §1.1). Joining several alerts into one incident is still open.
 - Screencast detection (needs the compositor), per-process DNS attribution.
 
 ## 2. Threat model
@@ -91,7 +91,7 @@ One BPF ring buffer (8 MiB) carries fixed-size events defined in `sentinel-commo
 | `signal` | LSM `task_kill` | sender, target, signal | Only signals to `sentineld` |
 | `dns` | systemd-resolved `io.systemd.Resolve.Monitor` (varlink, user space) | query name, type, response code | Host-level: no pid in v0.1 |
 
-At start, `sentineld` builds the process table from `/proc`, then keeps it up to date from `exec`, `fork` and `exit`. Each entry keeps its ancestor chain, unit (from the cgroup) and the last 20 events of its tree for alert context. Raw events live only in memory, in a ring of about five minutes, and are never written to disk.
+At start, `sentineld` builds the process table from `/proc`, then keeps it up to date from `exec`, `fork` and `exit`. Each entry keeps its ancestor chain and its unit (from the cgroup). The events that say what a program did are kept for five minutes, for alert context (§7). Raw events live only in memory and are never written to disk.
 
 ## 5. Rules
 
@@ -193,7 +193,7 @@ Shipped in the default manifest as `sentinel/rules/default.toml` (copied by the 
 
 ## 7. Process table and context
 
-`sentineld` resolves for each event: executable path, argv, uid, unit (parsed from the cgroup path), parent and ancestor chain up to PID 1. User-space rules and detectors see the resolved event. Alerts include the ancestor chain and the last 20 events of the process tree (connects, opens, execs) as context.
+`sentineld` resolves for each event: executable path, argv, uid, unit (parsed from the cgroup path), parent and ancestor chain up to PID 1. User-space rules and detectors see the resolved event. Alerts include the ancestor chain and, as context, up to 20 events from the five minutes before: what the process, its ancestors and the programs it started did (starts, connections, listeners, devices, ptrace, modules, refused writes to home binds, self-guard refusals), each with its program and its age. An alert says how many it leaves out, and when others may be missing (`2026-12-23-sentinel-explain-design.md` §3).
 
 ## 8. Self-guard and lockdown
 
@@ -230,11 +230,16 @@ Every refusal is a critical alert with the actor's process tree. The unit adds `
 ```json
 {"id":"01JC…","ts":"2026-11-12T16:42:51.123Z","rule":"reverse-shell","severity":"high",
  "action":"freeze","mode":"enforce","outcome":"frozen",
- "process":{"pid":4242,"exe":"/usr/bin/bash","argv":"bash -i","uid":1000,"unit":"session-2.scope"},
- "ancestors":[{"pid":4100,"exe":"/home/user/Downloads/x"},{"pid":1,"exe":"/usr/lib/systemd/systemd"}],
- "event":{"on":"exec","stdio_socket":true},"context":[…],
+ "desc":"Shell or interpreter with stdio on a socket","boot":"6c0f…",
+ "process":{"pid":4242,"exe":"/usr/bin/bash","system":true,"argv":"bash -i","uid":1000,"unit":"session-2.scope","started_ns":812340000000},
+ "ancestors":[{"pid":4100,"exe":"/home/user/Downloads/x"},{"pid":1,"exe":"/usr/lib/systemd/systemd","system":true}],
+ "event":{"on":"exec","stdio_socket":true,"by":"/home/user/Downloads/x"},
+ "context":[{"on":"exec","pid":4100,"exe":"/home/user/Downloads/x","by":"/usr/bin/zsh","by_system":true,"ago_ms":2100},
+            {"on":"connect","pid":4100,"exe":"/home/user/Downloads/x","addr":"203.0.113.7","port":4444,"ago_ms":900}],
  "prev_hash":"9f2c…","hash":"51ab…"}
 ```
+
+- `system` marks a program whose file is on the verified `/usr`, decided by the file and not by its name; `started_ns` and `boot` tell its process from a later one with the same pid. Fields that are empty or do not hold are left out, and a field a version does not know is kept and hashed, so a daemon from an earlier generation still verifies the records of a later one (`2026-12-23-sentinel-explain-design.md` §3).
 
 - `id` is a ULID. `hash` = SHA-256 over the record without `hash`, in canonical JSON (sorted keys, no whitespace), which includes `prev_hash`. The first record of a fresh store chains from 64 zeros.
 - Store: `/var/log/aios/sentinel/alerts.jsonl` (`/var/log` is persistent, Base ISO §2). It rotates at 64 MiB to `alerts.<n>.jsonl`, and the new file's first record chains from the old file's last hash. The four newest rotated files are kept and older ones removed, so the store never takes more than 320 MiB of the filesystem it shares, however many alerts a user provokes (code scanning alert #68); the journal keeps its own copy of each alert. A removed file's file-guard mark and the daemon's fd to it go with its name (code scanning alert #106): the guard holds every marked inode open (S5 §1.4), and held, a removed file kept its blocks until the daemon exited. The store's marker takes over the guard's fds to the files already in the store at start, so those are let go of too. `sentinel verify` checks the whole chain that is kept, from its oldest record. Self-guard keeps other writers out (§8.2).
@@ -327,7 +332,7 @@ Rule validation errors fail the plan like any manifest error. The diff prints a 
 
 ## 13. Resource budget
 
-Measured on the e2e VM (4 GiB RAM) after the gauntlet: `sentineld` idle CPU below 1 % of one core averaged over 60 s, RSS at most 64 MiB, ring buffer 8 MiB, context ring at most 32 MiB. The e2e asserts the CPU and RSS limits.
+Measured on the e2e VM (4 GiB RAM) after the gauntlet: `sentineld` idle CPU below 1 % of one core averaged over 60 s, RSS at most 64 MiB, ring buffer 8 MiB, alert context at most 32 MiB (a queue of 4 MiB per kind of event, §17.12). The e2e asserts the CPU and RSS limits.
 
 ## 14. Testing
 
@@ -380,7 +385,7 @@ AIOS/
 
 ## 16. Follow-ups (tracked, not blocking v0.1)
 
-1. 2b `rat-check` sweep, 2c firewall prompts and HUD, 2d AI triage and correlation (§1).
+1. 2b `rat-check` sweep, 2c firewall prompts and HUD, several alerts shown as one incident (§1).
 2. Per-process DNS attribution (hook the resolver's peer, or parse DNS in `socket_sendmsg`).
 3. Screencast and screenshot detection once the compositor exists.
 4. Multi-event sequence rules (`exec` then `connect` then `open camera`).
@@ -409,7 +414,7 @@ Recorded during S3 (plan `docs/superpowers/plans/2026-11-13-sentinel-s3-daemon.m
 
 8. **`env_ld` and `stdio_socket` are user-space predicates (§5.2, §5.3).** S2 does not fill these two facts in the kernel (§17.7), so a rule matching only on them compiled to a kernel rule that could never fire — `ld-preload` in the default pack (§5.5) is exactly that, and §14 expects it to alert. `classify` now counts both as user-space, so such rules become user rules that `sentineld` evaluates after filling the facts from `/proc`. Consequence, by the existing §5.3 rule: `action = "deny"` together with only these predicates is now a validation error naming the predicate. No default-pack rule uses `deny` with them.
 
-9. **Alert context is a time-bounded global ring (§7).** "The last 20 events of the process tree" is served from one process-wide ring of recent events (5 minutes, capped at 200 000 entries, within the §13 budget), filtered to the tree at alert time, newest 20 kept. A per-tree ring would hold memory for every short-lived process.
+9. **Alert context is a time-bounded global ring (§7).** "The last 20 events of the process tree" is served from one process-wide ring of recent events (5 minutes, capped at 200 000 entries, within the §13 budget), filtered to the tree at alert time, newest 20 kept. A per-tree ring would hold memory for every short-lived process. Replaced on 2026-12-23 by one queue per kind (§17.12).
 
 10. **TTY broadcast enumerates `/dev/pts/*` and `/dev/tty[1-12]` (§9).** There is no utmp reader in the dependency set; `sentineld` writes high and critical alerts to each of those that opens for writing. Equivalent to `wall` for the VM and the desktop case.
 
@@ -596,3 +601,21 @@ Recorded at the end of S5 (spec `2026-12-02-sentinel-s5-design.md`; plans
 - The default manifest masks mkinitcpio's exitrd generator (S5 §4.5).
 - The gauntlet's runs on the installed system, under Secure Boot and `lockdown=integrity`,
   and §13's budget as measured there, are recorded in S5 §4.5.
+
+### 17.12 Readable alerts (2026-12-23)
+
+Design `2026-12-23-sentinel-explain-design.md`; plans
+`docs/superpowers/plans/2026-12-23-sentinel-explain-1-alert-data.md` and its second part.
+
+- The one ring of amendment 9 is now one queue per kind of event, 4 MiB each, and holds only
+  events that say what a program did: in 83 alerts of the VM tests, 8 % of the context did. A
+  flood of one kind no longer pushes out the others, and an alert says what it leaves out.
+- An alert's family is found from the ancestors each event had at the time, by serial numbers
+  the process table gives each process. The old walk lost the events of a child that had ended,
+  and took a reused pid for the process before.
+- Ages are differences of kernel stamps. The old ring used the wall clock of when the daemon
+  handled an event, which a step of the clock or a backlog changed.
+- After lost exec records the daemon asks `/proc` again what every process runs, at most every
+  30 s: an entry could keep naming its parent's program.
+- `verify` hashed a record as this version had parsed it, so a rollback would have reported the
+  records of a later version as tampered with. Unknown fields are now kept.

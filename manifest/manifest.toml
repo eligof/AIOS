@@ -23,7 +23,7 @@ extra_cmdline = [@EXTRA_CMDLINE@]      # appended after the AIOS hardening cmdli
 # and the kernels above.
 install = [
   "base", "linux-firmware", "intel-ucode", "amd-ucode",
-  "networkmanager", "zsh", "git", "neovim", "flatpak",
+  "networkmanager", "zsh", "git", "neovim", "less", "flatpak",
   "cachyos-keyring", "cachyos-mirrorlist", "cachyos-v3-mirrorlist",
   "pacman-contrib",
 ]

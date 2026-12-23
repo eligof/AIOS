@@ -529,6 +529,7 @@ fn main() -> Result<()> {
         policy,
         binds,
     );
+    daemon.boot = sentineld::proc::boot_id();
     // The snapshot's view of the latest load, what CONFIG holds, and the
     // snapshot itself, kept current by LoadGeneration (S5 §2.4).
     daemon.config_latest = snap.latest.clone();

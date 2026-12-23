@@ -334,6 +334,13 @@ fn read_capped(path: &std::path::Path, cap: u64) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+/// The kernel's id of this boot; empty when it cannot be read.
+pub fn boot_id() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
 /// The real `/proc`.
 #[derive(Default)]
 pub struct RealProc;
@@ -815,6 +822,13 @@ mod tests {
         std::fs::copy(&sleep, &copy).unwrap();
         assert!(!run(&copy), "a copy elsewhere, whatever its name");
         assert!(!RealProc.runs_usr(u32::MAX), "no such process");
+    }
+
+    #[test]
+    fn a_boot_has_an_id() {
+        let id = boot_id();
+        assert_eq!((id.len(), id.matches('-').count()), (36, 4), "{id:?}");
+        assert_eq!(id, boot_id());
     }
 
     #[test]

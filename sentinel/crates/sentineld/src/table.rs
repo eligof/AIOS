@@ -1,4 +1,4 @@
-//! The process table and the alert-context ring (spec §7, amendment 9).
+//! The process table (spec §7).
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
@@ -19,12 +19,6 @@ pub const MAX_TOMBSTONES: usize = 4096;
 /// [`MAX_TOMBSTONES`]: unknown. The ancestor walk ends there, as it does at
 /// pid 1's parent (0) -- never at whatever process gets the pid next.
 pub const UNKNOWN_PARENT: u32 = 0;
-/// Context events per alert (spec §7).
-pub const MAX_CONTEXT: usize = 20;
-/// How long a context event stays in the ring (spec §4: "about five minutes").
-pub const CONTEXT_WINDOW_MS: u64 = 5 * 60 * 1000;
-/// Hard cap on the ring, so a storm cannot grow it past the §13 budget.
-pub const MAX_CONTEXT_RING: usize = 200_000;
 /// Exits remembered for a commit handled after its pid's exit (S5 §3.2). The
 /// drain merges the two rings in stamp order, which puts an exec's commit
 /// before its exit; but a ring shows nothing past a record still being
@@ -46,14 +40,7 @@ struct Tomb {
     depth: u32,
 }
 
-#[derive(Debug, Clone)]
-struct ContextEvent {
-    pid: u32,
-    at_ms: u64,
-    json: serde_json::Value,
-}
-
-/// The live process table plus the recent-event ring.
+/// The live process table.
 ///
 /// `procs` holds live processes and *tombstones*: pids that have exited but
 /// still have something alive below them. A tombstone keeps the chain
@@ -90,7 +77,6 @@ pub struct Table {
     buried: BTreeMap<u64, u32>,
     /// The next [`Tomb::seq`].
     next_seq: u64,
-    ring: VecDeque<ContextEvent>,
     /// The latest exits, oldest first, as `(pid, stamp)`: the kernel's
     /// `ts_ns` of the exit.
     recent_exits: VecDeque<(u32, u64)>,
@@ -279,8 +265,7 @@ impl Table {
     }
 
     /// An exit stamped `ts_ns`: drop the pid, or keep it as a tombstone while
-    /// anything below it is still running. Its context events age out of the
-    /// ring on their own, so an alert raised moments later still has them.
+    /// anything below it is still running.
     pub fn on_exit_at(&mut self, pid: u32, ts_ns: u64) {
         self.remember_exit(pid, ts_ns);
         self.retire(pid);
@@ -474,47 +459,6 @@ impl Table {
                     }
                 }
             }
-        }
-        out
-    }
-
-    /// Record one event for the alert context of `pid`'s tree.
-    pub fn record_context(&mut self, pid: u32, json: serde_json::Value, now_ms: u64) {
-        self.ring.push_back(ContextEvent {
-            pid,
-            at_ms: now_ms,
-            json,
-        });
-        while self.ring.len() > MAX_CONTEXT_RING {
-            self.ring.pop_front();
-        }
-        while let Some(front) = self.ring.front() {
-            if now_ms.saturating_sub(front.at_ms) > CONTEXT_WINDOW_MS {
-                self.ring.pop_front();
-            } else {
-                break;
-            }
-        }
-    }
-
-    /// The newest [`MAX_CONTEXT`] events belonging to `pid`'s tree — `pid`
-    /// itself, its ancestors and its descendants — oldest first.
-    pub fn context_for(&self, pid: u32, now_ms: u64) -> Vec<serde_json::Value> {
-        let mut tree: HashSet<u32> = self.descendants(pid).into_iter().collect();
-        tree.insert(pid);
-        for a in self.ancestors(pid) {
-            tree.insert(a.pid);
-        }
-        let mut out: Vec<serde_json::Value> = self
-            .ring
-            .iter()
-            .filter(|e| {
-                tree.contains(&e.pid) && now_ms.saturating_sub(e.at_ms) <= CONTEXT_WINDOW_MS
-            })
-            .map(|e| e.json.clone())
-            .collect();
-        if out.len() > MAX_CONTEXT {
-            out.drain(..out.len() - MAX_CONTEXT);
         }
         out
     }
@@ -735,26 +679,6 @@ mod tests {
         let mut d = t.descendants(200);
         d.sort_unstable();
         assert_eq!(d, vec![200, 201, 202]);
-    }
-
-    #[test]
-    fn context_keeps_only_the_trees_newest_events() {
-        let (mut t, _) = seeded();
-        t.on_fork(200, 201);
-        for i in 0..25u64 {
-            t.record_context(200, serde_json::json!({"on": "connect", "n": i}), i);
-        }
-        t.record_context(201, serde_json::json!({"on": "exec"}), 30);
-        // A sibling's events must not appear.
-        t.record_context(999, serde_json::json!({"on": "open"}), 31);
-
-        let ctx = t.context_for(200, 32);
-        assert_eq!(ctx.len(), MAX_CONTEXT);
-        assert_eq!(ctx.last().unwrap()["on"], "exec", "newest last");
-        assert!(
-            ctx.iter().all(|e| e["on"] != "open"),
-            "unrelated events excluded: {ctx:?}"
-        );
     }
 
     #[test]
@@ -1035,35 +959,5 @@ mod tests {
         t.on_exit(201);
         assert_eq!(t.entries(), 3);
         assert_eq!(t.tombstones(), 0);
-    }
-
-    #[test]
-    fn context_survives_the_death_of_a_middle_process() {
-        let (mut t, _) = seeded();
-        t.on_fork(200, 201);
-        t.record_context(200, serde_json::json!({"on": "exec"}), 1);
-        t.record_context(201, serde_json::json!({"on": "connect"}), 2);
-        t.on_exit(200);
-        let ctx = t.context_for(201, 3);
-        assert_eq!(
-            ctx.len(),
-            2,
-            "the dead parent's events are still the orphan's context: {ctx:?}"
-        );
-    }
-
-    #[test]
-    fn context_drops_events_older_than_the_window() {
-        let mut t = Table::default();
-        t.insert(p(10, 1, "/a"));
-        t.record_context(10, serde_json::json!({"on": "connect"}), 0);
-        t.record_context(
-            10,
-            serde_json::json!({"on": "listen"}),
-            CONTEXT_WINDOW_MS + 1,
-        );
-        let ctx = t.context_for(10, CONTEXT_WINDOW_MS + 2);
-        assert_eq!(ctx.len(), 1);
-        assert_eq!(ctx[0]["on"], "listen");
     }
 }

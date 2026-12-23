@@ -200,6 +200,9 @@ pub struct FakeKernel {
     /// The home binds in place, by target (S5 §3.3).
     pub home_binds: HashMap<String, sentinel_common::wire::FileId>,
     now_ms: u64,
+    /// How long the machine has been suspended: what `CLOCK_BOOTTIME` is
+    /// ahead of `CLOCK_MONOTONIC`.
+    pub slept_ns: u64,
     next_cgroup_id: u64,
 }
 
@@ -232,7 +235,7 @@ impl Kernel for FakeKernel {
         self.now_ms
     }
     fn boottime_ns(&self) -> u64 {
-        self.now_ms * 1_000_000
+        self.now_ms * 1_000_000 + self.slept_ns
     }
     fn heartbeat(&mut self, ns: u64) -> Result<(), KernelError> {
         self.heartbeat_ns = ns;

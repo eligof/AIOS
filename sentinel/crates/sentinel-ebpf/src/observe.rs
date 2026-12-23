@@ -2,8 +2,10 @@ use crate::{emit, facts_kern, shim};
 use aya_ebpf::{
     cty::c_int,
     helpers::{bpf_probe_read_kernel_str_bytes, bpf_probe_read_user_str_bytes},
-    macros::{btf_tracepoint, fexit, lsm, tracepoint},
-    programs::{BtfTracePointContext, FExitContext, LsmContext, TracePointContext},
+    macros::{btf_tracepoint, fentry, fexit, lsm, tracepoint},
+    programs::{
+        BtfTracePointContext, FEntryContext, FExitContext, LsmContext, TracePointContext,
+    },
 };
 use aya_ebpf::bindings::task_struct;
 use core::ffi::c_void;
@@ -831,39 +833,44 @@ const READING_MODULE: u32 = 2;
 /// READING_MODULE_COMPRESSED: `finit_module(MODULE_INIT_COMPRESSED_FILE)` (e.g. `.ko.zst`).
 const READING_MODULE_COMPRESSED: u32 = 7;
 
+/// kernel_read_file(file, id, contents, ret@3).
+///
+/// Each of the two reads its own arguments: a choice between them becomes one
+/// read at an offset that is computed, which Linux 6.18 refuses.
 #[lsm(hook = "kernel_read_file")]
 pub fn module_read(ctx: LsmContext) -> i32 {
-    match unsafe { try_module(&ctx, true) } {
-        Ok(v) => v,
-        Err(v) => v,
+    let ret: i64 = ctx.arg(3);
+    if ret != 0 {
+        return ret as i32;
     }
+    unsafe { report_module(ctx.arg(1), Some(ctx.arg(0))) };
+    0
 }
 
+/// kernel_load_data(id, contents, ret@2).
 #[lsm(hook = "kernel_load_data")]
 pub fn module_data(ctx: LsmContext) -> i32 {
-    match unsafe { try_module(&ctx, false) } {
-        Ok(v) => v,
-        Err(v) => v,
+    let ret: i64 = ctx.arg(2);
+    if ret != 0 {
+        return ret as i32;
     }
+    unsafe { report_module(ctx.arg(0), None) };
+    0
 }
 
-/// kernel_read_file(file, id, contents, ret@3); kernel_load_data(id, contents, ret@2).
-unsafe fn try_module(ctx: &LsmContext, has_file: bool) -> Result<i32, i32> {
-    let ret: i64 = if has_file { ctx.arg(3) } else { ctx.arg(2) };
-    if ret != 0 {
-        return Err(ret as c_int);
-    }
-    let id: u32 = if has_file { ctx.arg(1) } else { ctx.arg(0) };
+/// Report a module that is read from `file`, or from memory. Observe only.
+#[inline(always)]
+unsafe fn report_module(id: u32, file: Option<*const c_void>) {
     if id != READING_MODULE && id != READING_MODULE_COMPRESSED {
-        return Ok(0);
+        return;
     }
     let Some(mut e) = emit::reserve() else {
-        return Ok(0);
+        return;
     };
     let p = e.as_mut_ptr();
     let Some(core) = facts_kern::fill_header(p, EventKind::Module as u8) else {
         e.discard(0);
-        return Ok(0);
+        return;
     };
     // Module events judge the effective uid (review F6): the privileges the
     // load or the request runs with -- a setuid-root helper's are root's.
@@ -875,8 +882,7 @@ unsafe fn try_module(ctx: &LsmContext, has_file: bool) -> Result<i32, i32> {
     }
     // S5 §3.5: where the module comes from. Memory (init_module) is never
     // /usr; a file is outside /usr unless its filesystem is /usr's.
-    if has_file {
-        let file: *const c_void = ctx.arg(0);
+    if let Some(file) = file {
         let _ = shim::file_name(file, (*p).payload.module.name.as_mut_ptr(), 64);
         (*p).payload.module.source = MODULE_FROM_FILE;
         let on_usr = match shim::file_fs(file) {
@@ -893,7 +899,6 @@ unsafe fn try_module(ctx: &LsmContext, has_file: bool) -> Result<i32, i32> {
     (*p).payload.module.read_id = id;
     (*p).hdr.matched_rule = crate::engine::evaluate_event(p).matched;
     e.submit(0);
-    Ok(0)
 }
 
 /// kernel_module_request(char *kmod_name, ret@1) (S5 §3.5): the kernel is
@@ -1136,6 +1141,23 @@ pub fn write_refused_open(ctx: FExitContext) -> i32 {
         let ret: i64 = ctx.arg(2);
         if ret as i32 == EROFS_RET as i32 {
             let path: *const c_void = ctx.arg(0);
+            if let Some((m, _)) = shim::path_parts(path) {
+                let _ = report_refusal(m);
+            }
+        }
+    }
+    0
+}
+
+/// fentry vfs_open_consume(struct path *path, struct file *file): how Linux
+/// 7.4 opens the file that a path leads to, in the place of `vfs_open`. It
+/// gives the path away, so at its end nothing says any more which mount
+/// refused. That one will is certain at its start.
+#[fentry(function = "vfs_open_consume")]
+pub fn write_refused_consume(ctx: FEntryContext) -> i32 {
+    unsafe {
+        let path: *const c_void = ctx.arg(0);
+        if shim::refuses_write(path, ctx.arg(1)) {
             if let Some((m, _)) = shim::path_parts(path) {
                 let _ = report_refusal(m);
             }

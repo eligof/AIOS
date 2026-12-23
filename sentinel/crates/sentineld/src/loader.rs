@@ -146,6 +146,35 @@ pub const TRACING_PROGRAMS: [(&str, &str, bool); 8] = [
     ("write_refused_want", "mnt_want_write", true),
 ];
 
+/// Programs for a kernel that does in another function what a program of
+/// `TRACING_PROGRAMS` watches, as `(program, the one in its place, kernel
+/// function, fexit?)`. The second is loaded where the kernel has its function,
+/// and is attached under the name of the first. Nothing else would tell: the
+/// old function is still there, and nothing calls it.
+pub const NEW_TRACING_PROGRAMS: [(&str, &str, &str, bool); 1] = [
+    // 7.4 opens the file a path leads to with `vfs_open_consume`.
+    (
+        "write_refused_open",
+        "write_refused_consume",
+        "vfs_open_consume",
+        false,
+    ),
+];
+
+/// What to load for `(program, kernel function, fexit?)` on a kernel that `has`
+/// a function: the same, or what `NEW_TRACING_PROGRAMS` has in its place.
+fn tracing_program(
+    (name, func, exit): (&'static str, &'static str, bool),
+    has: impl Fn(&str) -> bool,
+) -> (&'static str, &'static str, bool) {
+    NEW_TRACING_PROGRAMS
+        .iter()
+        .find(|(old, _, func, _)| *old == name && has(func))
+        .map_or((name, func, exit), |(_, new, func, exit)| {
+            (*new, *func, *exit)
+        })
+}
+
 /// The programs whose links can be pinned, and so survive a restart.
 ///
 /// `memfd` is missing on purpose: it attaches through a perf event, and aya
@@ -1063,21 +1092,24 @@ impl RealKernel {
             attached.push(name.to_string());
         }
         for (name, func, exit) in TRACING_PROGRAMS {
-            let err = |e: &dyn std::fmt::Display| KernelError(format!("{name} ({func}): {e}"));
+            let (program, func, exit) =
+                tracing_program((name, func, exit), |f| btf_func_id(&btf, f).is_some());
+            let err = |e: &dyn std::fmt::Display| KernelError(format!("{program} ({func}): {e}"));
             let link: aya::programs::links::FdLink = if exit {
-                let prog: &mut FExit = match bpf.program_mut(name).and_then(|p| p.try_into().ok()) {
-                    Some(p) => p,
-                    None => return ke(format!("program {name} missing")),
-                };
+                let prog: &mut FExit =
+                    match bpf.program_mut(program).and_then(|p| p.try_into().ok()) {
+                        Some(p) => p,
+                        None => return ke(format!("program {program} missing")),
+                    };
                 prog.load(func, &btf).map_err(|e| err(&e))?;
                 let id = prog.attach().map_err(|e| err(&e))?;
                 prog.take_link(id).map_err(|e| err(&e))?.into()
             } else {
-                let prog: &mut FEntry = match bpf.program_mut(name).and_then(|p| p.try_into().ok())
-                {
-                    Some(p) => p,
-                    None => return ke(format!("program {name} missing")),
-                };
+                let prog: &mut FEntry =
+                    match bpf.program_mut(program).and_then(|p| p.try_into().ok()) {
+                        Some(p) => p,
+                        None => return ke(format!("program {program} missing")),
+                    };
                 prog.load(func, &btf).map_err(|e| err(&e))?;
                 let id = prog.attach().map_err(|e| err(&e))?;
                 prog.take_link(id).map_err(|e| err(&e))?.into()
@@ -3385,6 +3417,24 @@ mod tests {
         assert!(MAP_NAMES.contains(&"ACTIVE_SET"));
         assert!(PINNED_LINKS.contains(&"guard_pivotroot"));
         assert_eq!(PINNED_LINKS.len(), 52);
+    }
+
+    /// A kernel that opens files through another function has that one watched.
+    #[test]
+    fn a_function_that_moved_is_watched_where_it_is() {
+        for one in TRACING_PROGRAMS {
+            assert_eq!(tracing_program(one, |_| false), one);
+        }
+        for (name, new, func, exit) in NEW_TRACING_PROGRAMS {
+            let old = TRACING_PROGRAMS.iter().find(|(p, _, _)| *p == name);
+            let old = *old.expect("one of the list");
+            assert_eq!(tracing_program(old, |f| f == func), (new, func, exit));
+            assert_eq!(tracing_program(old, |f| f == old.1), old);
+            assert!(PINNED_LINKS.contains(&name) && !PINNED_LINKS.contains(&new));
+            for other in TRACING_PROGRAMS.iter().filter(|p| p.0 != name) {
+                assert_eq!(tracing_program(*other, |f| f == func), *other);
+            }
+        }
     }
 
     /// What an older kernel needs is loaded in place of a program of the list, and goes by that

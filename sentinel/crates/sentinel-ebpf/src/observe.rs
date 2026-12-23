@@ -2,8 +2,10 @@ use crate::{emit, facts_kern, shim};
 use aya_ebpf::{
     cty::c_int,
     helpers::{bpf_probe_read_kernel_str_bytes, bpf_probe_read_user_str_bytes},
-    macros::{btf_tracepoint, fexit, lsm, tracepoint},
-    programs::{BtfTracePointContext, FExitContext, LsmContext, TracePointContext},
+    macros::{btf_tracepoint, fentry, fexit, lsm, tracepoint},
+    programs::{
+        BtfTracePointContext, FEntryContext, FExitContext, LsmContext, TracePointContext,
+    },
 };
 use aya_ebpf::bindings::task_struct;
 use core::ffi::c_void;
@@ -1139,6 +1141,23 @@ pub fn write_refused_open(ctx: FExitContext) -> i32 {
         let ret: i64 = ctx.arg(2);
         if ret as i32 == EROFS_RET as i32 {
             let path: *const c_void = ctx.arg(0);
+            if let Some((m, _)) = shim::path_parts(path) {
+                let _ = report_refusal(m);
+            }
+        }
+    }
+    0
+}
+
+/// fentry vfs_open_consume(struct path *path, struct file *file): how Linux
+/// 7.4 opens the file that a path leads to, in the place of `vfs_open`. It
+/// gives the path away, so at its end nothing says any more which mount
+/// refused. That one will is certain at its start.
+#[fentry(function = "vfs_open_consume")]
+pub fn write_refused_consume(ctx: FEntryContext) -> i32 {
+    unsafe {
+        let path: *const c_void = ctx.arg(0);
+        if shim::refuses_write(path, ctx.arg(1)) {
             if let Some((m, _)) = shim::path_parts(path) {
                 let _ = report_refusal(m);
             }

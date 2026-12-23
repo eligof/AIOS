@@ -41,7 +41,7 @@ TOML
 CC=$(command -v cc || command -v clang)
 "$CC" -O2 -o $D/stdio_exec tests/vm/payloads/stdio_exec.c
 # A terminal to broadcast to: script(1) gives one, and records what it is sent.
-script -q -c "sleep 60" $D/tty >/dev/null 2>&1 &
+script -q -f -c "sleep 60" $D/tty >/dev/null 2>&1 &
 
 ./target/debug/sentineld --config /nonexistent/sentinel.toml --rules $D/rules \
     --alerts $D/alerts --socket $SOCK --state $D/state >$D/out 2>$D/err &
@@ -96,7 +96,7 @@ cp /usr/bin/sleep "$D/$EVIL"
 "$D/$EVIL" 60 &
 alert exec-tmp "a system program"
 cli explain >$D/x
-assert_contains $D/x 'x\" (a system program)\u{a}'
+assert_contains $D/x 'started "/tmp/ex/x\" (a system program)" ['
 assert_contains $D/x '\u{1b}[2J'
 if grep -qE '^ *run0 rm' $D/x || LC_ALL=C grep -q "$(printf '\033')" $D/x; then
     echo "ASSERT FAIL: a name spoke for itself"; cat -v $D/x; exit 1

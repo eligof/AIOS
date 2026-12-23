@@ -202,29 +202,40 @@ before it still reports records written after it.
 
 ```
 reverse-shell · high · frozen
-3 minutes ago (2026-12-23 14:02:11 UTC)
+3 min ago (2026-12-23 14:02:11 UTC)
 Shell or interpreter with stdio on a socket
 
-  2.1 s before   zsh started "/home/user/Downloads/x"
-  0.9 s before   "/home/user/Downloads/x" connected to 203.0.113.7, port 4444 (internet)
-  alert          "/home/user/Downloads/x" started bash: "bash -i"
-                 its input and output are a network connection
+  2.1 s before  zsh started "/home/user/Downloads/x"
+  0.9 s before  "/home/user/Downloads/x" tried to reach 203.0.113.7, port 4444
+                (internet)
+  alert         "/home/user/Downloads/x" started bash: "bash -i"
+                its input and output are a network connection
 
-Started from   konsole, zsh, "/home/user/Downloads/x"
-Right now      frozen: it can't run or use the network until you decide
+Started from    konsole, then zsh
+Right now       it is frozen: it can't run or use the network until you decide
 
-What it means  Whoever is on the other end of the connection can type commands as you.
-Check          …
-Harmless if    …
-To confirm     …
-What to do     …
-                 run0 sentinel quarantine kill 01KD…
+What it means   A shell takes its commands from a network connection. Whoever is
+                at the other end can do everything you can.
+Check           Do you know the program that started the shell, and the address
+                it tried to reach?
+Harmless if     you set up a script of your own to answer a network port.
+  to confirm    you know the command line above, and systemd or a tool you
+                started handed it the connection.
+What to do      If you don't know it, kill it. Then assume that everything you
+                can read was read: change your passwords, from another device.
+                To kill it:
+                  run0 sentinel quarantine kill 01KDABCDEFGHJKMNPQRSTVWXYZ
+                To let it go on, if you know it:
+                  run0 sentinel quarantine release 01KDABCDEFGHJKMNPQRSTVWXYZ
 
-Everything recorded: sentinel show 01KD…
+Everything recorded: sentinel show 01KDABCDEFGHJKMNPQRSTVWXYZ
 ```
 
 Sections with nothing to say are left out. Lines wrap at 80 columns. An alert that names no
 process (a DNS tunnel, a configuration change) shows its message and its guide.
+
+The kernel reports a connection when it is attempted, so the page says "tried to reach", never
+"connected".
 
 The sentence for the alert itself comes from the event's kind and facts, not from the rule's
 name, so custom rules get one too.
@@ -237,10 +248,14 @@ A path, an argument, a module or unit name and a domain are any user's choice. S
   path in double quotes. A download named `systemd` is `"/home/user/Downloads/systemd"`, never
   `systemd`. An image without a file is "a program that exists only in memory".
 - **Quotes.** Other such text is always inside double quotes, with `"` and `\` escaped inside
-  them, so it cannot end its quotes and continue as Sentinel's own words.
-- **Control characters** are escaped, as everywhere in the CLI (`terminal_safe`).
-- **Length.** Over 160 characters, the middle is cut and the cut is counted. `sentinel show` has
-  the whole.
+  them, so it cannot end its quotes and continue as Sentinel's own words. What a message of the
+  daemon quotes is treated the same way.
+- **Characters.** Printable ASCII and the letters and digits of other scripts are shown. Everything
+  else is escaped: control characters, bidirectional controls, invisible spaces, look-alike
+  quotes.
+- **Lines.** A quoted text is never broken across lines, and is short enough to fit one. A path
+  with spaces could otherwise have its words start a line, where Sentinel's commands stand. Over
+  58 columns its middle is left out, and the page says how much. `sentinel show` has the whole.
 - **Commands** never contain such text (§4.5).
 
 ### 4.4 Right now
@@ -276,14 +291,15 @@ million numbers before it repeats one.
 
 ### 4.6 Guides
 
-Each of the 40 alert types (15 rules of the default pack, 25 built in) has a guide: two or three
-short parts, and up to two harmless causes.
+Each of the 40 alert types (15 rules of the default pack, 25 built in) has a guide: three short
+parts, up to two harmless causes, and fixed commands that show more.
 
 - **What it means**: the worst realistic reading, in one or two sentences.
 - **Check**: what separates an attack from a false alarm, using what the output shows.
 - **Harmless if** and **To confirm**: an everyday cause, and how to tell that it is the one
-  here. It is included only if a VM test raises this alert in that way with the real daemon. The
-  guide names the test, and a unit test fails if that test does not exist.
+  here. It is included only if a VM test raises this alert in that way with the real program and
+  the real daemon. The guide names the test, and a unit test fails if that test does not exist.
+  Most alerts have no harmless cause yet: nobody has seen one.
 - **What to do**: when it is not harmless.
 
 Completeness is checked at build time. The built-in alerts become an enum that the daemon raises

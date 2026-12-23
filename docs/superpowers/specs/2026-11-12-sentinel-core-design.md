@@ -245,7 +245,7 @@ Every refusal is a critical alert with the actor's process tree. The unit adds `
 - Store: `/var/log/aios/sentinel/alerts.jsonl` (`/var/log` is persistent, Base ISO §2). It rotates at 64 MiB to `alerts.<n>.jsonl`, and the new file's first record chains from the old file's last hash. The four newest rotated files are kept and older ones removed, so the store never takes more than 320 MiB of the filesystem it shares, however many alerts a user provokes (code scanning alert #68); the journal keeps its own copy of each alert. A removed file's file-guard mark and the daemon's fd to it go with its name (code scanning alert #106): the guard holds every marked inode open (S5 §1.4), and held, a removed file kept its blocks until the daemon exited. The store's marker takes over the guard's fds to the files already in the store at start, so those are let go of too. `sentinel verify` checks the whole chain that is kept, from its oldest record. Self-guard keeps other writers out (§8.2).
 - Journal: each alert is also logged (`SYSLOG_IDENTIFIER=sentineld`, `PRIORITY` from severity: critical 2, high 3, medium 4, low 5, info 6, `AIOS_SENTINEL_ALERT=<id>`).
 - The journal gets every alert over journald's native socket, non-blocking: a send that would block (journald stopped, or not reading) is dropped, and the store and the TTYs still have the alert. A blocking send held the event loop, and the daemon's lock, for as long as the queue stayed full (code scanning alert #97).
-- `high` and `critical` alerts are also written to every logged-in TTY (wall-style). The Cockpit replaces this later. Each terminal is opened write-only, non-blocking and `O_NOCTTY`: the daemon is a session leader without a controlling terminal, and must never gain one a user's pty could hang up (code scanning alert #51).
+- `high` and `critical` alerts are also written to every logged-in TTY (wall-style), with the `sentinel explain` command for the alert on a second line. The Cockpit replaces this later. Each terminal is opened write-only, non-blocking and `O_NOCTTY`: the daemon is a session leader without a controlling terminal, and must never gain one a user's pty could hang up (code scanning alert #51).
 
 ## 10. Interfaces
 
@@ -265,7 +265,7 @@ Socket `/run/aios-sentinel/io.aios.Sentinel`. The peer's credentials (`SO_PEERCR
 
 ### 10.2 CLI `sentinel`
 
-`sentinel status` · `sentinel alerts [--since 1h] [--min high] [--json]` · `sentinel show <id>` · `sentinel watch` · `sentinel quarantine list|release <id>|kill <id>` · `sentinel rules list` · `sentinel rules check <dir>` (offline, the same validation as `aios plan`) · `sentinel verify`. Mutating commands need `run0`.
+`sentinel status` · `sentinel alerts [--since 1h] [--min high] [--json]` · `sentinel explain [<id>]` (what happened, what it means and what to do, in words; the newest alert without an id: `2026-12-23-sentinel-explain-design.md` §4) · `sentinel show <id>` (the record) · `sentinel watch` · `sentinel quarantine list|release <id>|kill <id>` · `sentinel rules list` · `sentinel rules check <dir>` (offline, the same validation as `aios plan`) · `sentinel verify`. Mutating commands need `run0`.
 
 ## 11. Base ISO integration
 
@@ -619,3 +619,6 @@ Design `2026-12-23-sentinel-explain-design.md`; plans
   30 s: an entry could keep naming its parent's program.
 - `verify` hashed a record as this version had parsed it, so a rollback would have reported the
   records of a later version as tampered with. Unknown fields are now kept.
+- `sentinel explain` tells an alert in words, with a guide for each of the 40 alert types. The
+  daemon's own alerts are an enum of `sentinel-rules` (`Builtin`), which the guides match
+  exhaustively.

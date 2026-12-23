@@ -480,6 +480,7 @@ impl Daemon {
             argv: p.argv.clone(),
             uid: p.uid,
             unit: p.unit.clone(),
+            ..ProcRef::default()
         })
     }
 
@@ -902,13 +903,8 @@ impl Daemon {
             action: "alert".to_string(),
             mode: "enforce".to_string(),
             outcome: outcome.to_string(),
-            message: String::new(),
-            process: None,
-            ancestors: vec![],
             event: serde_json::json!({}),
-            context: vec![],
-            prev_hash: String::new(),
-            hash: String::new(),
+            ..Alert::default()
         }
     }
 
@@ -1249,9 +1245,7 @@ impl Daemon {
                 self.proc_ref(*pid).unwrap_or(ProcRef {
                     pid: *pid,
                     exe: exe.clone(),
-                    argv: String::new(),
-                    uid: 0,
-                    unit: String::new(),
+                    ..ProcRef::default()
                 })
             })
             .collect()
@@ -1277,13 +1271,11 @@ impl Daemon {
             }
             .to_string(),
             outcome: outcome.as_str().to_string(),
-            message: String::new(),
             process: self.process_ref(r),
             ancestors: self.ancestor_refs(r),
             event: r.detail.clone(),
             context: self.table.context_for(r.pid, now_ms),
-            prev_hash: String::new(),
-            hash: String::new(),
+            ..Alert::default()
         }
     }
 

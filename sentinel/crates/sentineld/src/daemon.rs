@@ -41,6 +41,15 @@ pub struct Daemon {
     /// that generation. `config` is therefore never looser than this.
     pub config_latest: SentinelConfig,
     pub table: Table,
+    /// What happened in the last minutes, for the alerts to come.
+    pub context: crate::context::Ring,
+    /// This boot's id, which every alert carries (spec 2026-12-23 §3.6).
+    pub boot: String,
+    /// Exec records were lost, and `/proc` has not been asked since what the
+    /// processes run.
+    refresh_due: bool,
+    /// When it was last asked, `CLOCK_MONOTONIC` ns.
+    refreshed_ns: Option<u64>,
     pub procs: Box<dyn ProcSource>,
     pub sink: Box<dyn Sink>,
     pub store: Store,
@@ -106,6 +115,10 @@ pub enum RuleSource {
     /// A directory the daemon reads itself (manual use, and the `--rules` dir).
     Dir(std::path::PathBuf),
 }
+
+/// How often, at most, `/proc` is asked again what every process runs while
+/// exec records keep getting lost: it takes the daemon's lock.
+const REFRESH_EVERY_NS: u64 = 30_000_000_000;
 
 /// How many alerts stay in memory for watchers.
 const RECENT_CAP: usize = 256;
@@ -196,6 +209,10 @@ impl Daemon {
             config_latest: config.clone(),
             config,
             table: Table::default(),
+            context: crate::context::Ring::default(),
+            boot: String::new(),
+            refresh_due: false,
+            refreshed_ns: None,
             procs,
             sink,
             store,
@@ -465,6 +482,7 @@ impl Daemon {
         if r.kind == EventKind::Exec && !r.commit && !r.exe.is_empty() {
             if let Some(p) = p.as_mut() {
                 p.exe = r.exe.clone();
+                p.system = r.system;
             }
         }
         p
@@ -480,6 +498,8 @@ impl Daemon {
             argv: p.argv.clone(),
             uid: p.uid,
             unit: p.unit.clone(),
+            system: p.system,
+            ..ProcRef::default()
         })
     }
 
@@ -897,18 +917,14 @@ impl Daemon {
         Alert {
             id: ulid::Ulid::generate().to_string(),
             ts: String::new(),
+            boot: self.boot.clone(),
             rule: rule.to_string(),
             severity: severity.to_string(),
             action: "alert".to_string(),
             mode: "enforce".to_string(),
             outcome: outcome.to_string(),
-            message: String::new(),
-            process: None,
-            ancestors: vec![],
             event: serde_json::json!({}),
-            context: vec![],
-            prev_hash: String::new(),
-            hash: String::new(),
+            ..Alert::default()
         }
     }
 
@@ -916,7 +932,14 @@ impl Daemon {
     /// directory, is a critical alert naming the actor and its ancestry --
     /// but a refused feature probe, which could neither observe nor blind
     /// anything, is a low `bpf-probe-refused` (S5 §4 gauntlet, P3).
-    fn raise_guard(&mut self, r: &Resolved, reason: GuardReason, refused: bool, now_ms: u64) {
+    fn raise_guard(
+        &mut self,
+        r: &Resolved,
+        reason: GuardReason,
+        refused: bool,
+        now_ms: u64,
+        k: &dyn Kernel,
+    ) {
         let outcome = if refused { "denied" } else { "alerted" };
         let (rule, severity) = match reason {
             GuardReason::BpfProbe => ("bpf-probe-refused", "low"),
@@ -929,9 +952,7 @@ impl Daemon {
         let mut event = r.detail.clone();
         event["guard"] = reason.name().into();
         a.event = event;
-        a.process = self.proc_ref(r.pid);
-        a.ancestors = self.ancestor_refs(r);
-        a.context = self.table.context_for(r.pid, now_ms);
+        self.tell(&mut a, r, self.started_ns(r, k));
         self.raise(a);
     }
 
@@ -1161,11 +1182,18 @@ impl Daemon {
 
     /// Report an increase in a ring's dropped-record counter (spec §4, §12;
     /// S5 §3.2: `COMMITS` has its own).
+    ///
+    /// The contexts of the next minutes miss what the lost records said (spec
+    /// 2026-12-23 §3.3). And a process whose start was lost keeps the entry of
+    /// the program before, its parent's after a fork: none is taken for the
+    /// system's until `/proc` has said again what runs (§3.4).
     pub fn check_drops(&mut self, k: &mut dyn Kernel) {
+        let now_ns = k.monotonic_ns();
         if let Ok(now) = k.drops() {
             if now > self.last_drops {
                 let lost = now - self.last_drops;
                 self.last_drops = now;
+                self.context.lost(now_ns);
                 self.raise_overflow("events", "events", lost, now, k.wall_ms());
             }
         }
@@ -1173,8 +1201,19 @@ impl Daemon {
             if now > self.last_commit_drops {
                 let lost = now - self.last_commit_drops;
                 self.last_commit_drops = now;
+                self.context.lost(now_ns);
+                self.table.distrust();
+                self.refresh_due = true;
                 self.raise_overflow("commits", "exec-commit records", lost, now, k.wall_ms());
             }
+        }
+        let rested = self
+            .refreshed_ns
+            .is_none_or(|at| now_ns.saturating_sub(at) >= REFRESH_EVERY_NS);
+        if self.refresh_due && rested {
+            self.table.refresh(&*self.procs);
+            self.refresh_due = false;
+            self.refreshed_ns = Some(now_ns);
         }
     }
 
@@ -1249,26 +1288,56 @@ impl Daemon {
                 self.proc_ref(*pid).unwrap_or(ProcRef {
                     pid: *pid,
                     exe: exe.clone(),
-                    argv: String::new(),
-                    uid: 0,
-                    unit: String::new(),
+                    ..ProcRef::default()
                 })
             })
             .collect()
     }
 
+    /// When the process `r` is about started (spec 2026-12-23 §3.6), in
+    /// `CLOCK_BOOTTIME` ns; 0 when it cannot be read. One that started after
+    /// the event is another process, given the pid since (code scanning alert
+    /// #54); a suspend in between only makes the bound later.
+    fn started_ns(&self, r: &Resolved, k: &dyn Kernel) -> u64 {
+        let to_boot = k.boottime_ns().saturating_sub(k.monotonic_ns());
+        self.procs
+            .start_boot_ns(r.pid)
+            .filter(|start| *start <= r.ts_ns.saturating_add(to_boot))
+            .unwrap_or(0)
+    }
+
+    /// Put into `a` who `r` is about -- a process that started at `started_ns`
+    /// ([`Daemon::started_ns`]) --, what is above it and what led here.
+    fn tell(&self, a: &mut Alert, r: &Resolved, started_ns: u64) {
+        a.process = self.process_ref(r).map(|p| ProcRef { started_ns, ..p });
+        a.ancestors = self.ancestor_refs(r);
+        let before = self.context.before(r);
+        a.context = before.entries;
+        a.context_left_out = before.left_out;
+        a.context_incomplete = before.incomplete;
+    }
+
     /// Build the alert for one decision on one resolved event.
-    fn alert_for(&self, r: &Resolved, d: &Decision, outcome: Outcome, now_ms: u64) -> Alert {
+    fn alert_for(
+        &self,
+        r: &Resolved,
+        d: &Decision,
+        outcome: Outcome,
+        now_ms: u64,
+        started_ns: u64,
+    ) -> Alert {
         let severity = if outcome == Outcome::Failed {
             // A failed action is critical regardless of the rule (spec §6).
             "critical".to_string()
         } else {
             d.severity.clone()
         };
-        Alert {
+        let mut a = Alert {
             id: ulid::Ulid::generate().to_string(),
             ts: Self::format_ts(now_ms),
+            boot: self.boot.clone(),
             rule: d.rule_id.clone(),
+            desc: d.desc.clone(),
             severity,
             action: Self::action_name(d.action).to_string(),
             mode: match d.mode {
@@ -1277,14 +1346,11 @@ impl Daemon {
             }
             .to_string(),
             outcome: outcome.as_str().to_string(),
-            message: String::new(),
-            process: self.process_ref(r),
-            ancestors: self.ancestor_refs(r),
             event: r.detail.clone(),
-            context: self.table.context_for(r.pid, now_ms),
-            prev_hash: String::new(),
-            hash: String::new(),
-        }
+            ..Alert::default()
+        };
+        self.tell(&mut a, r, started_ns);
+        a
     }
 
     /// The whole hot path for one raw event.
@@ -1337,21 +1403,21 @@ impl Daemon {
 
         self.check_journald(r.pid);
 
-        // 3. Context ring.
-        self.table.record_context(r.pid, r.detail.clone(), now_ms);
-
-        // 3b. Self-guard (S5 §1). The kernel marks a refusal (and a reported
-        //     mount) with a reason; that is an alert of its own, whatever the
-        //     rules say about the event.
-        if let Some(reason) = GuardReason::from_u8(ev.hdr.guard) {
+        // 3. Self-guard (S5 §1). The kernel marks a refusal (and a reported
+        //    mount) with a reason; that is an alert of its own, whatever the
+        //    rules say about the event.
+        let guard = GuardReason::from_u8(ev.hdr.guard);
+        if let Some(reason) = guard {
             let refused = ev.hdr.kverdict == KVerdict::Denied as u8;
-            self.raise_guard(&r, reason, refused, now_ms);
+            self.raise_guard(&r, reason, refused, now_ms, k);
         }
 
         // 4. Detectors.
         if r.kind == EventKind::Connect {
             if let Some((dest, port)) = r.net.clone() {
-                if let Some(hit) = self.detectors.on_connect(&r.exe, &dest, port, now_ms) {
+                // By the kernel's stamps: a backlog is handled in a burst.
+                let at_ms = r.ts_ns / 1_000_000;
+                if let Some(hit) = self.detectors.on_connect(&r.exe, &dest, port, at_ms) {
                     self.raise_detector(hit, &r, now_ms, k, ahead);
                 }
             }
@@ -1371,7 +1437,10 @@ impl Daemon {
             self.apply(&r, d, now_ms, k, ahead);
         }
 
-        // 6. An exit is processed last, so the alert above still saw the pid.
+        // 6. For the alerts to come: an alert's context is what came before.
+        self.context.record(&r, guard);
+
+        // 7. An exit is processed last, so the alert above still saw the pid.
         if kind == EventKind::Exit {
             self.table.on_exit_at(ev.hdr.pid, ev.hdr.ts_ns);
         }
@@ -1398,28 +1467,34 @@ impl Daemon {
         self.last_wall_ms = now_ms;
         // The executable is resolved against what the table holds for the
         // pid before this exec (`/proc/self/exe` re-runs it).
-        let (exe, resolved, exited) = {
+        let (exe, resolved, before, exited) = {
             let src = &*self.procs;
-            let prev = self.table.get_any(c.hdr.pid).map(|p| p.exe.clone());
-            let (exe, resolved) = crate::resolve::commit_exe(c, src, prev.as_deref());
+            let before = self
+                .table
+                .get_any(c.hdr.pid)
+                .map(|p| (p.exe.clone(), p.system));
+            let prev = before.as_ref().map(|(exe, _)| exe.as_str());
+            let (exe, resolved) = crate::resolve::commit_exe(c, src, prev);
+            let system = crate::resolve::commit_is_system(c, &exe, resolved);
             let argv = crate::resolve::commit_argv(c);
             let exited = self.table.on_commit(
                 c.hdr.pid,
                 c.hdr.ppid,
                 src,
-                (!exe.is_empty()).then_some(exe.as_str()),
+                (!exe.is_empty()).then_some((exe.as_str(), system)),
                 &argv,
                 c.hdr.ts_ns,
             );
-            (exe, resolved, exited)
+            (exe, resolved, before, exited)
         };
-        let r = Resolved::from_commit_with(c, &exe, resolved, &self.table);
+        let before = before.as_ref().map(|(exe, system)| (exe.as_str(), *system));
+        let r = Resolved::from_commit_with(c, &exe, resolved, before, &self.table);
         self.check_journald(r.pid);
-        self.table.record_context(r.pid, r.detail.clone(), now_ms);
         let decisions = self.rules.decide(&r, &self.policy, now_ms);
         for d in decisions {
             self.apply(&r, d, now_ms, k, ahead);
         }
+        self.context.record(&r, None);
         if exited {
             self.table.retire(r.pid);
         }
@@ -1539,6 +1614,8 @@ impl Daemon {
         let mut quarantine = None;
         // The alert id names the quarantine cgroup, so it is minted up front.
         let id = ulid::Ulid::generate().to_string();
+        // Before the action, which may leave no process to read it from.
+        let started_ns = self.started_ns(r, k);
 
         if d.acts() {
             let (o, m, q) = self.act(&id, r, d.outcome == Outcome::Killed, now_ms, k, ahead);
@@ -1547,7 +1624,7 @@ impl Daemon {
             quarantine = q;
         }
 
-        let mut a = self.alert_for(r, &d, outcome, now_ms);
+        let mut a = self.alert_for(r, &d, outcome, now_ms, started_ns);
         a.message = message;
         if d.rule_id == PREVIOUS_GENERATION && a.message.is_empty() {
             // No rule to look up: say which set and position the kernel named.
@@ -1582,6 +1659,7 @@ impl Daemon {
         let mut message = String::new();
         let mut quarantine = None;
         let id = ulid::Ulid::generate().to_string();
+        let started_ns = self.started_ns(r, k);
 
         if matches!(outcome, Outcome::Frozen | Outcome::Killed) {
             if self.policy.is_protected_event(r) {
@@ -1599,9 +1677,7 @@ impl Daemon {
         a.action = Self::action_name(hit.action).to_string();
         a.message = message;
         a.event = hit.event;
-        a.process = self.proc_ref(r.pid);
-        a.ancestors = self.ancestor_refs(r);
-        a.context = self.table.context_for(r.pid, now_ms);
+        self.tell(&mut a, r, started_ns);
         if quarantine.is_some() {
             a.id = id;
         }
@@ -1642,7 +1718,7 @@ mod tests {
     use crate::kernel::FakeKernel;
     use crate::proc::{FakeProc, Proc};
     use crate::report::FakeSink;
-    use sentinel_common::wire::{EventHeader, EventPayload, ExecPayload, NetPayload};
+    use sentinel_common::wire::{EventHeader, EventPayload, ExecPayload, NetPayload, ProcPayload};
 
     const PACK: &str = r#"
 [[rule]]
@@ -1654,6 +1730,7 @@ match = { env_ld = true }
 
 [[rule]]
 id = "reverse-shell"
+desc = "a shell on a socket"
 on = "exec"
 severity = "high"
 action = "freeze"
@@ -1676,7 +1753,7 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
             unit: "session-2.scope".to_string(),
             system_unit: true,
             cgroup_id: 77,
-            kthread: false,
+            ..Proc::default()
         }
     }
 
@@ -1754,6 +1831,276 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
     /// ld-preload and reverse-shell.
     fn commit_event(pid: u32) -> sentinel_common::wire::ExecCommit {
         crate::resolve::test_commit(pid, "/usr/bin/bash", b"LD_PRELOAD=/tmp/x.so\0", true)
+    }
+
+    /// An event of `pid`, `ms` after the boot.
+    fn event_at(kind: EventKind, pid: u32, ms: u64) -> RawEvent {
+        // SAFETY: plain data; all-zero is a valid value.
+        let mut ev: RawEvent = unsafe { std::mem::zeroed() };
+        ev.hdr.kind = kind as u8;
+        ev.hdr.pid = pid;
+        ev.hdr.uid = 1000;
+        ev.hdr.matched_rule = -1;
+        ev.hdr.ts_ns = ms * 1_000_000;
+        ev
+    }
+
+    fn connect_at(pid: u32, ms: u64) -> RawEvent {
+        let mut ev = event_at(EventKind::Connect, pid, ms);
+        ev.payload.net = NetPayload {
+            family: 2,
+            proto: 6,
+            addr: [203, 0, 113, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            port: 4444,
+            _pad: 0,
+        };
+        ev
+    }
+
+    /// The newest alert `rule` raised.
+    fn newest(d: &Daemon, rule: &str) -> Alert {
+        d.store
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .rfind(|a| a.rule == rule)
+            .unwrap_or_else(|| panic!("no {rule} alert"))
+    }
+
+    /// A bash (200) starts /home/u/x (300) 1.1 s after the boot. It connects out at 2.3 s, and
+    /// at 3.2 s it becomes a bash whose input and output are that connection.
+    fn reverse_shell(d: &mut Daemon, k: &mut FakeKernel) -> Alert {
+        k.pid_cgroups
+            .insert(300, "/user.slice/session-2.scope".to_string());
+        let mut fork = event_at(EventKind::Fork, 200, 1_000);
+        fork.payload.proc_ = ProcPayload {
+            child_pid: 300,
+            exit_code: 0,
+        };
+        d.on_event(&fork, k);
+        let mut c = crate::resolve::test_commit(300, "/home/u/x", b"", false);
+        c.hdr.ts_ns = 1_100_000_000;
+        d.on_commit(&c, k);
+        d.on_event(&connect_at(300, 2_300), k);
+        let mut c = crate::resolve::test_commit(300, "/usr/bin/bash", b"", true);
+        c.hdr.ts_ns = 3_200_000_000;
+        d.on_commit(&c, k);
+        newest(d, "reverse-shell")
+    }
+
+    /// Spec 2026-12-23 §3: the alert carries what led to it, in order, with who did it and how
+    /// long before; its own event is not repeated.
+    #[test]
+    fn an_alert_tells_the_story_before_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        let a = reverse_shell(&mut d, &mut k);
+        let told: Vec<(&str, u64, &str)> = a
+            .context
+            .iter()
+            .map(|e| {
+                (
+                    e["on"].as_str().unwrap(),
+                    e["ago_ms"].as_u64().unwrap(),
+                    e["exe"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            told,
+            vec![("exec", 2_100, "/home/u/x"), ("connect", 900, "/home/u/x")]
+        );
+        assert_eq!(a.context[0]["by"], "/usr/bin/bash");
+        assert_eq!(a.event["by"], "/home/u/x");
+        assert_eq!((a.context_left_out, a.context_incomplete), (0, false));
+
+        // The next alert about it has this start in its story.
+        let mut c = crate::resolve::test_commit(300, "/usr/bin/bash", b"", true);
+        c.hdr.ts_ns = 4_200_000_000;
+        d.on_commit(&c, k.as_mut());
+        let last = newest(&d, "reverse-shell").context.pop().unwrap();
+        assert_eq!(
+            (&last["exe"], &last["ago_ms"]),
+            (&"/usr/bin/bash".into(), &1_000.into())
+        );
+        assert_eq!(last["stdio_socket"], true);
+    }
+
+    /// A flood is not silent: the alert says what its context leaves out.
+    #[test]
+    fn an_alert_says_what_its_context_leaves_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        for port in 0..50 {
+            let mut ev = connect_at(200, 100);
+            // SAFETY: `connect_at` wrote this variant.
+            unsafe { &mut ev.payload.net }.port = port;
+            d.on_event(&ev, k.as_mut());
+        }
+        let a = reverse_shell(&mut d, &mut k);
+        assert_eq!(a.context.len(), crate::context::MAX_CONTEXT);
+        assert_eq!(a.context_left_out, 52 - 20);
+    }
+
+    /// Spec 2026-12-23 §3.6, §3.7.
+    #[test]
+    fn an_alert_names_its_boot_and_its_rules_words() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        d.boot = "0c5bf5a4-boot".to_string();
+        let a = reverse_shell(&mut d, &mut k);
+        assert_eq!(a.desc, "a shell on a socket");
+        assert_eq!(a.boot, "0c5bf5a4-boot");
+        let own = d.blank_alert("lockdown-gap", "critical", "alerted");
+        assert_eq!(
+            (own.boot.as_str(), own.desc.as_str()),
+            ("0c5bf5a4-boot", "")
+        );
+    }
+
+    /// Spec 2026-12-23 §3.6: a pid with its start names one process. One that started after
+    /// the event was given the number later: the alert is not about it.
+    #[test]
+    fn an_alert_records_when_its_process_started_unless_the_pid_was_reused() {
+        // The event is at 3.2 s of the kernel's running time. After an hour asleep, starts
+        // are read an hour later than the event's own clock says.
+        const HOUR: u64 = 3_600_000_000_000;
+        for (slept_ns, start_ns, want) in [
+            (0, 1_000_000_000, 1_000_000_000),
+            (0, 3_200_000_000, 3_200_000_000),
+            (0, 3_210_000_000, 0),
+            (HOUR, HOUR + 1_000_000_000, HOUR + 1_000_000_000),
+            (HOUR, HOUR + 3_210_000_000, 0),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (mut d, mut k) = daemon(tmp.path());
+            k.slept_ns = slept_ns;
+            let mut src = FakeProc::default();
+            src.add(p(200, 1, "/usr/bin/bash"));
+            src.starts.insert(300, start_ns);
+            d.procs = Box::new(src);
+            let a = reverse_shell(&mut d, &mut k);
+            assert_eq!(a.process.unwrap().started_ns, want);
+            assert!(a.ancestors.iter().all(|p| p.started_ns == 0));
+        }
+    }
+
+    /// A `/proc` whose processes are gone once their start has been read.
+    struct GoneAfterOneLook(FakeProc, std::sync::atomic::AtomicBool);
+
+    impl ProcSource for GoneAfterOneLook {
+        fn read(&self, pid: u32) -> Option<Proc> {
+            self.0.read(pid)
+        }
+        fn pids(&self) -> Vec<u32> {
+            self.0.pids()
+        }
+        fn start_boot_ns(&self, pid: u32) -> Option<u64> {
+            let looked = self.1.swap(true, std::sync::atomic::Ordering::Relaxed);
+            (!looked).then(|| self.0.start_boot_ns(pid)).flatten()
+        }
+    }
+
+    /// Review D: a kill leaves nothing to read a start from, so it is read first.
+    #[test]
+    fn a_start_is_read_before_the_action_that_may_end_the_process() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        let mut src = FakeProc::default();
+        src.add(p(200, 1, "/usr/bin/bash"));
+        src.starts.insert(300, 1_000_000_000);
+        d.procs = Box::new(GoneAfterOneLook(src, false.into()));
+        let a = reverse_shell(&mut d, &mut k);
+        assert_eq!(a.process.unwrap().started_ns, 1_000_000_000);
+    }
+
+    /// Review E: a busy daemon handles a burst of old records at once. How often a beacon
+    /// connects is what the kernel's stamps say.
+    #[test]
+    fn a_beacons_rhythm_is_the_kernels_not_the_daemons() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        for i in 1..=6 {
+            d.on_event(&connect_at(200, i * 60_000), k.as_mut());
+        }
+        assert_eq!(newest(&d, "beacon").event["interval_ms"], 60_000);
+    }
+
+    /// Review C: once exec records were lost, no entry is taken for the system's until
+    /// `/proc` has been asked, and that not at every tick of a flood.
+    #[test]
+    fn lost_starts_are_looked_up_again_and_make_contexts_incomplete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        let mut src = FakeProc::default();
+        src.usr.insert(200);
+        src.exes.insert(200, "/usr/bin/bash".to_string());
+        d.procs = Box::new(src);
+        let system = |d: &Daemon| d.table.get(200).unwrap().system;
+        d.check_drops(k.as_mut());
+        assert!(!system(&d), "nothing lost, nothing asked");
+
+        k.commit_drops_value = 3;
+        d.check_drops(k.as_mut());
+        assert!(system(&d), "asked at once");
+        let a = reverse_shell(&mut d, &mut k);
+        assert!(a.context_incomplete, "what was lost is not in it");
+
+        // The flood goes on: distrusted at every loss, asked again once in a while.
+        k.advance_ms(1_000);
+        k.commit_drops_value = 9;
+        d.check_drops(k.as_mut());
+        assert!(!system(&d));
+        d.check_drops(k.as_mut());
+        assert!(!system(&d), "too soon to ask");
+        k.advance_ms(REFRESH_EVERY_NS / 1_000_000);
+        d.check_drops(k.as_mut());
+        assert!(system(&d), "asked though nothing more was lost");
+    }
+
+    /// The daemon's own alerts about a process tell its story as a rule's do.
+    #[test]
+    fn a_guard_and_a_detector_alert_have_a_context_too() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        d.detectors = crate::engine::Detectors::new(
+            &sentinel_rules::config::Beacon {
+                min_connects: 3,
+                max_cov: 0.2,
+                allow: vec![],
+                severity: "high".to_string(),
+                action: "alert".to_string(),
+            },
+            &sentinel_rules::config::DnsTunnel::default(),
+        );
+        let mut src = FakeProc::default();
+        src.add(p(200, 1, "/usr/bin/bash"));
+        src.starts.insert(200, 1_000);
+        d.procs = Box::new(src);
+        for i in 1..=3 {
+            k.advance_ms(5_000);
+            d.on_event(&connect_at(200, i * 5_000), k.as_mut());
+        }
+        let beacon = newest(&d, "beacon");
+        assert_eq!(beacon.context.len(), 1, "{:?}", beacon.context);
+        assert_eq!(
+            beacon.context[0]["times"], 2,
+            "the third is the alert's own"
+        );
+        assert_eq!(beacon.context[0]["first_ago_ms"], 10_000);
+
+        let mut ev = guard_event(EventKind::Bpf, 200, GuardReason::BpfLoad, true);
+        ev.hdr.ts_ns = 16_000_000_000;
+        d.on_event(&ev, k.as_mut());
+        let guard = newest(&d, "self-guard");
+        assert_eq!(guard.context[0]["times"], 3);
+        for a in [&beacon, &guard] {
+            assert_eq!(a.process.as_ref().unwrap().started_ns, 1_000, "{}", a.rule);
+        }
+        // And the refusal is part of the next one's.
+        ev.hdr.ts_ns += 1_000_000;
+        d.on_event(&ev, k.as_mut());
+        assert_eq!(newest(&d, "self-guard").context[1]["guard"], "bpf-load");
     }
 
     fn with_run(d: &mut Daemon, dir: &std::path::Path) {

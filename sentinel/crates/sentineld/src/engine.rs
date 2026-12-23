@@ -649,10 +649,14 @@ impl Detectors {
         }
         let hit = self.beacon.observe(exe, dest, port, now_ms)?;
         let (severity, action, detail) = match hit.reason {
-            BeaconReason::Periodic { count, cov } => (
+            BeaconReason::Periodic {
+                count,
+                interval_ms,
+                cov,
+            } => (
                 self.beacon_severity.clone(),
                 self.beacon_action,
-                serde_json::json!({ "count": count, "cov": cov }),
+                serde_json::json!({ "count": count, "interval_ms": interval_ms, "cov": cov }),
             ),
             BeaconReason::Saturated { keys } => (
                 SATURATED_SEVERITY.to_string(),
@@ -822,7 +826,7 @@ match = { exe_deleted = true }
             unit: unit.to_string(),
             system_unit: true,
             cgroup_id: 77,
-            kthread: false,
+            ..Proc::default()
         }
     }
 
@@ -1468,6 +1472,7 @@ window = { count = 3, within = "60s", by = "uid" }
         assert_eq!(hit.severity, "high");
         assert_eq!(hit.action, Action::Alert);
         assert_eq!(hit.event["dest"], "10.0.2.2");
+        assert_eq!(hit.event["interval_ms"], 5_000);
     }
 
     #[test]

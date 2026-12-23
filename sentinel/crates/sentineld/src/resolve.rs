@@ -104,6 +104,15 @@ pub struct Resolved {
     /// is never one's: a kernel thread does not exec, and a user-mode
     /// helper that does is a user process.
     pub kthread: bool,
+    /// `exe` is a file of the generation's verified `/usr` (spec 2026-12-23
+    /// §3.4); `false` when not known.
+    pub system: bool,
+    /// Which process this is, and which were above it, nearest first
+    /// ([`crate::proc::Proc::serial`]); 0 when the table does not know it.
+    pub serial: u64,
+    pub ancestor_serials: Vec<u64>,
+    /// The chain stops before the top ([`Table::is_cut`]): more may be above.
+    pub chain_cut: bool,
     pub path: String,
     pub managed_home: bool,
     /// Destination of a connect or listen, as `(address, port)`.
@@ -221,16 +230,20 @@ fn in_process(p: &str, pid: u32, tid: u32) -> Option<String> {
 
 /// The executable a check record (a kernel hit) names, and whether it is
 /// resolved -- the file the exec named -- or only the kernel's spelling;
-/// `None` for a relative spelling, which the table answers (S5 §3.2). As
-/// for a commit (review F3), a spelling that names the reader's own files
-/// is never followed here: it is read through the process's own `/proc`
-/// entries -- its fd, while still open -- and `/proc/<pid>/exe` vouches once
-/// the exec has run: never for a denied exec, unless it re-ran the caller's
-/// own image (`/proc/self/exe`). Every candidate is checked against the
-/// record's filesystem, the only identity it carries.
+/// `None` when the kernel read no name. As for a commit (review F3), a
+/// spelling that names the reader's own files is never followed here: it is
+/// read through the process's own `/proc` entries -- its fd, while still
+/// open; for a relative one (`./x`), its working directory -- and
+/// `/proc/<pid>/exe` vouches once the exec has run: never for a denied exec,
+/// unless it re-ran the caller's own image (`/proc/self/exe`). Every
+/// candidate is checked against the record's filesystem, the only identity it
+/// carries.
+///
+/// It is never the caller's image that is named for want of better: the
+/// alert would blame the shell for what was typed into it.
 pub fn check_exe(x: &ExecPayload, h: &EventHeader, src: &dyn ProcSource) -> Option<(String, bool)> {
     let raw = field_str(&x.exe, x.exe_len as usize);
-    if !raw.starts_with('/') {
+    if raw.is_empty() {
         return None;
     }
     let f = Facts(h.facts);
@@ -238,13 +251,19 @@ pub fn check_exe(x: &ExecPayload, h: &EventHeader, src: &dyn ProcSource) -> Opti
         return Some((raw, true));
     }
     let on_fs = |p: &str| !x.fs.is_set() || src.is_on(p, &x.fs);
-    if !reader_relative(&raw) {
+    let relative = !raw.starts_with('/');
+    if !relative && !reader_relative(&raw) {
         return Some(match src.canonical_path(&raw) {
             Some(p) if on_fs(&p) => (p, true),
             _ => (raw, false),
         });
     }
-    if let Some(p) = in_process(&raw, h.pid, h.tid).and_then(|own| src.canonical_path(&own)) {
+    let own = if relative {
+        Some(format!("/proc/{}/cwd/{raw}", h.pid))
+    } else {
+        in_process(&raw, h.pid, h.tid)
+    };
+    if let Some(p) = own.and_then(|own| src.canonical_path(&own)) {
         if on_fs(&p) {
             return Some((p, true));
         }
@@ -311,6 +330,36 @@ pub fn commit_exe(c: &ExecCommit, src: &dyn ProcSource, prev: Option<&str>) -> (
     (raw, false)
 }
 
+/// Is the image an exec names a file of the generation's `/usr` (spec
+/// 2026-12-23 §3.4)? The kernel compared the image's filesystem with `/usr`'s,
+/// and `resolved` says the daemon found the image at `exe`: a path alone is
+/// what a look-alike has.
+fn is_system(exe: &str, resolved: bool, facts: &Facts) -> bool {
+    resolved
+        && exe.starts_with("/usr/")
+        && ![F_OUTSIDE_USR, F_MEMFD, F_DELETED]
+            .iter()
+            .any(|f| facts.has(G_FLAGS, *f))
+}
+
+/// [`is_system`] for the image a commit names, `exe` as [`commit_exe`] found
+/// it. Not without the image's identity: nothing then ties the path to it.
+pub fn commit_is_system(c: &ExecCommit, exe: &str, resolved: bool) -> bool {
+    c.exe_id.is_set() && is_system(exe, resolved, &Facts(c.hdr.facts))
+}
+
+/// Put `by` in an exec's detail (spec 2026-12-23 §3.5): the program that made
+/// it, which is the image its process ran before -- after a fork, the
+/// parent's.
+fn set_by(detail: &mut serde_json::Value, before: Option<(&str, bool)>) {
+    if let Some((exe, system)) = before.filter(|(exe, _)| !exe.is_empty()) {
+        detail["by"] = exe.into();
+        if system {
+            detail["by_system"] = true.into();
+        }
+    }
+}
+
 /// A commit's argv, NUL-separated in the record, joined with spaces.
 pub fn commit_argv(c: &ExecCommit) -> String {
     argv_from_cmdline(&c.argv[..(c.argv_len as usize).min(c.argv.len())])
@@ -370,10 +419,12 @@ impl Resolved {
         let unit = me.map(|p| p.unit.clone()).unwrap_or_default();
         let system_unit = me.is_some_and(|p| p.system_unit);
         let kthread = me.is_some_and(|p| p.kthread);
+        let mut system = me.is_some_and(|p| p.system);
         let chain = table.ancestors(h.pid);
         let parent_exe = chain.first().map(|p| p.exe.clone()).unwrap_or_default();
         let ancestors: Vec<String> = chain.iter().map(|p| p.exe.clone()).collect();
         let ancestor_pids: Vec<u32> = chain.iter().map(|p| p.pid).collect();
+        let serial = table.get_any(h.pid).map_or(0, |p| p.serial);
 
         let mut detail = serde_json::json!({ "on": kind_name(kind) });
         let mut path = String::new();
@@ -389,8 +440,7 @@ impl Resolved {
                 // at bprm_check_security, before the new image is installed,
                 // so the table's entry for this pid is still the *caller's*
                 // image, and resolving from it matched every exec against the
-                // forking shell. A relative path is no use to an absolute
-                // glob, so that case falls back to the table.
+                // forking shell.
                 //
                 // `bprm->filename` is also the spelling the caller used:
                 // `/bin/sh` (a symlink to usr/bin, then to bash on Arch) or
@@ -406,6 +456,8 @@ impl Resolved {
                     }
                     None => true,
                 };
+                system = x.fs.is_set() && is_system(&exe, !unresolved, &facts);
+                set_by(&mut detail, me.map(|p| (p.exe.as_str(), p.system)));
                 detail["exe_unresolved"] = unresolved.into();
                 detail["mnt_id"] = x.mnt_id.into();
                 detail["fs"] = format!("{}:{}:{}", x.fs.kind, x.fs.dev, x.fs.id).into();
@@ -463,6 +515,12 @@ impl Resolved {
                 detail["target_pid"] = t.target_pid.into();
                 detail["target_uid"] = t.target_uid.into();
                 detail["mode"] = t.mode.into();
+                if let Some(p) = table.get_any(t.target_pid).filter(|p| !p.exe.is_empty()) {
+                    detail["target_exe"] = p.exe.clone().into();
+                    if p.system {
+                        detail["target_system"] = true.into();
+                    }
+                }
             }
             EventKind::Module => {
                 // SAFETY: the kernel wrote the module variant for this kind.
@@ -544,6 +602,10 @@ impl Resolved {
             unit,
             system_unit,
             kthread,
+            system,
+            serial,
+            ancestor_serials: chain.iter().map(|p| p.serial).collect(),
+            chain_cut: table.is_cut(h.pid, &chain),
             path,
             managed_home,
             net,
@@ -555,14 +617,22 @@ impl Resolved {
     /// the record, read in the kernel as the exec happened; the chain from
     /// the table (`Daemon::on_commit` has already put this exec in it).
     pub fn from_commit(c: &ExecCommit, table: &Table, src: &dyn ProcSource) -> Resolved {
-        let prev = table.get_any(c.hdr.pid).map(|p| p.exe.clone());
-        let (exe, resolved) = commit_exe(c, src, prev.as_deref());
-        Self::from_commit_with(c, &exe, resolved, table)
+        let before = table.get_any(c.hdr.pid).map(|p| (p.exe.as_str(), p.system));
+        let (exe, resolved) = commit_exe(c, src, before.map(|(exe, _)| exe));
+        Self::from_commit_with(c, &exe, resolved, before, table)
     }
 
     /// [`Resolved::from_commit`] with the executable already resolved
-    /// ([`commit_exe`], before the table took this exec in).
-    pub fn from_commit_with(c: &ExecCommit, exe: &str, resolved: bool, table: &Table) -> Resolved {
+    /// ([`commit_exe`]), and `before`: the image the process ran until now and
+    /// whether it is the system's. Both from before the table took this exec
+    /// in.
+    pub fn from_commit_with(
+        c: &ExecCommit,
+        exe: &str,
+        resolved: bool,
+        before: Option<(&str, bool)>,
+        table: &Table,
+    ) -> Resolved {
         let h = &c.hdr;
         let mut facts = Facts(h.facts);
         // A pid whose exit was handled first is a tombstone or gone: its
@@ -592,7 +662,7 @@ impl Resolved {
             facts.set(G_FLAGS, F_ENV_LD);
         }
         let fds: Vec<u32> = (0..3).filter(|i| c.stdio_inet & (1 << i) != 0).collect();
-        let detail = serde_json::json!({
+        let mut detail = serde_json::json!({
             "on": "exec",
             "commit": true,
             "argv": argv,
@@ -610,6 +680,8 @@ impl Resolved {
             "stdio_socket": facts.has(G_FLAGS, F_STDIO_SOCKET),
             "stdio_inet_fds": fds,
         });
+        set_by(&mut detail, before);
+        let system = commit_is_system(c, &exe, resolved);
         Resolved {
             kind: EventKind::Exec,
             commit: true,
@@ -630,6 +702,10 @@ impl Resolved {
             unit,
             system_unit,
             kthread: false,
+            system,
+            serial: me.map_or(0, |p| p.serial),
+            ancestor_serials: chain.iter().map(|p| p.serial).collect(),
+            chain_cut: table.is_cut(h.pid, &chain),
             path: String::new(),
             managed_home: false,
             net: None,
@@ -716,7 +792,7 @@ mod tests {
                 unit: "session-2.scope".to_string(),
                 system_unit: true,
                 cgroup_id: 77,
-                kthread: false,
+                ..Proc::default()
             });
         }
         let mut t = Table::default();
@@ -847,17 +923,40 @@ mod tests {
         }
     }
 
+    /// `./x` is what a person types: it is named by the caller's working directory, on the
+    /// file system the kernel saw the image on, and never after the caller.
     #[test]
-    fn a_relative_exec_path_falls_back_to_the_table() {
-        let (t, src) = fixture();
-        // `./x` cannot satisfy an absolute glob, and the kernel does not
-        // resolve it for us; the table's answer is the better of the two.
-        let ev = RawEvent {
-            hdr: hdr(EventKind::Exec, 200),
-            payload: exec_payload_with_path(b"./marker"),
+    fn a_relative_exec_path_names_the_program_not_its_caller() {
+        let (t, mut src) = fixture();
+        let fs = FileId::dev(5, 60, 0).fs();
+        let named = |src: &FakeProc, v: KVerdict| {
+            let ev = check(b"./x", fs, v);
+            let r = Resolved::from_raw(&ev, &t, src, &HomeBinds::default()).unwrap();
+            (r.exe, r.detail["exe_unresolved"] == false)
         };
-        let r = Resolved::from_raw(&ev, &t, &src, &HomeBinds::default()).expect("a known kind");
-        assert_eq!(r.exe, "/usr/bin/bash");
+        // Nothing left to ask: the spelling is all there is.
+        let (denied, ran) = (KVerdict::Denied, KVerdict::WouldDeny);
+        assert_eq!(named(&src, denied), ("./x".to_string(), false));
+        assert_eq!(named(&src, ran), ("./x".to_string(), false));
+
+        // The image the process runs by now, if the exec happened.
+        src.exes.insert(200, "/tmp/h/x".to_string());
+        src.files
+            .insert("/tmp/h/x".to_string(), FileId::dev(5, 60, 7));
+        assert_eq!(named(&src, denied), ("./x".to_string(), false));
+        assert_eq!(named(&src, ran), ("/tmp/h/x".to_string(), true));
+
+        // The working directory answers for both.
+        src.exes.clear();
+        src.canonical
+            .insert("/proc/200/cwd/./x".to_string(), "/tmp/h/x".to_string());
+        assert_eq!(named(&src, denied), ("/tmp/h/x".to_string(), true));
+        assert_eq!(named(&src, ran), ("/tmp/h/x".to_string(), true));
+
+        // The caller has moved on since, to where another x is.
+        src.files
+            .insert("/tmp/h/x".to_string(), FileId::dev(6, 61, 7));
+        assert_eq!(named(&src, denied), ("./x".to_string(), false));
     }
 
     #[test]
@@ -1165,6 +1264,137 @@ mod tests {
         c.hdr.facts[G_FLAGS] |= F_FOREIGN_ROOT;
         let r = Resolved::from_commit(&c, &t, &src);
         assert!(!r.facts.has(G_FLAGS, F_ENV_LD));
+    }
+
+    /// The file `exe` names on `/usr`'s filesystem in these tests.
+    const ON_USR: FileId = FileId::dev(7, 41, 900);
+
+    /// A commit of `exe` whose image has the identity `id`, known here under that name.
+    fn commit_of(pid: u32, exe: &str, id: FileId, src: &mut FakeProc) -> ExecCommit {
+        src.canonical.insert(exe.to_string(), exe.to_string());
+        src.files.insert(exe.to_string(), id);
+        let mut c = test_commit(pid, exe, b"", false);
+        c.exe_id = id;
+        c
+    }
+
+    /// Spec 2026-12-23 §3.4: a program is the system's by its file, not by its name.
+    #[test]
+    fn a_program_is_the_systems_by_its_file_not_its_name() {
+        let (t, mut src) = fixture();
+        let system = |c: &ExecCommit, src: &FakeProc| Resolved::from_commit(c, &t, src).system;
+
+        let bash = commit_of(200, "/usr/bin/bash", ON_USR, &mut src);
+        assert!(system(&bash, &src));
+
+        for flag in [F_OUTSIDE_USR, F_MEMFD, F_DELETED] {
+            let mut c = bash;
+            c.hdr.facts[G_FLAGS] |= flag;
+            assert!(!system(&c, &src), "the kernel says it is not: {flag:#x}");
+        }
+        // The name is not that file here: a mount namespace of its own shows any name.
+        let mut alias = bash;
+        alias.exe_id = FileId::dev(8, 42, 901);
+        assert!(!system(&alias, &src), "an unresolved name proves nothing");
+        // The kernel could not read the file's identity.
+        let mut unread = bash;
+        unread.exe_id = FileId::NONE;
+        assert!(!system(&unread, &src), "nor does an unread file");
+        for exe in ["/home/u/usr/bin/bash", "/usrx/bin/bash", "/opt/x/bash"] {
+            let c = commit_of(200, exe, ON_USR, &mut src);
+            assert!(!system(&c, &src), "{exe} is not under /usr");
+        }
+    }
+
+    /// Spec 2026-12-23 §3.5: `by` is the program that made the start -- after a fork the
+    /// parent's image, which the child still ran.
+    #[test]
+    fn a_start_names_the_program_that_made_it() {
+        let (mut t, mut src) = fixture();
+        t.on_commit(200, 100, &src, Some(("/usr/bin/zsh", true)), "", 1);
+        t.on_fork_at(200, 300, 2);
+        let c = commit_of(300, "/home/u/x", FileId::dev(9, 43, 5), &mut src);
+        let r = Resolved::from_commit(&c, &t, &src);
+        assert_eq!(r.detail["by"], "/usr/bin/zsh");
+        assert_eq!(r.detail["by_system"], true);
+
+        // The same process replaces itself with bash: made by /home/u/x, not the system's.
+        t.on_commit(300, 200, &src, Some(("/home/u/x", false)), "", 3);
+        let c = commit_of(300, "/usr/bin/bash", ON_USR, &mut src);
+        let r = Resolved::from_commit(&c, &t, &src);
+        assert_eq!(r.detail["by"], "/home/u/x");
+        assert!(r.detail.get("by_system").is_none());
+
+        // A process the table never saw: nobody is named.
+        let c = commit_of(999, "/usr/bin/bash", ON_USR, &mut src);
+        assert!(Resolved::from_commit(&c, &t, &src)
+            .detail
+            .get("by")
+            .is_none());
+    }
+
+    /// The same for a check record, whose process still runs the caller's image.
+    #[test]
+    fn a_check_record_names_its_caller_and_whose_the_program_is() {
+        let (mut t, mut src) = fixture();
+        t.on_commit(200, 100, &src, Some(("/usr/bin/zsh", true)), "", 1);
+        let fs = ON_USR.fs();
+        src.canonical
+            .insert("/usr/bin/id".to_string(), "/usr/bin/id".to_string());
+        src.files.insert("/usr/bin/id".to_string(), ON_USR);
+        let mut ev = check(b"/usr/bin/id", fs, KVerdict::WouldDeny);
+        let r = Resolved::from_raw(&ev, &t, &src, &HomeBinds::default()).unwrap();
+        assert_eq!((r.exe.as_str(), r.system), ("/usr/bin/id", true));
+        assert_eq!(r.detail["by"], "/usr/bin/zsh");
+        assert_eq!(r.detail["by_system"], true);
+        ev.hdr.facts[G_FLAGS] |= F_OUTSIDE_USR;
+        let r = Resolved::from_raw(&ev, &t, &src, &HomeBinds::default()).unwrap();
+        assert!(!r.system);
+    }
+
+    /// Any other event is about the program its process runs.
+    #[test]
+    fn an_event_says_whose_program_did_it() {
+        let (mut t, src) = fixture();
+        let ev = RawEvent {
+            hdr: hdr(EventKind::Open, 200),
+            payload: open_payload(b"event3", 3),
+        };
+        let system = |t: &Table| {
+            Resolved::from_raw(&ev, t, &src, &HomeBinds::default())
+                .unwrap()
+                .system
+        };
+        t.on_commit(200, 100, &src, Some(("/usr/bin/zsh", true)), "", 1);
+        assert!(system(&t));
+        t.on_commit(200, 100, &src, Some(("/home/u/x", false)), "", 2);
+        assert!(!system(&t));
+    }
+
+    /// Spec 2026-12-23 §3.5: a debugger's target is named, not only numbered.
+    #[test]
+    fn a_ptrace_names_its_target() {
+        let (mut t, src) = fixture();
+        t.on_commit(200, 100, &src, Some(("/usr/bin/zsh", true)), "", 1);
+        let attach = |target_pid: u32| {
+            let mut payload: EventPayload = unsafe { std::mem::zeroed() };
+            payload.ptrace = sentinel_common::wire::PtracePayload {
+                target_pid,
+                target_uid: 1000,
+                mode: 2,
+                _pad: 0,
+            };
+            RawEvent {
+                hdr: hdr(EventKind::Ptrace, 100),
+                payload,
+            }
+        };
+        let r = Resolved::from_raw(&attach(200), &t, &src, &HomeBinds::default()).unwrap();
+        assert_eq!(r.detail["target_pid"], 200);
+        assert_eq!(r.detail["target_exe"], "/usr/bin/zsh");
+        assert_eq!(r.detail["target_system"], true);
+        let r = Resolved::from_raw(&attach(4000), &t, &src, &HomeBinds::default()).unwrap();
+        assert!(r.detail.get("target_exe").is_none(), "nobody knows it");
     }
 
     #[test]

@@ -6,25 +6,55 @@ use sha2::{Digest, Sha256};
 /// The `prev_hash` of the first record of a fresh store (spec §9).
 pub const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
+/// Leave a field out of the record: `false` and 0 are what a record without it says.
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 /// One process as it appears in an alert.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcRef {
     pub pid: u32,
     pub exe: String,
+    /// `exe` is a file of the generation's verified `/usr` (spec 2026-12-23 §3.4): by the
+    /// file it is, not by its name. `false` is "no, or not known".
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub system: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub argv: String,
     pub uid: u32,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub unit: String,
+    /// When it started, in `CLOCK_BOOTTIME` ns as `/proc/<pid>/stat` gives it (spec
+    /// 2026-12-23 §3.6): with the pid and the alert's `boot`, this names one process, where a
+    /// pid alone names whatever holds it now. 0 when not known.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub started_ns: u64,
+    /// See [`Alert::extra`].
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// An alert record (spec §9). The declaration order here does not matter: the
 /// hash is taken over the canonical form, which sorts keys.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// A field added later is optional and left out when empty, so the records stored before it
+/// keep their hashes.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Alert {
     pub id: String,
     pub ts: String,
+    /// The boot it was raised in (`/proc/sys/kernel/random/boot_id`, spec 2026-12-23 §3.6).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub boot: String,
     pub rule: String,
+    /// The rule's description when the alert was raised (spec 2026-12-23 §3.7).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub desc: String,
     pub severity: String,
     pub action: String,
     pub mode: String,
@@ -38,10 +68,24 @@ pub struct Alert {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ancestors: Vec<ProcRef>,
     pub event: serde_json::Value,
+    /// What the process, its ancestors and the programs it started did in the minutes
+    /// before, oldest first (`crate::context`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub context: Vec<serde_json::Value>,
+    /// How many of those events the context's limit left out (spec 2026-12-23 §3.3).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub context_left_out: u64,
+    /// Some may be missing for another reason: a flood pushed them out before
+    /// the alert, or whose they were could not be told (§3.3).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub context_incomplete: bool,
     pub prev_hash: String,
     pub hash: String,
+    /// The fields this version does not know. A later one wrote them, and generations roll
+    /// back: dropped on parsing, they would be missing from [`Alert::compute_hash`], and an
+    /// untouched record would be reported as tampered with (spec 2026-12-23 §3.8).
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Serialise `v` with sorted object keys and no whitespace.
@@ -762,6 +806,58 @@ pub fn verify_chain(all: &[Alert], pruned: bool) -> Result<usize, StoreError> {
 mod tests {
     use super::*;
 
+    /// `v` as a stored line: hashed over its canonical form, as any version of the daemon does.
+    fn sealed_by_hand(v: &serde_json::Value) -> String {
+        let mut h = Sha256::new();
+        h.update(canonical(v).as_bytes());
+        let hash: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        let mut v = v.clone();
+        v["hash"] = hash.into();
+        v.to_string()
+    }
+
+    /// Spec 2026-12-23 §3.8: a record written before the new fields existed parses, and
+    /// hashes to what it was sealed with.
+    #[test]
+    fn a_record_from_before_the_new_fields_keeps_its_hash() {
+        let line = sealed_by_hand(&serde_json::json!({
+            "id": "A1", "ts": "2026-11-12T10:00:00.000Z", "rule": "reverse-shell",
+            "severity": "high", "action": "freeze", "mode": "enforce", "outcome": "frozen",
+            "process": {"pid": 7, "exe": "/usr/bin/bash", "uid": 1000},
+            "ancestors": [{"pid": 1, "exe": "/usr/lib/systemd/systemd", "uid": 0}],
+            "event": {"on": "exec"}, "context": [{"on": "fork", "child_pid": 8}],
+            "prev_hash": GENESIS,
+        }));
+        let a: Alert = serde_json::from_str(&line).unwrap();
+        assert_eq!(a.compute_hash(), a.hash);
+        assert!(!a.process.unwrap().system, "not known is no");
+    }
+
+    /// Spec §3.8: a later daemon's fields survive parsing here, so a rollback does not report
+    /// an untouched record as tampered with. A changed one still fails.
+    #[test]
+    fn a_record_with_unknown_fields_verifies_and_a_changed_one_does_not() {
+        let v = serde_json::json!({
+            "id": "A1", "ts": "", "rule": "r", "severity": "low", "action": "alert",
+            "mode": "enforce", "outcome": "alerted", "event": {}, "prev_hash": GENESIS,
+            "from_the_future": {"n": 1.5, "list": [1, null, "x"]},
+            "process": {"pid": 7, "exe": "/x", "uid": 0, "later": true},
+        });
+        let line = sealed_by_hand(&v);
+        let a: Alert = serde_json::from_str(&line).unwrap();
+        assert_eq!(a.compute_hash(), a.hash);
+        assert_eq!(
+            serde_json::to_value(&a).unwrap(),
+            serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+            "and is written out as it was read"
+        );
+        for (from, to) in [("1.5", "2.5"), ("\"later\":true", "\"later\":false")] {
+            assert!(line.contains(from), "{line}");
+            let changed: Alert = serde_json::from_str(&line.replace(from, to)).unwrap();
+            assert_ne!(changed.compute_hash(), changed.hash, "{from} -> {to}");
+        }
+    }
+
     /// A one-shot replacement for the next `write_and_sync` on this thread.
     type WriteFault = fn(&mut std::fs::File, &[u8]) -> std::io::Result<()>;
     thread_local! {
@@ -785,6 +881,7 @@ mod tests {
                 argv: "bash -i".to_string(),
                 uid: 1000,
                 unit: "session-2.scope".to_string(),
+                ..ProcRef::default()
             }),
             ancestors: vec![ProcRef {
                 pid: 1,
@@ -792,11 +889,11 @@ mod tests {
                 argv: String::new(),
                 uid: 0,
                 unit: "init.scope".to_string(),
+                ..ProcRef::default()
             }],
             event: serde_json::json!({"on": "exec", "stdio_socket": true}),
-            context: vec![],
             prev_hash: GENESIS.to_string(),
-            hash: String::new(),
+            ..Alert::default()
         }
     }
 

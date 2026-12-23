@@ -545,7 +545,7 @@ mod tests {
             unit: "session-2.scope".to_string(),
             system_unit: true,
             cgroup_id: 77,
-            kthread: false,
+            ..Proc::default()
         }
     }
 

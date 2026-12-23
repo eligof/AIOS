@@ -1,4 +1,4 @@
-//! The process table and the alert-context ring (spec §7, amendment 9).
+//! The process table (spec §7).
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
@@ -19,12 +19,6 @@ pub const MAX_TOMBSTONES: usize = 4096;
 /// [`MAX_TOMBSTONES`]: unknown. The ancestor walk ends there, as it does at
 /// pid 1's parent (0) -- never at whatever process gets the pid next.
 pub const UNKNOWN_PARENT: u32 = 0;
-/// Context events per alert (spec §7).
-pub const MAX_CONTEXT: usize = 20;
-/// How long a context event stays in the ring (spec §4: "about five minutes").
-pub const CONTEXT_WINDOW_MS: u64 = 5 * 60 * 1000;
-/// Hard cap on the ring, so a storm cannot grow it past the §13 budget.
-pub const MAX_CONTEXT_RING: usize = 200_000;
 /// Exits remembered for a commit handled after its pid's exit (S5 §3.2). The
 /// drain merges the two rings in stamp order, which puts an exec's commit
 /// before its exit; but a ring shows nothing past a record still being
@@ -46,14 +40,7 @@ struct Tomb {
     depth: u32,
 }
 
-#[derive(Debug, Clone)]
-struct ContextEvent {
-    pid: u32,
-    at_ms: u64,
-    json: serde_json::Value,
-}
-
-/// The live process table plus the recent-event ring.
+/// The live process table.
 ///
 /// `procs` holds live processes and *tombstones*: pids that have exited but
 /// still have something alive below them. A tombstone keeps the chain
@@ -90,24 +77,27 @@ pub struct Table {
     buried: BTreeMap<u64, u32>,
     /// The next [`Tomb::seq`].
     next_seq: u64,
-    ring: VecDeque<ContextEvent>,
     /// The latest exits, oldest first, as `(pid, stamp)`: the kernel's
     /// `ts_ns` of the exit.
     recent_exits: VecDeque<(u32, u64)>,
-    /// pid -> stamp of its latest exit, while that exit is in
-    /// `recent_exits`. A commit stamped before it is of the process that
-    /// exited; one stamped after, of a new process given the pid.
-    exited_at: HashMap<u32, u64>,
+    /// pid -> stamp of its latest exit and the serial of the process that
+    /// exited, while that exit is in `recent_exits`. A commit stamped before
+    /// it is of that process; one stamped after, of a new process given the
+    /// pid.
+    exited_at: HashMap<u32, (u64, u64)>,
     /// pid -> stamp of the commit that last set its image (review F4): a
     /// fork stamped before it is that process's own, surfacing late.
     committed_at: HashMap<u32, u64>,
+    /// The last [`Proc::serial`] given.
+    last_serial: u64,
 }
 
 impl Table {
     /// Build the table from a full `/proc` scan (spec §4: at start).
     pub fn seed(&mut self, src: &dyn ProcSource) {
         for pid in src.pids() {
-            if let Some(p) = src.read(pid) {
+            if let Some(mut p) = src.read(pid) {
+                p.system = src.runs_usr(pid);
                 self.insert(p);
             }
         }
@@ -138,7 +128,13 @@ impl Table {
         self.procs.get(&pid)
     }
 
-    pub fn insert(&mut self, p: Proc) {
+    /// Take `p` in, in place of any entry of its pid. Without a serial it is
+    /// a process the table has not met, and gets the next one.
+    pub fn insert(&mut self, mut p: Proc) {
+        if p.serial == 0 {
+            self.last_serial += 1;
+            p.serial = self.last_serial;
+        }
         let (pid, ppid) = (p.pid, p.ppid);
         let mut left = None;
         if let Some(old) = self.procs.get(&pid) {
@@ -198,6 +194,7 @@ impl Table {
         let mut p = self.procs.get(&parent).cloned().unwrap_or_default();
         p.pid = child;
         p.ppid = parent;
+        p.serial = 0;
         self.insert(p);
     }
 
@@ -206,8 +203,9 @@ impl Table {
     /// keeps what its fork recorded, and one never seen takes the record's
     /// parent, so even a short-lived program is in the table. `exe` (the
     /// kernel's path, canonicalised; `None` for a memfd or deleted image, or
-    /// a relative path) and `argv` come from the record and win over
-    /// `/proc`, which may be stale or empty by now.
+    /// a relative path), with whether it is a file of the generation's
+    /// `/usr` (`resolve::is_system`), and `argv` come from the record and win
+    /// over `/proc`, which may be stale or empty by now.
     ///
     /// The parent stays the one the table recorded while the table still
     /// holds it, alive or a tombstone (code scanning alert #77). Once the
@@ -232,11 +230,19 @@ impl Table {
         pid: u32,
         ppid: u32,
         src: &dyn ProcSource,
-        exe: Option<&str>,
+        exe: Option<(&str, bool)>,
         argv: &str,
         ts_ns: u64,
     ) -> bool {
-        let exited = self.exited_at.get(&pid).is_some_and(|e| *e >= ts_ns);
+        let ended = self.exited_at.get(&pid).filter(|(e, _)| *e >= ts_ns);
+        let exited = ended.is_some();
+        // An exec is the same process -- unless the entry is of one that had
+        // ended by then, and the fork that gave its pid on was never seen.
+        let serial = match (ended, self.procs.get(&pid)) {
+            (Some((_, serial)), _) => *serial,
+            (None, Some(old)) if !self.exited.contains_key(&pid) => old.serial,
+            (None, _) => 0,
+        };
         let fresh = if exited { None } else { src.read(pid) };
         let recorded = self
             .procs
@@ -257,8 +263,12 @@ impl Table {
         // user-mode helper forked from a kworker kept its flag in the copy
         // (code scanning alert #94).
         p.kthread = false;
-        if let Some(exe) = exe {
+        p.serial = serial;
+        // Whose an image is, only its record says: without one, not known.
+        p.system = false;
+        if let Some((exe, system)) = exe {
             p.exe = exe.to_string();
+            p.system = system;
         }
         if !argv.is_empty() {
             p.argv = argv.to_string();
@@ -274,8 +284,7 @@ impl Table {
     }
 
     /// An exit stamped `ts_ns`: drop the pid, or keep it as a tombstone while
-    /// anything below it is still running. Its context events age out of the
-    /// ring on their own, so an alert raised moments later still has them.
+    /// anything below it is still running.
     pub fn on_exit_at(&mut self, pid: u32, ts_ns: u64) {
         self.remember_exit(pid, ts_ns);
         self.retire(pid);
@@ -306,13 +315,14 @@ impl Table {
     /// Note an exit for the commits still to come (S5 §3.2), forgetting the
     /// oldest past [`MAX_RECENT_EXITS`].
     fn remember_exit(&mut self, pid: u32, ts_ns: u64) {
-        self.exited_at.insert(pid, ts_ns);
+        let serial = self.procs.get(&pid).map_or(0, |p| p.serial);
+        self.exited_at.insert(pid, (ts_ns, serial));
         self.recent_exits.push_back((pid, ts_ns));
         while self.recent_exits.len() > MAX_RECENT_EXITS {
             let Some((old, t)) = self.recent_exits.pop_front() else {
                 break;
             };
-            if self.exited_at.get(&old) == Some(&t) {
+            if self.exited_at.get(&old).is_some_and(|(at, _)| *at == t) {
                 self.exited_at.remove(&old);
             }
         }
@@ -447,6 +457,40 @@ impl Table {
         out
     }
 
+    /// Whether `chain`, as [`Table::ancestors`] gave it for `pid`, stops
+    /// before the top: past [`MAX_ANCESTORS`], or at a parent the table does
+    /// not hold. The top is pid 1, or `kthreadd` for what the kernel starts.
+    pub fn is_cut(&self, pid: u32, chain: &[Proc]) -> bool {
+        let top = chain.last().map_or(pid, |p| p.pid);
+        !matches!(top, 1 | 2) || !self.procs.contains_key(&top)
+    }
+
+    /// Exec records were lost: a process may run another program than its
+    /// entry says. Take none for the system's until [`Table::refresh`].
+    pub fn distrust(&mut self) {
+        for p in self.procs.values_mut() {
+            p.system = false;
+        }
+    }
+
+    /// Ask `/proc` what every live process runs, after exec records were
+    /// lost.
+    pub fn refresh(&mut self, src: &dyn ProcSource) {
+        for (pid, p) in &mut self.procs {
+            if p.kthread || self.exited.contains_key(pid) {
+                continue;
+            }
+            let Some(exe) = src.exe_link(*pid) else {
+                continue;
+            };
+            if exe != p.exe {
+                p.exe = exe;
+                p.argv = src.read(*pid).map(|now| now.argv).unwrap_or_default();
+            }
+            p.system = src.runs_usr(*pid);
+        }
+    }
+
     /// `pid` and every live descendant of it (spec §6: what a freeze takes).
     /// The walk goes *through* tombstones but never reports one: a dead pid
     /// cannot be moved into a quarantine cgroup, while the live orphans below
@@ -472,47 +516,6 @@ impl Table {
         }
         out
     }
-
-    /// Record one event for the alert context of `pid`'s tree.
-    pub fn record_context(&mut self, pid: u32, json: serde_json::Value, now_ms: u64) {
-        self.ring.push_back(ContextEvent {
-            pid,
-            at_ms: now_ms,
-            json,
-        });
-        while self.ring.len() > MAX_CONTEXT_RING {
-            self.ring.pop_front();
-        }
-        while let Some(front) = self.ring.front() {
-            if now_ms.saturating_sub(front.at_ms) > CONTEXT_WINDOW_MS {
-                self.ring.pop_front();
-            } else {
-                break;
-            }
-        }
-    }
-
-    /// The newest [`MAX_CONTEXT`] events belonging to `pid`'s tree — `pid`
-    /// itself, its ancestors and its descendants — oldest first.
-    pub fn context_for(&self, pid: u32, now_ms: u64) -> Vec<serde_json::Value> {
-        let mut tree: HashSet<u32> = self.descendants(pid).into_iter().collect();
-        tree.insert(pid);
-        for a in self.ancestors(pid) {
-            tree.insert(a.pid);
-        }
-        let mut out: Vec<serde_json::Value> = self
-            .ring
-            .iter()
-            .filter(|e| {
-                tree.contains(&e.pid) && now_ms.saturating_sub(e.at_ms) <= CONTEXT_WINDOW_MS
-            })
-            .map(|e| e.json.clone())
-            .collect();
-        if out.len() > MAX_CONTEXT {
-            out.drain(..out.len() - MAX_CONTEXT);
-        }
-        out
-    }
 }
 
 #[cfg(test)]
@@ -530,7 +533,7 @@ mod tests {
             unit: "session-2.scope".to_string(),
             system_unit: true,
             cgroup_id: 77,
-            kthread: false,
+            ..Proc::default()
         }
     }
 
@@ -549,6 +552,131 @@ mod tests {
         let (t, _) = seeded();
         assert_eq!(t.len(), 3);
         assert_eq!(t.get(200).unwrap().exe, "/usr/bin/bash");
+    }
+
+    /// Review B: a pid is given again, a serial is not.
+    #[test]
+    fn a_process_keeps_its_serial_and_a_pid_does_not() {
+        let (mut t, src) = seeded();
+        let serial = |t: &Table, pid: u32| t.get_any(pid).unwrap().serial;
+        let mut seen = std::collections::HashSet::from([0]);
+        assert!([1, 100, 200]
+            .iter()
+            .all(|pid| seen.insert(serial(&t, *pid))));
+
+        t.on_fork_at(200, 300, 10);
+        let first = serial(&t, 300);
+        assert!(seen.insert(first), "a child is another process");
+        t.on_commit(300, 200, &src, Some(("/usr/bin/true", true)), "", 20);
+        assert_eq!(serial(&t, 300), first, "an exec is the same one");
+        t.on_exit_at(300, 30);
+
+        t.on_fork_at(200, 300, 40);
+        let second = serial(&t, 300);
+        assert!(seen.insert(second), "the next with its pid is not it");
+        t.on_exit_at(300, 50);
+        // The fork record was lost: the commit is a third process's.
+        t.on_commit(300, 200, &src, Some(("/usr/bin/true", true)), "", 60);
+        assert!(seen.insert(serial(&t, 300)));
+        // While a child lives, its dead parent's entry stays, and a commit
+        // that surfaces after the exit is still that parent's.
+        let third = serial(&t, 300);
+        t.on_fork_at(300, 301, 70);
+        t.on_exit_at(300, 90);
+        assert!(t.on_commit(300, 200, &src, Some(("/usr/bin/id", true)), "", 80));
+        assert_eq!(serial(&t, 300), third);
+        t.retire(300);
+        assert_eq!(serial(&t, 300), third, "kept for the child's chain");
+        // And one after it is not, whatever entry is still there.
+        assert!(!t.on_commit(300, 200, &src, Some(("/usr/bin/id", true)), "", 100));
+        assert!(seen.insert(serial(&t, 300)));
+    }
+
+    /// Whether a chain, as the table gives it, reaches the top.
+    #[test]
+    fn a_chain_that_stops_early_is_cut() {
+        let (mut t, _) = seeded();
+        let cut = |t: &Table, pid: u32| t.is_cut(pid, &t.ancestors(pid));
+        assert!(!cut(&t, 200) && !cut(&t, 1));
+        t.on_fork(4_000, 4_001);
+        assert!(cut(&t, 4_001), "its parent is not known");
+        assert!(cut(&t, 5_000), "nor is this process");
+        // kthreadd and its children hang from no process either.
+        t.insert(p(2, 0, ""));
+        t.insert(p(50, 2, ""));
+        assert!(!cut(&t, 50));
+        let mut parent = 200;
+        for pid in 1_000..1_061 {
+            t.on_fork(parent, pid);
+            parent = pid;
+        }
+        assert_eq!(t.ancestors(parent).len(), 63);
+        assert!(!cut(&t, parent));
+        t.on_fork(parent, 2_000);
+        assert!(!cut(&t, 2_000), "64 above it, pid 1 the last");
+        t.on_fork(2_000, 2_001);
+        assert!(cut(&t, 2_001));
+    }
+
+    /// Review C: a lost exec record leaves an entry naming the program before,
+    /// and whose that was. `/proc` still knows.
+    #[test]
+    fn after_lost_starts_proc_says_again_what_runs() {
+        let (mut t, mut src) = seeded();
+        src.usr.insert(100);
+        t.on_commit(200, 100, &src, Some(("/usr/bin/bash", true)), "bash", 1);
+        t.on_commit(100, 1, &src, Some(("/usr/bin/sshd", true)), "sshd", 1);
+        t.on_fork_at(200, 300, 2);
+        let serial = t.get(300).unwrap().serial;
+        // 300 became /home/u/x, and nobody said so.
+        src.add(Proc {
+            argv: "x -v".to_string(),
+            ..p(300, 200, "/home/u/x")
+        });
+        src.exes.insert(100, "/usr/bin/sshd".to_string());
+        src.exes.insert(300, "/home/u/x".to_string());
+        t.distrust();
+        assert!([100, 200, 300]
+            .iter()
+            .all(|pid| !t.get(*pid).unwrap().system));
+
+        t.refresh(&src);
+        let now = t.get(300).unwrap();
+        assert_eq!(
+            (now.exe.as_str(), now.argv.as_str(), now.system),
+            ("/home/u/x", "x -v", false)
+        );
+        assert_eq!((now.ppid, now.serial), (200, serial), "the same process");
+        let sshd = t.get(100).unwrap();
+        assert_eq!(
+            (sshd.argv.as_str(), sshd.system),
+            ("sshd", true),
+            "unchanged, and vouched for"
+        );
+        // Gone from /proc: what it ran is no longer known to be the system's.
+        assert!(!t.get(200).unwrap().system);
+    }
+
+    /// Spec 2026-12-23 §3.4: whose an image is follows it: from `/proc` at the start, through
+    /// a fork, and from the record at a commit.
+    #[test]
+    fn whose_program_a_process_runs_follows_the_image() {
+        let (_, mut src) = seeded();
+        src.usr.insert(200);
+        let mut t = Table::default();
+        t.seed(&src);
+        let system = |t: &Table, pid: u32| t.get(pid).unwrap().system;
+        assert!(system(&t, 200) && !system(&t, 100), "as /proc says");
+        t.on_fork_at(200, 300, 1);
+        assert!(system(&t, 300), "a copy runs its parent's image");
+        t.on_commit(300, 200, &src, Some(("/home/u/x", false)), "", 2);
+        assert!(!system(&t, 300));
+        t.on_fork_at(300, 301, 3);
+        assert!(!system(&t, 301));
+        t.on_commit(301, 300, &src, Some(("/usr/bin/id", true)), "", 4);
+        assert!(system(&t, 301));
+        t.on_commit(301, 300, &src, None, "", 5);
+        assert!(!system(&t, 301), "an image nobody could name is not known");
     }
 
     #[test]
@@ -590,7 +718,14 @@ mod tests {
     #[test]
     fn the_commit_events_image_and_argv_win_over_proc() {
         let (mut t, src) = seeded();
-        t.on_commit(200, 100, &src, Some("/usr/bin/true"), "/usr/bin/true x", 0);
+        t.on_commit(
+            200,
+            100,
+            &src,
+            Some(("/usr/bin/true", true)),
+            "/usr/bin/true x",
+            0,
+        );
         let p = t.get(200).unwrap();
         assert_eq!(p.exe, "/usr/bin/true");
         assert_eq!(p.argv, "/usr/bin/true x");
@@ -600,7 +735,14 @@ mod tests {
     fn a_process_gone_from_proc_keeps_its_fork_entry() {
         let (mut t, src) = seeded();
         t.on_fork(200, 201); // 201 has no /proc entry
-        t.on_commit(201, 200, &src, Some("/usr/bin/true"), "/usr/bin/true", 0);
+        t.on_commit(
+            201,
+            200,
+            &src,
+            Some(("/usr/bin/true", true)),
+            "/usr/bin/true",
+            0,
+        );
         let p = t.get(201).unwrap();
         assert_eq!(p.ppid, 200);
         assert_eq!(p.exe, "/usr/bin/true");
@@ -609,7 +751,7 @@ mod tests {
     #[test]
     fn a_commit_of_an_unknown_pid_takes_the_events_parent() {
         let (mut t, src) = seeded();
-        t.on_commit(4242, 200, &src, Some("/usr/bin/true"), "", 0);
+        t.on_commit(4242, 200, &src, Some(("/usr/bin/true", true)), "", 0);
         assert_eq!(t.get(4242).unwrap().ppid, 200);
     }
 
@@ -620,13 +762,13 @@ mod tests {
         let (mut t, src) = seeded();
         t.on_fork_at(200, 300, 10);
         t.on_exit_at(300, 30);
-        assert!(t.on_commit(300, 200, &src, Some("/usr/bin/true"), "", 20));
+        assert!(t.on_commit(300, 200, &src, Some(("/usr/bin/true", true)), "", 20));
         t.retire(300);
         assert!(t.get_any(300).is_none(), "no entry is left behind");
         // A new process given the pid is not the one that exited: its
         // commit is stamped after the exit.
         t.on_fork_at(200, 300, 40);
-        assert!(!t.on_commit(300, 200, &src, Some("/usr/bin/true"), "", 50));
+        assert!(!t.on_commit(300, 200, &src, Some(("/usr/bin/true", true)), "", 50));
         assert_eq!(t.get(300).unwrap().exe, "/usr/bin/true");
         t.check();
     }
@@ -649,7 +791,14 @@ mod tests {
     #[test]
     fn a_late_fork_keeps_the_commit_that_overtook_it() {
         let (mut t, src) = seeded();
-        assert!(!t.on_commit(300, 200, &src, Some("/usr/bin/true"), "/usr/bin/true x", 20));
+        assert!(!t.on_commit(
+            300,
+            200,
+            &src,
+            Some(("/usr/bin/true", true)),
+            "/usr/bin/true x",
+            20
+        ));
         t.on_fork_at(200, 300, 10);
         let p = t.get(300).unwrap();
         assert_eq!(p.exe, "/usr/bin/true", "the commit's image stays");
@@ -663,7 +812,7 @@ mod tests {
     #[test]
     fn an_exit_drops_what_the_pids_commit_noted() {
         let (mut t, src) = seeded();
-        t.on_commit(300, 200, &src, Some("/usr/bin/true"), "", 20);
+        t.on_commit(300, 200, &src, Some(("/usr/bin/true", true)), "", 20);
         t.on_exit_at(300, 30);
         assert!(t.get_any(300).is_none());
         // The entry and its commit's stamp go together: a fork of the pid,
@@ -687,26 +836,6 @@ mod tests {
         let mut d = t.descendants(200);
         d.sort_unstable();
         assert_eq!(d, vec![200, 201, 202]);
-    }
-
-    #[test]
-    fn context_keeps_only_the_trees_newest_events() {
-        let (mut t, _) = seeded();
-        t.on_fork(200, 201);
-        for i in 0..25u64 {
-            t.record_context(200, serde_json::json!({"on": "connect", "n": i}), i);
-        }
-        t.record_context(201, serde_json::json!({"on": "exec"}), 30);
-        // A sibling's events must not appear.
-        t.record_context(999, serde_json::json!({"on": "open"}), 31);
-
-        let ctx = t.context_for(200, 32);
-        assert_eq!(ctx.len(), MAX_CONTEXT);
-        assert_eq!(ctx.last().unwrap()["on"], "exec", "newest last");
-        assert!(
-            ctx.iter().all(|e| e["on"] != "open"),
-            "unrelated events excluded: {ctx:?}"
-        );
     }
 
     #[test]
@@ -781,7 +910,7 @@ mod tests {
         t.on_fork(200, 201);
         t.on_exit(200);
         src.add(p(201, 1, "/usr/bin/curl"));
-        t.on_commit(201, 1, &src, Some("/usr/bin/curl"), "", 0);
+        t.on_commit(201, 1, &src, Some(("/usr/bin/curl", true)), "", 0);
         let me = t.get(201).unwrap();
         assert_eq!(me.exe, "/usr/bin/curl", "the exec is taken in");
         assert_eq!(me.ppid, 200, "the parent is the one that forked it");
@@ -949,7 +1078,7 @@ mod tests {
         assert!(t.ancestors(orphan(0)).is_empty());
         // ...nor the reaper an exec finds in /proc (code scanning alert #77).
         src.add(p(orphan(0), 1, "/usr/bin/true"));
-        t.on_commit(orphan(0), 1, &src, Some("/usr/bin/true"), "", 0);
+        t.on_commit(orphan(0), 1, &src, Some(("/usr/bin/true", true)), "", 0);
         assert_eq!(t.get(orphan(0)).unwrap().ppid, UNKNOWN_PARENT);
         assert!(t.ancestors(orphan(0)).is_empty());
         t.check();
@@ -963,7 +1092,7 @@ mod tests {
         t.on_fork(tip, 9000);
         t.on_exit(tip);
         src.add(p(9000, 1, "/usr/bin/curl"));
-        t.on_commit(9000, 1, &src, Some("/usr/bin/curl"), "", 0);
+        t.on_commit(9000, 1, &src, Some(("/usr/bin/curl", true)), "", 0);
         assert_eq!(t.get(9000).unwrap().ppid, tip);
         let pids: Vec<u32> = t.ancestors(9000).iter().map(|a| a.pid).collect();
         let want: Vec<u32> = (tip + 1 - MAX_ANCESTORS as u32..=tip).rev().collect();
@@ -987,35 +1116,5 @@ mod tests {
         t.on_exit(201);
         assert_eq!(t.entries(), 3);
         assert_eq!(t.tombstones(), 0);
-    }
-
-    #[test]
-    fn context_survives_the_death_of_a_middle_process() {
-        let (mut t, _) = seeded();
-        t.on_fork(200, 201);
-        t.record_context(200, serde_json::json!({"on": "exec"}), 1);
-        t.record_context(201, serde_json::json!({"on": "connect"}), 2);
-        t.on_exit(200);
-        let ctx = t.context_for(201, 3);
-        assert_eq!(
-            ctx.len(),
-            2,
-            "the dead parent's events are still the orphan's context: {ctx:?}"
-        );
-    }
-
-    #[test]
-    fn context_drops_events_older_than_the_window() {
-        let mut t = Table::default();
-        t.insert(p(10, 1, "/a"));
-        t.record_context(10, serde_json::json!({"on": "connect"}), 0);
-        t.record_context(
-            10,
-            serde_json::json!({"on": "listen"}),
-            CONTEXT_WINDOW_MS + 1,
-        );
-        let ctx = t.context_for(10, CONTEXT_WINDOW_MS + 2);
-        assert_eq!(ctx.len(), 1);
-        assert_eq!(ctx[0]["on"], "listen");
     }
 }

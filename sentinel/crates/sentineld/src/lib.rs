@@ -17,6 +17,7 @@ macro_rules! eprintln {
 
 pub mod action;
 pub mod alert;
+pub mod context;
 pub mod daemon;
 pub mod dns;
 pub mod engine;

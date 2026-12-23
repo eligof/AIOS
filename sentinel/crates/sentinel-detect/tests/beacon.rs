@@ -3,7 +3,7 @@ use sentinel_detect::beacon::{Beacon, BeaconConfig, BeaconHit, BeaconReason};
 /// `(count, cov)` of a periodic hit; panics on any other.
 fn periodic(h: &BeaconHit) -> (u32, f64) {
     match h.reason {
-        BeaconReason::Periodic { count, cov } => (count, cov),
+        BeaconReason::Periodic { count, cov, .. } => (count, cov),
         r => panic!("not periodic: {r:?}"),
     }
 }
@@ -30,6 +30,28 @@ fn perfectly_periodic_traffic_fires() {
     let (count, cov) = periodic(&h);
     assert!(cov <= 0.2);
     assert_eq!(count, 6);
+}
+
+/// Spec 2026-12-23 §3.5: a person reads "about every minute", not a coefficient of variation.
+#[test]
+fn a_hit_says_how_often() {
+    for (times, want) in [
+        ([0u64, 60_000, 120_000, 180_000, 240_000, 300_000], 60_000),
+        // Jittered: the mean of the gaps.
+        ([0, 100_000, 205_000, 300_000, 402_000, 498_000], 99_600),
+    ] {
+        let mut b = Beacon::new(cfg());
+        let mut hit = None;
+        for t in times {
+            hit = b.observe("/tmp/implant", "203.0.113.5", 443, t);
+        }
+        let hit = hit.expect("fires on the 6th connect");
+        assert!(
+            matches!(hit.reason, BeaconReason::Periodic { interval_ms, .. } if interval_ms == want),
+            "{:?}, want {want}",
+            hit.reason
+        );
+    }
 }
 
 #[test]

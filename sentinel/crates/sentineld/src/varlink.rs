@@ -1114,13 +1114,8 @@ mod tests {
                 action: "alert".to_string(),
                 mode: "enforce".to_string(),
                 outcome: "alerted".to_string(),
-                message: String::new(),
-                process: None,
-                ancestors: vec![],
                 event: serde_json::json!({}),
-                context: vec![],
-                prev_hash: String::new(),
-                hash: String::new(),
+                ..Default::default()
             })
             .unwrap();
         }
@@ -1217,13 +1212,9 @@ mod tests {
             action: "alert".to_string(),
             mode: "enforce".to_string(),
             outcome: "alerted".to_string(),
-            message: String::new(),
-            process: None,
-            ancestors: vec![],
             event: serde_json::json!({}),
-            context: vec![],
             prev_hash: crate::alert::GENESIS.to_string(),
-            hash: String::new(),
+            ..Default::default()
         };
         ReadView {
             alerts: vec![
@@ -1421,13 +1412,9 @@ mod tests {
             action: "alert".to_string(),
             mode: "enforce".to_string(),
             outcome: "alerted".to_string(),
-            message: String::new(),
-            process: None,
-            ancestors: vec![],
             event: serde_json::json!({}),
-            context: vec![],
             prev_hash: crate::alert::GENESIS.to_string(),
-            hash: String::new(),
+            ..Default::default()
         }
     }
 

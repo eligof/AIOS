@@ -262,13 +262,10 @@ mod tests {
             action: "freeze".to_string(),
             mode: "enforce".to_string(),
             outcome: outcome.to_string(),
-            message: String::new(),
-            process: None,
-            ancestors: vec![],
             event: serde_json::json!({"on": "exec"}),
-            context: vec![],
             prev_hash: crate::alert::GENESIS.to_string(),
             hash: "abc".to_string(),
+            ..crate::alert::Alert::default()
         }
     }
 
@@ -303,9 +300,8 @@ mod tests {
         a.process = Some(crate::alert::ProcRef {
             pid: 4242,
             exe: "/usr/bin/x".to_string(),
-            argv: String::new(),
             uid: 1000,
-            unit: String::new(),
+            ..Default::default()
         });
         let line = summary(&a);
         assert!(line.contains("exec-memfd"));
@@ -334,9 +330,8 @@ mod tests {
         a.process = Some(crate::alert::ProcRef {
             pid: 4242,
             exe: "/dev/shm/x\x1b]52;c;cm0gLXJmIH4=\x07\x1b[2J\r\n\u{9b}6n\u{202e}".to_string(),
-            argv: String::new(),
             uid: 1000,
-            unit: String::new(),
+            ..Default::default()
         });
         let line = summary(&a);
         assert!(

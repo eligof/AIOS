@@ -542,7 +542,7 @@ fn main() -> Result<()> {
     // rules' tables (S5 §3.1): say so, once each. S5 §3.3: the home binds
     // in place, by identity.
     if let Ok(mut k) = kernel.lock() {
-        daemon.check_exe_on(k.as_ref());
+        daemon.check_exe_on(k.as_mut());
         daemon.refresh_binds(k.as_mut());
     }
     daemon.seed_table();

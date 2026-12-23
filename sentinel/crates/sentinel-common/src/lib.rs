@@ -7,6 +7,7 @@
 pub mod event;
 pub mod facts;
 pub mod rule;
+pub mod stand_in;
 pub mod wire;
 
 pub use event::{Action, EventKind, Mode, Severity};

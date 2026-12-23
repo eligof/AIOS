@@ -185,6 +185,10 @@ pub fn guard_message(reason: GuardReason) -> &'static str {
             "refused: mounting a cgroup v1 hierarchy (its cgroup.procs writes pass no hook: a v1 \
              freezer would stop sentineld)"
         }
+        GuardReason::Quarantine => {
+            "refused: moving a quarantined process to another cgroup, where it would run again \
+             (systemd does that for a process's own user who asks it to)"
+        }
     }
 }
 
@@ -1577,7 +1581,11 @@ impl Daemon {
         // this later: never a process of the event's tree left out. The
         // queued forks' stamps move the same way.
         let to_boot = k.boottime_ns().saturating_sub(k.monotonic_ns());
-        let born_by_ns = r.ts_ns.saturating_add(to_boot);
+        let on = action::Trigger {
+            pid: r.pid,
+            born_by_ns: r.ts_ns.saturating_add(to_boot),
+            cgroup_id: r.cgroup_id,
+        };
         let mut ahead_boot = || -> Vec<action::Fork> {
             ahead()
                 .into_iter()
@@ -1587,16 +1595,7 @@ impl Daemon {
                 })
                 .collect()
         };
-        match action::freeze_with(
-            k,
-            &self.table,
-            src,
-            id,
-            r.pid,
-            kill,
-            born_by_ns,
-            &mut ahead_boot,
-        ) {
+        match action::freeze_with(k, &self.table, src, id, on, kill, &mut ahead_boot) {
             Ok(q) => (
                 if kill {
                     Outcome::Killed
@@ -2845,9 +2844,10 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
 
     #[test]
     fn every_guard_reason_has_a_message() {
-        for v in 1..=18u8 {
+        for v in 1..=19u8 {
             assert!(!guard_message(GuardReason::from_u8(v).unwrap()).is_empty());
         }
+        assert!(guard_message(GuardReason::Quarantine).starts_with("refused: "));
         assert!(guard_message(GuardReason::CgroupV1Mount).starts_with("refused: "));
         // A refusal says so; what could not be refused does not.
         assert!(guard_message(GuardReason::Sched).starts_with("refused: "));
@@ -3462,6 +3462,7 @@ match = { dest = ["10.0.2.99/32"], port = [9] }
             parent: 200,
             child: 300,
             ts_ns: c.hdr.ts_ns + 1,
+            cgroup_id: 0,
         }];
         d.on_record_with(&crate::Record::Commit(c), k.as_mut(), &mut || {
             queued.clone()
@@ -3478,6 +3479,21 @@ match = { dest = ["10.0.2.99/32"], port = [9] }
         let q = d.quarantines.get(&hit.id).expect("registered");
         assert_eq!(q.pids, vec![300]);
         assert!(k.frozen.contains(&q.cgroup));
+    }
+
+    /// Nothing of the tree is there to be looked up: the record says where it was.
+    #[test]
+    fn a_freeze_holds_the_cgroup_the_record_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(dir.path());
+        k.pid_cgroups.clear();
+        k.cgroups.insert("/where/it/was".to_string(), 78);
+        let mut c = commit_event(200);
+        c.hdr.cgroup_id = 78;
+        d.on_commit(&c, k.as_mut());
+        let held = "cgroup_freeze /where/it/was on".to_string();
+        assert!(k.calls.contains(&held), "{:?}", k.calls);
+        assert_eq!(newest(&d, "reverse-shell").outcome, "failed", "all gone");
     }
 
     /// Code scanning alert #96: journald's pid is never acted on while the

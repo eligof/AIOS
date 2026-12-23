@@ -176,6 +176,7 @@ fn fork_of(ev: &sentinel_common::wire::RawEvent) -> Option<action::Fork> {
         parent: ev.hdr.pid,
         child: p.child_pid,
         ts_ns: ev.hdr.ts_ns,
+        cgroup_id: ev.hdr.cgroup_id,
     })
 }
 
@@ -503,6 +504,7 @@ mod tests {
         let mut e = event_at(ts_ns);
         e.hdr.kind = sentinel_common::event::EventKind::Fork as u8;
         e.hdr.pid = parent;
+        e.hdr.cgroup_id = 77;
         e.payload = sentinel_common::wire::EventPayload {
             proc_: sentinel_common::wire::ProcPayload {
                 child_pid: child,
@@ -567,12 +569,14 @@ mod tests {
                 action::Fork {
                     parent: 200,
                     child: 300,
-                    ts_ns: 2
+                    ts_ns: 2,
+                    cgroup_id: 77
                 },
                 action::Fork {
                     parent: 300,
                     child: 301,
-                    ts_ns: 5
+                    ts_ns: 5,
+                    cgroup_id: 77
                 },
             ]
         );

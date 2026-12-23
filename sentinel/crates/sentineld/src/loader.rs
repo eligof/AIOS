@@ -337,6 +337,93 @@ fn cgroup_path(rel: &str) -> String {
     path
 }
 
+/// The innermost cgroup on the way from `root` to `path`, both included, that
+/// nobody but the user `owner` can thaw or move a process out of
+/// ([`whole_user`]). Whoever may write a cgroup's `cgroup.procs` may move what
+/// is anywhere below it. `None` when one on the way is gone: what is above it
+/// holds nothing of `path`.
+fn owned_alone(root: &str, path: &str, owner: u32) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let look = |cgroup: &str, file: &str| {
+        let m = std::fs::symlink_metadata(cgroup_file(cgroup, file)).ok()?;
+        Some(m.uid() == owner && m.mode() & 0o022 == 0)
+    };
+    let mut at = root.to_string();
+    let below = path.strip_prefix(root).unwrap_or("");
+    for name in below.split('/').filter(|n| !n.is_empty()) {
+        let next = format!("{at}/{name}");
+        if !(look(&at, "cgroup.procs")?
+            && look(&at, "cgroup.threads")?
+            && look(&next, "cgroup.freeze")?)
+        {
+            break;
+        }
+        at = next;
+    }
+    Some(whole_user(root, &at).to_string())
+}
+
+/// `cgroup`, or the slice of its user when it is in one. PID 1 moves a user's
+/// processes for them (`AttachProcessesToUnit`), from one of their login
+/// sessions to what their service manager runs, say.
+fn whole_user<'a>(root: &str, cgroup: &'a str) -> &'a str {
+    let slices = format!("{root}/user.slice/");
+    let Some(rest) = cgroup.strip_prefix(&slices) else {
+        return cgroup;
+    };
+    let slice = rest.split('/').next().unwrap_or("");
+    if slice.starts_with("user-") {
+        &cgroup[..slices.len() + slice.len()]
+    } else {
+        cgroup
+    }
+}
+
+/// Note on the quarantine `q`, as `name`, what is held.
+fn note_held(q: &str, name: &std::ffi::CStr, held: &[String]) -> std::io::Result<()> {
+    let note = match held {
+        [] => Vec::new(),
+        held => serde_json::to_vec(held)?,
+    };
+    sentinel_sys::xattr::set(&names::path_of(q), name, &note)
+}
+
+/// Thaw what an instance that died in the middle of a freeze held: most of the
+/// time all of a user's programs. Before anything that can fail: a daemon that
+/// cannot start must not leave them so.
+pub fn let_go_of_held() {
+    let_go_below(crate::action::QUARANTINE_SLICE, HELD);
+}
+
+fn let_go_below(slice: &str, name: &std::ffi::CStr) {
+    // None yet, most of the time.
+    for q in child_dirs(Path::new(slice)).unwrap_or_default() {
+        let q = format!("{slice}/{q}");
+        let noted = sentinel_sys::xattr::get(&names::path_of(&q), name).unwrap_or_default();
+        if noted.is_empty() {
+            continue;
+        }
+        let mut held: Vec<String> = serde_json::from_slice(&noted).unwrap_or_default();
+        held.retain(
+            |cg| match std::fs::write(cgroup_file(cg, "cgroup.freeze"), "0") {
+                Ok(()) => {
+                    eprintln!("sentineld: let go of {cg:?}, which {q} held");
+                    false
+                }
+                // Nothing is left to thaw.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => {
+                    eprintln!("sentineld: {cg:?}, which {q} held, stays frozen: {e}");
+                    true
+                }
+            },
+        );
+        if let Err(e) = note_held(&q, name, &held) {
+            eprintln!("sentineld: {q}: {e}");
+        }
+    }
+}
+
 /// The daemon's own cgroup v2 path, from its `/proc/self/cgroup` body;
 /// `None` in the root cgroup, which the cgroup guard does not mark (S5
 /// §1.5): it has no `cgroup.kill` or `cgroup.freeze`, and every service
@@ -389,6 +476,10 @@ pub fn parse_procs(body: &str) -> Vec<u32> {
 
 /// The cgroup2 mount the cgroup guard marks under (S5 §1.5).
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+
+/// What a freeze holds while it takes its tree, noted on its quarantine: a
+/// JSON list of cgroups.
+const HELD: &std::ffi::CStr = c"trusted.aios-sentinel.held";
 
 fn ke<T>(msg: impl Into<String>) -> Result<T, KernelError> {
     Err(KernelError(msg.into()))
@@ -3113,9 +3204,12 @@ impl Kernel for RealKernel {
         std::fs::remove_dir(path).map_err(|e| KernelError(format!("cgroup_remove {path}: {e}")))
     }
 
-    fn cgroup_attach(&mut self, path: &str, pid: u32) -> Result<(), KernelError> {
-        std::fs::write(cgroup_file(path, "cgroup.procs"), pid.to_string())
-            .map_err(|e| KernelError(format!("cgroup_attach {path} {pid}: {e}")))
+    fn cgroup_attach(&mut self, path: &str, pid: u32) -> Result<bool, KernelError> {
+        match std::fs::write(cgroup_file(path, "cgroup.procs"), pid.to_string()) {
+            Ok(()) => Ok(true),
+            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => Ok(false),
+            Err(e) => Err(KernelError(format!("cgroup_attach {path} {pid}: {e}"))),
+        }
     }
 
     fn cgroup_return(&mut self, from: &str, to: &str, pid: u32) -> Result<Returned, KernelError> {
@@ -3181,6 +3275,21 @@ impl Kernel for RealKernel {
         let body = names::read(format!("/proc/{pid}/cgroup"))
             .map_err(|e| KernelError(format!("cgroup_of {pid}: {e}")))?;
         Ok(cgroup_path(&cgroup_rel(&body)))
+    }
+
+    fn cgroup_by_id(&self, id: u64) -> Option<String> {
+        use sentinel_sys::fileid::{open_cgroup, path_above};
+        let dir = open_cgroup(Path::new(CGROUP_ROOT), id).ok()?;
+        let path = path_above(dir).ok()?;
+        Some(names::text_of(path.as_os_str().as_encoded_bytes()))
+    }
+
+    fn cgroup_of_root(&self, path: &str) -> Option<String> {
+        owned_alone(CGROUP_ROOT, path, 0)
+    }
+
+    fn cgroup_note_held(&mut self, q: &str, held: &[String]) -> Result<(), KernelError> {
+        note_held(q, HELD, held).map_err(|e| KernelError(format!("cgroup_note_held {q}: {e}")))
     }
 
     fn cgroup_children(&self, path: &str) -> Result<Vec<String>, KernelError> {
@@ -4029,6 +4138,137 @@ mod tests {
         let odd = names::text_of(format!("/{}", vec!["n".repeat(255); 15].join("/")).as_bytes());
         let odd = names::text_of(&[odd.as_bytes(), b"/", &[0xff; 200]].concat());
         assert_eq!(cgroup_path(&odd), format!("{CGROUP_ROOT}{odd}"));
+    }
+
+    /// What systemd gives a user: the directory and the files to move processes with, not the
+    /// one to freeze with. What the user makes below it is all theirs.
+    #[test]
+    fn a_users_cgroups_are_held_by_the_one_around_them_that_is_not_theirs() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let me = dir.path().metadata().unwrap().uid();
+        // Mode 0664 stands for a file that somebody else may write too.
+        let make = |path: &str, theirs: &[&str]| {
+            std::fs::create_dir_all(format!("{root}{path}")).unwrap();
+            for file in ["cgroup.procs", "cgroup.threads", "cgroup.freeze"] {
+                let at = format!("{root}{path}/{file}");
+                std::fs::write(&at, "").unwrap();
+                let mode = if theirs.contains(&file) { 0o664 } else { 0o644 };
+                std::fs::set_permissions(&at, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+        };
+        make("", &[]);
+        make("/system.slice", &[]);
+        make("/system.slice/a.service", &[]);
+        make("/user.slice", &[]);
+        make("/user.slice/x.slice", &[]);
+        make("/user.slice/x.slice/a", &[]);
+        make("/user.slice/user-1.slice", &[]);
+        make("/user.slice/user-1.slice/session-2.scope", &[]);
+        make("/system.slice/user-1.slice", &[]);
+        make("/system.slice/user-1.slice/a", &[]);
+        make(
+            "/user.slice/user@1.service",
+            &["cgroup.procs", "cgroup.threads"],
+        );
+        let all = ["cgroup.procs", "cgroup.threads", "cgroup.freeze"];
+        make("/user.slice/user@1.service/init.scope", &all);
+        make("/user.slice/user@1.service/app.slice", &all);
+        make("/user.slice/user@1.service/app.slice/x\r", &all);
+        // Made by root in there: its processes can be moved all the same.
+        make("/user.slice/user@1.service/roots", &[]);
+        for one in ["cgroup.procs", "cgroup.threads"] {
+            make(&format!("/{one}s"), &[one]);
+            make(&format!("/{one}s/a"), &[]);
+        }
+        make("/theirs", &all);
+        for (path, held) in [
+            ("/system.slice/a.service", "/system.slice/a.service"),
+            // PID 1 moves processes from one session of a user's to another.
+            (
+                "/user.slice/user-1.slice/session-2.scope",
+                "/user.slice/user-1.slice",
+            ),
+            ("/user.slice/user-1.slice", "/user.slice/user-1.slice"),
+            ("/user.slice/x.slice/a", "/user.slice/x.slice/a"),
+            (
+                "/system.slice/user-1.slice/a",
+                "/system.slice/user-1.slice/a",
+            ),
+            ("/user.slice/user@1.service", "/user.slice/user@1.service"),
+            (
+                "/user.slice/user@1.service/init.scope",
+                "/user.slice/user@1.service",
+            ),
+            (
+                "/user.slice/user@1.service/app.slice/x\r",
+                "/user.slice/user@1.service",
+            ),
+            (
+                "/user.slice/user@1.service/roots",
+                "/user.slice/user@1.service",
+            ),
+            ("/cgroup.procss/a", "/cgroup.procss"),
+            ("/cgroup.threadss/a", "/cgroup.threadss"),
+            ("/theirs", ""),
+            // Whatever is below, or was: it is theirs.
+            (
+                "/user.slice/user@1.service/gone",
+                "/user.slice/user@1.service",
+            ),
+            ("", ""),
+        ] {
+            let got = owned_alone(root, &format!("{root}{path}"), me);
+            assert_eq!(got, Some(format!("{root}{held}")), "{path}");
+        }
+        // Gone since: what is above it is everybody's.
+        for gone in ["/system.slice/gone.service", "/gone.slice/x"] {
+            assert_eq!(owned_alone(root, &format!("{root}{gone}"), me), None);
+        }
+        // Another's are not mine.
+        let a = format!("{root}/system.slice/a.service");
+        assert_eq!(owned_alone(root, &a, me + 1).as_deref(), Some(root));
+        assert_eq!(owned_alone(root, "/elsewhere", me).as_deref(), Some(root));
+    }
+
+    /// The daemon died with all of a user's programs standing still. The next one lets go of
+    /// them first of all, and of what it could not thaw at its next start.
+    #[test]
+    fn what_a_daemon_held_when_it_died_is_let_go_of() {
+        let note = c"user.aios-sentinel.held";
+        // Where user attributes are kept: a tmpfs has them since Linux 6.6.
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let root = dir.path().to_str().unwrap();
+        let cgroup = |name: &str| {
+            let cgroup = format!("{root}/{name}");
+            std::fs::create_dir_all(&cgroup).unwrap();
+            std::fs::write(format!("{cgroup}/cgroup.freeze"), "1").unwrap();
+            cgroup
+        };
+        let frozen = |cgroup: &str| {
+            std::fs::read_to_string(format!("{cgroup}/cgroup.freeze")).unwrap() == "1"
+        };
+        let (user, stuck) = (cgroup("user.slice"), format!("{root}/stuck"));
+        std::fs::create_dir_all(format!("{stuck}/cgroup.freeze")).unwrap();
+        let slice = format!("{root}/quarantines");
+        let (q, other) = (cgroup("quarantines/q-A"), cgroup("quarantines/q-B"));
+        let held = [user.clone(), format!("{root}/gone"), stuck.clone()];
+        note_held(&q, note, &held).unwrap();
+        let_go_below(&slice, note);
+        assert!(!frozen(&user));
+        assert!(frozen(&q) && frozen(&other), "a quarantine stays");
+        let left = sentinel_sys::xattr::get(Path::new(&q), note).unwrap();
+        let left: Vec<String> = serde_json::from_slice(&left).unwrap();
+        assert_eq!(left, [stuck.as_str()], "to be tried again");
+        // Thawed once, and not again when somebody else freezes it.
+        std::fs::write(format!("{user}/cgroup.freeze"), "1").unwrap();
+        std::fs::remove_dir(format!("{stuck}/cgroup.freeze")).unwrap();
+        let_go_below(&slice, note);
+        assert!(frozen(&user));
+        assert_eq!(sentinel_sys::xattr::get(Path::new(&q), note).unwrap(), b"");
+        // A first start has no quarantines.
+        let_go_below("/nonexistent", note);
     }
 
     /// An error is not an answer: with a mount whose name was no text, every rule on /dev/shm

@@ -271,6 +271,50 @@ struct Handle {
     f: [u8; libc::MAX_HANDLE_SZ as usize],
 }
 
+/// The cgroup with this `id`, its inode, below `root`, where cgroup2 is
+/// mounted. An error when it is gone.
+pub fn open_cgroup(root: &Path, id: u64) -> io::Result<OwnedFd> {
+    /// `FILEID_KERNFS` of `linux/exportfs.h`: the handle is the id.
+    const KERNFS: libc::c_int = 0xfe;
+    // Not `O_PATH`: `open_by_handle_at` refuses that (`EBADF`).
+    let m = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(root)?;
+    let mut h = Handle {
+        bytes: 8,
+        kind: KERNFS,
+        f: [0; libc::MAX_HANDLE_SZ as usize],
+    };
+    h.f[..8].copy_from_slice(&id.to_ne_bytes());
+    let hp = &mut h as *mut Handle as *mut libc::file_handle;
+    // SAFETY: `h` holds a handle of `bytes` bytes; `m` is a live fd.
+    fd_of(unsafe { libc::open_by_handle_at(m.as_raw_fd(), hp, libc::O_PATH | libc::O_CLOEXEC) })
+}
+
+/// The path of the directory `dir`, or of the nearest one above it that has
+/// any: the kernel tells none that is longer than a page.
+pub fn path_above(mut dir: OwnedFd) -> io::Result<std::path::PathBuf> {
+    loop {
+        match std::fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd())) {
+            Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => {}
+            r => return r,
+        }
+        let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
+        // SAFETY: a live fd and a C string.
+        dir = fd_of(unsafe { libc::openat(dir.as_raw_fd(), c"..".as_ptr(), flags) })?;
+    }
+}
+
+/// The fd a system call returned, or its error.
+fn fd_of(raw: libc::c_int) -> io::Result<OwnedFd> {
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a fresh fd nothing else owns.
+    Ok(unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw) })
+}
+
 /// The name, in this process's mount namespace, of the file `fd` refers
 /// to, whichever mount `fd` reached it through (code scanning alert #87: in
 /// a mount namespace of its own, a bind mount gives a file any name, and

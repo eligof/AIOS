@@ -22,6 +22,19 @@ pub struct Fork {
     /// When it happened, in ns: the kernel's `CLOCK_MONOTONIC` stamp as the
     /// ring carries it; [`freeze_with`] takes it on `CLOCK_BOOTTIME`.
     pub ts_ns: u64,
+    /// Where it happened: the parent's cgroup, by its id.
+    pub cgroup_id: u64,
+}
+
+/// What a freeze is about.
+#[derive(Debug, Clone, Copy)]
+pub struct Trigger {
+    pub pid: u32,
+    /// When the triggering event happened, in `CLOCK_BOOTTIME` ns: every
+    /// process the table holds for the tree had started by then.
+    pub born_by_ns: u64,
+    /// The cgroup it happened in, by its id; 0 for none known.
+    pub cgroup_id: u64,
 }
 
 /// One quarantine. Serialised, it is its record in the run directory
@@ -95,6 +108,8 @@ struct Partial {
     cgroup: String,
     cgroup_id: u64,
     moved: Vec<u32>,
+    /// What is in the quarantine once the tree is taken.
+    inside: Vec<u32>,
     in_cgroup: HashSet<u32>,
     original: HashMap<u32, String>,
     froze: bool,
@@ -110,8 +125,8 @@ impl Partial {
     /// cgroup that nothing holds a record of either, because the caller is
     /// about to drop this state and no `release` could ever reach it.
     ///
-    /// Every process goes back before the quarantine thaws, and the origins
-    /// thaw last, so nothing of the tree runs in the quarantine, unmapped.
+    /// Every process goes back before the quarantine thaws, and what is held
+    /// thaws after it, so nothing of the tree runs in the quarantine, unmapped.
     ///
     /// Best effort by design: an error here cannot be surfaced without losing
     /// the original one, which is the error worth reporting.
@@ -127,21 +142,30 @@ impl Partial {
         if self.froze {
             let _ = k.cgroup_freeze(&self.cgroup, false);
         }
-        let _ = k.cgroup_remove(&self.cgroup);
-        self.thaw_origins(k);
+        self.let_go(k);
+        // With the note of what stays frozen on it, the next start needs it.
+        if self.held.is_empty() {
+            let _ = k.cgroup_remove(&self.cgroup);
+        }
     }
 
-    /// Thaw the origins this freeze froze, the last first. One that will not
-    /// thaw is tried again, then reported: every process left in it stays
-    /// frozen until someone thaws it.
-    fn thaw_origins(&mut self, k: &mut dyn Kernel) {
-        while let Some(cg) = self.held.pop() {
-            if k.cgroup_freeze(&cg, false).is_err() {
-                if let Err(e) = k.cgroup_freeze(&cg, false) {
-                    eprintln!("sentineld: {cg} stays frozen after a freeze held it: {e}");
-                }
-            }
+    /// Thaw what this freeze held, the last first. One that will not thaw is
+    /// tried again, then reported, and stays noted for the next start: every
+    /// process left in it stays frozen until then.
+    fn let_go(&mut self, k: &mut dyn Kernel) {
+        if self.held.is_empty() {
+            return;
         }
+        self.held.reverse();
+        self.held.retain(|cg| {
+            let thaw = |k: &mut dyn Kernel| k.cgroup_freeze(cg, false);
+            let Err(e) = thaw(k).or_else(|_| thaw(k)) else {
+                return false;
+            };
+            eprintln!("sentineld: {cg:?} stays frozen after a freeze held it: {e}");
+            true
+        });
+        let _ = k.cgroup_note_held(&self.cgroup, &self.held);
     }
 }
 
@@ -152,9 +176,6 @@ impl Partial {
 /// `src` is read for the rescan: a process that forked while its siblings were
 /// being moved is in `/proc` but not in `table`, which is a snapshot taken
 /// before the move began.
-///
-/// `born_by_ns` is when the triggering event happened, in `CLOCK_BOOTTIME`
-/// ns: every process the table holds for the tree had started by then.
 pub fn freeze(
     k: &mut dyn Kernel,
     table: &Table,
@@ -164,16 +185,12 @@ pub fn freeze(
     kill: bool,
     born_by_ns: u64,
 ) -> Result<Quarantine, KernelError> {
-    freeze_with(
-        k,
-        table,
-        src,
-        alert_id,
-        root_pid,
-        kill,
+    let on = Trigger {
+        pid: root_pid,
         born_by_ns,
-        &mut Vec::new,
-    )
+        cgroup_id: 0,
+    };
+    freeze_with(k, table, src, alert_id, on, kill, &mut Vec::new)
 }
 
 /// [`freeze`], knowing what the table does not yet (code scanning alert
@@ -189,19 +206,23 @@ pub fn freeze(
 /// are frozen. Nothing there can fork or exit after that, and every fork
 /// made before it is in the ring, so the look ahead that follows sees the
 /// whole tree. The quarantine is frozen before anything is moved in, so a
-/// process moved there stays frozen; the origins thaw once the quarantine
-/// holds the tree. An origin is never a quarantine, a service manager's
-/// `init.scope`, the cgroup root or the daemon's own cgroup (or one above
-/// it), and one someone else froze is left as it was.
-#[allow(clippy::too_many_arguments)]
+/// process moved there stays frozen; what is held thaws once the quarantine
+/// has the tree.
+///
+/// A user may thaw the cgroups below their own, and move processes from one
+/// to the next, or have PID 1 move them. So what is held for an origin is the
+/// innermost cgroup around it that only root can let go of: for a program of
+/// a user's session, all of that user's, for that moment. A process may be gone before its cgroup is
+/// looked up, so the ids the events carry count too. What is held is never a
+/// quarantine, the cgroup root, PID 1's or the daemon's own cgroup, or one
+/// above those, and what someone else froze is left as it was.
 pub fn freeze_with(
     k: &mut dyn Kernel,
     table: &Table,
     src: &dyn ProcSource,
     alert_id: &str,
-    root_pid: u32,
+    on: Trigger,
     kill: bool,
-    born_by_ns: u64,
     ahead: &mut dyn FnMut() -> Vec<Fork>,
 ) -> Result<Quarantine, KernelError> {
     let cgroup = format!("{QUARANTINE_SLICE}/q-{alert_id}");
@@ -210,6 +231,7 @@ pub fn freeze_with(
         cgroup,
         cgroup_id,
         moved: Vec::new(),
+        inside: Vec::new(),
         in_cgroup: HashSet::new(),
         original: HashMap::new(),
         froze: false,
@@ -218,18 +240,17 @@ pub fn freeze_with(
     };
 
     let tree = Tree {
-        known: table.descendants(root_pid),
-        root_pid,
-        born_by_ns,
+        known: table.descendants(on.pid),
+        on,
     };
     match take_tree(k, &tree, src, kill, ahead, &mut st) {
         Ok(()) => Ok(Quarantine {
             alert_id: alert_id.to_string(),
             cgroup: st.cgroup,
             cgroup_id: st.cgroup_id,
-            pids: st.moved,
+            pids: st.inside,
             original: st.original,
-            root_pid,
+            root_pid: on.pid,
             killed: kill,
             frozen_at_ns: 0,
             deadline_ns: None,
@@ -243,11 +264,10 @@ pub fn freeze_with(
 
 /// The tree a freeze takes, as the table knows it.
 struct Tree {
-    /// `root_pid` and its live descendants, as of the triggering event.
+    /// The process of the triggering event and its live descendants, as of
+    /// that event.
     known: Vec<u32>,
-    root_pid: u32,
-    /// When the triggering event happened, `CLOCK_BOOTTIME` ns.
-    born_by_ns: u64,
+    on: Trigger,
 }
 
 impl Tree {
@@ -255,28 +275,35 @@ impl Tree {
     /// add in order, each with the latest start its process may have: the
     /// triggering event for the table's, its own fork for a queued child.
     /// A pid the queue shows given to a child of a process outside the tree
-    /// is the tree's no longer: its old process exited.
-    fn with(&self, forks: &[Fork]) -> Vec<(u32, u64)> {
-        let mut born: HashMap<u32, u64> =
-            self.known.iter().map(|&p| (p, self.born_by_ns)).collect();
+    /// is the tree's no longer: its old process exited. With them, the ids of
+    /// the cgroups the events of the tree happened in.
+    fn with(&self, forks: &[Fork]) -> (Vec<(u32, u64)>, HashSet<u64>) {
+        let mut born: HashMap<u32, u64> = self
+            .known
+            .iter()
+            .map(|&p| (p, self.on.born_by_ns))
+            .collect();
         let mut order = self.known.clone();
         let mut parents: HashSet<u32> = self.known.iter().copied().collect();
-        parents.insert(self.root_pid);
+        parents.insert(self.on.pid);
+        let mut cgroups = HashSet::from([self.on.cgroup_id]);
         for f in forks.iter().filter(|f| f.child != f.parent) {
             if parents.contains(&f.parent) {
                 parents.insert(f.child);
                 born.insert(f.child, f.ts_ns);
                 order.push(f.child);
+                cgroups.insert(f.cgroup_id);
             } else if parents.remove(&f.child) {
                 born.remove(&f.child);
             }
         }
         let mut seen = HashSet::new();
-        order
+        let pids = order
             .into_iter()
             .filter(|p| seen.insert(*p))
             .filter_map(|p| born.get(&p).map(|b| (p, *b)))
-            .collect()
+            .collect();
+        (pids, cgroups)
     }
 }
 
@@ -292,39 +319,53 @@ fn still_theirs(src: &dyn ProcSource, tree: &[(u32, u64)]) -> Vec<u32> {
         .collect()
 }
 
-/// Whether a freeze may hold `cgroup`, an origin of the tree, while it
-/// takes the tree: never a quarantine, never a service manager's
-/// `init.scope`, never the root, never `own` (the daemon's) or one above it.
-fn may_hold(cgroup: &str, own: Option<&str>) -> bool {
+/// Whether a freeze may hold `cgroup` while it takes its tree: never a
+/// quarantine, never the root, never one of `spared` (PID 1's cgroup and the
+/// daemon's) or one above those.
+fn may_hold(cgroup: &str, spared: &[String]) -> bool {
     let c = cgroup.trim_end_matches('/');
     !(c.is_empty()
         || c == CGROUP_ROOT
         || c.starts_with(QUARANTINE_SLICE)
-        || c.rsplit('/').next() == Some("init.scope")
-        || own.is_some_and(|o| o == c || o.starts_with(&format!("{c}/"))))
+        || spared
+            .iter()
+            .any(|s| s == c || s.starts_with(&format!("{c}/"))))
 }
 
-/// Freeze the origins of `pids` not yet looked at, and wait for them to
-/// settle until `settle_by`. Whether it froze any.
-fn hold_origins(
+/// Freeze what holds the `origins`, but for what was looked at before, and
+/// wait for it to settle until `settle_by`. Whether it froze any.
+fn hold(
     k: &mut dyn Kernel,
     st: &mut Partial,
-    pids: &[u32],
+    origins: HashSet<String>,
     seen: &mut HashSet<String>,
-    own: Option<&str>,
+    spared: &[String],
     settle_by: std::time::Instant,
 ) -> bool {
     let mut froze = false;
-    for &pid in pids {
-        let Ok(cg) = k.cgroup_of(pid) else { continue };
-        if !seen.insert(cg.clone()) || !may_hold(&cg, own) {
+    for origin in origins {
+        let Some(mut cg) = k.cgroup_of_root(&origin) else {
+            continue;
+        };
+        if cg == CGROUP_ROOT {
+            // All of it is a user's: better than nothing.
+            cg = origin;
+        }
+        if !seen.insert(cg.clone()) || !may_hold(&cg, spared) {
             continue;
         }
         // Someone else's freeze (or an unreadable one) is left as it is.
-        if k.cgroup_frozen(&cg).unwrap_or(true) || k.cgroup_freeze(&cg, true).is_err() {
+        if k.cgroup_frozen(&cg).unwrap_or(true) {
             continue;
         }
         st.held.push(cg.clone());
+        if let Err(e) = k.cgroup_note_held(&st.cgroup, &st.held) {
+            eprintln!("sentineld: should this instance die now, {cg:?} stays frozen: {e}");
+        }
+        if k.cgroup_freeze(&cg, true).is_err() {
+            st.held.pop();
+            continue;
+        }
         froze = true;
         let left = settle_by.saturating_duration_since(std::time::Instant::now());
         k.cgroup_settle(&cg, left);
@@ -345,21 +386,37 @@ fn take_tree(
     // Hold the tree in its origins, looking at the queue again after each
     // round that froze one: a queued child may live in a cgroup the table's
     // processes do not.
-    let own = k.cgroup_of(std::process::id()).ok();
+    let spared: Vec<String> = [1, std::process::id()]
+        .iter()
+        .filter_map(|pid| k.cgroup_of(*pid).ok())
+        .collect();
     let settle_by = std::time::Instant::now() + ORIGIN_SETTLE;
     let mut seen = HashSet::new();
-    let mut pids = still_theirs(src, &tree.with(&ahead()));
+    let mut look = |k: &dyn Kernel| {
+        let (tree, cgroups) = tree.with(&ahead());
+        let pids = still_theirs(src, &tree);
+        let mut origins: HashSet<String> = cgroups
+            .iter()
+            .filter_map(|id| k.cgroup_by_id(*id))
+            .collect();
+        origins.extend(pids.iter().filter_map(|pid| k.cgroup_of(*pid).ok()));
+        (pids, origins)
+    };
+    let (mut pids, mut origins) = look(k);
     for _ in 0..ORIGIN_ROUNDS {
-        if !hold_origins(k, st, &pids, &mut seen, own.as_deref(), settle_by) {
+        if !hold(k, st, origins, &mut seen, &spared, settle_by) {
             break;
         }
-        pids = still_theirs(src, &tree.with(&ahead()));
+        (pids, origins) = look(k);
     }
 
     // Frozen first: a process moved into a frozen cgroup is frozen on the
-    // way in, so nothing of the tree runs again once it is taken.
+    // way in, so nothing of the tree runs again once it is taken. And mapped:
+    // from then on nobody else moves it out again, nor does it connect.
     k.cgroup_freeze(&st.cgroup, true)?;
     st.froze = true;
+    k.quarantine_add(st.cgroup_id)?;
+    st.mapped = true;
     for pid in pids {
         attach(k, st, pid)?;
     }
@@ -373,8 +430,7 @@ fn take_tree(
             if st.in_cgroup.contains(&pid) {
                 continue;
             }
-            let Some(p) = src.read(pid) else { continue };
-            if !st.in_cgroup.contains(&p.ppid) {
+            if !src.ppid(pid).is_some_and(|p| st.in_cgroup.contains(&p)) {
                 continue;
             }
             if attach(k, st, pid)? {
@@ -386,29 +442,27 @@ fn take_tree(
         }
     }
 
-    if st.moved.is_empty() {
+    // What it holds now, a child forked in it included, and not what was
+    // moved: a process that has ended moves nowhere, and may still have a
+    // number.
+    st.inside = match k.cgroup_procs(&st.cgroup) {
+        Ok(pids) => pids,
+        Err(_) => st.moved.clone(),
+    };
+    if st.inside.is_empty() {
         // A quarantine of nothing is no success; §6's failure path (a
         // critical alert naming the error) is the honest answer.
         return Err(KernelError(format!(
             "nothing to freeze: pid {} and its tree are already gone",
-            tree.root_pid
+            tree.on.pid
         )));
     }
 
-    // The quarantine holds the tree, frozen: the rest of its origins may run.
-    st.thaw_origins(k);
-    k.quarantine_add(st.cgroup_id)?;
-    st.mapped = true;
+    // The quarantine holds the tree, frozen: everything else may run again.
+    st.let_go(k);
     // New connections are already denied by the LSM hooks; this closes the
-    // ones that were open before (spec §17.2) -- every process the
-    // quarantine holds, a child forked in it included.
-    let mut holds = st.moved.clone();
-    for pid in k.cgroup_procs(&st.cgroup).unwrap_or_default() {
-        if !holds.contains(&pid) {
-            holds.push(pid);
-        }
-    }
-    k.destroy_sockets(&holds)?;
+    // ones that were open before (spec §17.2).
+    k.destroy_sockets(&st.inside)?;
 
     if kill {
         k.cgroup_kill(&st.cgroup)?;
@@ -426,7 +480,11 @@ fn attach(k: &mut dyn Kernel, st: &mut Partial, pid: u32) -> Result<bool, Kernel
     let Ok(from) = k.cgroup_of(pid) else {
         return Ok(false);
     };
-    k.cgroup_attach(&st.cgroup, pid)?;
+    // Its end is no failure either. A program can time one, by an alarm in
+    // each of a thousand children, and had the whole freeze undone.
+    if !k.cgroup_attach(&st.cgroup, pid)? {
+        return Ok(false);
+    }
     st.original.insert(pid, from);
     st.moved.push(pid);
     st.in_cgroup.insert(pid);
@@ -591,9 +649,10 @@ mod tests {
         pids.sort_unstable();
         assert_eq!(pids, vec![200, 201]);
 
-        // The order is the guarantee: freeze, attach, quarantine, destroy. A
+        // The order is the guarantee: freeze, quarantine, attach, destroy. A
         // process moved into a frozen cgroup is frozen on the way in, so none
-        // of the tree runs again once it is taken.
+        // of the tree runs again once it is taken, and nobody else moves it
+        // out of a cgroup that is in the map.
         let ops = ops(&k);
         let freeze_at = at(&k, &format!("cgroup_freeze {} on", q.cgroup));
         let quarantine_at = ops.iter().position(|o| *o == "quarantine_add").unwrap();
@@ -605,13 +664,10 @@ mod tests {
             "the quarantine is frozen before anything is moved in"
         );
         assert!(
-            last_attach < quarantine_at,
-            "every pid is in before the quarantine map"
+            quarantine_at < first_attach,
+            "in the quarantine map before any pid is in"
         );
-        assert!(
-            quarantine_at < destroy_at,
-            "map entry before destroying sockets"
-        );
+        assert!(last_attach < destroy_at, "every socket of every pid");
         assert!(k.frozen.contains(&q.cgroup));
         assert!(k.quarantined.contains(&q.cgroup_id));
     }
@@ -692,9 +748,8 @@ mod tests {
     fn a_failed_freeze_puts_every_process_back_and_drops_the_cgroup() {
         let (t, mut k, src) = setup();
         let cgroup = "/sys/fs/cgroup/aios-sentinel.slice/q-A3b";
-        // The fake numbers its first cgroup 1001; the map entry comes once
-        // every process is in.
-        k.fail_on.insert("quarantine_add 1001".to_string());
+        // The sockets go once every process is in.
+        k.fail_all_prefixed = Some("destroy_sockets".to_string());
         freeze(&mut k, &t, &src, "A3b", 200, false, u64::MAX).unwrap_err();
         // Spec §6: the process is then neither frozen nor killed -- and not
         // left sitting in a cgroup nothing holds a record of either.
@@ -708,6 +763,7 @@ mod tests {
         }
         assert!(k.calls.contains(&format!("cgroup_remove {cgroup}")));
         assert!(k.frozen.is_empty());
+        assert!(k.quarantined.is_empty());
         assert!(!k.cgroups.contains_key(cgroup), "the cgroup was removed");
     }
 
@@ -748,10 +804,11 @@ mod tests {
             vec![200, 201, 202, 203],
             "the rescan must run until a round adds nothing"
         );
-        let last_attach = ops(&k).iter().rposition(|o| *o == "cgroup_attach").unwrap();
+        let ops = ops(&k);
+        let last_attach = ops.iter().rposition(|o| *o == "cgroup_attach").unwrap();
         assert!(
-            last_attach < at(&k, &format!("quarantine_add {}", q.cgroup_id)),
-            "the late children are in before the map entry"
+            last_attach < ops.iter().position(|o| *o == "destroy_sockets").unwrap(),
+            "the late children are in before the sockets go"
         );
     }
 
@@ -774,6 +831,16 @@ mod tests {
             parent,
             child,
             ts_ns,
+            cgroup_id: 0,
+        }
+    }
+
+    /// A freeze of 200, which something at 6 µs is about.
+    fn on_200() -> Trigger {
+        Trigger {
+            pid: 200,
+            born_by_ns: 6_000,
+            cgroup_id: 0,
         }
     }
 
@@ -785,7 +852,7 @@ mod tests {
     fn a_child_orphaned_before_the_freeze_is_taken_from_its_queued_fork() {
         let (t, mut k, src) = orphaned();
         let queued = vec![fork(200, 300, 7_000)];
-        let q = freeze_with(&mut k, &t, &src, "F1", 200, false, 6_000, &mut || {
+        let q = freeze_with(&mut k, &t, &src, "F1", on_200(), false, &mut || {
             queued.clone()
         })
         .expect("the orphan is there to take");
@@ -803,7 +870,7 @@ mod tests {
     fn the_tree_is_held_in_its_origin_while_it_is_taken() {
         let (t, mut k, src) = orphaned();
         let queued = vec![fork(200, 300, 7_000)];
-        let q = freeze_with(&mut k, &t, &src, "F2", 200, false, 6_000, &mut || {
+        let q = freeze_with(&mut k, &t, &src, "F2", on_200(), false, &mut || {
             queued.clone()
         })
         .unwrap();
@@ -829,7 +896,7 @@ mod tests {
         src.add(p(301, 1));
         k.pid_cgroups.insert(301, ORIGIN.to_string());
         let looks = std::cell::Cell::new(0);
-        let q = freeze_with(&mut k, &t, &src, "F3", 200, false, 6_000, &mut || {
+        let q = freeze_with(&mut k, &t, &src, "F3", on_200(), false, &mut || {
             looks.set(looks.get() + 1);
             if looks.get() == 1 {
                 vec![fork(200, 300, 7_000)]
@@ -852,7 +919,7 @@ mod tests {
         // 201 exited; its pid went to a new child of pid 1.
         src.add(p(201, 1));
         let queued = vec![fork(1, 201, 7_000)];
-        let q = freeze_with(&mut k, &t, &src, "F4", 200, false, 6_000, &mut || {
+        let q = freeze_with(&mut k, &t, &src, "F4", on_200(), false, &mut || {
             queued.clone()
         })
         .unwrap();
@@ -866,7 +933,7 @@ mod tests {
         let (t, mut k, mut src) = orphaned();
         src.starts.insert(300, 9_000);
         let queued = vec![fork(200, 300, 7_000)];
-        let q = freeze_with(&mut k, &t, &src, "F5", 200, false, 6_000, &mut || {
+        let q = freeze_with(&mut k, &t, &src, "F5", on_200(), false, &mut || {
             queued.clone()
         })
         .unwrap();
@@ -890,24 +957,22 @@ mod tests {
         assert!(k.frozen.contains(ORIGIN));
     }
 
-    /// The freeze never holds a quarantine, a service manager (`init.scope`),
-    /// the cgroup root, or the cgroup the daemon itself runs in.
+    /// The freeze never holds a quarantine, the cgroup root, PID 1's cgroup, or the one the
+    /// daemon itself runs in, nor one above it.
     #[test]
-    fn no_quarantine_manager_root_or_own_cgroup_is_held() {
+    fn no_quarantine_root_pid_1s_or_own_cgroup_is_held() {
         let (t, mut k, src) = setup();
         let own = "/sys/fs/cgroup/system.slice/aios-sentinel.service";
         let other_q = format!("{QUARANTINE_SLICE}/q-OTHER");
         k.pid_cgroups.insert(std::process::id(), own.to_string());
         let mut src = src;
+        let pid_1s = "/sys/fs/cgroup/init.scope";
+        k.pid_cgroups.insert(1, pid_1s.to_string());
         for (pid, cg) in [
             (210u32, own.to_string()),
             (211, other_q.clone()),
-            (212, "/sys/fs/cgroup/init.scope".to_string()),
-            (
-                213,
-                "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/init.scope"
-                    .to_string(),
-            ),
+            (212, pid_1s.to_string()),
+            (213, "/sys/fs/cgroup/system.slice".to_string()),
             (214, "/sys/fs/cgroup".to_string()),
         ] {
             src.add(p(pid, 200));
@@ -942,10 +1007,180 @@ mod tests {
             .insert(format!("cgroup_attach {QUARANTINE_SLICE}/q-F8 201"));
         freeze(&mut k, &t, &src, "F8", 200, false, u64::MAX).unwrap_err();
         assert!(k.frozen.is_empty(), "{:?}", k.calls);
+        let thawed = at(&k, &format!("cgroup_freeze {ORIGIN} off"));
+        assert!(at(&k, &format!("cgroup_freeze {QUARANTINE_SLICE}/q-F8 off")) < thawed);
+        assert!(thawed < at(&k, &format!("cgroup_remove {QUARANTINE_SLICE}/q-F8")));
+    }
+
+    /// A desktop's cgroups are its user's: another program of theirs thaws one the moment it is
+    /// frozen, moves the tree to the next, or calls one `init.scope`, which was never held. So
+    /// what is held is around all of them.
+    #[test]
+    fn what_a_user_could_thaw_is_held_from_above() {
+        const USERS: &str = "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service";
+        let (mut t, mut k, mut src) = setup();
+        for (pid, cg) in [(200u32, "app.slice/x"), (201, "init.scope"), (202, "y")] {
+            let cg = format!("{USERS}/{cg}");
+            k.users.insert(cg.clone(), USERS.to_string());
+            k.pid_cgroups.insert(pid, cg);
+        }
+        t.insert(p(202, 200));
+        src.add(p(202, 200));
+        // A manager of its own is spared, a user's is not PID 1's.
+        let q = freeze(&mut k, &t, &src, "F9", 200, false, u64::MAX).unwrap();
+        let froze: Vec<&String> = k
+            .calls
+            .iter()
+            .filter(|c| c.starts_with("cgroup_freeze"))
+            .collect();
         assert_eq!(
-            k.calls.last().map(String::as_str),
-            Some(format!("cgroup_freeze {ORIGIN} off").as_str())
+            froze,
+            vec![
+                &format!("cgroup_freeze {USERS} on"),
+                &format!("cgroup_freeze {} on", q.cgroup),
+                &format!("cgroup_freeze {USERS} off"),
+            ]
         );
+        // They go back to where each of them was.
+        assert_eq!(q.original[&201], format!("{USERS}/init.scope"));
+    }
+
+    /// All of it a user's, up to the root: what can be frozen is.
+    #[test]
+    fn without_a_cgroup_of_roots_the_origin_itself_is_held() {
+        let (t, mut k, src) = setup();
+        k.users.insert(ORIGIN.to_string(), CGROUP_ROOT.to_string());
+        freeze(&mut k, &t, &src, "F10", 200, false, u64::MAX).unwrap();
+        at(&k, &format!("cgroup_freeze {ORIGIN} on"));
+        at(&k, &format!("cgroup_freeze {ORIGIN} off"));
+    }
+
+    /// A program that forks and exits without a pause is gone whenever it is looked for. The
+    /// events say which cgroup it was in, and once that is held the last of its line stays.
+    #[test]
+    fn a_tree_that_is_always_gone_is_held_where_its_events_were() {
+        let (t, mut k, mut src) = orphaned();
+        for pid in [201, 300] {
+            src.procs.remove(&pid);
+            k.pid_cgroups.remove(&pid);
+        }
+        k.cgroups.insert("/moved".to_string(), 78);
+        src.add(p(302, 1));
+        k.pid_cgroups.insert(302, "/moved".to_string());
+        let on = Trigger {
+            cgroup_id: 77,
+            ..on_200()
+        };
+        let looks = std::cell::Cell::new(0);
+        let q = freeze_with(&mut k, &t, &src, "F11", on, false, &mut || {
+            looks.set(looks.get() + 1);
+            let mut forks = vec![fork(200, 300, 7_000)];
+            if looks.get() >= 2 {
+                forks.push(Fork {
+                    cgroup_id: 78,
+                    ..fork(300, 301, 8_000)
+                });
+            }
+            if looks.get() >= 3 {
+                forks.push(fork(301, 302, 9_000));
+            }
+            forks
+        })
+        .expect("the last of the line");
+        assert_eq!(q.pids, vec![302], "{:?}", k.calls);
+        let first = at(&k, &format!("cgroup_freeze {ORIGIN} on"));
+        assert!(first < at(&k, "cgroup_freeze /moved on"), "{:?}", k.calls);
+        // A cgroup that is gone, or was never known, is none.
+        assert_eq!(looks.get(), 3);
+    }
+
+    /// Whoever dies while everything of a user's stands still has said so before.
+    #[test]
+    fn what_is_held_is_noted_first_and_until_it_runs_again() {
+        let (t, mut k, src) = setup();
+        let q = freeze(&mut k, &t, &src, "F12", 200, false, u64::MAX).unwrap();
+        let noted = at(&k, &format!("cgroup_note_held {ORIGIN}"));
+        assert!(noted < at(&k, &format!("cgroup_freeze {ORIGIN} on")));
+        let thawed = at(&k, &format!("cgroup_freeze {ORIGIN} off"));
+        assert!(thawed < at(&k, "cgroup_note_held "), "{:?}", k.calls);
+        assert!(k.noted[&q.cgroup].is_empty());
+    }
+
+    /// The next start is told of what would not thaw, so its quarantine has to stay as well.
+    #[test]
+    fn what_will_not_thaw_stays_noted() {
+        let (t, mut k, src) = setup();
+        k.fail_on.insert(format!("cgroup_freeze {ORIGIN} off"));
+        let q = freeze(&mut k, &t, &src, "F13", 200, false, u64::MAX).unwrap();
+        assert_eq!(k.noted[&q.cgroup], [ORIGIN]);
+        let (t, mut k, src) = setup();
+        k.fail_on.insert(format!("cgroup_freeze {ORIGIN} off"));
+        k.fail_all_prefixed = Some(format!("cgroup_attach {QUARANTINE_SLICE}"));
+        freeze(&mut k, &t, &src, "F14", 200, false, u64::MAX).unwrap_err();
+        let q = format!("{QUARANTINE_SLICE}/q-F14");
+        assert_eq!(k.noted[&q], [ORIGIN]);
+        assert!(k.cgroups.contains_key(&q));
+    }
+
+    /// A service's cgroup went away while it was looked up. What is above it is the system's.
+    #[test]
+    fn nothing_is_held_for_a_cgroup_that_is_gone() {
+        let (t, mut k, src) = setup();
+        k.users.insert(ORIGIN.to_string(), String::new());
+        let q = freeze(&mut k, &t, &src, "F15", 200, false, u64::MAX).unwrap();
+        let froze = |c: &&String| c.starts_with("cgroup_freeze");
+        let froze: Vec<&String> = k.calls.iter().filter(froze).collect();
+        assert_eq!(froze, [&format!("cgroup_freeze {} on", q.cgroup)]);
+    }
+
+    /// A frozen process still dies of a signal. One of a thousand children with an alarm each did
+    /// so on its way into the quarantine, and the error put all the others back.
+    #[test]
+    fn a_process_that_ends_on_its_way_in_undoes_nothing() {
+        let (t, mut k, src) = setup();
+        k.gone.insert(201);
+        let q = freeze(&mut k, &t, &src, "F16", 200, false, u64::MAX).unwrap();
+        assert_eq!(q.pids, vec![200]);
+        assert!(!q.original.contains_key(&201));
+    }
+
+    /// The kernel takes the number of a process that has ended and moves nothing. The live one
+    /// of the tree got away, and the alert said `frozen`.
+    #[test]
+    fn a_quarantine_of_the_dead_is_no_success() {
+        let (t, mut k, src) = setup();
+        k.zombies.extend([200, 201]);
+        let e = freeze(&mut k, &t, &src, "F17", 200, false, u64::MAX).unwrap_err();
+        assert!(e.to_string().contains("already gone"), "{e}");
+        assert!(k.frozen.is_empty() && k.quarantined.is_empty());
+        // With one that lives it is, and holds only that one.
+        let (t, mut k, src) = setup();
+        k.zombies.insert(200);
+        let q = freeze(&mut k, &t, &src, "F18", 200, false, u64::MAX).unwrap();
+        assert_eq!(q.pids, vec![201]);
+    }
+
+    /// Reading the command line of a program waits for the lock of its memory. A program that
+    /// stands still may hold that, and then the daemon stood still too, for good.
+    #[test]
+    fn a_tree_is_taken_without_reading_any_programs_memory() {
+        struct Locked(FakeProc);
+        impl ProcSource for Locked {
+            fn read(&self, pid: u32) -> Option<Proc> {
+                panic!("reads the command line of {pid}")
+            }
+            fn pids(&self) -> Vec<u32> {
+                self.0.pids()
+            }
+            fn ppid(&self, pid: u32) -> Option<u32> {
+                self.0.ppid(pid)
+            }
+        }
+        let (t, mut k, mut src) = setup();
+        src.add(p(202, 201));
+        k.pid_cgroups.insert(202, ORIGIN.to_string());
+        let q = freeze(&mut k, &t, &Locked(src), "F19", 200, false, u64::MAX).unwrap();
+        assert_eq!(q.pids, vec![200, 201, 202]);
     }
 
     /// A process the quarantine holds that is no moved pid -- one forked
@@ -954,7 +1189,7 @@ mod tests {
     fn every_process_the_quarantine_holds_has_its_sockets_destroyed() {
         let (t, mut k, src) = setup();
         let cgroup = format!("{QUARANTINE_SLICE}/q-F9");
-        k.cgroup_pids.insert(cgroup, vec![200, 201, 205]);
+        k.cgroup_pids.insert(cgroup, vec![205]);
         freeze(&mut k, &t, &src, "F9", 200, false, u64::MAX).unwrap();
         let mut destroyed = k.destroyed.clone();
         destroyed.sort_unstable();

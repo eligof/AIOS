@@ -193,7 +193,8 @@ writes systemd's realize and daemon-reload make (limits, `cgroup.procs`), not
 lands in the destination, not the daemon's cgroup, so a migration guard judges the move
 itself: `cgroup_procs_write_start` (fexit) names the task, and the write check without an
 open (`inode_permission`) is refused for a move of any of the daemon's tasks, PID 1
-included. Child cgroups and `CLONE_INTO_CGROUP` into the daemon's cgroup are refused. A
+included -- and, with the guard off too, for a move of a quarantined process (core spec
+§6). Child cgroups and `CLONE_INTO_CGROUP` into the daemon's cgroup are refused. A
 cgroup v1 hierarchy cannot be mounted while the guard is up: its writes pass no hook; a
 move into one mounted earlier is reported (`cgroup-v1`). The daemon's scheduling (policy,
 affinity, nice, I/O priority, `/proc` `autogroup` and `timerslack_ns`) and its rlimits are

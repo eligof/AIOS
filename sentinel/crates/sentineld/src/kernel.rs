@@ -111,7 +111,10 @@ pub trait Kernel: Send {
     /// Create the cgroup directory and return its id (its inode).
     fn cgroup_create(&mut self, path: &str) -> Result<u64, KernelError>;
     fn cgroup_remove(&mut self, path: &str) -> Result<(), KernelError>;
-    fn cgroup_attach(&mut self, path: &str, pid: u32) -> Result<(), KernelError>;
+    /// Move `pid` into the cgroup `path`; `false` when there is no such
+    /// process any more. One that has ended and was not waited for yet counts
+    /// as moved, and is in no cgroup's list.
+    fn cgroup_attach(&mut self, path: &str, pid: u32) -> Result<bool, KernelError>;
     /// Move `pid` from the cgroup `from` to `to`, proving it is the process
     /// `from` holds and not a later one given the same number (code scanning
     /// alert #113). An error leaves the process in `from`.
@@ -127,6 +130,18 @@ pub trait Kernel: Send {
     /// The cgroup path of a live process, recorded before a freeze so
     /// `release` can put it back (spec §6).
     fn cgroup_of(&self, pid: u32) -> Result<String, KernelError>;
+    /// The path of the cgroup with this id, which every event carries; `None`
+    /// when it is gone.
+    fn cgroup_by_id(&self, id: u64) -> Option<String>;
+    /// The innermost cgroup around `path`, itself included, that only root
+    /// can thaw or move a process out of. A user's own cgroups are theirs to
+    /// thaw, and PID 1 moves a user's processes between their sessions.
+    /// `None` when `path` is gone: what is above it holds nothing of it.
+    fn cgroup_of_root(&self, path: &str) -> Option<String>;
+    /// Note on the quarantine `q` what is held while its tree is taken: an
+    /// instance that dies then leaves it frozen, and the next one lets go of
+    /// it (`loader::let_go_of_held`).
+    fn cgroup_note_held(&mut self, q: &str, held: &[String]) -> Result<(), KernelError>;
     /// The names of the direct child cgroups of `path`, sorted (S5 §2.3:
     /// the `q-*` quarantines a previous instance left). A missing `path`
     /// is an error the caller reads as "none".
@@ -177,11 +192,18 @@ pub struct FakeKernel {
     pub cgroups: HashMap<String, u64>,
     pub frozen: HashSet<String>,
     pub killed: HashSet<String>,
+    /// The cgroups a user may do with as they like, and the innermost around
+    /// them that is root's; none for one that is gone.
+    pub users: HashMap<String, String>,
+    /// Pids that have ended, and that nobody has waited for yet.
+    pub zombies: HashSet<u32>,
+    pub noted: HashMap<String, Vec<String>>,
     /// What `cgroup_of` answers, per pid.
     pub pid_cgroups: HashMap<u32, String>,
     /// What `cgroup_procs` answers, per cgroup path.
     pub cgroup_pids: HashMap<String, Vec<u32>>,
-    /// Pids `cgroup_return` finds gone, and ones that end around its write.
+    /// Pids `cgroup_attach` and `cgroup_return` find gone, and ones that end
+    /// around the write of the latter.
     pub gone: std::collections::HashSet<u32>,
     pub reused: std::collections::HashSet<u32>,
     pub heartbeat_ns: u64,
@@ -350,8 +372,16 @@ impl Kernel for FakeKernel {
         self.frozen.remove(path);
         Ok(())
     }
-    fn cgroup_attach(&mut self, path: &str, pid: u32) -> Result<(), KernelError> {
-        self.record(format!("cgroup_attach {path} {pid}"))
+    fn cgroup_attach(&mut self, path: &str, pid: u32) -> Result<bool, KernelError> {
+        if self.gone.contains(&pid) {
+            return Ok(false);
+        }
+        self.record(format!("cgroup_attach {path} {pid}"))?;
+        if !self.zombies.contains(&pid) {
+            let inside = self.cgroup_pids.entry(path.to_string()).or_default();
+            inside.push(pid);
+        }
+        Ok(true)
     }
     fn cgroup_return(&mut self, from: &str, to: &str, pid: u32) -> Result<Returned, KernelError> {
         if self.gone.contains(&pid) {
@@ -395,6 +425,19 @@ impl Kernel for FakeKernel {
             .get(&pid)
             .cloned()
             .ok_or_else(|| KernelError(format!("no cgroup recorded for pid {pid}")))
+    }
+    fn cgroup_by_id(&self, id: u64) -> Option<String> {
+        let mut all = self.cgroups.iter();
+        all.find(|(_, i)| **i == id).map(|(path, _)| path.clone())
+    }
+    fn cgroup_of_root(&self, path: &str) -> Option<String> {
+        let roots = self.users.get(path).map_or(path, |r| r);
+        (!roots.is_empty()).then(|| roots.to_string())
+    }
+    fn cgroup_note_held(&mut self, q: &str, held: &[String]) -> Result<(), KernelError> {
+        self.record(format!("cgroup_note_held {}", held.join(",")))?;
+        self.noted.insert(q.to_string(), held.to_vec());
+        Ok(())
     }
     fn cgroup_children(&self, path: &str) -> Result<Vec<String>, KernelError> {
         let prefix = format!("{path}/");

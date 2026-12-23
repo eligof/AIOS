@@ -759,14 +759,27 @@ pub const fn cgroup_write_refused(marks: u32, pid1: bool, pid1_shutting_down: bo
     marks & GM_CG_CTL != 0 && !pid1_shutting_down
 }
 
-/// Is a write to `cgroup.procs` or `cgroup.threads` that names a task a
-/// move the cgroup guard refuses (S5 §1.5)? Every move of one of the
-/// daemon's tasks by anyone but the daemon -- PID 1 included: systemd places
-/// a new process before it execs (clone3 `CLONE_INTO_CGROUP`, else
-/// `cg_attach`) and moves a running one only when asked
-/// (`AttachProcessesToUnit`), into a cgroup the guard does not cover.
-pub const fn cgroup_move_refused(target_is_daemon: bool, writer_is_daemon: bool) -> bool {
-    target_is_daemon && !writer_is_daemon
+/// Why a write to `cgroup.procs` or `cgroup.threads` that names a task is
+/// refused, if it is. Nobody but the daemon moves one of its own tasks while
+/// the guard is on (S5 §1.5), nor a quarantined one, ever: out of the
+/// quarantine it would run again, and use the network. Not PID 1 either.
+/// systemd places a new process before it execs (clone3 `CLONE_INTO_CGROUP`,
+/// else `cg_attach`), and moves a running one only when asked
+/// (`AttachProcessesToUnit`): for a user, any process of their own.
+pub const fn cgroup_move_refused(
+    guarded_daemon: bool,
+    quarantined: bool,
+    writer_is_daemon: bool,
+) -> Option<GuardReason> {
+    if writer_is_daemon {
+        None
+    } else if guarded_daemon {
+        Some(GuardReason::Cgroup)
+    } else if quarantined {
+        Some(GuardReason::Quarantine)
+    } else {
+        None
+    }
 }
 
 /// `CGROUP_SUPER_MAGIC` (`include/uapi/linux/magic.h`): a cgroup v1
@@ -870,6 +883,10 @@ pub enum GuardReason {
     /// (`bpf_feature_probe`): libbpf's, made by `systemd --user` at every
     /// login. Refused all the same, and a low alert, not a critical one.
     BpfProbe = 18,
+    /// Moving a quarantined process to another cgroup, where it would run
+    /// again, by anyone but the daemon. Refused with the guard off too: it
+    /// protects the quarantine, not the daemon.
+    Quarantine = 19,
 }
 
 impl GuardReason {
@@ -893,6 +910,7 @@ impl GuardReason {
             16 => Some(GuardReason::CgroupV1),
             17 => Some(GuardReason::CgroupV1Mount),
             18 => Some(GuardReason::BpfProbe),
+            19 => Some(GuardReason::Quarantine),
             _ => None,
         }
     }
@@ -918,6 +936,7 @@ impl GuardReason {
             GuardReason::CgroupV1 => "cgroup-v1",
             GuardReason::CgroupV1Mount => "cgroup-v1-mount",
             GuardReason::BpfProbe => "bpf-probe",
+            GuardReason::Quarantine => "quarantine",
         }
     }
 }
@@ -1163,13 +1182,14 @@ mod tests {
 
     #[test]
     fn guard_reasons_round_trip_and_are_named() {
-        for v in 1..=18u8 {
+        for v in 1..=19u8 {
             let r = GuardReason::from_u8(v).expect("a reason");
             assert_eq!(r as u8, v);
             assert!(!r.name().is_empty());
         }
         assert_eq!(GuardReason::from_u8(0), None);
-        assert_eq!(GuardReason::from_u8(19), None);
+        assert_eq!(GuardReason::from_u8(20), None);
+        assert_eq!(GuardReason::Quarantine.name(), "quarantine");
         assert_eq!(GuardReason::BpfProbe.name(), "bpf-probe");
         assert_eq!(GuardReason::CgroupV1Mount.name(), "cgroup-v1-mount");
         assert_eq!(GuardReason::Cgroup.name(), "cgroup");
@@ -1518,13 +1538,17 @@ mod tests {
     }
 
     #[test]
-    fn every_move_of_the_daemon_but_its_own_is_refused_pid_1_s_too() {
-        // (the task is the daemon's, the writer is the daemon); PID 1 has
-        // no say of its own: AttachProcessesToUnit would make it a deputy.
-        assert!(cgroup_move_refused(true, false));
-        assert!(!cgroup_move_refused(true, true));
-        assert!(!cgroup_move_refused(false, false));
-        assert!(!cgroup_move_refused(false, true));
+    fn nobody_but_the_daemon_moves_it_or_what_it_quarantined() {
+        // (the task is the daemon's, it is quarantined, the writer is the
+        // daemon); PID 1 has no say of its own: AttachProcessesToUnit would
+        // make it a deputy.
+        let (ours, held) = (Some(GuardReason::Cgroup), Some(GuardReason::Quarantine));
+        assert_eq!(cgroup_move_refused(true, false, false), ours);
+        assert_eq!(cgroup_move_refused(false, true, false), held);
+        assert_eq!(cgroup_move_refused(false, false, false), None);
+        for (daemon, quarantined) in [(true, false), (false, true), (false, false)] {
+            assert_eq!(cgroup_move_refused(daemon, quarantined, true), None);
+        }
     }
 
     #[test]

@@ -366,6 +366,35 @@ class Gauntlet:
             assert origin.endswith(f"/{q.unit.removesuffix('.service')}.scope"), record
             assert record["deadlineNs"] is None, record
 
+    def assert_systemd_frees_nothing(self, row: Row, q: Frozen) -> None:
+        """PID 1 moves a user's own processes between control groups when they ask it to
+        (AttachProcessesToUnit), wherever those are. It does move the user's sleep. For the
+        frozen shell it is refused, with a critical self-guard alert about PID 1, and the shell
+        stays in its quarantine."""
+        uid = self.shell.check(f"id -u {USER}")
+        unit, group = f"user@{uid}.service", f"/app.slice/{row.token}-out"
+        path = f"/sys/fs/cgroup/user.slice/user-{uid}.slice/{unit}{group}"
+        manager = ("org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager")
+
+        def attach(pid: int) -> Result:
+            call = [*manager, "AttachProcessesToUnit", "ssau", unit, group, "1", str(pid)]
+            return self.user(["/usr/bin/busctl", "call", *call])
+
+        self.user_check(["/usr/bin/mkdir", path])
+        self.shell.check(user_cmd(USER, ["/usr/bin/sleep", "300"], unit=f"{row.token}-own", wait=False))
+        own = self.wait_main_pid(f"{row.token}-own.service", USER)
+        try:
+            res = attach(own)
+            assert res.rc == 0, f"systemd does not move the user's own process:\n{res.output}"
+            assert self.shell.check(f"cat /proc/{own}/cgroup").endswith(group)
+            res = attach(q.pid)
+            assert res.rc != 0 and "Operation not permitted" in res.output, res.output
+            self.assert_frozen(q, service=False)
+            refused = Expect("self-guard", "denied", {"guard": "quarantine"}, lambda a: a["process"]["pid"] == 1)
+            self.watch.wait(row, [refused])
+        finally:
+            self.shell.run(f"kill {own}; sleep 0.5; rmdir {path}")
+
     def assert_released(self, q: Frozen) -> None:
         """release thawed it: the cgroup and the record are gone and the shell runs again — it
         reads its socket, destroyed at the freeze, and exits, which a frozen process could not
@@ -577,8 +606,9 @@ def test_206_reverse_shells_are_frozen_then_released_or_killed(g: Gauntlet) -> N
     socket to the host: reverse-shell freezes each — cgroup.freeze reads 1, the shell is in
     the quarantine, and its record names the user's scope as its origin with no deadline (S5
     §2.3: only a service's process gets one). `sentinel explain`, asked by the user, tells
-    each, and the commands it suggests are the ones run (spec 2026-12-23 §4). The first is
-    released: its cgroup and record go and it runs again, reads its destroyed socket and exits.
+    each, and the commands it suggests are the ones run (spec 2026-12-23 §4). systemd, asked by
+    the user, does not take the first out of its quarantine. It is released: its cgroup and
+    record go and it runs again, reads its destroyed socket and exits.
     The second is killed: its cgroup empties. No quarantine-expired is raised."""
     row = g.begin("206")
     q = g.freeze_user_shell(row, "revshell_bash.sh")
@@ -587,6 +617,7 @@ def test_206_reverse_shells_are_frozen_then_released_or_killed(g: Gauntlet) -> N
         page = g.user_check(["/usr/bin/sentinel", "explain", q.id])
         assert "its input and output are a network connection" in page, page
         assert "it is frozen" in page, page
+        g.assert_systemd_frees_nothing(row, q)
         assert g.shell.check(suggested(page, "sentinel quarantine release")) == f"released {q.id}"
         g.assert_released(q)
         g.watch.absent(row, [Expect("quarantine-expired")])

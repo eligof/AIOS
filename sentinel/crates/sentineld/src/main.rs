@@ -297,6 +297,8 @@ fn main() -> Result<()> {
     // A panic in any thread ends the daemon, for systemd to restart it.
     sentineld::threads::exit_on_panic();
     let cli = Cli::parse();
+    // Before anything that can fail.
+    sentineld::loader::let_go_of_held();
 
     // 1. What this start was told (S5 §2.4 (A)): its flags and paths, the
     //    config and the rule files. The first start of a boot runs from it

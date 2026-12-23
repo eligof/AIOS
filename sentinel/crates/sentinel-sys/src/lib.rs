@@ -11,3 +11,4 @@ pub mod fileid;
 pub mod marks;
 pub mod mounts;
 pub mod names;
+pub mod xattr;

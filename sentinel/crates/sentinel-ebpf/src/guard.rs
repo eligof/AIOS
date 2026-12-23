@@ -654,25 +654,32 @@ pub fn guard_cgroup_v1(ctx: LsmContext) -> i32 {
 /// the task a write to `cgroup.procs` or `cgroup.threads` names, as the
 /// kernel resolved it -- from its own copy of the buffer, in the writer's
 /// pid namespace -- with `cgroup_mutex` held and before its permission
-/// check (S5 §1.5). When that is one of the daemon's tasks and the writer is
-/// not the daemon -- PID 1 included: systemd places a new process with
-/// clone3(CLONE_INTO_CGROUP) or attaches it before it execs, and moves a
-/// running one only when asked (`AttachProcessesToUnit`), which would make
-/// it the deputy -- the writer is recorded in `CGROUP_MOVE` for
-/// `guard_cgroup_move` to refuse the check; any other write clears the
-/// slot. The destination's files are nobody's: the move itself is judged.
+/// check (S5 §1.5). When that is one of the daemon's tasks, or a
+/// quarantined one, and the writer is not the daemon -- PID 1 included:
+/// systemd places a new process with clone3(CLONE_INTO_CGROUP) or attaches
+/// it before it execs, and moves a running one only when asked
+/// (`AttachProcessesToUnit`), which would make it the deputy -- the writer
+/// is recorded in `CGROUP_MOVE` for `guard_cgroup_move` to refuse the check;
+/// any other write clears the slot. The destination's files are nobody's:
+/// the move itself is judged.
 #[fexit(function = "cgroup_procs_write_start")]
 pub fn cgroup_move_start(ctx: FExitContext) -> i32 {
     unsafe {
         let task: *mut task_struct = ctx.arg(3);
-        let daemon_task = !task.is_null() && !is_err_ptr(task as u64) && is_daemon(task);
-        let mover = if selfguard_on() && cgroup_move_refused(daemon_task, current_is_daemon()) {
-            bpf_get_current_pid_tgid()
-        } else {
-            0
-        };
-        if let Some(slot) = CGROUP_MOVE.get_ptr_mut(0) {
-            *slot = mover;
+        let named = !task.is_null() && !is_err_ptr(task as u64);
+        let refused = cgroup_move_refused(
+            named && selfguard_on() && is_daemon(task),
+            named && in_quarantine(task as *const c_void),
+            current_is_daemon(),
+        );
+        if let (Some(slot), Some(why)) = (CGROUP_MOVE.get_ptr_mut(0), CGROUP_MOVE.get_ptr_mut(1)) {
+            *slot = match refused {
+                Some(reason) => {
+                    *why = reason as u64;
+                    bpf_get_current_pid_tgid()
+                }
+                None => 0,
+            };
         }
     }
     0
@@ -683,9 +690,9 @@ pub fn cgroup_move_start(ctx: FExitContext) -> i32 {
 /// ancestor and of the destination of clone3(`CLONE_INTO_CGROUP`) (S5
 /// §1.5). Refused: the check of a write `cgroup_move_start` found to name
 /// one of the daemon's tasks -- a move of the daemon or of one of its
-/// threads, to any cgroup -- and, for everyone but the daemon and PID 1,
-/// spawning into the daemon's cgroup, whose `cgroup.procs` carries
-/// `GM_CG_SELF` itself. Every other check returns at the mask test.
+/// threads, to any cgroup -- or a quarantined one, and, for everyone but the
+/// daemon and PID 1, spawning into the daemon's cgroup, whose `cgroup.procs`
+/// carries `GM_CG_SELF` itself. Every other check returns at the mask test.
 #[lsm(hook = "inode_permission")]
 pub fn guard_cgroup_move(ctx: LsmContext) -> i32 {
     unsafe {
@@ -720,7 +727,10 @@ unsafe fn judge_cgroup_move(inode: *const c_void, mask: u32) -> i32 {
     if let Some(slot) = CGROUP_MOVE.get_ptr_mut(0) {
         if *slot != 0 && *slot == bpf_get_current_pid_tgid() {
             *slot = 0;
-            return refuse(GuardReason::Cgroup);
+            return refuse(match CGROUP_MOVE.get(1) {
+                Some(why) if *why == GuardReason::Quarantine as u64 => GuardReason::Quarantine,
+                _ => GuardReason::Cgroup,
+            });
         }
     }
     if !selfguard_on() || current_is_daemon() || current_tgid() == 1 {
@@ -1111,10 +1121,12 @@ pub fn quarantined() -> bool {
 /// signals the kernel raises itself (a hangup, a pid namespace's end), which
 /// `release` checks each move for.
 pub unsafe fn quarantined_from(target: *const c_void) -> bool {
-    if bpf_get_current_uid_gid() as u32 == 0 {
-        return false;
-    }
-    match crate::shim::task_cgroup_id(target) {
+    bpf_get_current_uid_gid() as u32 != 0 && in_quarantine(target)
+}
+
+/// True when `task`'s cgroup v2 id is in QUARANTINE.
+unsafe fn in_quarantine(task: *const c_void) -> bool {
+    match crate::shim::task_cgroup_id(task) {
         Some(cg) => crate::maps::QUARANTINE.get(&cg).is_some(),
         None => false,
     }

@@ -43,6 +43,13 @@ pub trait ProcSource: Send {
     fn read(&self, pid: u32) -> Option<Proc>;
     /// Every pid currently alive (the start-up scan).
     fn pids(&self) -> Vec<u32>;
+    /// The parent of `pid`; `None` once it is gone. Asks nothing that waits
+    /// for the process: a freeze asks while a user's programs stand still,
+    /// and `cmdline` waits for the lock of a program's memory, which one of
+    /// them may hold for as long as it stands.
+    fn ppid(&self, pid: u32) -> Option<u32> {
+        self.read(pid).map(|p| p.ppid)
+    }
     /// When the process now holding `pid` started, in `CLOCK_BOOTTIME` ns,
     /// rounded down to a clock tick; `None` when that cannot be read (gone).
     fn start_boot_ns(&self, _pid: u32) -> Option<u64> {
@@ -140,6 +147,13 @@ pub fn start_ticks_from_stat(stat: &str) -> Option<u64> {
     let (_, rest) = stat.rsplit_once(')')?;
     // `rest` starts at field 3, `state`.
     rest.split_whitespace().nth(22 - 3)?.parse().ok()
+}
+
+/// Field 4 of a `/proc/<pid>/stat` line, `ppid`, counted from the last `)`
+/// as [`start_ticks_from_stat`] does.
+pub fn ppid_from_stat(stat: &str) -> Option<u32> {
+    let (_, rest) = stat.rsplit_once(')')?;
+    rest.split_whitespace().nth(4 - 3)?.parse().ok()
 }
 
 /// Field 9 of a `/proc/<pid>/stat` line, `flags`: the task's `PF_*` bits,
@@ -442,6 +456,10 @@ impl ProcSource for RealProc {
         }
         out.sort_unstable();
         out
+    }
+
+    fn ppid(&self, pid: u32) -> Option<u32> {
+        ppid_from_stat(&names::read(format!("/proc/{pid}/stat")).ok()?)
     }
 
     fn canonical_path(&self, path: &str) -> Option<String> {
@@ -929,6 +947,15 @@ mod tests {
             ld_libraries(b"LD_PRELOAD=/h/\xff.so"),
             ld_libraries(b"LD_PRELOAD=/h/\xfe.so")
         );
+    }
+
+    #[test]
+    fn a_parent_is_read_past_a_name_that_looks_like_the_fields() {
+        assert_eq!(ppid_from_stat("7 (a) R 1 (x) S 42 7 7 0 -1 0"), Some(42));
+        assert_eq!(ppid_from_stat("7 (a"), None);
+        let me = std::process::id();
+        assert_eq!(RealProc.ppid(me), Some(std::os::unix::process::parent_id()));
+        assert_eq!(RealProc.ppid(u32::MAX), None);
     }
 
     /// `kthreadd` is a kernel thread and this process is not (code scanning

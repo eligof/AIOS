@@ -1,7 +1,7 @@
 #!/bin/sh
 # Runs inside the VM as root. S5 §1.6: a rule swap is atomic. While
 # LoadGeneration alternates between two rule sets that both deny exec from
-# /dev/shm and connects to 10.0.2.99:9 -- at different slots and table
+# /dev/shm and connects to 10.9.0.0/24:9 -- at different slots and table
 # positions -- exec and connect loops never get through: no event is
 # evaluated against an empty or half-written set. The old swap set
 # RULE_COUNT to 0 while it wrote, and let some through. Every swap writes the
@@ -16,7 +16,9 @@
 # The loops are paced so the daemon drains every event: every denial must
 # reach the store, named by the rule that judged it. A full ring would lose
 # the record, never the verdict (S5 §2.5, ring_full), and unpaced loops
-# overflow it within a second. The ring must report no drop.
+# overflow it within a second. The ring must report no drop. And they go
+# through many programs and addresses: of alerts that say the same only the
+# first 100 are all stored (spec 2026-12-23 alert grouping §4).
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 SENTINEL=$(cd "$HERE/../../.." && pwd)
@@ -34,6 +36,8 @@ SWAPS=100
 # exec, exit) and 500 connects a second, well inside what the daemon drains.
 EXEC_GAP=10000
 CONNECT_GAP=2000
+PROGRAMS=64
+ADDRESSES=250
 mkdir -p $D/ra $D/rb $D/rules $D/alerts
 # Low severity: thousands of denials, none broadcast to the console.
 cat >$D/ra/b.toml <<'TOML'
@@ -51,7 +55,7 @@ desc     = "no connect to the test address"
 on       = "connect"
 severity = "low"
 action   = "deny"
-match    = { dest = ["10.0.2.99/32"], port = [9] }
+match    = { dest = ["10.9.0.0/24"], port = [9] }
 TOML
 # Set B: the same denials behind earlier-sorting rules, which move every
 # rule position, the exe_on mount slot and the CIDR and port slots.
@@ -79,7 +83,8 @@ CC=$(command -v cc || command -v clang)
 "$CC" -o $D/connect_loop tests/vm/payloads/connect_loop.c
 "$CC" -o $D/connect_probe tests/vm/payloads/connect_probe.c
 "$CC" -o $D/bpf_ops tests/vm/payloads/bpf_ops.c
-cp /bin/true /dev/shm/t
+n=0
+while [ $n -lt $PROGRAMS ]; do cp /bin/true /dev/shm/t$n; n=$((n + 1)); done
 
 ./target/debug/sentineld --config /nonexistent/sentinel.toml --rules $D/rules --alerts $D/alerts \
     --socket $D/sock --state $D/state >$D/out 2>$D/err &
@@ -90,10 +95,10 @@ wait_ready $D/err
 for dir in $D/rb $D/ra; do
     timeout 20 $CLI --socket $D/sock load-generation gen-check "$dir" >$D/check.out 2>&1 || {
         echo "ASSERT FAIL: load $dir"; cat $D/check.out; exit 1; }
-    rc=0; /dev/shm/t || rc=$?
+    rc=0; /dev/shm/t0 || rc=$?
     [ "$rc" -ne 0 ] || { echo "ASSERT FAIL: $dir does not deny /dev/shm"; exit 1; }
     echo "$dir denies exec from /dev/shm (exit $rc)"
-    rc=0; $D/connect_probe 10.0.2.99 9 || rc=$?
+    rc=0; $D/connect_probe 10.9.0.1 9 || rc=$?
     [ "$rc" -eq 1 ] || { echo "ASSERT FAIL: $dir does not deny the connect (errno $rc)"; exit 1; }
     echo "$dir denies the connect (errno $rc)"
 done
@@ -111,9 +116,9 @@ done
     touch $D/stop
 ) &
 SWAPPER=$!
-timeout 300 $D/exec_loop /dev/shm/t $D/stop $EXEC_GAP >$D/exec.out &
+timeout 300 $D/exec_loop /dev/shm/t $D/stop $EXEC_GAP $PROGRAMS >$D/exec.out &
 EXEC=$!
-timeout 300 $D/connect_loop 10.0.2.99 9 $D/stop $CONNECT_GAP >$D/connect.out &
+timeout 300 $D/connect_loop 10.9.0.1 9 $D/stop $CONNECT_GAP $ADDRESSES >$D/connect.out &
 CONN=$!
 wait "$SWAPPER"
 wait "$EXEC" || { echo "ASSERT FAIL: exec_loop did not finish"; exit 1; }
@@ -157,8 +162,8 @@ fi
 
 # Every refused exec and connect has its denial alert, named by the rule
 # that judged it (S5 §1.6): the old daemon named an event judged by one set
-# by the other set's rule at the same position (shift-mount for a
-# /dev/shm/t exec, shift-net for a connect to 10.0.2.99) and dropped it when
+# by the other set's rule at the same position (shift-mount for an exec
+# from /dev/shm, shift-net for a connect to 10.9.0.0/24) and dropped it when
 # that set had no such position. The two checks before the storm add one
 # of each. The store is read through ListAlerts once the drain caught up.
 refused=$(sed -n 's/^ran=0 refused=\([0-9]*\) other=0$/\1/p' $D/exec.out)
@@ -176,8 +181,8 @@ alerts = json.load(open(sys.argv[1]))
 n = dict.fromkeys(["exec", "exec_named", "conn", "conn_named", "misnamed", "unnamed"], 0)
 for a in alerts:
     ev, exe = a.get("event") or {}, (a.get("process") or {}).get("exe")
-    shm = ev.get("on") == "exec" and exe == "/dev/shm/t"
-    net = ev.get("on") == "connect" and ev.get("addr") == "10.0.2.99" and ev.get("port") == 9
+    shm = ev.get("on") == "exec" and str(exe).startswith("/dev/shm/t")
+    net = ev.get("on") == "connect" and str(ev.get("addr")).startswith("10.9.0.") and ev.get("port") == 9
     if a["rule"].startswith("shift-") and (shm or net):
         n["misnamed"] += 1
     if a["rule"] == "previous-generation":
@@ -204,7 +209,7 @@ while :; do
     sleep 0.5
 done
 tr '\n' ' ' <$D/tally; echo "(want exec $want_exec, conn $want_conn)"
-[ "$(count misnamed)" -eq 0 ] || { echo "ASSERT FAIL: a shift-* alert names a /dev/shm/t exec or a 10.0.2.99 connect"; exit 1; }
+[ "$(count misnamed)" -eq 0 ] || { echo "ASSERT FAIL: a shift-* alert names an exec from /dev/shm or a 10.9.0.0/24 connect"; exit 1; }
 [ "$(count unnamed)" -eq 0 ] || { echo "ASSERT FAIL: a denial within this daemon's generations went unnamed"; exit 1; }
 [ "$(count exec)" -eq $want_exec ] || { echo "ASSERT FAIL: $(count exec) exec denial alerts for $want_exec refused execs"; exit 1; }
 [ "$(count exec_named)" -eq $want_exec ] || { echo "ASSERT FAIL: an exec denial is not named deny-shm"; exit 1; }

@@ -35,9 +35,13 @@ impl Default for BeaconConfig {
 /// Why a beacon detection fired.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BeaconReason {
-    /// The key's connects are periodic: `count` of them, with this
-    /// coefficient of variation.
-    Periodic { count: u32, cov: f64 },
+    /// The key's connects are periodic: `count` of them, `interval_ms` apart
+    /// on average, with this coefficient of variation.
+    Periodic {
+        count: u32,
+        interval_ms: u64,
+        cov: f64,
+    },
     /// The table is full and a key still inside the window was evicted to
     /// make room for this one (code scanning alert #100): past `max_keys`
     /// live keys the detector no longer sees every key's history, so a
@@ -125,7 +129,7 @@ impl Beacon {
                 return saturated_hit;
             }
         }
-        let cov = coefficient_of_variation(st.times.make_contiguous());
+        let (mean, cov) = spacing(st.times.make_contiguous());
         if cov > cfg.max_cov {
             return saturated_hit;
         }
@@ -136,6 +140,7 @@ impl Beacon {
             port,
             reason: BeaconReason::Periodic {
                 count: st.times.len() as u32,
+                interval_ms: mean.round() as u64,
                 cov,
             },
         })
@@ -172,13 +177,13 @@ impl Beacon {
     }
 }
 
-/// Coefficient of variation (stddev / mean) of the gaps between sorted times.
-/// Fewer than two times, or a zero mean, counts as perfectly periodic (0.0).
-/// A time earlier than the one before it (the wall clock stepped back) counts
-/// as a zero gap.
-fn coefficient_of_variation(times: &[u64]) -> f64 {
+/// The gaps between sorted times: their mean, and their coefficient of
+/// variation (stddev / mean). Fewer than two times, or a zero mean, counts as
+/// perfectly periodic (0.0). A time earlier than the one before it (the wall
+/// clock stepped back) counts as a zero gap.
+fn spacing(times: &[u64]) -> (f64, f64) {
     if times.len() < 2 {
-        return 0.0;
+        return (0.0, 0.0);
     }
     let intervals: Vec<f64> = times
         .windows(2)
@@ -187,8 +192,8 @@ fn coefficient_of_variation(times: &[u64]) -> f64 {
     let n = intervals.len() as f64;
     let mean = intervals.iter().sum::<f64>() / n;
     if mean == 0.0 {
-        return 0.0;
+        return (0.0, 0.0);
     }
     let var = intervals.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n;
-    var.sqrt() / mean
+    (mean, var.sqrt() / mean)
 }

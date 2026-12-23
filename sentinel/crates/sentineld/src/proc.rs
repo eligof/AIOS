@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 
+use sentinel_sys::names;
+
 /// One process as the daemon knows it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Proc {
@@ -351,7 +353,7 @@ pub struct RealProc;
 
 impl ProcSource for RealProc {
     fn start_boot_ns(&self, pid: u32) -> Option<u64> {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let stat = names::read(format!("/proc/{pid}/stat")).ok()?;
         let ticks = start_ticks_from_stat(&stat)?;
         // SAFETY: sysconf has no preconditions.
         let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
@@ -360,7 +362,7 @@ impl ProcSource for RealProc {
     }
     fn read(&self, pid: u32) -> Option<Proc> {
         use std::os::unix::fs::MetadataExt;
-        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        let status = names::read(format!("/proc/{pid}/status")).ok()?;
         let mut ppid = 0u32;
         let mut uid = 0u32;
         for line in status.lines() {
@@ -375,8 +377,7 @@ impl ProcSource for RealProc {
                     .unwrap_or(0);
             }
         }
-        let cgroup_file =
-            std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
+        let cgroup_file = names::read(format!("/proc/{pid}/cgroup")).unwrap_or_default();
         let unit = unit_from_cgroup(&cgroup_file);
         let system_unit = system_unit_from_cgroup(&cgroup_file);
         // The cgroup id is the inode of the cgroup directory, which is what
@@ -393,7 +394,7 @@ impl ProcSource for RealProc {
             0
         } else {
             let rel = v2_line.strip_prefix("0::").unwrap_or("/");
-            std::fs::metadata(format!("/sys/fs/cgroup{rel}"))
+            std::fs::metadata(names::path_of(&format!("/sys/fs/cgroup{rel}")))
                 .map(|m| m.ino())
                 .unwrap_or(0)
         };
@@ -412,7 +413,7 @@ impl ProcSource for RealProc {
             unit,
             system_unit,
             cgroup_id,
-            kthread: std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            kthread: names::read(format!("/proc/{pid}/stat"))
                 .ok()
                 .and_then(|s| flags_from_stat(&s))
                 .is_some_and(|f| f & PF_KTHREAD != 0),
@@ -846,6 +847,49 @@ mod tests {
         assert_eq!(p.pid, me);
         assert!(!p.exe.is_empty(), "exe should resolve for the test binary");
         assert!(RealProc.pids().contains(&me));
+    }
+
+    /// A process calls itself what it likes, and that need not be text: not even a file name in
+    /// Hebrew is, which the kernel cuts at 15 bytes. Unread, it was missing from the table and
+    /// from a freeze, and its alerts did not say when it started.
+    #[test]
+    fn a_process_whose_name_is_no_text_is_read_like_any_other() {
+        for name in [c"x\xff", c"שלוםעולם"] {
+            // SAFETY: the child makes only system calls, and never returns here.
+            let child = unsafe { libc::fork() };
+            assert!(child >= 0, "fork");
+            if child == 0 {
+                // SAFETY: a name that ends in a NUL, as PR_SET_NAME wants it.
+                unsafe {
+                    libc::prctl(libc::PR_SET_NAME, name.as_ptr());
+                    libc::sleep(30);
+                    libc::_exit(0)
+                }
+            }
+            let pid = child as u32;
+            let begun = std::time::Instant::now();
+            let odd = loop {
+                let stat = std::fs::read(format!("/proc/{pid}/stat")).unwrap();
+                if std::str::from_utf8(&stat).is_err() {
+                    break true;
+                }
+                if begun.elapsed() > std::time::Duration::from_secs(10) {
+                    break false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            };
+            let (read, start) = (RealProc.read(pid), RealProc.start_boot_ns(pid));
+            // SAFETY: our own child, killed and reaped.
+            unsafe {
+                libc::kill(child, libc::SIGKILL);
+                libc::waitpid(child, std::ptr::null_mut(), 0);
+            }
+            assert!(odd, "its name is in there: {name:?}");
+            let read = read.expect("its entry");
+            assert_eq!(read.ppid, std::process::id());
+            assert!(!read.exe.is_empty());
+            assert!(start.is_some(), "when it started");
+        }
     }
 
     /// `kthreadd` is a kernel thread and this process is not (code scanning

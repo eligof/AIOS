@@ -161,6 +161,10 @@ harmless: a shell from `/usr` runs an attacker's script just as well.
 - `by` on a program start: the program that made it. The image its process ran before, which
   after a fork is the parent's.
 - `target_exe` on a ptrace: the program attached to.
+- The program itself, when it was started as `./x`. The check record of such a start was named
+  after its caller, so an alert about a program run from `/tmp` blamed the shell. It is now
+  looked up in the caller's working directory, on the file system the kernel saw it on. When
+  that fails it is called what the caller called it, `./x`.
 - `interval_ms` on a beacon: the mean time between its connects.
 
 ### 3.6 Still the same program

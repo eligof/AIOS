@@ -10,7 +10,9 @@
 #      rule's words, and when its process started, as /proc says.
 #   3. With 3000 more connects to as many destinations, the starts and the
 #      device are still there, and the alert counts what it leaves out.
-#   4. The alert chain verifies.
+#   4. A program started as ./rel raises exec-tmp's alert under its own path,
+#      not its shell's, and names the shell as what started it.
+#   5. The alert chain verifies.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 SENTINEL=$(cd "$HERE/../../.." && pwd)
@@ -32,6 +34,15 @@ on       = "exec"
 severity = "high"
 action   = "freeze"
 match    = { exe = ["/usr/bin/{bash,sh,zsh,dash}"], stdio_socket = true }
+
+[[rule]]
+id       = "exec-tmp"
+desc     = "Execution from /tmp or /var/tmp"
+on       = "exec"
+severity = "medium"
+action   = "deny"
+mode     = "audit"
+match    = { exe_on = ["/tmp"] }
 TOML
 CC=$(command -v cc || command -v clang)
 "$CC" -O2 -o $D/x tests/vm/payloads/story.c
@@ -104,6 +115,31 @@ PY
 
 told ac-story 0
 told ac-flood 3000
+
+cp /usr/bin/sleep $D/rel
+(cd $D && exec ./rel 30) &
+i=0
+until timeout 20 $CLI --socket $D/sock alerts --json >$D/a.json 2>&1 && python3 - $D <<'PY'
+import json, sys
+d = sys.argv[1]
+hits = [a for a in json.load(open(f"{d}/a.json"))
+        if a["rule"] == "exec-tmp" and a["process"]["exe"].endswith("rel")]
+if not hits:
+    sys.exit(1)
+a = hits[-1]
+got = (a["process"]["exe"], a["process"].get("system"), a["event"]["exe_unresolved"],
+       a["event"]["by"], a["event"].get("by_system"), a["outcome"])
+want = (f"{d}/rel", None, False, "/usr/bin/bash", True, "would-deny")
+if got != want:
+    print(f"ASSERT FAIL: ./rel: got {got}, want {want}")
+    sys.exit(1)
+print("./rel is named", a["process"]["exe"])
+PY
+do
+    i=$((i + 1))
+    [ "$i" -le 50 ] || { echo "ASSERT FAIL: ./rel was not named"; cat $D/a.json; exit 1; }
+    sleep 0.2
+done
 timeout 20 $CLI --socket $D/sock verify
 expect_criticals $D/a.json
 echo "alert_context: PASS"

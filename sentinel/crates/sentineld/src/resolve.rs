@@ -230,16 +230,20 @@ fn in_process(p: &str, pid: u32, tid: u32) -> Option<String> {
 
 /// The executable a check record (a kernel hit) names, and whether it is
 /// resolved -- the file the exec named -- or only the kernel's spelling;
-/// `None` for a relative spelling, which the table answers (S5 §3.2). As
-/// for a commit (review F3), a spelling that names the reader's own files
-/// is never followed here: it is read through the process's own `/proc`
-/// entries -- its fd, while still open -- and `/proc/<pid>/exe` vouches once
-/// the exec has run: never for a denied exec, unless it re-ran the caller's
-/// own image (`/proc/self/exe`). Every candidate is checked against the
-/// record's filesystem, the only identity it carries.
+/// `None` when the kernel read no name. As for a commit (review F3), a
+/// spelling that names the reader's own files is never followed here: it is
+/// read through the process's own `/proc` entries -- its fd, while still
+/// open; for a relative one (`./x`), its working directory -- and
+/// `/proc/<pid>/exe` vouches once the exec has run: never for a denied exec,
+/// unless it re-ran the caller's own image (`/proc/self/exe`). Every
+/// candidate is checked against the record's filesystem, the only identity it
+/// carries.
+///
+/// It is never the caller's image that is named for want of better: the
+/// alert would blame the shell for what was typed into it.
 pub fn check_exe(x: &ExecPayload, h: &EventHeader, src: &dyn ProcSource) -> Option<(String, bool)> {
     let raw = field_str(&x.exe, x.exe_len as usize);
-    if !raw.starts_with('/') {
+    if raw.is_empty() {
         return None;
     }
     let f = Facts(h.facts);
@@ -247,13 +251,19 @@ pub fn check_exe(x: &ExecPayload, h: &EventHeader, src: &dyn ProcSource) -> Opti
         return Some((raw, true));
     }
     let on_fs = |p: &str| !x.fs.is_set() || src.is_on(p, &x.fs);
-    if !reader_relative(&raw) {
+    let relative = !raw.starts_with('/');
+    if !relative && !reader_relative(&raw) {
         return Some(match src.canonical_path(&raw) {
             Some(p) if on_fs(&p) => (p, true),
             _ => (raw, false),
         });
     }
-    if let Some(p) = in_process(&raw, h.pid, h.tid).and_then(|own| src.canonical_path(&own)) {
+    let own = if relative {
+        Some(format!("/proc/{}/cwd/{raw}", h.pid))
+    } else {
+        in_process(&raw, h.pid, h.tid)
+    };
+    if let Some(p) = own.and_then(|own| src.canonical_path(&own)) {
         if on_fs(&p) {
             return Some((p, true));
         }
@@ -430,8 +440,7 @@ impl Resolved {
                 // at bprm_check_security, before the new image is installed,
                 // so the table's entry for this pid is still the *caller's*
                 // image, and resolving from it matched every exec against the
-                // forking shell. A relative path is no use to an absolute
-                // glob, so that case falls back to the table.
+                // forking shell.
                 //
                 // `bprm->filename` is also the spelling the caller used:
                 // `/bin/sh` (a symlink to usr/bin, then to bash on Arch) or
@@ -914,17 +923,40 @@ mod tests {
         }
     }
 
+    /// `./x` is what a person types: it is named by the caller's working directory, on the
+    /// file system the kernel saw the image on, and never after the caller.
     #[test]
-    fn a_relative_exec_path_falls_back_to_the_table() {
-        let (t, src) = fixture();
-        // `./x` cannot satisfy an absolute glob, and the kernel does not
-        // resolve it for us; the table's answer is the better of the two.
-        let ev = RawEvent {
-            hdr: hdr(EventKind::Exec, 200),
-            payload: exec_payload_with_path(b"./marker"),
+    fn a_relative_exec_path_names_the_program_not_its_caller() {
+        let (t, mut src) = fixture();
+        let fs = FileId::dev(5, 60, 0).fs();
+        let named = |src: &FakeProc, v: KVerdict| {
+            let ev = check(b"./x", fs, v);
+            let r = Resolved::from_raw(&ev, &t, src, &HomeBinds::default()).unwrap();
+            (r.exe, r.detail["exe_unresolved"] == false)
         };
-        let r = Resolved::from_raw(&ev, &t, &src, &HomeBinds::default()).expect("a known kind");
-        assert_eq!(r.exe, "/usr/bin/bash");
+        // Nothing left to ask: the spelling is all there is.
+        let (denied, ran) = (KVerdict::Denied, KVerdict::WouldDeny);
+        assert_eq!(named(&src, denied), ("./x".to_string(), false));
+        assert_eq!(named(&src, ran), ("./x".to_string(), false));
+
+        // The image the process runs by now, if the exec happened.
+        src.exes.insert(200, "/tmp/h/x".to_string());
+        src.files
+            .insert("/tmp/h/x".to_string(), FileId::dev(5, 60, 7));
+        assert_eq!(named(&src, denied), ("./x".to_string(), false));
+        assert_eq!(named(&src, ran), ("/tmp/h/x".to_string(), true));
+
+        // The working directory answers for both.
+        src.exes.clear();
+        src.canonical
+            .insert("/proc/200/cwd/./x".to_string(), "/tmp/h/x".to_string());
+        assert_eq!(named(&src, denied), ("/tmp/h/x".to_string(), true));
+        assert_eq!(named(&src, ran), ("/tmp/h/x".to_string(), true));
+
+        // The caller has moved on since, to where another x is.
+        src.files
+            .insert("/tmp/h/x".to_string(), FileId::dev(6, 61, 7));
+        assert_eq!(named(&src, denied), ("./x".to_string(), false));
     }
 
     #[test]

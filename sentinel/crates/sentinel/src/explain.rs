@@ -947,6 +947,13 @@ Right now       it is no longer running
             told(module.clone(), 2, &|_, _| {}),
             "1 more time within 0.1 s"
         );
+        // Each is named once, however often it was shown.
+        assert_eq!(
+            told(module.clone(), 6, &|n, r| {
+                r["event"]["name"] = format!("m{}", n % 2).into();
+            }),
+            r#"5 more times within 0.5 s, also for the modules "m0", "m1""#
+        );
         assert_eq!(
             told(module, 12, &|n, r| r["event"]["name"] =
                 format!("m{n}").into()),
@@ -1050,6 +1057,15 @@ Right now       it is no longer running
             told(page(&a, 2..=9, |_, _| {}, &[100])),
             (
                 "it is still running, as process 100".to_string(),
+                vec!["kill -9 100".to_string()]
+            )
+        );
+        // A number that was given again is another process.
+        let earlier = |n: u64, r: &mut Value| r["process"]["started_ns"] = (40 + 5 * n).into();
+        assert_eq!(
+            told(page(&a, [1, 2], earlier, &[100])),
+            (
+                r#"1 of them is still running: "/tmp/x" (process 100)"#.to_string(),
                 vec!["kill -9 100".to_string()]
             )
         );

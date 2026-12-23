@@ -115,7 +115,7 @@ S5 §3 changed the layout:
 | 35 | `guard_sb_mount` | `sb_mount` | 5 | `MS_MOVE` in PID 1's namespace, propagation changes of guarded mounts, mounts over the pins or PID 1's files; the file guard's mount rule |
 | 36 | `guard_prog_load` | `bpf_prog_load` | 4 | the instruction scan of every load but the daemon's; sched_ext struct_ops |
 | 37 | `guard_pivotroot` | `sb_pivotroot` | 2 | `pivot_root(2)` in PID 1's mount namespace |
-| 38 | `guard_cgroup_move` | `inode_permission` | 2 | the write check without an open: a move of the daemon (`CGROUP_MOVE`), `CLONE_INTO_CGROUP` into its cgroup |
+| 38 | `guard_cgroup_move` | `inode_permission` | 3 | the write check without an open: a move of the daemon (`CGROUP_MOVE`), `CLONE_INTO_CGROUP` into its cgroup. Before Linux 7.4 the hook has no `idmap`, so ret@2: `guard_cgroup_move_old` is loaded instead, when the verifier refuses the first (`loader::OLD_PROGRAMS`) |
 | 39 | `guard_cgroup_v1` | `sb_set_mnt_opts` | 4 | a cgroup v1 superblock, by `mount(2)` or `fsconfig(2)` |
 | 40 | `bpf` | `bpf` | 4 | Bpf event; hostile program types, `BPF_OBJ_GET`, `*_GET_FD_BY_ID` of guarded ids |
 
@@ -127,7 +127,7 @@ S5 §3 changed the layout:
 | `exit` | BTF tracepoint | `sched_process_exit` | Exit event |
 | `process_exec` | BTF tracepoint | `sched_process_exec` | the exec-commit record on `COMMITS`, one per exec that happened (below; S5 §3.2) |
 | `write_refused` | fexit | `path_openat` | WriteRefused event on `-EROFS` with the path (`do_filp_open` is not in this kernel's BTF; a read-only mount fails before `file_open`); for `path` rules and the alert context, no longer for `managed_home` (S5 §3.3) |
-| `write_refused_open` | fexit | `vfs_open` | WriteRefused event when it returns `-EROFS` (`do_dentry_open`'s write access: a write-open of an existing file) and the root of `path->mnt` (`OpenPayload.mount_root`) is in `HOME_BINDS` (S5 §3.3). Not `mnt_get_write_access`, which `touch_atime` asks on every read |
+| `write_refused_open` | fexit | `vfs_open` | WriteRefused event when it returns `-EROFS` (`do_dentry_open`'s write access: a write-open of an existing file) and the root of `path->mnt` (`OpenPayload.mount_root`) is in `HOME_BINDS` (S5 §3.3). Not `mnt_get_write_access`, which `touch_atime` asks on every read. Since Linux 7.4 `do_open` calls `vfs_open_consume` instead, which gives the path away: there `write_refused_consume` is loaded in its place (`loader::NEW_TRACING_PROGRAMS`), an fentry that reports what the read-only mount is about to refuse |
 | `write_refused_want` | fexit | `mnt_want_write` | the same for every other modification (create, mkdir, unlink, rmdir, rename, chmod, chown, xattrs, truncate, utimes, the write-open of an uncached name); the daemon merges a thread's two records for one mount within 1 ms |
 | `cgroup_move_start` | fexit | `cgroup_procs_write_start` | the task a `cgroup.procs`/`cgroup.threads` write names; sets or clears `CGROUP_MOVE` |
 | `cgroup_move_procs` | fexit | `cgroup_procs_write` | end of a cgroup2 move: the writer's own slot cleared (`cgroup_procs_write_finish` is inlined on 7.3) |

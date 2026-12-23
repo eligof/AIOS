@@ -199,6 +199,28 @@ int shim_path_parts(const void *path, const void **mnt, const void **dentry) {
     return e;
 }
 
+/* 1 when the kernel is about to refuse to open the file at `path`, as `file`,
+ * for writing, since the mount is read-only: what do_dentry_open asks
+ * mnt_get_write_access. Pipes, sockets and devices open on any mount. 0 when
+ * it is not, or cannot be read. */
+int shim_refuses_write(const void *path, const void *file) {
+    enum { FOR_WRITING = 0x2 /* FMODE_WRITE */, READONLY = 0x40 /* MNT_READONLY */ };
+    const struct path *p = path;
+    const struct file *f = file;
+    unsigned short mode = 0;
+    unsigned int fmode = 0;
+    int flags = 0;
+
+    if (BPF_CORE_READ_INTO(&fmode, f, f_mode) || !(fmode & FOR_WRITING))
+        return 0;
+    if (BPF_CORE_READ_INTO(&mode, p, dentry, d_inode, i_mode) ||
+        (mode & SENTINEL_S_IFMT) != 0100000)
+        return 0;
+    if (BPF_CORE_READ_INTO(&flags, p, mnt, mnt_flags))
+        return 0;
+    return !!(flags & READONLY);
+}
+
 /* f_path.mnt, f_path.dentry and f_mode of a struct file*. */
 int shim_file_path(const void *file, const void **mnt, const void **dentry, unsigned int *fmode) {
     const struct file *f = file;

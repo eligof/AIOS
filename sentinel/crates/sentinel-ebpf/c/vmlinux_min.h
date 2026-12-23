@@ -75,7 +75,7 @@ struct perf_event { struct hw_perf_event hw; };
 struct btrfs_key { __u64 objectid; __u8 type; __u64 offset; } __attribute__((packed));
 struct btrfs_root { struct btrfs_key root_key; unsigned int anon_dev; };
 struct btrfs_inode { struct btrfs_root *root; struct inode vfs_inode; };
-struct vfsmount { struct dentry *mnt_root; struct super_block *mnt_sb; };
+struct vfsmount { struct dentry *mnt_root; struct super_block *mnt_sb; int mnt_flags; };
 /* S5 §1.2: object ids, for the bpf_map / bpf_prog backstop hooks. S5 §1.3:
  * the instructions of a program being loaded. In the kernel insnsi is a
  * flexible array in an anonymous struct of an anonymous union; CO-RE

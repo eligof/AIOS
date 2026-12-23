@@ -74,9 +74,13 @@ SCXM=$(member sched_ext_ops enqueue)
 SCXCIDM=$(member sched_ext_ops_cid enqueue)
 TCP=$(struct tcp_congestion_ops)
 TCPM=$(member tcp_congestion_ops ssthresh)
-for v in "$SCX" "$SCXCID" "$SCXM" "$SCXCIDM" "$TCP" "$TCPM"; do
+for v in "$SCX" "$SCXM" "$TCP" "$TCPM"; do
     [ -n "$v" ] || { echo "ASSERT FAIL: a struct_ops type is missing from the kernel's BTF"; exit 1; }
 done
+# The LTS kernel has no sched_ext_ops_cid (6.18): nothing to refuse there.
+cid() { [ -n "$SCXCID" ]; }
+OPS=2
+if cid; then OPS=3; fi
 echo "struct_ops: sched_ext_ops $SCX.$SCXM, sched_ext_ops_cid $SCXCID.$SCXCIDM, tcp_congestion_ops $TCP.$TCPM"
 
 expect() { # want desc cmd...
@@ -112,8 +116,10 @@ echo "no guard yet: sleep $VICTIM is dead"
 expect ok "no guard yet: a sched_cls program calling bpf_send_signal_task" \
     $D/bpf_ops task sched_cls 1 "$FROM" "$REL" "$SEND"
 expect ok "no guard yet: a sched_ext_ops struct_ops program" $D/bpf_ops struct_ops "$SCX" "$SCXM"
-expect ok "no guard yet: a sched_ext_ops_cid struct_ops program" \
-    $D/bpf_ops struct_ops "$SCXCID" "$SCXCIDM"
+if cid; then
+    expect ok "no guard yet: a sched_ext_ops_cid struct_ops program" \
+        $D/bpf_ops struct_ops "$SCXCID" "$SCXCIDM"
+fi
 
 ./target/debug/sentineld --config /nonexistent/sentinel.toml --rules $D/rules --alerts $D/alerts \
     --socket $D/sock --state $D/state >$D/out 2>$D/err &
@@ -127,7 +133,11 @@ done
 grep -F "sentineld: kfunc" $D/err || true
 assert_contains $D/err "sentineld: kfunc bpf_send_signal_task refused to every program (btf id $SEND)"
 assert_contains $D/err "sentineld: struct_ops sched_ext_ops refused to every program (btf id $SCX)"
-assert_contains $D/err "sentineld: struct_ops sched_ext_ops_cid refused to every program (btf id $SCXCID)"
+if cid; then
+    assert_contains $D/err "sentineld: struct_ops sched_ext_ops_cid refused to every program (btf id $SCXCID)"
+else
+    assert_contains $D/err "sentineld: struct_ops sched_ext_ops_cid is not in the kernel's BTF: nothing to refuse"
+fi
 
 expect errno=1 "root: a syscall program sending SIGKILL to the daemon $DAEMON" \
     $D/bpf_ops task syscall "$DAEMON" "$FROM" "$REL" "$SEND"
@@ -160,15 +170,17 @@ echo "root: libbpf (bpftool) loaded a cgroup_skb object, its feature probes incl
 expect errno=1 "root: a sched_ext_ops struct_ops program" $D/bpf_ops struct_ops "$SCX" "$SCXM"
 expect errno=1 "root: a sched_ext_ops struct_ops program, named through a vmlinux BTF fd" \
     $D/bpf_ops struct_ops "$SCX" "$SCXM" vmlinux
-expect errno=1 "root: a sched_ext_ops_cid struct_ops program" \
-    $D/bpf_ops struct_ops "$SCXCID" "$SCXCIDM"
+if cid; then
+    expect errno=1 "root: a sched_ext_ops_cid struct_ops program" \
+        $D/bpf_ops struct_ops "$SCXCID" "$SCXCIDM"
+fi
 expect ok "root: a tcp_congestion_ops struct_ops program" $D/bpf_ops struct_ops "$TCP" "$TCPM"
 
 alive "$DAEMON" || { echo "ASSERT FAIL: the daemon died"; cat $D/err; exit 1; }
 [ "$(cat $D/state)" = "ok" ] || { echo "ASSERT FAIL: state is $(cat $D/state)"; exit 1; }
 sleep 1
 $CLI alerts --json >$D/alerts.json 2>&1 || { echo "ASSERT FAIL: alerts failed"; cat $D/alerts.json; exit 1; }
-python3 - $D/alerts.json <<'PY'
+python3 - $D/alerts.json $OPS <<'PY'
 import json, sys
 scan, other = [], []
 for a in json.load(open(sys.argv[1])):
@@ -186,11 +198,11 @@ for a in json.load(open(sys.argv[1])):
 # nothing else: no libbpf probe, no cgroup program.
 want = sorted([("bpf-load", 1002, 31, "bpf_ops"), ("bpf-load", 1002, 3, "bpf_ops"),
                ("bpf-load", 1002, 1, "bpf_ops")])
-# The three sched_ext struct_ops loads, refused by what they attach to
-# (cmd 5, BPF_PROG_LOAD; type 27, struct_ops).
+# The sched_ext struct_ops loads, refused by what they attach to (cmd 5,
+# BPF_PROG_LOAD; type 27, struct_ops).
 ops = [r for r in other if r[1] == 5 and r[2] == 27]
 other = [r for r in other if r not in ops]
-if ops != [("bpf-load", 5, 27, "bpf_ops")] * 3:
+if ops != [("bpf-load", 5, 27, "bpf_ops")] * int(sys.argv[2]):
     print("ASSERT FAIL: the sched_ext refusals are", ops)
     sys.exit(1)
 # The three-instruction kprobe program: critical, by type.

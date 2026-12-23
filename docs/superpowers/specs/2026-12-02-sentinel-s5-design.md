@@ -909,7 +909,11 @@ A write-open of an existing, cached name goes from `lookup_fast_for_open` straig
 `do_open` and meets the mount only in `vfs_open` → `do_dentry_open`, whose `-EROFS` the
 `vfs_open` fexit reports with `path->mnt`, still held. A write-open of an uncached name is
 refused by both; the daemon takes a thread's second record for the same mount root within
-1 ms as the same refusal: one `persistence-write` per refused write. `HOME_BINDS`
+1 ms as the same refusal: one `persistence-write` per refused write. Since Linux 7.4
+`do_open` calls `vfs_open_consume` instead, which gives the path away before it asks the
+mount. `vfs_open` is still there, so nothing failed, and no write to an existing file was
+reported (2026-12-23). There an fentry stands in for the fexit: a file opened for writing on
+a read-only mount is about to be refused. `HOME_BINDS`
 (64 entries) holds the `FileId` of each `--home-binds` target that is a mount root now
 (`fileid::bind_root`: `statx` with `AT_SYMLINK_NOFOLLOW`, so the bind in place, never what
 a planted symlink names) -- the bind's source, which `vfsmount.mnt_root` names in every

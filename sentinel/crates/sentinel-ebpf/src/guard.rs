@@ -678,7 +678,7 @@ pub fn cgroup_move_start(ctx: FExitContext) -> i32 {
     0
 }
 
-/// inode_permission(inode, mask, ret@2), for the write check the kernel
+/// inode_permission(idmap, inode, mask, ret@3), for the write check the kernel
 /// makes without an open -- `cgroup_may_write`, of a migration's common
 /// ancestor and of the destination of clone3(`CLONE_INTO_CGROUP`) (S5
 /// §1.5). Refused: the check of a write `cgroup_move_start` found to name
@@ -689,31 +689,50 @@ pub fn cgroup_move_start(ctx: FExitContext) -> i32 {
 #[lsm(hook = "inode_permission")]
 pub fn guard_cgroup_move(ctx: LsmContext) -> i32 {
     unsafe {
+        let ret: i64 = ctx.arg(3);
+        if ret != 0 {
+            return ret as i32;
+        }
+        judge_cgroup_move(ctx.arg(1), ctx.arg(2))
+    }
+}
+
+/// [`guard_cgroup_move`] before Linux 7.4, where the hook has no `idmap`:
+/// inode_permission(inode, mask, ret@2). The loader takes the one of the two
+/// that the verifier accepts. The other reads its `ret` where there is no such
+/// argument, or another one, which it must not return.
+#[lsm(hook = "inode_permission")]
+pub fn guard_cgroup_move_old(ctx: LsmContext) -> i32 {
+    unsafe {
         let ret: i64 = ctx.arg(2);
         if ret != 0 {
             return ret as i32;
         }
-        let mask: u32 = ctx.arg(1);
-        if !write_check_without_open(mask) {
-            return 0;
-        }
-        if let Some(slot) = CGROUP_MOVE.get_ptr_mut(0) {
-            if *slot != 0 && *slot == bpf_get_current_pid_tgid() {
-                *slot = 0;
-                return refuse(GuardReason::Cgroup);
-            }
-        }
-        if !selfguard_on() || current_is_daemon() || current_tgid() == 1 {
-            return 0;
-        }
-        // The executor's own attach checks the cgroup it is in -- where PID
-        // 1's CLONE_INTO_CGROUP put it -- as the move's common ancestor (S5
-        // §4 gauntlet, P1); its write-open was judged by name already.
-        if shim::inode_cg_self(ctx.arg(0)) && !executor_attaching() {
+        judge_cgroup_move(ctx.arg(0), ctx.arg(1))
+    }
+}
+
+#[inline(always)]
+unsafe fn judge_cgroup_move(inode: *const c_void, mask: u32) -> i32 {
+    if !write_check_without_open(mask) {
+        return 0;
+    }
+    if let Some(slot) = CGROUP_MOVE.get_ptr_mut(0) {
+        if *slot != 0 && *slot == bpf_get_current_pid_tgid() {
+            *slot = 0;
             return refuse(GuardReason::Cgroup);
         }
-        0
     }
+    if !selfguard_on() || current_is_daemon() || current_tgid() == 1 {
+        return 0;
+    }
+    // The executor's own attach checks the cgroup it is in -- where PID
+    // 1's CLONE_INTO_CGROUP put it -- as the move's common ancestor (S5
+    // §4 gauntlet, P1); its write-open was judged by name already.
+    if shim::inode_cg_self(inode) && !executor_attaching() {
+        return refuse(GuardReason::Cgroup);
+    }
+    0
 }
 
 /// The end of a `cgroup.procs`, `cgroup.threads` or v1 `tasks` write: take

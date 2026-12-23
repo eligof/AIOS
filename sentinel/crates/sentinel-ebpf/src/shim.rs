@@ -74,6 +74,7 @@ unsafe extern "C" {
     fn shim_exec_info(bprm: *const c_void, out: *mut ExecInfo) -> i32;
     fn shim_file_fs(file: *const c_void, fs: *mut FsId, mnt_id: *mut u32) -> i32;
     fn shim_file_dev(file: *const c_void, out: *mut FileDev) -> i32;
+    fn shim_refuses_write(path: *const c_void, file: *const c_void) -> i32;
     fn shim_path_parts(
         path: *const c_void,
         mnt: *mut *const c_void,
@@ -278,6 +279,12 @@ pub unsafe fn path_parts(path: *const c_void) -> Option<(*const c_void, *const c
     } else {
         None
     }
+}
+
+/// Whether the mount of a `struct path*` refuses to have its file opened for
+/// writing, as a `struct file*` asks.
+pub unsafe fn refuses_write(path: *const c_void, file: *const c_void) -> bool {
+    shim_refuses_write(path, file) == 1
 }
 
 /// `(f_path.mnt, f_path.dentry, f_mode)` of a `struct file*`.

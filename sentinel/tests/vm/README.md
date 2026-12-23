@@ -22,7 +22,18 @@ and status (read with the `sentinel` CLI), or on enforcement results.
 ## How it works
 
 - The VM runs the **host kernel** (`vng --run $(uname -r)`) with `--user root`;
-  the host filesystem is shared at identical absolute paths.
+  the host filesystem is shared at identical absolute paths. `VM_KERNEL` picks
+  another one: the version of an installed kernel, or the path of a `vmlinuz`
+  among its modules. AIOS installs `linux-cachyos` as it is on that day, and
+  `linux-cachyos-lts` next to it, and Sentinel has to run on both: when a
+  hook's arguments changed in 7.4 it did not, nor on the LTS kernel since
+  `module_read` was there (2026-12-23). For a package that is not installed:
+
+  ```sh
+  mkdir k && bsdtar -xf linux-cachyos-VERSION-x86_64_v3.pkg.tar.zst -C k usr
+  depmod -b k/usr VERSION-cachyos
+  VM_KERNEL=$PWD/k/usr/lib/modules/VERSION-cachyos/vmlinuz make sentinel-vmtest
+  ```
 - `ebpf-loadtest`, `sentineld` and the `sentinel` CLI are built on the host **before**
   boot (`cargo build -p ebpf-loadtest -p sentineld -p sentinel`).
 - `sentineld` is also built statically linked, as it is packaged

@@ -63,9 +63,9 @@ impl Group {
         self.last_ms = at_ms;
         self.count += 1;
         let new = self.shown.len() < MAX_SHOWN && self.shown.insert(shown);
-        let hundreds = self.count / ALL_STORED;
-        new || self.count <= ALL_STORED
-            || (self.count % ALL_STORED == 0 && hundreds.is_power_of_two())
+        let doubled =
+            self.count.is_multiple_of(ALL_STORED) && (self.count / ALL_STORED).is_power_of_two();
+        new || self.count <= ALL_STORED || doubled
     }
 }
 
@@ -557,10 +557,10 @@ mod tests {
         let a = alert(json!({"on": "exec"}));
         let mut r = Repeats::default();
         let stored: Vec<u64> = (1..=2_000)
-            .filter_map(|n| {
+            .filter(|n| {
                 let (number, store) = mark(&mut r, &a);
-                assert_eq!(number, if n == 1 { 0 } else { n });
-                store.then_some(n)
+                assert_eq!(number, if *n == 1 { 0 } else { *n });
+                store
             })
             .collect();
         let mut want: Vec<u64> = (1..=100).collect();

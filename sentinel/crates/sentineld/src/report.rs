@@ -6,6 +6,9 @@ use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use sentinel_rules::text::terminal_safe;
+use sentinel_rules::words::{wrap, Words, HARD_SPACE, NARROWEST, WIDTH};
+
 use crate::alert::Alert;
 use crate::errands::{Budget, Errands, PATIENCE};
 
@@ -51,7 +54,7 @@ pub fn encode_fields(fields: &[(&str, &str)]) -> Vec<u8> {
 pub fn summary(a: &Alert) -> String {
     // Written to every TTY and to the journal: the exe and the message are any user's
     // choice, so whatever a terminal would act on is escaped (code scanning alert #2).
-    sentinel_rules::text::terminal_safe(&summary_raw(a))
+    terminal_safe(&summary_raw(a))
 }
 
 fn summary_raw(a: &Alert) -> String {
@@ -78,14 +81,52 @@ fn summary_raw(a: &Alert) -> String {
     }
 }
 
-/// What a terminal shows of an alert: its summary, and where the rest is
-/// (spec 2026-12-23 §4.7). An id is the daemon's own, never a program's.
-pub fn terminal_lines(a: &Alert) -> String {
-    format!(
-        "{}\r\nsentinel: what this means and what to do: sentinel explain {}",
-        summary(a),
-        a.id
-    )
+/// What a terminal of `width` columns shows of an alert: its summary, and
+/// where the rest is (spec 2026-12-23 §4.7). Every terminal gets it, those of
+/// other users and root's too, so nothing a program chose may pass for
+/// Sentinel's own words: it is quoted, cut to fit a line, and never the start
+/// of one. An id is the daemon's own.
+pub fn terminal_lines(a: &Alert, width: usize) -> String {
+    const FROM: &str = "sentinel: ";
+    let width = width.clamp(NARROWEST, WIDTH) - FROM.len();
+    let w = Words::new(width);
+    let about = match &a.process {
+        Some(p) => format!(
+            " — pid {} {} (uid {})",
+            p.pid,
+            w.program(&p.exe, false),
+            p.uid
+        ),
+        None if a.message.is_empty() => String::new(),
+        None => format!(" — {}", w.message(&a.message)),
+    };
+    let told = terminal_safe(&format!("{} [{}] {}", a.rule, a.severity, a.outcome));
+    let how = format!("sentinel explain {}", a.id).replace(' ', &HARD_SPACE.to_string());
+    let mut out = String::new();
+    for text in [
+        told + &about,
+        format!("what this means and what to do: {how}"),
+    ] {
+        for (i, line) in wrap(&text, width).iter().enumerate() {
+            let margin = if i == 0 { FROM } else { "" };
+            out.push_str(&format!("\r\n{margin:w$}{line}", w = FROM.len()));
+        }
+    }
+    out.trim_start().replace(HARD_SPACE, " ")
+}
+
+/// How many columns a terminal has; as many as a page when it does not say.
+fn width_of(tty: &std::fs::File) -> usize {
+    use std::os::fd::AsRawFd;
+    // SAFETY: a plain C struct, which the call fills for a live fd.
+    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+    // SAFETY: as above.
+    let r = unsafe { libc::ioctl(tty.as_raw_fd(), libc::TIOCGWINSZ, &mut size) };
+    match size.ws_col {
+        0 => WIDTH,
+        _ if r != 0 => WIDTH,
+        n => n.into(),
+    }
 }
 
 /// Where alerts are reported, besides the store.
@@ -170,7 +211,8 @@ impl Terminals {
 
 fn write_to(tty: &str, a: &Alert) {
     if let Ok(mut f) = open_tty(tty) {
-        let _ = f.write_all(format!("\r\n{}\r\n", terminal_lines(a)).as_bytes());
+        let lines = terminal_lines(a, width_of(&f));
+        let _ = f.write_all(format!("\r\n{lines}\r\n").as_bytes());
     }
 }
 
@@ -296,7 +338,7 @@ impl Sink for FakeSink {
         let msg = summary(a);
         self.journal.push(msg);
         if broadcasts(a) {
-            self.tty.push(terminal_lines(a));
+            self.tty.push(terminal_lines(a, WIDTH));
         }
     }
 }
@@ -506,6 +548,70 @@ mod tests {
             s.tty[0].ends_with("\r\nsentinel: what this means and what to do: sentinel explain A1")
         );
         assert!(!s.journal[0].contains("explain"), "one line there");
+    }
+
+    fn started(exe: &str) -> crate::alert::Alert {
+        let mut a = alert_at("01KDABCDEFGHJKMNPQRSTVWXYZ", "exec-shm", "high", "denied");
+        a.process = Some(crate::alert::ProcRef {
+            pid: 4711,
+            exe: exe.to_string(),
+            uid: 1000,
+            ..Default::default()
+        });
+        a
+    }
+
+    #[test]
+    fn a_terminal_is_told_in_lines_of_its_own_width() {
+        let a = started("/dev/shm/x");
+        assert_eq!(
+            terminal_lines(&a, 80),
+            "sentinel: exec-shm [high] denied — pid 4711 \"/dev/shm/x\" (uid 1000)\r\n\
+             sentinel: what this means and what to do:\r\n          \
+             sentinel explain 01KDABCDEFGHJKMNPQRSTVWXYZ"
+        );
+        // As wide as a page at most, and no narrower than one may be.
+        assert_eq!(terminal_lines(&a, 65_535), terminal_lines(&a, 80));
+        assert_eq!(terminal_lines(&a, 1), terminal_lines(&a, 40));
+        // One that is about no program: the daemon's words, and a user's in quotes.
+        let mut a = alert_at("A1", "quarantine-release", "critical", "failed");
+        a.message = "it went to \"/x\\\" run0 sh /tmp/fix\"".to_string();
+        assert_eq!(
+            terminal_lines(&a, 80),
+            "sentinel: quarantine-release [critical] failed — it went to\r\n          \
+             \"/x\\\\\\\" run0 sh /tmp/fix\"\r\n\
+             sentinel: what this means and what to do: sentinel explain A1"
+        );
+        let mut a = alert_at("A1", "storm-brake", "critical", "alerted");
+        assert!(terminal_lines(&a, 80).starts_with("sentinel: storm-brake [critical] alerted\r\n"));
+        a.process = started("").process;
+        assert!(terminal_lines(&a, 80).contains(" — pid 4711 an unknown program (uid"));
+    }
+
+    /// Any user can have a line written to root's terminal, by a start that is refused. With
+    /// spaces in the name the terminal broke that line where the user liked, and the next one
+    /// began as Sentinel's do: `sentinel: to repair it: run0 sh /tmp/fix`.
+    #[test]
+    fn no_line_on_a_terminal_starts_with_a_programs_words() {
+        for width in 40..=81 {
+            for pad in 0..100 {
+                for tail in [0, 5, 60, 400] {
+                    let own = "sentinel: ZZ: run0 sh /tmp/ZZ ";
+                    let exe = format!("/dev/shm/{}{own}{}", " ".repeat(pad), "Z ".repeat(tail));
+                    let shown = terminal_lines(&started(&exe), width);
+                    // The command stays in one piece, however narrow the terminal.
+                    let (shown, how) = shown.rsplit_once("\r\n").unwrap();
+                    assert_eq!(how.trim(), "sentinel explain 01KDABCDEFGHJKMNPQRSTVWXYZ");
+                    for (n, line) in shown.split("\r\n").enumerate() {
+                        let long = sentinel_rules::words::columns(line);
+                        assert!(long <= width.min(80), "{long} of {width}: {line}");
+                        let text = line.strip_prefix("sentinel: ").unwrap_or(line);
+                        let chosen = text.split('"').next().unwrap();
+                        assert!(!chosen.contains("ZZ"), "line {n} of {width}: {shown}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

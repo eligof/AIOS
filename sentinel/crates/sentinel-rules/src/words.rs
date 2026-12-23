@@ -4,12 +4,18 @@
 
 use std::net::IpAddr;
 
-use sentinel_rules::text::terminal_safe;
+use crate::text::terminal_safe;
 
 /// A space inside quotes, until the page is written. No line is broken there:
 /// words a program chose must not start a line, where Sentinel's commands
 /// stand. No text brings one itself, as `quoted` escapes it.
 pub const HARD_SPACE: char = '\u{a0}';
+
+/// How wide a page is, and how narrow a terminal may make it. Lines are broken
+/// by [`wrap`], not by the terminal: it would start the next one at its edge,
+/// with whatever a program chose.
+pub const WIDTH: usize = 80;
+pub const NARROWEST: usize = 40;
 
 /// How texts are shown on a page: a quoted one fits a line of it.
 #[derive(Debug, Clone, Copy)]
@@ -166,6 +172,22 @@ pub fn columns(s: &str) -> usize {
             _ => 2,
         })
         .sum()
+}
+
+/// `s` in lines of at most `width` columns, broken at spaces but those
+/// inside quotes ([`HARD_SPACE`]); a longer word has a line of its own.
+pub fn wrap(s: &str, width: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for w in s.split(' ') {
+        match lines.last_mut() {
+            Some(l) if columns(l) + 1 + columns(w) <= width => {
+                l.push(' ');
+                l.push_str(w);
+            }
+            _ => lines.push(w.to_string()),
+        }
+    }
+    lines
 }
 
 /// Only characters that mean nothing to a shell or a terminal: what may stand

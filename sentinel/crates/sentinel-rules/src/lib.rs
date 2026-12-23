@@ -14,6 +14,7 @@ pub mod model;
 pub mod record;
 pub mod text;
 pub mod window;
+pub mod words;
 
 use std::collections::BTreeMap;
 use std::fmt;

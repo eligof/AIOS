@@ -11,6 +11,9 @@
 #   4. A user's loop runs a program from /tmp for 20 s. The log keeps little
 #      more than a hundred records of it and everything from before; what
 #      another program does amid it is stored and reaches the terminal.
+#   5. Twelve such loops at once: more than the kernel has room to report. An
+#      alert about a program whose start was lost still says whose it was and
+#      what ran, and the log grows little.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 SENTINEL=$(cd "$HERE/../../.." && pwd)
@@ -183,7 +186,7 @@ assert_contains $D/flat "(not each of them was stored)"
 group exec-shm /dev/shm/hidden
 [ "$N" -eq 1 ] || fail "$N alerts for one start from /dev/shm"
 assert_contains $D/tty "sentinel explain $ID"
-# As is all from before, in an unbroken chain.
+# As is all from before.
 cli alerts --json >$D/a.json
 python3 - $D/a.json "$BEFORE" <<'PY' || fail "alerts from before the flood are gone"
 import json, sys
@@ -191,5 +194,31 @@ alerts = json.load(open(sys.argv[1]))
 old = [a for a in alerts[: int(sys.argv[2])] if a["rule"] == "self-guard"]
 sys.exit(not (old and "repeat_of" not in old[0]))
 PY
+
+# --- 5. Twelve at once ----------------------------------------------------------
+cp /usr/bin/true $D/user/many
+SIZE=$(cat $D/alerts/*.jsonl | wc -c)
+rm $D/stop
+LOOPS=
+for n in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    user $D/exec_loop $D/user/many $D/stop >$D/loop$n &
+    LOOPS="$LOOPS $!"
+done
+sleep 10
+touch $D/stop
+# shellcheck disable=SC2086
+wait $LOOPS
+group exec-tmp /user/many
+GREW=$((($(cat $D/alerts/*.jsonl | wc -c) - SIZE) / 1024))
+RAN=$(cat $D/loop[1-9]* | sed -n 's/^ran=\([0-9]*\) .*/\1/p' | awk '{ n += $1 } END { print n }')
+cli status >$D/status
+echo "12 loops: $RAN runs in 10 s, the log grew $GREW KiB, $(sed -n 's/^ring drops *//p' $D/status) events lost"
+[ "$GREW" -le 4096 ] || fail "the log grew $GREW KiB"
+cat $D/alerts/*.jsonl | python3 -c '
+import json, sys
+about = [a for a in map(json.loads, sys.stdin) if a["rule"] == "exec-tmp"]
+nameless = [a for a in about if not a.get("process", {}).get("exe")]
+sys.exit(f"{len(nameless)} of {len(about)} alerts name no program" if nameless else 0)
+' || fail "some alerts say nothing about whose they are"
 cli verify
 echo "repeats: PASS"

@@ -455,14 +455,17 @@ impl Daemon {
     /// The process an alert names. An exec's check record (S5 §3.2) judges
     /// an exec that may never run -- a denied one does not -- so the table
     /// keeps the caller's image, and the alert names the program the exec
-    /// named, from the kernel's path.
-    fn process_ref(&self, r: &Resolved) -> Option<ProcRef> {
-        let mut p = self.proc_ref(r.pid);
+    /// named, from the kernel's path. A process whose start was lost in a
+    /// flood is not in the table: its number and user are the event's.
+    fn process_ref(&self, r: &Resolved) -> ProcRef {
+        let mut p = self.proc_ref(r.pid).unwrap_or(ProcRef {
+            pid: r.pid,
+            uid: r.uid,
+            ..ProcRef::default()
+        });
         if r.kind == EventKind::Exec && !r.commit && !r.exe.is_empty() {
-            if let Some(p) = p.as_mut() {
-                p.exe = r.exe.clone();
-                p.system = r.system;
-            }
+            p.exe = r.exe.clone();
+            p.system = r.system;
         }
         p
     }
@@ -1316,7 +1319,10 @@ impl Daemon {
     /// Put into `a` who `r` is about -- a process that started at `started_ns`
     /// ([`Daemon::started_ns`]) -- and what is above it.
     fn tell(&self, a: &mut Alert, r: &Resolved, started_ns: u64) {
-        a.process = self.process_ref(r).map(|p| ProcRef { started_ns, ..p });
+        a.process = Some(ProcRef {
+            started_ns,
+            ..self.process_ref(r)
+        });
         a.ancestors = self.ancestor_refs(r);
     }
 
@@ -4227,6 +4233,52 @@ match = { managed_home = true }
         assert_eq!(a.outcome, "denied");
         assert_eq!(a.process.as_ref().unwrap().exe, "/dev/shm/x");
         assert_eq!(d.table.get(200).unwrap().exe, "/usr/bin/bash");
+    }
+
+    /// A flood can cost the daemon the record of a program's start: 12 loops at once left it
+    /// 7,922 alerts about nobody, each a first one (spec 2026-12-23 alert grouping §3.3). What
+    /// the event itself says names the process then.
+    #[test]
+    fn a_process_whose_start_was_lost_is_named_by_its_event() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        for (pid, path) in [
+            (901, "/dev/shm/x"),
+            (902, "/dev/shm/x"),
+            (903, "/dev/shm/y"),
+        ] {
+            let mut ev = exec_event(pid);
+            ev.hdr.matched_rule = 0;
+            ev.hdr.kverdict = KVerdict::Denied as u8;
+            // SAFETY: exec_event built the exec variant.
+            unsafe {
+                ev.payload.exec.exe[..path.len()].copy_from_slice(path.as_bytes());
+                ev.payload.exec.exe_len = path.len() as u16;
+            }
+            d.on_event(&ev, k.as_mut());
+        }
+        // An event that names no program still has its process and its user.
+        d.on_event(
+            &guard_event(EventKind::Signal, 904, GuardReason::Signal, true),
+            k.as_mut(),
+        );
+        let alerts = d.store.read_all().unwrap();
+        let told: Vec<(u32, u32, &str, u64)> = alerts
+            .iter()
+            .map(|a| {
+                let p = a.process.as_ref().expect("it names a process");
+                (p.pid, p.uid, p.exe.as_str(), a.repeat)
+            })
+            .collect();
+        assert_eq!(
+            told,
+            [
+                (901, 1000, "/dev/shm/x", 0),
+                (902, 1000, "/dev/shm/x", 2),
+                (903, 1000, "/dev/shm/y", 0),
+                (904, 1000, "", 0),
+            ]
+        );
     }
 
     #[test]

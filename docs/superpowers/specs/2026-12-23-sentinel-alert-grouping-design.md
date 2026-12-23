@@ -134,6 +134,12 @@ less than twice as high.
 
 A group therefore stores at most about 320 records in its ten minutes, usually under 115.
 
+**When records are lost.** A big flood gives the kernel more to report than there is room for. A
+program whose start was lost is unknown to the daemon, and an alert about it used to name nobody, so
+it could not be a repeat of anything: twelve loops at once (about 100,000 starts in 15 s) left 7,922
+such alerts and 5.3 MB. The event itself still says the process's number and its user and, for a
+start, the path. The alert has those now, and the same flood leaves 0.6 MB.
+
 ## 5. Where alerts are told
 
 | | First | Stored repeat | Not stored |

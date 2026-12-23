@@ -5,21 +5,16 @@
 //! A record that lacks something, or holds what no daemon writes, loses that
 //! part of the text and nothing else.
 //!
-//! [`words`]: crate::words
+//! [`words`]: sentinel_rules::words
 
 use sentinel_common::wire::GuardReason;
 use sentinel_rules::record::{parse_ts, ALL_STORED};
+use sentinel_rules::words::{count, plain, span, wrap, Words, HARD_SPACE, NARROWEST, WIDTH};
 use serde_json::Value;
 
 use crate::guide::{self, Guide};
 use crate::state::{self, Machine, Now};
-use crate::words::{columns, count, plain, span, Words, HARD_SPACE};
 
-/// How wide a page is, and how narrow a terminal may make it. Lines are broken
-/// here, not by the terminal: it would start the next one at its edge, with
-/// whatever a program chose.
-pub const WIDTH: usize = 80;
-const NARROWEST: usize = 40;
 /// Where the text starts, right of the times and the headings.
 const COLUMN: usize = 16;
 /// How many of the programs above it are named, nearest first.
@@ -196,22 +191,6 @@ impl Page {
         }
         self.entry("What to do", &[g.act.to_string()]);
     }
-}
-
-/// `s` in lines of at most `width` columns, broken at spaces but those
-/// inside quotes ([`HARD_SPACE`]); a longer word has a line of its own.
-fn wrap(s: &str, width: usize) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    for w in s.split(' ') {
-        match lines.last_mut() {
-            Some(l) if columns(l) + 1 + columns(w) <= width => {
-                l.push(' ');
-                l.push_str(w);
-            }
-            _ => lines.push(w.to_string()),
-        }
-    }
-    lines
 }
 
 /// A word of the daemon's own (a rule's id, a severity): shown bare when it
@@ -868,6 +847,7 @@ mod tests {
     use crate::state::tests::Fake;
     use crate::state::Holder;
     use sentinel_rules::builtin::Builtin;
+    use sentinel_rules::words::columns;
     use serde_json::json;
 
     const W: Words = Words::new(WIDTH - COLUMN);

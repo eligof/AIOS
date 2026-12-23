@@ -5,7 +5,6 @@ mod client;
 mod explain;
 mod guide;
 mod state;
-mod words;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -330,7 +329,7 @@ fn width() -> usize {
     let r = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) };
     match size.ws_col {
         columns if r == 0 && columns > 0 => columns.into(),
-        _ => explain::WIDTH,
+        _ => sentinel_rules::words::WIDTH,
     }
 }
 

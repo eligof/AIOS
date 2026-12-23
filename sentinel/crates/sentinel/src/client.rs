@@ -4,8 +4,7 @@
 use anyhow::{bail, Result};
 use sentinel_rules::record::{format_ts, ALL_STORED};
 use sentinel_rules::text::terminal_safe;
-
-use crate::words::{Words, HARD_SPACE};
+use sentinel_rules::words::{Words, HARD_SPACE};
 
 pub use sentinel_client::SOCKET_PATH;
 

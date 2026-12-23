@@ -326,10 +326,18 @@ for its kind of event.
 The terminal broadcast of a `high` or `critical` alert gains a second line:
 
 ```
-sentinel: what this means and what to do: sentinel explain 01KD…
+sentinel: exec-shm [high] denied — pid 4711 "/dev/shm/x" (uid 1000)
+sentinel: what this means and what to do:
+          sentinel explain 01KD…
 ```
 
-The journal message is unchanged.
+Every terminal gets it, those of other users and root's too, and any user can cause one. So what a
+program chose is quoted, cut and escaped as on the page (§4.3), and the lines are broken by the
+daemon, for the width of each terminal: none starts with a program's words. Until then a name with
+spaces in it could have the terminal break the line where its user liked, and go on as
+`sentinel: to repair it: run0 …`.
+
+The journal message is unchanged: one line, with the bare path.
 
 ## 5. Errors
 

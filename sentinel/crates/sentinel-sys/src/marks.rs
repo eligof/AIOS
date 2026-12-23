@@ -367,7 +367,7 @@ pub fn mapped_files(proc: &Path) -> io::Result<Vec<(PathBuf, FileId, OwnedFd)>> 
             }
         }
         Err(_) => {
-            let maps = std::fs::read_to_string(proc.join("maps"))?;
+            let maps = crate::names::read(proc.join("maps"))?;
             for p in maps_paths(&maps) {
                 let fd = crate::fileid::open_path(&p);
                 candidates.push((p, fd));

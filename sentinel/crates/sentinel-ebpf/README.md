@@ -115,7 +115,7 @@ S5 §3 changed the layout:
 | 35 | `guard_sb_mount` | `sb_mount` | 5 | `MS_MOVE` in PID 1's namespace, propagation changes of guarded mounts, mounts over the pins or PID 1's files; the file guard's mount rule |
 | 36 | `guard_prog_load` | `bpf_prog_load` | 4 | the instruction scan of every load but the daemon's; sched_ext struct_ops |
 | 37 | `guard_pivotroot` | `sb_pivotroot` | 2 | `pivot_root(2)` in PID 1's mount namespace |
-| 38 | `guard_cgroup_move` | `inode_permission` | 2 | the write check without an open: a move of the daemon (`CGROUP_MOVE`), `CLONE_INTO_CGROUP` into its cgroup |
+| 38 | `guard_cgroup_move` | `inode_permission` | 3 | the write check without an open: a move of the daemon (`CGROUP_MOVE`), `CLONE_INTO_CGROUP` into its cgroup. Before Linux 7.4 the hook has no `idmap`, so ret@2: `guard_cgroup_move_old` is loaded instead, when the verifier refuses the first (`loader::OLD_PROGRAMS`) |
 | 39 | `guard_cgroup_v1` | `sb_set_mnt_opts` | 4 | a cgroup v1 superblock, by `mount(2)` or `fsconfig(2)` |
 | 40 | `bpf` | `bpf` | 4 | Bpf event; hostile program types, `BPF_OBJ_GET`, `*_GET_FD_BY_ID` of guarded ids |
 

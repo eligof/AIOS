@@ -98,6 +98,16 @@ pub const LSM_PROGRAMS: [(&str, &str); 41] = [
     ("bpf", "bpf"),
 ];
 
+/// Programs for hooks that have other parameters on an older kernel, as
+/// `(program, the one for the older kernel)`. Only one of the two is loaded: the
+/// verifier refuses a program that reads what is no parameter, and one that
+/// returns another parameter for the return value so far, as these do on the
+/// wrong kernel. It is attached under the name of the first.
+pub const OLD_PROGRAMS: [(&str, &str); 1] = [
+    // inode_permission got the idmap of the mount in 7.4.
+    ("guard_cgroup_move", "guard_cgroup_move_old"),
+];
+
 /// The non-LSM programs: three BTF tracepoints, the fentry/fexit programs of
 /// `TRACING_PROGRAMS`, one tracepoint.
 pub const OTHER_PROGRAMS: [&str; 12] = [
@@ -947,7 +957,7 @@ impl RealKernel {
     /// The first start: load, configure and attach; guard every object the
     /// moment it exists, and pin only once the guard is up (S5 §1.2).
     fn first_start(data: &[u8], st: Start<'_>) -> Result<RealKernel, KernelError> {
-        use aya::programs::{BtfTracePoint, FEntry, FExit, Lsm};
+        use aya::programs::{BtfTracePoint, FEntry, FExit};
 
         // A trusted exec whose bpffs does not hold the live pins must not
         // load a second kernel side next to the live one (S5 §1.2).
@@ -1087,26 +1097,13 @@ impl RealKernel {
 
         let mut mode = Mode::Full;
         for (name, hook) in LSM_PROGRAMS {
-            let Some(prog) = bpf.program_mut(name) else {
-                return ke(format!("program {name} missing"));
-            };
-            let prog: &mut Lsm = match prog.try_into() {
-                Ok(p) => p,
-                Err(e) => return ke(format!("{name} is not an LSM program: {e}")),
-            };
             let one = if st.skip_attach == Some(name) {
                 Err("skipped (--test-skip-attach)".to_string())
             } else {
-                prog.load(hook, &btf)
-                    .map_err(|e| e.to_string())
-                    .and_then(|()| prog.attach().map_err(|e| e.to_string()))
+                attach_lsm(&mut bpf, &btf, name, hook)?
             };
             match one {
-                Ok(id) => {
-                    let link = prog
-                        .take_link(id)
-                        .map_err(|e| KernelError(format!("{name}: {e}")))?;
-                    let link = aya::programs::links::FdLink::from(link);
+                Ok(link) => {
                     guard_link(&mut bpf, &link)?;
                     links.push((name, link));
                     attached.push(name.to_string());
@@ -1724,6 +1721,36 @@ fn guard_insert(bpf: &mut aya::Ebpf, keys: &[u64]) -> Result<(), KernelError> {
             .map_err(|e| KernelError(format!("GUARDED_BPF: {}", chain(&e))))?;
     }
     Ok(())
+}
+
+/// Attach the LSM program `name` to `hook`, or its `OLD_PROGRAMS` one when the
+/// kernel refuses it: the link, or why there is none.
+fn attach_lsm(
+    bpf: &mut aya::Ebpf,
+    btf: &aya::Btf,
+    name: &str,
+    hook: &str,
+) -> Result<Result<aya::programs::links::FdLink, String>, KernelError> {
+    let old = OLD_PROGRAMS.iter().find(|(new, _)| *new == name);
+    let mut refused = Vec::new();
+    for name in std::iter::once(name).chain(old.map(|(_, old)| *old)) {
+        let Some(prog) = bpf.program_mut(name) else {
+            return ke(format!("program {name} missing"));
+        };
+        let prog: &mut aya::programs::Lsm = match prog.try_into() {
+            Ok(p) => p,
+            Err(e) => return ke(format!("{name} is not an LSM program: {e}")),
+        };
+        let link = prog
+            .load(hook, btf)
+            .and_then(|()| prog.attach())
+            .and_then(|id| prog.take_link(id));
+        match link {
+            Ok(link) => return Ok(Ok(link.into())),
+            Err(e) => refused.push(e.to_string()),
+        }
+    }
+    Ok(Err(refused.join("\nand the one for an older kernel: ")))
 }
 
 /// Guard a link and its program the moment it is attached.
@@ -3358,6 +3385,17 @@ mod tests {
         assert!(MAP_NAMES.contains(&"ACTIVE_SET"));
         assert!(PINNED_LINKS.contains(&"guard_pivotroot"));
         assert_eq!(PINNED_LINKS.len(), 52);
+    }
+
+    /// What an older kernel needs is loaded in place of a program of the list, and goes by that
+    /// one's name everywhere else.
+    #[test]
+    fn a_program_for_an_older_kernel_stands_in_for_one_of_the_list() {
+        for (name, old) in OLD_PROGRAMS {
+            assert!(LSM_PROGRAMS.iter().any(|(p, _)| *p == name), "{name}");
+            assert!(LSM_PROGRAMS.iter().all(|(p, _)| *p != old), "{old}");
+            assert!(PINNED_LINKS.contains(&name) && !PINNED_LINKS.contains(&old));
+        }
     }
 
     #[test]

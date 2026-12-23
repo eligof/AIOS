@@ -728,6 +728,15 @@ def fill(text: str, values: dict[str, str]) -> str:
     return text.format_map(values)
 
 
+def suggested(page: str, command: str) -> str:
+    """The one line of a `sentinel explain` page that suggests `command`, without its run0: the
+    harness runs it on root's console."""
+    lines = [line.strip().removeprefix("run0 ") for line in page.splitlines()]
+    hits = [line for line in lines if line.startswith(command)]
+    assert len(hits) == 1, f"{command!r} is suggested {len(hits)} times in:\n{page}"
+    return hits[0]
+
+
 def dump_commands(cursor: Cursor | None) -> list[tuple[str, str]]:
     """S5 §4.2's failure dump: the daemon's alerts (the newest 50, to keep the serial console
     short), its status, and the journal since the row's cursor."""

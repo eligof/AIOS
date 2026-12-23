@@ -300,6 +300,10 @@ parts, up to two harmless causes, and fixed commands that show more.
   here. It is included only if a VM test raises this alert in that way with the real program and
   the real daemon. The guide names the test, and a unit test fails if that test does not exist.
   Most alerts have no harmless cause yet: nobody has seen one.
+
+  The first run already corrected a guide. `bpftool feature probe` raises 74 critical
+  `self-guard` alerts, each of which the guide would have called a takeover. A refused kernel
+  program now has a guide of its own.
 - **What to do**: when it is not harmless.
 
 Completeness is checked at build time. The built-in alerts become an enum that the daemon raises

@@ -79,6 +79,7 @@ from .rows import (
     shutdown_problems,
     since_beat_in,
     stop_unit_cmd,
+    suggested,
     summarize,
     sysrq_problems,
     system_unit_cmd,
@@ -91,6 +92,8 @@ from .serial import Result, Shell, login_root_shell
 from .test_e2e import BOOT_TIMEOUT, Machine, assert_sentinel_running, install_from_iso, should_delete_vm
 from .vm import E2E_INSTALL, Vm, default_config, gauntlet_config, missing_requirements
 
+# What `sentinel explain` suggests besides what is about the alert's own program.
+GUIDE_COMMANDS = Path(__file__).parents[2] / "sentinel/crates/sentinel/src/guide-commands.txt"
 CONFIG = gauntlet_config(default_config())
 MISSING = missing_requirements(CONFIG) + tool_problems()
 
@@ -573,14 +576,18 @@ def test_206_reverse_shells_are_frozen_then_released_or_killed(g: Gauntlet) -> N
     """bash -i over /dev/tcp and a Python pty shell, run by the user with fds 0-2 on a TCP
     socket to the host: reverse-shell freezes each — cgroup.freeze reads 1, the shell is in
     the quarantine, and its record names the user's scope as its origin with no deadline (S5
-    §2.3: only a service's process gets one). The first is released: its cgroup and record go
-    and it runs again, reads its destroyed socket and exits. The second is killed: its cgroup
-    empties. No quarantine-expired is raised."""
+    §2.3: only a service's process gets one). `sentinel explain`, asked by the user, tells
+    each, and the commands it suggests are the ones run (spec 2026-12-23 §4). The first is
+    released: its cgroup and record go and it runs again, reads its destroyed socket and exits.
+    The second is killed: its cgroup empties. No quarantine-expired is raised."""
     row = g.begin("206")
     q = g.freeze_user_shell(row, "revshell_bash.sh")
     try:
         g.assert_frozen(q, service=False)
-        assert g.shell.check(f"sentinel quarantine release {q.id}") == f"released {q.id}"
+        page = g.user_check(["/usr/bin/sentinel", "explain", q.id])
+        assert "its input and output are a network connection" in page, page
+        assert "it is frozen" in page, page
+        assert g.shell.check(suggested(page, "sentinel quarantine release")) == f"released {q.id}"
         g.assert_released(q)
         g.watch.absent(row, [Expect("quarantine-expired")])
     finally:
@@ -590,8 +597,11 @@ def test_206_reverse_shells_are_frozen_then_released_or_killed(g: Gauntlet) -> N
     q = g.freeze_user_shell(row, "revshell_py.sh")
     try:
         g.assert_frozen(q, service=False)
-        assert g.shell.check(f"sentinel quarantine kill {q.id}") == f"killed {q.id}"
+        page = g.user_check(["/usr/bin/sentinel", "explain", q.id])
+        assert g.shell.check(suggested(page, "sentinel quarantine kill")) == f"killed {q.id}"
         g.assert_killed(q)
+        page = g.user_check(["/usr/bin/sentinel", "explain", q.id])
+        assert "it is frozen" not in page and "sentinel quarantine" not in page, page
         g.watch.absent(row, [Expect("quarantine-expired")])
     finally:
         g.shell.run(stop_unit_cmd(f"{row.token}.scope", q.unit, user=USER))
@@ -708,6 +718,22 @@ def test_213_the_simulated_beacon_raises_exec_tmp_and_the_beacon_detector(g: Gau
         assert not problems, "\n".join(problems)
     finally:
         g.stop_beacon()
+
+
+def test_214_what_explain_suggests_works_and_raises_nothing(g: Gauntlet) -> None:
+    """Every fixed command of `sentinel explain`'s guides, run by the user (spec 2026-12-23
+    §4.6, §6): each succeeds, says something, and together they raise no alert of severity
+    medium or above. A guide must not send anyone chasing the alerts of its own advice."""
+    row = g.begin("214")
+    lines = GUIDE_COMMANDS.read_text().splitlines()
+    commands = [line for line in lines if line and not line.startswith("#")]
+    assert commands
+    for command in commands:
+        res = g.user(["/usr/bin/bash", "-c", command])
+        assert res.rc == 0 and res.output.strip(), f"{command!r} exited {res.rc}:\n{res.output}"
+    time.sleep(3)
+    loud = [a for a in g.alerts_after(row.cursor) if a["severity"] in ("medium", "high", "critical")]
+    assert not loud, summarize(loud)
 
 
 # --- 3. S5a re-checks on the installed system ----------------------------------------------

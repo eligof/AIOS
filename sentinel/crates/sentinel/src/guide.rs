@@ -10,6 +10,7 @@
 //! The built-in alerts are matched exhaustively, so one without a guide does
 //! not compile; a test asks for one for every rule of the default pack.
 
+use sentinel_common::wire::GuardReason;
 use sentinel_rules::builtin::Builtin;
 use serde_json::Value;
 
@@ -48,6 +49,9 @@ pub fn of(a: &Value) -> Guide {
     if text(&a["event"], "reason") == "saturated" {
         return SATURATED;
     }
+    if text(&a["event"], "guard") == GuardReason::BpfLoad.name() {
+        return KERNEL_PROGRAM;
+    }
     match Builtin::from_id(id) {
         Some(b) => builtin(b),
         None => rule(id).unwrap_or_else(|| any_rule(text(&a["event"], "on"))),
@@ -63,6 +67,22 @@ const SATURATED: Guide = Guide {
     harmless: &[],
     act: "If not, look at which programs use the network, and stop the ones you don't know.",
     commands: &["sentinel alerts --since 1h"],
+};
+
+/// `self-guard` for the one thing it refuses that ordinary tools do as well.
+const KERNEL_PROGRAM: Guide = Guide {
+    means: "A program with root rights tried to load a program into the kernel that can watch \
+            or blind the whole system. Rootkits do that. It was refused.",
+    check: "Did you just run a tool that looks into the kernel?",
+    harmless: &[Harmless {
+        cause: "you ran a tool that looks into the kernel, such as bpftool.",
+        confirm: "it is one of the system's programs, named above without quotes, and you \
+                  started it just then. It may raise many of these at once.",
+        proof: "inspects_the_kernel",
+    }],
+    act: "If you didn't, treat this computer as taken over: disconnect it from the network, and \
+          don't trust it until you have set it up again.",
+    commands: &["sentinel status", "sentinel verify"],
 };
 
 /// The guides for the rules of the default pack.
@@ -153,7 +173,8 @@ pub fn rule(id: &str) -> Option<Guide> {
             check: "What was the target? A browser, a password manager or a part of the system \
                     is what an attacker goes for.",
             harmless: &[Harmless {
-                cause: "a browser's crash reporter looks at its own browser.",
+                cause: "a browser or one of its tabs crashed, and its crash reporter looks at \
+                        what is left.",
                 confirm: "the program is chrome_crashpad_handler, and it and its target lie in \
                           the browser's own folder, which only root can write to.",
                 proof: "browser_crash_reporter",
@@ -545,6 +566,7 @@ mod tests {
                 .map(|b| (b.id().to_string(), builtin(*b))),
         );
         all.push(("saturated".to_string(), SATURATED));
+        all.push(("self-guard".to_string(), KERNEL_PROGRAM));
         for on in ["exec", "connect", "listen", "open", "module"] {
             all.push((format!("any rule on {on}"), any_rule(on)));
         }
@@ -569,6 +591,19 @@ mod tests {
             }
             assert!(g.harmless.len() <= 2, "{id}");
         }
+    }
+
+    /// What was refused decides: loading a kernel program is also what ordinary tools try.
+    #[test]
+    fn a_refused_kernel_program_has_a_guide_of_its_own() {
+        let of = |guard: &str| {
+            let a = serde_json::json!({"rule": "self-guard", "event": {"guard": guard}});
+            of(&a).harmless.len()
+        };
+        assert_eq!(
+            (of("bpf-load"), of("signal"), of("file"), of("")),
+            (1, 0, 0, 0)
+        );
     }
 
     /// A cause nobody has seen is a reason to look away that nobody has

@@ -24,7 +24,7 @@ chmod 700 $H/run
 # Devices to record from, and a second folder exec-tmp watches.
 modprobe snd-dummy 2>/dev/null || true
 modprobe vivid 2>/dev/null || true
-mount -t tmpfs -o mode=1777 hl-vartmp /var/tmp
+mountpoint -q /var/tmp || mount -t tmpfs -o mode=1777 hl-vartmp /var/tmp
 sleep 1
 chmod a+rw /dev/video0 /dev/snd/* 2>/dev/null || true
 
@@ -103,9 +103,14 @@ if have "${OVERLAY:-/usr/games/steam}"; then
     seen /usr/bin/true
 fi
 
+# A tab crashes (the signal a bug would end in), and the reporter reads it.
 CASE browser_crash_reporter ptrace-other
 if have /opt/brave-bin/chrome_crashpad_handler; then
-    user "timeout 40 brave --headless --disable-gpu --user-data-dir=$H/b --dump-dom about:blank"
+    user "timeout 30 brave --headless --disable-gpu --user-data-dir=$H/b \\
+            --remote-debugging-port=0 about:blank &
+        i=0; until pkill -SEGV -u 1000 -f '[t]ype=renderer' || [ \$i -ge 20 ]; do
+            sleep 1; i=\$((i + 1)); done
+        sleep 4; pkill -u 1000 -x brave"
     seen /opt/brave-bin/chrome_crashpad_handler
 fi
 
@@ -139,8 +144,15 @@ if have /usr/bin/bpftool; then
     seen /usr/bin/bpftool
 fi
 
+# The same tool also tries what only Sentinel may do, and means no harm.
+CASE inspects_the_kernel self-guard
+if have /usr/bin/bpftool; then
+    bpftool feature probe kernel >/dev/null 2>&1 || true
+    seen /usr/bin/bpftool
+fi
+
 CASE unmounts_a_watched_folder exe-on-root-gone
-umount /var/tmp
+while umount /var/tmp 2>/dev/null; do :; done
 seen ''
 
 [ -z "$SKIPPED" ] || echo "not checked on this host:$SKIPPED"

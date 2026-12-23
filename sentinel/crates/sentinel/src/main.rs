@@ -175,25 +175,29 @@ fn main() -> Result<()> {
                     .call("GetAlert", serde_json::json!({ "id": id }))?
                     .get("alert")
                     .cloned(),
-                None => c
-                    .call("ListAlerts", serde_json::json!({ "limit": 1 }))?
-                    .get("alerts")
-                    .and_then(|a| a.as_array()?.last().cloned()),
+                None => {
+                    let newest = serde_json::json!({ "limit": 1, "grouped": true });
+                    list(&c.call("ListAlerts", newest)?, "alerts").pop()
+                }
             };
             let Some(alert) = alert else {
                 println!("no alerts");
                 return Ok(());
             };
-            let q = c.call("ListQuarantine", serde_json::json!({}))?;
-            let quarantines = q
-                .get("quarantines")
-                .and_then(|q| q.as_array())
-                .cloned()
-                .unwrap_or_default();
+            let of = serde_json::json!({ "of": group_id(&alert) });
+            let mut group = list(&c.call("ListAlerts", of)?, "alerts");
+            if group.is_empty() {
+                // The oldest file of the store went in between.
+                group.push(alert);
+            }
+            let quarantines = list(
+                &c.call("ListQuarantine", serde_json::json!({}))?,
+                "quarantines",
+            );
             let here = state::ThisMachine {
                 same_pids: c.same_pids(),
             };
-            let page = explain::explain(&alert, &quarantines, &here, now_ms(), width());
+            let page = explain::explain(&group, &quarantines, &here, now_ms(), width());
             print!("{page}");
         }
         Cmd::Show { id } => {

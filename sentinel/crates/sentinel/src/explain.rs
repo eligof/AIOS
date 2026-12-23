@@ -8,7 +8,7 @@
 //! [`words`]: crate::words
 
 use sentinel_common::wire::GuardReason;
-use sentinel_rules::record::parse_ts;
+use sentinel_rules::record::{parse_ts, ALL_STORED};
 use sentinel_rules::text::terminal_safe;
 use serde_json::Value;
 
@@ -25,6 +25,12 @@ const NARROWEST: usize = 40;
 const COLUMN: usize = 16;
 /// How many of the programs above it are named, nearest first.
 const MAX_ABOVE: usize = 6;
+/// How many a list names of what a group of alerts showed.
+const MAX_LISTED: usize = 6;
+/// How many processes one `kill` names, which fits a line, and how many of
+/// those lines there are.
+const PER_KILL: usize = 6;
+const MAX_KILLS: usize = 5;
 
 /// A string field, or "" .
 pub fn text<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -43,36 +49,45 @@ fn list<'a>(v: &'a Value, key: &str) -> &'a [Value] {
     v[key].as_array().map_or(&[], Vec::as_slice)
 }
 
-/// Alert `a`, explained, for a terminal of `width` columns. `now_ms`: the wall
-/// clock.
+/// An alert, explained, for a terminal of `width` columns. `group`: the alert,
+/// then each time it came again, as far as that was stored (spec 2026-12-23
+/// alert grouping §6.3). `now_ms`: the wall clock.
 pub fn explain(
-    a: &Value,
+    group: &[Value],
     quarantines: &[Value],
     m: &dyn Machine,
     now_ms: u64,
     width: usize,
 ) -> String {
+    let [a, ..] = group else {
+        return String::new();
+    };
+    let times = group.last().map_or(0, |r| number(r, "repeat"));
     let width = width.clamp(NARROWEST, WIDTH);
     let w = &Words::new(width - COLUMN);
     // A detector that ran out of room names whoever came last: nothing is
     // known against that program.
     let nobodys = text(&a["event"], "reason") == "saturated";
-    let now = if nobodys {
-        Now::NoProgram
+    let processes = if nobodys {
+        vec![]
     } else {
-        state::now(a, quarantines, m)
+        processes(group, quarantines, m)
     };
     let mut out = Page {
         width,
         text: String::new(),
     };
 
-    out.line(&format!(
+    let mut first = format!(
         "{} · {} · {}",
         word(w, text(a, "rule")),
         word(w, text(a, "severity")),
         outcome(w, text(a, "outcome"))
-    ));
+    );
+    if times > 1 {
+        first.push_str(&format!(" · {}{times} times", at_least(times)));
+    }
+    out.line(&first);
     out.line(&when(text(a, "ts"), now_ms));
     for own in [text(a, "desc"), text(a, "message")] {
         if !own.is_empty() {
@@ -86,6 +101,7 @@ pub fn explain(
         out.entry(&label, &with_repeats(said(w, e), e));
     }
     out.entry("  alert", &said(w, &own_event(a)));
+    out.entry("  again", &again(w, group));
     if number(a, "context_left_out") > 0 {
         let n = count(number(a, "context_left_out"), "more event");
         out.entry("", &[format!("({n} left out)")]);
@@ -99,12 +115,12 @@ pub fn explain(
         out.entry("Its command", &command_line(w, a));
         out.entry("Started from", &above(w, a));
     }
-    out.entry("Right now", &right_now(a, now));
+    out.entry("Right now", &right_now(w, &processes, times));
 
     let g = guide::of(a);
     out.gap();
     out.guide(&g);
-    for (what, command) in steps(a, now, m) {
+    for (what, command) in steps(a, &processes, m) {
         out.entry("", &[what]);
         out.command(&command);
     }
@@ -117,10 +133,11 @@ pub fn explain(
 
     if plain(text(a, "id")) {
         out.gap();
-        out.line(&format!(
-            "Everything recorded: sentinel show {}",
-            text(a, "id")
-        ));
+        let id = text(a, "id");
+        out.line(&format!("Everything recorded: sentinel show {id}"));
+        if group.len() > 1 {
+            out.line(&format!("Each one stored: sentinel alerts --of {id}"));
+        }
     }
     out.text
 }
@@ -293,6 +310,68 @@ fn with_repeats(mut said: Vec<String>, e: &Value) -> Vec<String> {
         first.push_str(&format!(", {times} times since {since} before"));
     }
     said
+}
+
+/// From this number on only some alerts of a group are stored, so there may
+/// have been more.
+fn at_least(times: u64) -> &'static str {
+    if times < ALL_STORED {
+        ""
+    } else {
+        "at least "
+    }
+}
+
+/// How often the first alert of `group` came again, how fast, and what the
+/// others showed that it did not.
+fn again(w: &Words, group: &[Value]) -> Vec<String> {
+    let [a, .., last] = group else {
+        return vec![];
+    };
+    let times = number(last, "repeat");
+    let more = times.saturating_sub(number(a, "repeat").max(1));
+    let mut first = format!("{}{}", at_least(times), count(more, "more time"));
+    if let (Some(from), Some(to)) = (parse_ts(text(a, "ts")), parse_ts(text(last, "ts"))) {
+        first.push_str(&format!(" within {}", span(to.saturating_sub(from))));
+    }
+
+    // Only in these can a repeat differ and still be one.
+    let showed = |a: &Value| match text(&a["event"], "on") {
+        "exec" => w.program(text(&a["process"], "exe"), yes(&a["process"], "system")),
+        "module" => w.quoted(text(&a["event"], "name")),
+        "ptrace" => number(&a["event"], "target_pid").to_string(),
+        _ => String::new(),
+    };
+    let mut others: Vec<String> = Vec::new();
+    for s in group.iter().map(showed) {
+        if s != showed(a) && !others.contains(&s) {
+            others.push(s);
+        }
+    }
+    if !others.is_empty() {
+        let (one, many) = match text(&a["event"], "on") {
+            "module" => ("module", "modules"),
+            "ptrace" => ("process", "processes"),
+            _ => ("program", "programs"),
+        };
+        let what = if others.len() == 1 { one } else { many };
+        first.push_str(&format!(", also for the {what} {}", first_few(&others)));
+    }
+    let mut said = vec![first];
+    if times >= ALL_STORED {
+        said.push("(not each of them was stored)".to_string());
+    }
+    said
+}
+
+/// The first few of a list, and how many more there are.
+fn first_few(all: &[String]) -> String {
+    let shown = &all[..all.len().min(MAX_LISTED)];
+    let mut s = shown.join(", ");
+    if all.len() > shown.len() {
+        s.push_str(&format!(" and {} more", all.len() - shown.len()));
+    }
+    s
 }
 
 /// What an event says happened: a sentence, then what is worth adding, a line
@@ -578,7 +657,31 @@ fn is_manager(p: &Value) -> bool {
     yes(p, "system") && text(p, "exe").ends_with("/systemd")
 }
 
-fn right_now(a: &Value, now: Now) -> Vec<String> {
+/// The processes a group is about, each by an alert that names it, and what
+/// they do now.
+fn processes<'a>(
+    group: &'a [Value],
+    quarantines: &[Value],
+    m: &dyn Machine,
+) -> Vec<(&'a Value, Now)> {
+    let mut seen = std::collections::HashSet::new();
+    let which = |a: &Value| {
+        let p = &a["process"];
+        (number(p, "pid"), number(p, "started_ns"))
+    };
+    group
+        .iter()
+        .filter(|a| seen.insert(which(a)))
+        .map(|a| (a, state::now(a, quarantines, m)))
+        .collect()
+}
+
+fn right_now(w: &Words, processes: &[(&Value, Now)], times: u64) -> Vec<String> {
+    let (a, now) = match processes {
+        [] => return vec![],
+        [(a, now)] => (a, now),
+        several => return right_now_each(w, several, times),
+    };
     let pid = number(&a["process"], "pid");
     vec![match now {
         Now::NoProgram => return vec![],
@@ -589,7 +692,7 @@ fn right_now(a: &Value, now: Now) -> Vec<String> {
         Now::Frozen(Some(ms)) => format!(
             "it is frozen. It belongs to a service, so Sentinel kills it in {} unless you \
              release it",
-            span(ms)
+            span(*ms)
         ),
         Now::Killed => "Sentinel has killed it".to_string(),
         Now::Running => format!("it is still running, as process {pid}"),
@@ -599,14 +702,48 @@ fn right_now(a: &Value, now: Now) -> Vec<String> {
     }]
 }
 
-/// What can be done about the program itself: what for, and the command. A
-/// command holds nothing a program chose (spec §4.5).
-fn steps(a: &Value, now: Now, m: &dyn Machine) -> Vec<(String, String)> {
+/// [`right_now`] for the processes of a group. None of those is in quarantine:
+/// an alert about one that was acted on stands alone.
+fn right_now_each(w: &Words, processes: &[(&Value, Now)], times: u64) -> Vec<String> {
+    let that = |state: Now| processes.iter().filter(move |(_, now)| *now == state);
+    let running: Vec<String> = that(Now::Running)
+        .map(|(a, _)| {
+            let p = &a["process"];
+            let name = w.program(text(p, "exe"), yes(p, "system"));
+            format!("{name} (process {})", number(p, "pid"))
+        })
+        .collect();
+    let unknown = that(Now::Unknown).count();
+    let mut said = Vec::new();
+    if !running.is_empty() {
+        let n = running.len();
+        let are = if n == 1 { "is" } else { "are" };
+        let names = first_few(&running);
+        said.push(format!("{n} of them {are} still running: {names}"));
+        if unknown > 0 {
+            said.push(format!("Sentinel can't tell about {unknown} more"));
+        }
+    } else if unknown > 0 {
+        said.push("Sentinel can't tell whether some of them are still running".to_string());
+    } else if that(Now::NeverRan).count() == processes.len() {
+        said.push("each was blocked, and never ran".to_string());
+    } else if that(Now::EarlierBoot).count() == processes.len() {
+        said.push("they have ended: the computer has restarted since".to_string());
+    } else {
+        said.push("none of them is still running".to_string());
+    }
+    if times >= ALL_STORED {
+        said.push("(this is about those that were stored)".to_string());
+    }
+    said
+}
+
+/// What can be done about the programs themselves: what for, and the command.
+/// A command holds nothing a program chose (spec §4.5).
+fn steps(a: &Value, processes: &[(&Value, Now)], m: &dyn Machine) -> Vec<(String, String)> {
     let id = text(a, "id");
-    let p = &a["process"];
-    let pid = number(p, "pid");
-    match now {
-        Now::Frozen(_) if plain(id) => vec![
+    if matches!(processes, [(_, Now::Frozen(_))]) && plain(id) {
+        return vec![
             (
                 "To kill it:".to_string(),
                 format!("run0 sentinel quarantine kill {id}"),
@@ -615,24 +752,53 @@ fn steps(a: &Value, now: Now, m: &dyn Machine) -> Vec<(String, String)> {
                 "To let it go on, if you know it:".to_string(),
                 format!("run0 sentinel quarantine release {id}"),
             ),
-        ],
-        // Never the system's own root programs, nor what runs the session.
-        Now::Running if pid > 1 && !is_manager(p) => match p["uid"].as_u64() {
-            Some(0) if yes(p, "system") => vec![],
-            Some(uid) => {
-                let run0 = if uid == u64::from(m.uid()) {
-                    ""
-                } else {
-                    "run0 "
-                };
-                // Asked nicely, a hostile program may do as it likes.
-                let what = "To stop it at once (then look here again whether it is gone):";
-                vec![(what.to_string(), format!("{run0}kill -9 {pid}"))]
-            }
-            None => vec![],
-        },
-        _ => vec![],
+        ];
     }
+    let running: Vec<&Value> = processes
+        .iter()
+        .filter(|(_, now)| *now == Now::Running)
+        .map(|(a, _)| &a["process"])
+        .filter(|p| may_be_stopped(p))
+        .collect();
+    // The programs of a group are one user's.
+    let Some(uid) = running.first().and_then(|p| p["uid"].as_u64()) else {
+        return vec![];
+    };
+    let run0 = if uid == u64::from(m.uid()) {
+        ""
+    } else {
+        "run0 "
+    };
+    // Asked nicely, a hostile program may do as it likes.
+    let what = if running.len() == 1 {
+        "To stop it at once (then look here again whether it is gone):"
+    } else {
+        "To stop them at once (then look here again whether they are gone):"
+    };
+    let pids: Vec<String> = running
+        .iter()
+        .map(|p| number(p, "pid").to_string())
+        .collect();
+    pids.chunks(PER_KILL)
+        .take(MAX_KILLS)
+        .enumerate()
+        .map(|(i, some)| {
+            let what = if i == 0 { what } else { "" };
+            (
+                what.to_string(),
+                format!("{run0}kill -9 {}", some.join(" ")),
+            )
+        })
+        .collect()
+}
+
+/// Never the system's own root programs, nor what runs the session.
+fn may_be_stopped(p: &Value) -> bool {
+    let users = match p["uid"].as_u64() {
+        Some(0) => !yes(p, "system"),
+        uid => uid.is_some(),
+    };
+    users && number(p, "pid") > 1 && !is_manager(p)
 }
 
 #[cfg(test)]
@@ -654,6 +820,279 @@ mod tests {
             holder,
             uid: 1000,
         }
+    }
+
+    /// The page of one alert that came once.
+    fn explain(a: &Value, q: &[Value], m: &dyn Machine, now_ms: u64, width: usize) -> String {
+        super::explain(std::slice::from_ref(a), q, m, now_ms, width)
+    }
+
+    /// A machine on which these processes run, as they did when the alerts were raised.
+    struct Running(&'static [u32]);
+
+    impl Machine for Running {
+        fn boot(&self) -> Option<String> {
+            Some("b1".to_string())
+        }
+        fn boottime_ns(&self) -> u64 {
+            crate::state::tests::UPTIME_NS
+        }
+        fn holder(&self, pid: u32) -> Holder {
+            if self.0.contains(&pid) {
+                Holder::StartedAt(50)
+            } else {
+                Holder::Nobody
+            }
+        }
+        fn uid(&self) -> u32 {
+            1000
+        }
+    }
+
+    /// The page of a group: `a`, and the repeats with these numbers, 0.1 s from one number to
+    /// the next, each changed by `edit`.
+    fn page(
+        a: &Value,
+        numbers: impl IntoIterator<Item = u64>,
+        edit: impl Fn(u64, &mut Value),
+        running: &'static [u32],
+    ) -> String {
+        let start = parse_ts(text(a, "ts")).unwrap();
+        let mut group = vec![a.clone()];
+        group.extend(numbers.into_iter().map(|n| {
+            let mut r = a.clone();
+            r["id"] = format!("01KDABCDEFGHJKMNPQRSTVW{n:03}").into();
+            r["repeat_of"] = a["id"].clone();
+            r["repeat"] = n.into();
+            r["ts"] = sentinel_rules::record::format_ts(start + (n - 1) * 100).into();
+            edit(n, &mut r);
+            r
+        }));
+        super::explain(&group, &[], &Running(running), NOW, WIDTH)
+    }
+
+    /// `bpftool feature probe`, which tries one kernel program after the other.
+    fn probe() -> Value {
+        json!({
+            "id": "01KDABCDEFGHJKMNPQRSTVWXYZ", "ts": "2026-12-23T14:02:11.123Z", "boot": "b1",
+            "rule": "self-guard", "severity": "critical", "action": "deny", "mode": "enforce",
+            "outcome": "denied",
+            "message": "refused: a BPF program able to observe or blind the system",
+            "process": {"pid": 4242, "exe": "/usr/bin/bpftool", "system": true,
+                        "argv": "bpftool feature probe", "uid": 0, "started_ns": 50},
+            "ancestors": [{"pid": 4100, "exe": "/usr/bin/zsh", "system": true, "argv": "zsh", "uid": 0}],
+            "event": {"on": "bpf", "cmd": 5, "prog_type": 2, "guard": "bpf-load"},
+        })
+    }
+
+    /// Spec 2026-12-23 alert grouping §6.3.
+    #[test]
+    fn a_group_has_one_page_that_says_how_often() {
+        let page = page(
+            &probe(),
+            2..=74,
+            |n, r| r["event"]["prog_type"] = n.into(),
+            &[],
+        );
+        let (whole, guide) = page.split_once("\nWhat it means ").unwrap();
+        assert_eq!(
+            whole,
+            r#"self-guard · critical · blocked · 74 times
+3 min ago (2026-12-23 14:02:11 UTC)
+Refused: a BPF program able to observe or blind the system
+
+  alert         bpftool tried to load a kernel program that can watch or blind
+                the system: refused
+  again         73 more times within 7.3 s
+
+Its command     "bpftool feature probe"
+Started from    zsh
+Right now       it is no longer running
+"#
+        );
+        assert!(
+            guide.ends_with(
+                "\nEverything recorded: sentinel show 01KDABCDEFGHJKMNPQRSTVWXYZ\n\
+                 Each one stored: sentinel alerts --of 01KDABCDEFGHJKMNPQRSTVWXYZ\n"
+            ),
+            "{guide}"
+        );
+    }
+
+    /// Spec §6.3: what the repeats showed that the first alert did not.
+    #[test]
+    fn a_group_says_what_else_it_showed() {
+        let told = |on: Value, numbers: u64, edit: &dyn Fn(u64, &mut Value)| {
+            let mut a = probe();
+            a["event"] = on;
+            let page = page(&a, 2..=numbers, edit, &[]);
+            let (_, rest) = page.split_once("\n  again         ").unwrap();
+            let again = rest.split("\n\n").next().unwrap();
+            again.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        let module = json!({"on": "module", "name": "net-pf-16", "source": "request"});
+        assert_eq!(
+            told(module.clone(), 3, &|n, r| {
+                r["event"]["name"] = ["", "", "tcp_diag", "udp_diag"][n as usize].into();
+            }),
+            r#"2 more times within 0.2 s, also for the modules "tcp_diag", "udp_diag""#
+        );
+        assert_eq!(
+            told(module.clone(), 4, &|n, r| if n == 3 {
+                r["event"]["name"] = "x\" evil".into();
+            }),
+            r#"3 more times within 0.3 s, also for the module "x\" evil""#
+        );
+        assert_eq!(
+            told(module.clone(), 2, &|_, _| {}),
+            "1 more time within 0.1 s"
+        );
+        assert_eq!(
+            told(module, 12, &|n, r| r["event"]["name"] =
+                format!("m{n}").into()),
+            r#"11 more times within 1.1 s, also for the modules "m2", "m3", "m4", "m5", "m6", "m7" and 5 more"#
+        );
+        let ptrace = json!({"on": "ptrace", "target_pid": 9, "target_exe": "/usr/bin/y"});
+        assert_eq!(
+            told(ptrace, 3, &|n, r| r["event"]["target_pid"] =
+                (n * 100).into()),
+            "2 more times within 0.2 s, also for the processes 200, 300"
+        );
+        let library = json!({"on": "exec", "env_ld": true, "ld_libraries": ["/home/u/a.so"]});
+        assert_eq!(
+            told(library, 4, &|n, r| if n > 2 {
+                r["process"]["exe"] = format!("/usr/bin/p{n}").into();
+                r["process"]["system"] = (n == 3).into();
+            }),
+            r#"3 more times within 0.3 s, also for the programs p3, "/usr/bin/p4""#
+        );
+        // A program that is another one only by its file is told apart from the system's.
+        let start = json!({"on": "exec"});
+        assert_eq!(
+            told(start, 2, &|_, r| r["process"]["system"] = Value::Null),
+            r#"1 more time within 0.1 s, also for the program "/usr/bin/bpftool""#
+        );
+    }
+
+    /// Spec §4, §6.3: a number is never higher than what happened, and what was not stored is
+    /// not spoken of.
+    #[test]
+    fn a_flood_is_told_as_the_least_there_was() {
+        let numbers = || (2..=100).chain([200, 400]);
+        let each = |n: u64, r: &mut Value| r["process"]["pid"] = (4242 + n).into();
+        let told = page(&probe(), numbers(), each, &[]);
+        assert!(told.starts_with("self-guard · critical · blocked · at least 400 times\n"));
+        assert!(
+            told.contains(
+                "  again         at least 399 more times within 39 s\n                \
+                 (not each of them was stored)\n"
+            ),
+            "{told}"
+        );
+        assert!(
+            told.contains(
+                "Right now       none of them is still running\n                \
+                 (this is about those that were stored)\n"
+            ),
+            "{told}"
+        );
+        // Below that each of them is known.
+        let told = page(&probe(), 2..=99, each, &[]);
+        assert!(told.contains("· 99 times\n"), "{told}");
+        assert!(
+            !told.contains("least") && !told.contains("stored)"),
+            "{told}"
+        );
+        let told = page(&probe(), 2..=100, each, &[]);
+        assert!(told.contains("· at least 100 times\n"), "{told}");
+    }
+
+    /// Spec §6.3: whichever processes of a group still run are named, and stopped with it.
+    #[test]
+    fn right_now_looks_at_every_process_of_a_group() {
+        let told = |page: String| {
+            let (_, now) = page.split_once("\nRight now       ").unwrap();
+            let (now, rest) = now.split_once("\n\n").unwrap();
+            let now = now.split_whitespace().collect::<Vec<_>>().join(" ");
+            let kills = rest.lines().filter(|l| l.contains("kill -9"));
+            (now, kills.map(|l| l.trim().to_string()).collect::<Vec<_>>())
+        };
+        let mut a = probe();
+        a["process"] = json!({"pid": 100, "exe": "/tmp/x", "uid": 1000, "started_ns": 50});
+        let each = |n: u64, r: &mut Value| r["process"]["pid"] = (99 + n).into();
+        assert_eq!(
+            told(page(&a, 2..=9, each, &[])),
+            ("none of them is still running".to_string(), vec![])
+        );
+        assert_eq!(
+            told(page(&a, 2..=9, each, &[103])),
+            (
+                r#"1 of them is still running: "/tmp/x" (process 103)"#.to_string(),
+                vec!["kill -9 103".to_string()]
+            )
+        );
+        let (now, kills) = told(page(
+            &a,
+            2..=9,
+            each,
+            &[101, 102, 103, 104, 105, 106, 107, 108],
+        ));
+        assert_eq!(
+            now,
+            r#"8 of them are still running: "/tmp/x" (process 101), "/tmp/x" (process 102), "/tmp/x" (process 103), "/tmp/x" (process 104), "/tmp/x" (process 105), "/tmp/x" (process 106) and 2 more"#
+        );
+        assert_eq!(
+            kills,
+            ["kill -9 101 102 103 104 105 106", "kill -9 107 108"]
+        );
+        // The same process again and again is one.
+        assert_eq!(
+            told(page(&a, 2..=9, |_, _| {}, &[100])),
+            (
+                "it is still running, as process 100".to_string(),
+                vec!["kill -9 100".to_string()]
+            )
+        );
+        // What must not be stopped is named, and no more.
+        let roots = |n: u64, r: &mut Value| {
+            r["process"] = json!({"pid": 99 + n, "exe": "/usr/bin/sh", "system": true, "uid": 0,
+                                  "started_ns": 50});
+        };
+        assert_eq!(
+            told(page(&a, 2..=3, roots, &[101])),
+            (
+                "1 of them is still running: sh (process 101)".to_string(),
+                vec![]
+            )
+        );
+        // Nor is anything claimed that is not known.
+        let unread = |n: u64, r: &mut Value| {
+            r["process"]["pid"] = (99 + n).into();
+            r["process"].as_object_mut().unwrap().remove("started_ns");
+        };
+        assert_eq!(
+            told(page(&a, 2..=3, unread, &[101])),
+            (
+                "Sentinel can't tell whether some of them are still running".to_string(),
+                vec![]
+            )
+        );
+        assert_eq!(
+            told(page(&a, 2..=3, unread, &[100, 101])).0,
+            r#"1 of them is still running: "/tmp/x" (process 100) Sentinel can't tell about 1 more"#
+        );
+        let mut blocked = a.clone();
+        blocked["event"] = json!({"on": "exec"});
+        assert_eq!(
+            told(page(&blocked, 2..=3, each, &[101])),
+            ("each was blocked, and never ran".to_string(), vec![])
+        );
+        blocked["boot"] = "b0".into();
+        blocked["outcome"] = "alerted".into();
+        assert_eq!(
+            told(page(&blocked, 2..=3, each, &[101])).0,
+            "they have ended: the computer has restarted since"
+        );
     }
 
     /// A download connects out and becomes a shell on that connection.
@@ -1021,7 +1460,13 @@ Everything recorded: sentinel show 01KDABCDEFGHJKMNPQRSTVWXYZ
                 before["exe"] = evil.into();
                 a["event"] = event;
                 a["context"] = json!([before, {"on": "exec", "exe": evil, "system": true}]);
-                let page = explain(&a, &[], &here(Holder::StartedAt(50)), NOW, width);
+                // Another one like it, which shows what the first did not.
+                let mut b = a.clone();
+                b["repeat"] = 2.into();
+                b["process"]["pid"] = 4243.into();
+                b["process"]["exe"] = format!("{evil}2").into();
+                b["event"]["name"] = format!("{evil}2").into();
+                let page = super::explain(&[a, b], &[], &here(Holder::StartedAt(50)), NOW, width);
                 for l in page.lines() {
                     let ours = l.trim_start();
                     assert!(!ours.starts_with("run0 rm"), "{l:?}\n{page}");
@@ -1084,7 +1529,10 @@ Everything recorded: sentinel show 01KDABCDEFGHJKMNPQRSTVWXYZ
                     a = whole.clone();
                     a["rule"] = id.into();
                     a[key] = odd;
-                    explain(&a, &[], &here(Holder::StartedAt(50)), NOW, WIDTH);
+                    let m = here(Holder::StartedAt(50));
+                    explain(&a, &[], &m, NOW, WIDTH);
+                    super::explain(&[whole.clone(), a.clone()], &[], &m, NOW, WIDTH);
+                    super::explain(&[a.clone(), whole.clone()], &[], &m, NOW, WIDTH);
                 }
             }
         }

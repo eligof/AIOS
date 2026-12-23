@@ -140,14 +140,16 @@ pub fn now(a: &Value, quarantines: &[Value], m: &dyn Machine) -> Now {
         _ => return Now::Unknown,
     }
     let pid = process["pid"].as_u64().and_then(|p| u32::try_from(p).ok());
-    let (Some(pid), Some(started)) = (pid, process["started_ns"].as_u64()) else {
+    let Some(pid) = pid else {
         return Now::Unknown;
     };
-    match m.holder(pid) {
-        Holder::StartedAt(at) if at == started => Now::Running,
+    match (m.holder(pid), process["started_ns"].as_u64()) {
+        // Also when it ended before the daemon could note its start.
+        (Holder::Nobody, _) => Now::Ended,
+        (Holder::StartedAt(at), Some(started)) if at == started => Now::Running,
         // The number is another process's by now.
-        Holder::StartedAt(_) | Holder::Nobody => Now::Ended,
-        Holder::Unreadable => Now::Unknown,
+        (Holder::StartedAt(_), Some(_)) => Now::Ended,
+        (Holder::StartedAt(_), None) | (Holder::Unreadable, _) => Now::Unknown,
     }
 }
 
@@ -231,6 +233,9 @@ pub(crate) mod tests {
         let mut old = a.clone();
         old["process"].as_object_mut().unwrap().remove("started_ns");
         assert_eq!(now(&old, &[], &here(same)), Now::Unknown);
+        // Nobody has its number, so it has ended, whenever it started.
+        assert_eq!(now(&old, &[], &here(Holder::Nobody)), Now::Ended);
+        assert_eq!(now(&old, &[], &here(Holder::Unreadable)), Now::Unknown);
 
         // A refused start never ran; a refused connection's program did.
         let mut start = alert("denied");

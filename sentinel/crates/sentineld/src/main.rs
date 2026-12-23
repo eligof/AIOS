@@ -8,6 +8,7 @@ use anyhow::{bail, Context, Result};
 use clap::Parser;
 
 use sentinel_common::wire::{CFG_ENFORCE, CFG_SELFGUARD};
+use sentinel_rules::builtin::Builtin;
 use sentineld::alert::Store;
 use sentineld::daemon::Daemon;
 use sentineld::engine::{find_journald, Policy, RuleSet};
@@ -566,7 +567,7 @@ fn main() -> Result<()> {
     }
     if let Some(g) = gap {
         let now = kernel.lock().map(|k| k.wall_ms()).unwrap_or(0);
-        let mut a = daemon.blank_alert("lockdown-gap", "critical", "alerted");
+        let mut a = daemon.blank_alert(Builtin::LockdownGap, "critical", "alerted");
         a.ts = sentineld::daemon::format_ts_pub(now);
         a.message = g.message();
         a.event = g.event();
@@ -574,7 +575,7 @@ fn main() -> Result<()> {
     }
     if degraded {
         let now = kernel.lock().map(|k| k.wall_ms()).unwrap_or(0);
-        let mut a = daemon.blank_alert("degraded", "critical", "alerted");
+        let mut a = daemon.blank_alert(Builtin::Degraded, "critical", "alerted");
         a.ts = sentineld::daemon::format_ts_pub(now);
         a.message = sentineld::loader::degraded_message(&attached);
         let (on, off) = sentineld::loader::lsm_attached(&attached);
@@ -585,7 +586,7 @@ fn main() -> Result<()> {
         // Medium: the store keeps writing, and the file guard refuses
         // writes through the other link; only reads through it remain.
         let now = kernel.lock().map(|k| k.wall_ms()).unwrap_or(0);
-        let mut a = daemon.blank_alert("alert-store-links", "medium", "alerted");
+        let mut a = daemon.blank_alert(Builtin::AlertStoreLinks, "medium", "alerted");
         a.ts = sentineld::daemon::format_ts_pub(now);
         a.message = w;
         daemon.raise(a);

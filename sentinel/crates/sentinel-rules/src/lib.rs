@@ -4,6 +4,7 @@
 //! Pure: no I/O except `load_dir` (`load_files` takes the text), no clock. Builds on stable so `aios-cli`
 //! can path-depend on it (S4).
 
+pub mod builtin;
 pub mod classify;
 pub mod compile;
 pub mod config;

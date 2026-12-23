@@ -4,6 +4,7 @@ use sentinel_common::event::{Action, EventKind};
 use sentinel_common::wire::{GuardReason, KVerdict, RawEvent};
 use sentinel_rules::builtin::Builtin;
 use sentinel_rules::config::SentinelConfig;
+use sentinel_rules::record::format_ts;
 
 use crate::action::{self, Registry};
 use crate::alert::{Alert, ProcRef, Store};
@@ -44,6 +45,8 @@ pub struct Daemon {
     pub table: Table,
     /// What happened in the last minutes, for the alerts to come.
     pub context: crate::context::Ring,
+    /// The alerts of the last minutes, for those that say the same again.
+    repeats: crate::repeats::Repeats,
     /// This boot's id, which every alert carries (spec 2026-12-23 §3.6).
     pub boot: String,
     /// Exec records were lost, and `/proc` has not been asked since what the
@@ -69,7 +72,7 @@ pub struct Daemon {
     last_commit_drops: u64,
     /// Alerts kept in memory for `WatchAlerts` subscribers (Task 17).
     pub recent: std::collections::VecDeque<Alert>,
-    /// The `WatchAlerts` subscribers: every raised alert goes to them.
+    /// The `WatchAlerts` subscribers: every stored alert goes to them.
     pub watch: std::sync::Arc<crate::watch::WatchHub>,
     /// Set when the store is failing, for `Status` (spec §12).
     pub store_failing: Option<String>,
@@ -225,6 +228,7 @@ impl Daemon {
             config,
             table: Table::default(),
             context: crate::context::Ring::default(),
+            repeats: crate::repeats::Repeats::default(),
             boot: String::new(),
             refresh_due: false,
             stuck_since_ns: None,
@@ -395,7 +399,7 @@ impl Daemon {
             let commit = commit.filter(|c| !c.is_empty());
             let now = self.last_wall_ms;
             let mut a = self.blank_alert(Builtin::ConfigChanged, "critical", "alerted");
-            a.ts = Self::format_ts(now);
+            a.ts = format_ts(now);
             a.message = match commit {
                 Some(c) => {
                     format!("Sentinel configuration changed by {generation} (manifest commit {c})")
@@ -418,7 +422,7 @@ impl Daemon {
     /// detection has no process to freeze.
     pub fn raise_dns(&mut self, hit: crate::engine::DetectorHit, now_ms: u64) {
         let mut a = self.blank_alert(hit.rule, &hit.severity, "alerted");
-        a.ts = Self::format_ts(now_ms);
+        a.ts = format_ts(now_ms);
         a.event = hit.event;
         self.raise(a);
     }
@@ -466,48 +470,20 @@ impl Daemon {
         self.refresh_due = self.table.has_nameless();
     }
 
-    /// RFC 3339 UTC with millisecond precision, from a wall-clock millisecond
-    /// count. Written by hand because the dependency set has no date crate.
-    fn format_ts(ms: u64) -> String {
-        let secs = (ms / 1000) as i64;
-        let millis = ms % 1000;
-        // Days since the Unix epoch, converted with the civil-from-days
-        // algorithm (Howard Hinnant's, public domain).
-        let days = secs.div_euclid(86_400);
-        let rem = secs.rem_euclid(86_400);
-        let z = days + 719_468;
-        let era = z.div_euclid(146_097);
-        let doe = z.rem_euclid(146_097);
-        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-        let y = yoe + era * 400;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let d = doy - (153 * mp + 2) / 5 + 1;
-        let m = if mp < 10 { mp + 3 } else { mp - 9 };
-        let y = if m <= 2 { y + 1 } else { y };
-        format!(
-            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
-            y,
-            m,
-            d,
-            rem / 3600,
-            (rem % 3600) / 60,
-            rem % 60,
-            millis
-        )
-    }
-
     /// The process an alert names. An exec's check record (S5 §3.2) judges
     /// an exec that may never run -- a denied one does not -- so the table
     /// keeps the caller's image, and the alert names the program the exec
-    /// named, from the kernel's path.
-    fn process_ref(&self, r: &Resolved) -> Option<ProcRef> {
-        let mut p = self.proc_ref(r.pid);
+    /// named, from the kernel's path. A process whose start was lost in a
+    /// flood is not in the table: its number and user are the event's.
+    fn process_ref(&self, r: &Resolved) -> ProcRef {
+        let mut p = self.proc_ref(r.pid).unwrap_or(ProcRef {
+            pid: r.pid,
+            uid: r.uid,
+            ..ProcRef::default()
+        });
         if r.kind == EventKind::Exec && !r.commit && !r.exe.is_empty() {
-            if let Some(p) = p.as_mut() {
-                p.exe = r.exe.clone();
-                p.system = r.system;
-            }
+            p.exe = r.exe.clone();
+            p.system = r.system;
         }
         p
     }
@@ -527,9 +503,39 @@ impl Daemon {
         })
     }
 
+    /// Raise one alert. One that says again what another said a moment ago is
+    /// marked, and most of a flood of those is only counted
+    /// (`crate::repeats`): the id returned is then in no record.
+    pub fn raise(&mut self, mut a: Alert) -> String {
+        if !self.is_worth_a_record(&mut a) {
+            return a.id;
+        }
+        self.record(a)
+    }
+
+    /// [`Daemon::raise`] for an alert about `r`, with what led to it. That is
+    /// looked up only for one that is stored: a flood must not keep the
+    /// daemon from its events.
+    fn raise_about(&mut self, mut a: Alert, r: &Resolved) {
+        if !self.is_worth_a_record(&mut a) {
+            return;
+        }
+        let before = self.context.before(r);
+        a.context = before.entries;
+        a.context_left_out = before.left_out;
+        a.context_incomplete = before.incomplete;
+        self.record(a);
+    }
+
+    /// Mark `a` if it is a repeat; `false` if it is only counted.
+    fn is_worth_a_record(&mut self, a: &mut Alert) -> bool {
+        let now_ms = crate::loader::boottime_ns_now() / 1_000_000;
+        self.repeats.mark(a, now_ms)
+    }
+
     /// Store, remember and emit one alert. A store failure is recorded for
     /// `Status` but never stops the journal or the TTYs (spec §12).
-    pub fn raise(&mut self, mut a: Alert) -> String {
+    fn record(&mut self, mut a: Alert) -> String {
         // Read the chain head before the append: that is what this record is
         // sealed onto, so the in-memory copy can mirror the on-disk one
         // without re-reading the log to find its predecessor.
@@ -542,6 +548,9 @@ impl Daemon {
                 recovered = self.store_failing.take();
             }
             Err(e) => {
+                // The terminals name an alert that no log has: the next one
+                // like it must be a first, and told as well.
+                self.repeats.forget(&a.id);
                 self.store_failing = Some(e.to_string());
             }
         }
@@ -647,7 +656,7 @@ impl Daemon {
                 ),
             };
             let mut a = self.blank_alert(Builtin::QuarantineExpired, severity, outcome);
-            a.ts = Self::format_ts(k.wall_ms());
+            a.ts = format_ts(k.wall_ms());
             a.action = "kill".to_string();
             a.message = message;
             a.event = serde_json::json!({
@@ -679,7 +688,7 @@ impl Daemon {
             .map(|(p, to)| format!("{p} in {to:?}"))
             .collect();
         let mut a = self.blank_alert(Builtin::QuarantineReleaseRace, "critical", "released");
-        a.ts = Self::format_ts(wall_ms);
+        a.ts = format_ts(wall_ms);
         a.action = "release".to_string();
         a.message = format!(
             "a process of quarantine {} was killed while it was released, and its pid may have \
@@ -778,7 +787,7 @@ impl Daemon {
             );
             if orphan {
                 let mut a = self.blank_alert(Builtin::QuarantineOrphan, "critical", "frozen");
-                a.ts = Self::format_ts(k.wall_ms());
+                a.ts = format_ts(k.wall_ms());
                 a.message = format!(
                     "quarantine cgroup {} had no record: adopted; it cannot be released (where \
                      its processes came from is unknown) and is killed at its deadline, in {}, \
@@ -874,7 +883,7 @@ impl Daemon {
         // What was applied before the failure must survive a restart too.
         self.save_snapshot(None, None);
         let mut a = self.blank_alert(Builtin::LiveConfigFailed, "critical", "failed");
-        a.ts = Self::format_ts(self.last_wall_ms);
+        a.ts = format_ts(self.last_wall_ms);
         a.message = format!(
             "{generation}: a stricter [sentinel] setting could not be put in force ({e}); \
              the load was refused, and what was applied before the failure stays in force"
@@ -916,7 +925,7 @@ impl Daemon {
     /// crash cannot lower the protection.
     pub fn raise_restart_ignored(&mut self, fields: &[&str], now_ms: u64) {
         let mut a = self.blank_alert(Builtin::RestartConfigIgnored, "critical", "alerted");
-        a.ts = Self::format_ts(now_ms);
+        a.ts = format_ts(now_ms);
         a.message = format!(
             "this restart was told other settings than the first start of this boot ({}); \
              it runs from that start's snapshot, and the change takes a reboot",
@@ -930,7 +939,7 @@ impl Daemon {
     /// own settings, CONFIG kept no looser than the pinned kernel side.
     pub fn raise_snapshot_missing(&mut self, why: &str, now_ms: u64) {
         let mut a = self.blank_alert(Builtin::RestartSnapshotMissing, "critical", "alerted");
-        a.ts = Self::format_ts(now_ms);
+        a.ts = format_ts(now_ms);
         a.message = format!(
             "this restart found no usable snapshot of the boot's first start ({why}): it runs \
              from its own command line and /etc, with CONFIG no looser than the pinned one"
@@ -974,14 +983,14 @@ impl Daemon {
             _ => (Builtin::SelfGuard, "critical"),
         };
         let mut a = self.blank_alert(rule, severity, outcome);
-        a.ts = Self::format_ts(now_ms);
+        a.ts = format_ts(now_ms);
         a.action = if refused { "deny" } else { "alert" }.to_string();
         a.message = guard_message(reason).to_string();
         let mut event = r.detail.clone();
         event["guard"] = reason.name().into();
         a.event = event;
         self.tell(&mut a, r, self.started_ns(r, k));
-        self.raise(a);
+        self.raise_about(a, r);
     }
 
     /// Starting with a guard switched off is itself a critical alert (S5
@@ -1000,7 +1009,7 @@ impl Daemon {
             return;
         }
         let mut a = self.blank_alert(Builtin::UnguardedStart, "critical", "alerted");
-        a.ts = Self::format_ts(now_ms);
+        a.ts = format_ts(now_ms);
         a.message = format!("sentineld started with {}", off.join(" and "));
         a.event = serde_json::json!({
             "on": "start",
@@ -1013,7 +1022,7 @@ impl Daemon {
     /// The previous instance of this boot died without a clean exit (S5 §2.2).
     pub fn raise_unclean_restart(&mut self, since_beat_ms: u64, now_ms: u64) {
         let mut a = self.blank_alert(Builtin::UncleanRestart, "critical", "alerted");
-        a.ts = Self::format_ts(now_ms);
+        a.ts = format_ts(now_ms);
         a.message = format!(
             "the previous sentineld of this boot stopped without a clean exit; its last \
              heartbeat was {:.1} s ago",
@@ -1044,7 +1053,7 @@ impl Daemon {
     /// hangs on changed (S5 §1.2): critical, as every self-guard event.
     pub fn raise_bpffs(&mut self, what: &str, now_ms: u64) {
         let mut a = self.blank_alert(Builtin::BpffsTamper, "critical", "alerted");
-        a.ts = Self::format_ts(now_ms);
+        a.ts = format_ts(now_ms);
         a.message = what.to_string();
         a.event = serde_json::json!({ "on": "mount", "guard": "umount" });
         self.raise(a);
@@ -1146,7 +1155,7 @@ impl Daemon {
     /// The critical `exe-on-not-root` (S5 §3.1).
     pub fn raise_exe_on_not_root(&mut self, path: &str, rules: &[String], now_ms: u64) {
         let mut a = self.blank_alert(Builtin::ExeOnNotRoot, "critical", "alerted");
-        a.ts = Self::format_ts(now_ms);
+        a.ts = format_ts(now_ms);
         a.message = format!(
             "exe_on path {path} is not the root of a filesystem (a mount of one, or a btrfs \
              subvolume): its rules would cover the whole filesystem it is on, so they are left \
@@ -1163,7 +1172,7 @@ impl Daemon {
     /// the daemon stops, and an alert on every reboot is fatigue.
     pub fn raise_exe_on_root_gone(&mut self, path: &str, rules: &[String], now_ms: u64) {
         let mut a = self.blank_alert(Builtin::ExeOnRootGone, "low", "alerted");
-        a.ts = Self::format_ts(now_ms);
+        a.ts = format_ts(now_ms);
         a.message = format!(
             "exe_on path {path} is no longer the root of a filesystem (it was unmounted, or its \
              subvolume removed): its rules match nothing there until it is one again"
@@ -1176,7 +1185,7 @@ impl Daemon {
     /// mount ids, which a namespace copy renews.
     pub fn raise_usr_identity(&mut self, why: &str, now_ms: u64) {
         let mut a = self.blank_alert(Builtin::UsrIdentity, "critical", "alerted");
-        a.ts = Self::format_ts(now_ms);
+        a.ts = format_ts(now_ms);
         a.message = format!(
             "the lockdown cannot trust /usr's filesystem identity ({why}); it allows exec only \
              from /usr's mount, as before S5 §3"
@@ -1194,7 +1203,7 @@ impl Daemon {
             return;
         }
         let mut a = self.blank_alert(Builtin::GuardDecoy, "medium", "alerted");
-        a.ts = Self::format_ts(now_ms);
+        a.ts = format_ts(now_ms);
         let list = ids
             .iter()
             .map(u32::to_string)
@@ -1273,7 +1282,7 @@ impl Daemon {
             .collect();
         let list: Vec<String> = pids.iter().map(u32::to_string).collect();
         let mut a = self.blank_alert(Builtin::KeptWaiting, "high", "alerted");
-        a.ts = Self::format_ts(now_ms);
+        a.ts = format_ts(now_ms);
         a.message = format!(
             "programs keep Sentinel waiting when it asks what they are, so many that it can ask \
              about no other: pid {}",
@@ -1285,7 +1294,7 @@ impl Daemon {
 
     fn raise_overflow(&mut self, ring: &str, what: &str, lost: u64, total: u64, now_ms: u64) {
         let mut a = self.blank_alert(Builtin::SensorOverflow, "high", "alerted");
-        a.ts = Self::format_ts(now_ms);
+        a.ts = format_ts(now_ms);
         a.message = format!("{lost} {what} dropped by a full ring buffer");
         a.event = serde_json::json!({
             "on": "sensor",
@@ -1373,14 +1382,13 @@ impl Daemon {
     }
 
     /// Put into `a` who `r` is about -- a process that started at `started_ns`
-    /// ([`Daemon::started_ns`]) --, what is above it and what led here.
+    /// ([`Daemon::started_ns`]) -- and what is above it.
     fn tell(&self, a: &mut Alert, r: &Resolved, started_ns: u64) {
-        a.process = self.process_ref(r).map(|p| ProcRef { started_ns, ..p });
+        a.process = Some(ProcRef {
+            started_ns,
+            ..self.process_ref(r)
+        });
         a.ancestors = self.ancestor_refs(r);
-        let before = self.context.before(r);
-        a.context = before.entries;
-        a.context_left_out = before.left_out;
-        a.context_incomplete = before.incomplete;
     }
 
     /// Build the alert for one decision on one resolved event.
@@ -1400,7 +1408,7 @@ impl Daemon {
         };
         let mut a = Alert {
             id: ulid::Ulid::generate().to_string(),
-            ts: Self::format_ts(now_ms),
+            ts: format_ts(now_ms),
             boot: self.boot.clone(),
             rule: d.rule_id.clone(),
             desc: d.desc.clone(),
@@ -1618,7 +1626,7 @@ impl Daemon {
         if self.brake.trip(now_ms) {
             if self.brake.just_engaged() {
                 let mut a = self.blank_alert(Builtin::StormBrake, "critical", "alerted");
-                a.ts = Self::format_ts(now_ms);
+                a.ts = format_ts(now_ms);
                 a.message = format!(
                     "storm brake engaged: more than {} automatic actions in a minute",
                     self.config.storm_brake
@@ -1695,7 +1703,7 @@ impl Daemon {
             // Keep the alert id and the cgroup name in step.
             a.id = id;
         }
-        self.raise(a);
+        self.raise_about(a, r);
         if let Some(q) = quarantine {
             self.add_quarantine(q, k);
         }
@@ -1734,7 +1742,7 @@ impl Daemon {
         }
 
         let mut a = self.blank_alert(hit.rule, &hit.severity, outcome.as_str());
-        a.ts = Self::format_ts(now_ms);
+        a.ts = format_ts(now_ms);
         a.action = Self::action_name(hit.action).to_string();
         a.message = message;
         a.event = hit.event;
@@ -1742,14 +1750,13 @@ impl Daemon {
         if quarantine.is_some() {
             a.id = id;
         }
-        self.raise(a);
+        self.raise_about(a, r);
         if let Some(q) = quarantine {
             self.add_quarantine(q, k);
         }
     }
 }
 
-/// `Daemon::format_ts`, for callers outside the type.
 /// Where `aios apply` writes the booted generation's metadata.
 pub const GENERATION_FILE: &str = "/etc/aios/generation.toml";
 
@@ -1767,10 +1774,6 @@ pub fn parse_generation(text: &str) -> Result<String, String> {
         return Err(format!("generation id {} out of range", m.id));
     }
     Ok(format!("gen-{:04}", m.id))
-}
-
-pub fn format_ts_pub(ms: u64) -> String {
-    Daemon::format_ts(ms)
 }
 
 #[cfg(test)]
@@ -1863,6 +1866,144 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
         let a = d.blank_alert(Builtin::StoreRecovered, "critical", "alerted");
         let id = d.raise(a);
         assert_eq!(sub.rx.try_recv().expect("the subscriber got it").id, id);
+    }
+
+    /// A sink whose records the test keeps a hold of.
+    #[derive(Default, Clone)]
+    struct Told(std::sync::Arc<std::sync::Mutex<FakeSink>>);
+
+    impl Sink for Told {
+        fn emit(&mut self, a: &Alert) {
+            self.0.lock().unwrap().emit(a);
+        }
+    }
+
+    /// Spec 2026-12-23 alert grouping §3.1, §5: all of them are stored, sealed and handed to
+    /// watchers, each with its number; the terminals are told once.
+    #[test]
+    fn an_alert_that_comes_again_is_marked_and_told_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        let told = Told::default();
+        d.sink = Box::new(told.clone());
+        let hub = d.watch.clone();
+        let sub = hub.subscribe(false).unwrap();
+        let refused = |reason, ms: u64| {
+            let mut ev = guard_event(EventKind::Bpf, 200, reason, true);
+            ev.hdr.ts_ns = ms * 1_000_000;
+            ev
+        };
+        d.on_event(&refused(GuardReason::BpfLoad, 1), k.as_mut());
+        d.on_event(&connect_at(200, 2), k.as_mut());
+        d.on_event(&refused(GuardReason::BpfLoad, 3), k.as_mut());
+        d.on_event(&refused(GuardReason::BpfLoad, 4), k.as_mut());
+        d.on_event(&refused(GuardReason::BpfFd, 5), k.as_mut());
+
+        let view = d.read_view();
+        assert_eq!(view.chain, Ok(4));
+        let first = view.alerts[0].id.clone();
+        let marks: Vec<(&str, u64)> = view
+            .alerts
+            .iter()
+            .map(|a| (a.repeat_of.as_str(), a.repeat))
+            .collect();
+        assert_eq!(marks, [("", 0), (&*first, 2), (&*first, 3), ("", 0)]);
+        assert_eq!(
+            view.alerts[1].context.len(),
+            view.alerts[0].context.len() + 2,
+            "a repeat has a context of its own: the first one and the connection"
+        );
+        let watched: Vec<u64> = sub.rx.try_iter().map(|a| a.repeat).collect();
+        assert_eq!(watched, [0, 2, 3, 0]);
+        let told = told.0.lock().unwrap();
+        assert_eq!(told.journal.len(), 4);
+        assert_eq!(told.tty.len(), 2, "{:?}", told.tty);
+        assert!(told.tty[0].ends_with(&first));
+    }
+
+    /// Spec 2026-12-23 alert grouping §4, §5: what is not stored is told nowhere, and the log
+    /// stays whole.
+    #[test]
+    fn a_flood_leaves_the_log_and_the_journal_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        let told = Told::default();
+        d.sink = Box::new(told.clone());
+        let load = guard_event(EventKind::Bpf, 200, GuardReason::BpfLoad, true);
+        for _ in 0..1_000 {
+            d.on_event(&load, k.as_mut());
+        }
+        let numbers: Vec<u64> = d
+            .store
+            .read_all()
+            .unwrap()
+            .iter()
+            .map(|a| a.repeat)
+            .collect();
+        assert_eq!(numbers.len(), 103);
+        assert_eq!(numbers[99..], [100, 200, 400, 800]);
+        assert_eq!(d.store.verify().unwrap(), 103);
+        assert_eq!(told.0.lock().unwrap().journal.len(), 103);
+        assert_eq!(d.recent.len(), 103);
+        // Nothing else is held back.
+        d.on_event(
+            &guard_event(EventKind::Signal, 200, GuardReason::Signal, true),
+            k.as_mut(),
+        );
+        assert_eq!(newest(&d, "self-guard").event["guard"], "signal");
+    }
+
+    /// Spec 2026-12-23 alert grouping §3.4: with no log to look into, a terminal is told each
+    /// time.
+    #[test]
+    fn an_alert_the_store_refused_has_no_repeats() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        let told = Told::default();
+        d.sink = Box::new(told.clone());
+        let load = guard_event(EventKind::Bpf, 200, GuardReason::BpfLoad, true);
+        d.on_event(&load, k.as_mut());
+        std::fs::remove_dir_all(tmp.path().join("alerts")).unwrap();
+        for _ in 0..3 {
+            d.on_event(&load, k.as_mut());
+        }
+        assert!(d.store_failing.is_some());
+        let told = told.0.lock().unwrap();
+        // They repeat one that was stored, and that the terminals were told of.
+        assert_eq!(told.journal.len(), 4);
+        assert_eq!(told.tty.len(), 1, "{:?}", told.tty);
+        drop(told);
+        // A new one that is refused is a first, and so is the one after it.
+        let told = Told::default();
+        d.sink = Box::new(told.clone());
+        let signal = guard_event(EventKind::Signal, 200, GuardReason::Signal, true);
+        for _ in 0..3 {
+            d.on_event(&signal, k.as_mut());
+        }
+        assert_eq!(told.0.lock().unwrap().tty.len(), 3);
+    }
+
+    /// Spec 2026-12-23 alert grouping §3.3: a shell that should have been frozen and was not runs
+    /// on. Each is told, however many went before it.
+    #[test]
+    fn a_shell_the_brake_let_go_is_never_a_repeat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        d.brake = StormBrake::new(0);
+        let told = Told::default();
+        d.sink = Box::new(told.clone());
+        for _ in 0..120 {
+            let c = crate::resolve::test_commit(200, "/usr/bin/bash", b"", true);
+            d.on_commit(&c, k.as_mut());
+        }
+        let shells = count_rule(&d, "reverse-shell");
+        assert_eq!(shells.len(), 120);
+        assert!(shells
+            .iter()
+            .all(|a| a.outcome == "braked" && a.repeat == 0));
+        let told = told.0.lock().unwrap();
+        let lines = told.tty.iter().filter(|l| l.contains("reverse-shell"));
+        assert_eq!(lines.count(), 120);
     }
 
     fn exec_event(pid: u32) -> RawEvent {
@@ -3409,21 +3550,6 @@ match = { dest = ["10.0.2.99/32"], port = [9] }
     }
 
     #[test]
-    fn timestamps_are_rfc3339_utc() {
-        // Checked against `date -u -d @1763000571` -> 2025-11-13T02:22:51.
-        assert_eq!(
-            Daemon::format_ts(1_763_000_571_123),
-            "2025-11-13T02:22:51.123Z"
-        );
-        // `date -u -d @1709164800` -> 2024-02-29T00:00:00 (a leap day).
-        assert_eq!(
-            Daemon::format_ts(1_709_164_800_000),
-            "2024-02-29T00:00:00.000Z"
-        );
-        assert_eq!(Daemon::format_ts(0), "1970-01-01T00:00:00.000Z");
-    }
-
-    #[test]
     fn an_alert_rule_stores_and_emits_one_alert() {
         let dir = tempfile::tempdir().unwrap();
         let (mut d, mut k) = daemon(dir.path());
@@ -4323,6 +4449,52 @@ match = { managed_home = true }
         assert_eq!(a.outcome, "denied");
         assert_eq!(a.process.as_ref().unwrap().exe, "/dev/shm/x");
         assert_eq!(d.table.get(200).unwrap().exe, "/usr/bin/bash");
+    }
+
+    /// A flood can cost the daemon the record of a program's start: 12 loops at once left it
+    /// 7,922 alerts about nobody, each a first one (spec 2026-12-23 alert grouping §3.3). What
+    /// the event itself says names the process then.
+    #[test]
+    fn a_process_whose_start_was_lost_is_named_by_its_event() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        for (pid, path) in [
+            (901, "/dev/shm/x"),
+            (902, "/dev/shm/x"),
+            (903, "/dev/shm/y"),
+        ] {
+            let mut ev = exec_event(pid);
+            ev.hdr.matched_rule = 0;
+            ev.hdr.kverdict = KVerdict::Denied as u8;
+            // SAFETY: exec_event built the exec variant.
+            unsafe {
+                ev.payload.exec.exe[..path.len()].copy_from_slice(path.as_bytes());
+                ev.payload.exec.exe_len = path.len() as u16;
+            }
+            d.on_event(&ev, k.as_mut());
+        }
+        // An event that names no program still has its process and its user.
+        d.on_event(
+            &guard_event(EventKind::Signal, 904, GuardReason::Signal, true),
+            k.as_mut(),
+        );
+        let alerts = d.store.read_all().unwrap();
+        let told: Vec<(u32, u32, &str, u64)> = alerts
+            .iter()
+            .map(|a| {
+                let p = a.process.as_ref().expect("it names a process");
+                (p.pid, p.uid, p.exe.as_str(), a.repeat)
+            })
+            .collect();
+        assert_eq!(
+            told,
+            [
+                (901, 1000, "/dev/shm/x", 0),
+                (902, 1000, "/dev/shm/x", 2),
+                (903, 1000, "/dev/shm/y", 0),
+                (904, 1000, "", 0),
+            ]
+        );
     }
 
     #[test]

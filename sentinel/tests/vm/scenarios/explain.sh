@@ -86,7 +86,7 @@ KILL=$(printed "kill")
 $KILL
 wait $VICTIM 2>/dev/null || true
 cli explain "$ID" >$D/x
-assert_contains $D/x "it is no longer running"
+assert_contains $D/x "it has ended. What it started may still run."
 [ -z "$(printed kill)" ] || { echo "ASSERT FAIL: still suggests a kill"; exit 1; }
 
 # The newest alert, by no id. Its name would end the quotes, start a line of

@@ -2,6 +2,10 @@
 //! shared, the wording is the CLI's, because a person is reading it.
 
 use anyhow::{bail, Result};
+use sentinel_rules::record::{format_ts, ALL_STORED};
+use sentinel_rules::text::terminal_safe;
+
+use crate::words::{Words, HARD_SPACE};
 
 pub use sentinel_client::SOCKET_PATH;
 
@@ -64,36 +68,33 @@ pub fn since_to_ts(spec: &str, now_ms: u64) -> Option<String> {
     Some(format_ts(now_ms.saturating_sub(ms)))
 }
 
-/// The same RFC 3339 rendering the daemon uses.
-pub fn format_ts(ms: u64) -> String {
-    let secs = (ms / 1000) as i64;
-    let millis = ms % 1000;
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
-        y,
-        m,
-        d,
-        rem / 3600,
-        (rem % 3600) / 60,
-        rem % 60,
-        millis
-    )
+/// The id of the first alert of `a`'s group, which may be `a`.
+pub fn group_id(a: &serde_json::Value) -> &str {
+    let of = |key: &str| a.get(key).and_then(|v| v.as_str());
+    of("repeat_of").or_else(|| of("id")).unwrap_or("")
 }
 
-/// One line of `sentinel alerts`.
-pub fn alert_line(a: &serde_json::Value) -> String {
+/// How often an alert came, if not once. From the number on where only some
+/// are stored it is the least there were.
+pub fn times(n: u64) -> String {
+    match n {
+        0 | 1 => String::new(),
+        n if n < ALL_STORED => format!("×{n}"),
+        n => format!("×{n}+"),
+    }
+}
+
+/// Which alert of its group `a` is, if not the first.
+pub fn number(a: &serde_json::Value) -> String {
+    match a.get("repeat").and_then(|n| n.as_u64()) {
+        None => String::new(),
+        Some(n) => format!("#{n}"),
+    }
+}
+
+/// One line of `sentinel alerts`. `how_often`: [`times`], or the [`number`] of
+/// one that is listed on its own.
+pub fn alert_line(a: &serde_json::Value, how_often: &str) -> String {
     let s = |k: &str| a.get(k).and_then(|v| v.as_str()).unwrap_or("");
     let time = s("ts")
         .split('T')
@@ -101,25 +102,29 @@ pub fn alert_line(a: &serde_json::Value) -> String {
         .unwrap_or("")
         .trim_end_matches('Z');
     let time = time.split('.').next().unwrap_or(time);
+    // Printed to an operator's terminal: the exe and what a message quotes are any user's
+    // choice. As on the page of `sentinel explain` they stand in quotes, with whatever a
+    // terminal would act on escaped (code scanning alert #3), and are cut: broken at the
+    // terminal's edge, a path with many spaces in it could pass for a line of its own.
+    const CHOSEN: Words = Words::new(56);
     let who = match a.get("process") {
         Some(p) if p.is_object() => format!(
             "pid {} {}",
-            p.get("pid").and_then(|v| v.as_u64()).unwrap_or(0),
-            p.get("exe").and_then(|v| v.as_str()).unwrap_or("")
+            p["pid"].as_u64().unwrap_or(0),
+            CHOSEN.program(p["exe"].as_str().unwrap_or(""), p["system"] == true)
         ),
-        _ => s("message").to_string(),
+        _ => CHOSEN.message(s("message")),
     };
-    // Printed to an operator's terminal: the exe and the message are any user's choice,
-    // so whatever a terminal would act on is escaped (code scanning alert #3).
-    sentinel_rules::text::terminal_safe(&format!(
-        "{:<26}  {:<8}  {:<18}  {:<8}  {:<12}  {}",
+    let ours = terminal_safe(&format!(
+        "{:<26}  {:<8}  {:<18}  {:<8}  {:<12}  {:>7}",
         s("id"),
         time,
         s("rule"),
         s("severity"),
         s("outcome"),
-        who
-    ))
+        how_often,
+    ));
+    format!("{ours}  {}", who.replace(HARD_SPACE, " "))
 }
 
 /// `v` as pretty JSON for an operator's terminal (code scanning alert #64). serde_json
@@ -258,20 +263,13 @@ mod tests {
     }
 
     #[test]
-    fn the_client_renders_the_same_timestamps_as_the_daemon() {
-        // Both sides format by hand, so one shared case is checked against
-        // `date -u -d @1763000571` -> 2025-11-13T02:22:51.
-        assert_eq!(format_ts(1_763_000_571_123), "2025-11-13T02:22:51.123Z");
-    }
-
-    #[test]
     fn the_alert_table_line_is_aligned_and_complete() {
         let a = serde_json::json!({
             "id": "01JCZZ", "ts": "2026-11-12T16:42:51.123Z", "rule": "reverse-shell",
             "severity": "high", "outcome": "frozen",
             "process": {"pid": 4242, "exe": "/usr/bin/bash"}
         });
-        let line = alert_line(&a);
+        let line = alert_line(&a, "");
         for want in [
             "01JCZZ",
             "16:42:51",
@@ -283,6 +281,63 @@ mod tests {
         ] {
             assert!(line.contains(want), "{want:?} missing from {line:?}");
         }
+    }
+
+    /// Spec 2026-12-23 alert grouping §6.2: how often stands in a column of its own, before
+    /// anything a program chose, which could otherwise claim a number.
+    #[test]
+    fn a_line_says_how_often_an_alert_came() {
+        let a = serde_json::json!({
+            "id": "01JCZZ", "ts": "2026-11-12T16:42:51.123Z", "rule": "self-guard",
+            "severity": "critical", "outcome": "denied",
+            "process": {"pid": 7, "exe": "/tmp/x  ×9"}
+        });
+        let end = |how_often: &str| alert_line(&a, how_often).split_off(68);
+        assert_eq!(
+            end(&times(1)),
+            r#"denied                 pid 7 "/tmp/x  \u{d7}9""#
+        );
+        assert_eq!(
+            end(&times(74)),
+            r#"denied            ×74  pid 7 "/tmp/x  \u{d7}9""#
+        );
+        for (n, want) in [(0, ""), (99, "×99"), (100, "×100+"), (12_800, "×12800+")] {
+            assert_eq!(times(n), want);
+        }
+    }
+
+    /// A terminal breaks a long line at its edge. What a program chose is never so long that a
+    /// line drawn in it could stand there as one of ours.
+    #[test]
+    fn no_path_draws_a_line_of_its_own() {
+        let fake = "01JCZZ                      16:42:51  self-guard          critical  denied";
+        for pad in [0, 20, 54, 60, 500] {
+            let exe = format!("/tmp/x{}{fake}", " ".repeat(pad));
+            let mut a = serde_json::json!({"process": {"pid": 7, "exe": exe}});
+            let line = alert_line(&a, "");
+            assert!(!line.contains(fake), "{line}");
+            // What is inside quotes, in one piece.
+            for chosen in line.split('"').skip(1).step_by(2) {
+                assert!(chosen.chars().count() <= 50, "{chosen:?} in {line}");
+            }
+            a = serde_json::json!({"message": format!("check 7 in {exe:?}")});
+            assert!(!alert_line(&a, "").contains(fake));
+        }
+        // A program of the system's goes by its name.
+        let own = serde_json::json!({
+            "process": {"pid": 7, "exe": "/usr/bin/bpftool", "system": true}
+        });
+        assert!(alert_line(&own, "").ends_with("  pid 7 bpftool"));
+    }
+
+    #[test]
+    fn a_repeat_names_its_group_and_its_number() {
+        let first = serde_json::json!({"id": "A1"});
+        let third = serde_json::json!({"id": "A3", "repeat_of": "A1", "repeat": 3});
+        assert_eq!((group_id(&first), group_id(&third)), ("A1", "A1"));
+        assert_eq!((&*number(&first), &*number(&third)), ("", "#3"));
+        // What no daemon writes.
+        assert_eq!(group_id(&serde_json::json!({"repeat_of": 7})), "");
     }
 
     /// Code scanning alert #3: `sentinel alerts` and `sentinel watch` print this line to
@@ -300,12 +355,12 @@ mod tests {
                 "severity": "critical", "outcome": "alerted", "message": "x\u{1b}[2Jy"
             }),
         ] {
-            let line = alert_line(&a);
+            let line = alert_line(&a, "");
             assert!(
                 !line.chars().any(|c| c.is_control() || c == '\u{202e}'),
                 "{line:?}"
             );
-            assert!(line.contains(r"\x1b"), "{line}");
+            assert!(line.contains(r"\x1b") || line.contains(r"\u{1b}"), "{line}");
         }
     }
 
@@ -342,7 +397,7 @@ mod tests {
             "severity": "critical", "outcome": "alerted",
             "message": "lockdown was active for 20.0 s"
         });
-        let line = alert_line(&a);
+        let line = alert_line(&a, "");
         assert!(line.contains("lockdown-gap"));
         assert!(
             line.contains("lockdown was active"),

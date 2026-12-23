@@ -1414,8 +1414,8 @@ run 2).
   retried. Three network failures in a row fail the suite before any row runs.
 - **Boot filtering by timestamp.** A clock step between a boot's start and a read misfiles the
   alerts at the boundary.
-- **One `ListAlerts` reply is at most 16 MiB** (`MAX_REPLY`): a store past that cannot be
-  listed whole; the driver narrows every read with `--since`.
+- **One `ListAlerts` reply holds at most 8 MiB of records**, the newest (since 2026-12-23; past
+  the client's 16 MiB it used to fail): the driver narrows every read with `--since`.
 - **The DNS row** sets link DNS by hand; NetworkManager may rewrite it on a DHCP renewal in
   the middle of the row (not observed).
 - **The shutdown probe** relies on the network staying configured after NetworkManager stops

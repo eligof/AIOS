@@ -10,7 +10,7 @@ mod words;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 
-use client::{alert_line, json_text, since_to_ts, Client, SOCKET_PATH};
+use client::{alert_line, group_id, json_text, number, since_to_ts, times, Client, SOCKET_PATH};
 
 #[derive(Parser)]
 #[command(about = "AIOS Sentinel control and inspection")]
@@ -29,7 +29,8 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Recent alerts.
+    /// Recent alerts, at most the last thousand. One that came again and again
+    /// is one line, with how often (×74, or ×800+ for at least so many).
     Alerts {
         #[arg(long)]
         since: Option<String>,
@@ -37,6 +38,13 @@ enum Cmd {
         min_severity: Option<String>,
         #[arg(long)]
         limit: Option<u64>,
+        /// Each time an alert came, as far as stored, on a line of its own.
+        #[arg(long)]
+        all: bool,
+        /// The alert ID and every time it came again.
+        #[arg(long, value_name = "ID")]
+        of: Option<String>,
+        /// The same in full, as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -45,7 +53,7 @@ enum Cmd {
     Explain { id: Option<String> },
     /// One alert in full.
     Show { id: String },
-    /// Stream alerts as they are raised.
+    /// Stream alerts as they are raised, each once.
     Watch,
     /// Quarantines.
     #[command(subcommand)]
@@ -116,6 +124,8 @@ fn main() -> Result<()> {
             since,
             min_severity,
             limit,
+            all,
+            of,
             json,
         } => {
             let mut params = serde_json::Map::new();
@@ -133,47 +143,64 @@ fn main() -> Result<()> {
             if let Some(l) = limit {
                 params.insert("limit".to_string(), l.into());
             }
+            let limited = params.contains_key("limit");
+            let grouped = !(all || json || of.is_some());
+            if grouped {
+                params.insert("grouped".to_string(), true.into());
+            }
+            if let Some(id) = of {
+                let p = c.call("GetAlert", serde_json::json!({ "id": id }))?;
+                params.insert("of".to_string(), group_id(&p["alert"]).into());
+            }
             let p = c.call("ListAlerts", serde_json::Value::Object(params))?;
-            let alerts = p
-                .get("alerts")
-                .and_then(|a| a.as_array())
-                .cloned()
-                .unwrap_or_default();
+            let alerts = list(&p, "alerts");
+            if p["cut"] == true && !limited {
+                eprintln!("(older alerts are not listed: --since and --min ask for fewer)");
+            }
             if json {
                 println!("{}", json_text(&serde_json::Value::Array(alerts))?);
             } else if alerts.is_empty() {
                 println!("no alerts");
             } else {
                 for a in &alerts {
-                    println!("{}", alert_line(a));
+                    let how_often = if grouped {
+                        let id = a["id"].as_str().unwrap_or("");
+                        times(p["times"][id].as_u64().unwrap_or(1))
+                    } else {
+                        number(a)
+                    };
+                    println!("{}", alert_line(a, &how_often));
                 }
             }
         }
         Cmd::Explain { id } => {
-            let alert = match id {
-                Some(id) => c
-                    .call("GetAlert", serde_json::json!({ "id": id }))?
-                    .get("alert")
-                    .cloned(),
-                None => c
-                    .call("ListAlerts", serde_json::json!({ "limit": 1 }))?
-                    .get("alerts")
-                    .and_then(|a| a.as_array()?.last().cloned()),
+            let id = match id {
+                Some(id) => id,
+                None => {
+                    let newest = serde_json::json!({ "limit": 1, "grouped": true });
+                    let newest = list(&c.call("ListAlerts", newest)?, "alerts").pop();
+                    let Some(newest) = newest else {
+                        println!("no alerts");
+                        return Ok(());
+                    };
+                    explain::text(&newest, "id").to_string()
+                }
             };
-            let Some(alert) = alert else {
-                println!("no alerts");
-                return Ok(());
-            };
-            let q = c.call("ListQuarantine", serde_json::json!({}))?;
-            let quarantines = q
-                .get("quarantines")
-                .and_then(|q| q.as_array())
-                .cloned()
-                .unwrap_or_default();
+            let alert = c.call("GetAlert", serde_json::json!({ "id": id }))?["alert"].take();
+            let of = serde_json::json!({ "of": group_id(&alert) });
+            let mut group = list(&c.call("ListAlerts", of)?, "alerts");
+            if group.iter().all(|a| a["id"] != alert["id"]) {
+                // Its records are too long for one list: this one is in none.
+                group.insert(0, alert);
+            }
+            let quarantines = list(
+                &c.call("ListQuarantine", serde_json::json!({}))?,
+                "quarantines",
+            );
             let here = state::ThisMachine {
                 same_pids: c.same_pids(),
             };
-            let page = explain::explain(&alert, &quarantines, &here, now_ms(), width());
+            let page = explain::explain(&group, &quarantines, &here, now_ms(), width());
             print!("{page}");
         }
         Cmd::Show { id } => {
@@ -184,9 +211,13 @@ fn main() -> Result<()> {
             );
         }
         Cmd::Watch => {
+            // The groups a line was printed for.
+            let mut told = std::collections::HashSet::new();
             c.call_more("WatchAlerts", serde_json::json!({}), |p| {
                 if let Some(a) = p.get("alert") {
-                    println!("{}", alert_line(a));
+                    if told.insert(group_id(a).to_string()) {
+                        println!("{}", alert_line(a, &number(a)));
+                    }
                 }
             })?;
         }
@@ -281,6 +312,14 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The list `key` of a reply's parameters.
+fn list(p: &serde_json::Value, key: &str) -> Vec<serde_json::Value> {
+    p.get(key)
+        .and_then(|l| l.as_array())
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// The columns of the terminal on stdout; a page's own when it is none.

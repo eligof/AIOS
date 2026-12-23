@@ -28,7 +28,10 @@ from pathlib import Path
 ZERO = "0" * 64  # the cursor of an empty store: everything is after it
 EPOCH = "1970-01-01T00:00:00.000Z"
 MARGIN_S = 60
-FIELDS = ("id", "ts", "rule", "severity", "action", "mode", "outcome", "message", "process", "event", "hash")
+FIELDS = (
+    "id", "ts", "rule", "severity", "action", "mode", "outcome", "message", "repeat_of", "repeat", "process", "event",
+    "hash",
+)
 SEVERITY = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 
 

@@ -565,7 +565,7 @@ def test_after_asks_from_a_minute_before_and_prints_what_follows_compactly(cli) 
         stored(2, "2026-12-04T12:00:00.000Z", "camera-open", "low"),
         # Raised after A2 but stamped a little earlier: a --since of A2's ts would miss it.
         stored(3, "2026-12-04T11:59:59.900Z", "exec-tmp", process={"pid": 42, "exe": "/tmp/x", "argv": "/tmp/x g203-ab", "uid": 1000}),
-        stored(4, "2026-12-04T12:00:02.000Z", "exec-shm", "high"),
+        stored(4, "2026-12-04T12:00:02.000Z", "exec-shm", "high", repeat_of="A1", repeat=2),
     ])
 
     proc = run_driver("alerts.py", *args, "after", "h2", "2026-12-04T12:00:00.000Z", env=env)
@@ -574,6 +574,7 @@ def test_after_asks_from_a_minute_before_and_prints_what_follows_compactly(cli) 
     assert [a["id"] for a in alerts] == ["A3", "A4"]
     assert all({"context", "ancestors", "prev_hash"}.isdisjoint(a) for a in alerts)
     assert alerts[0]["process"]["argv"] == "/tmp/x g203-ab" and alerts[0]["hash"] == "h3"
+    assert (alerts[1]["repeat_of"], alerts[1]["repeat"]) == ("A1", 2) and "repeat" not in alerts[0]
     assert log.read_text() == "alerts --json --since 2026-12-04T11:59:00.000Z\n"
     filtered = run_driver("alerts.py", *args, "after", "h2", "2026-12-04T12:00:00.000Z", "--rule", "exec-shm", env=env)
     assert [a["id"] for a in lines(filtered)] == ["A4"]
@@ -1547,6 +1548,7 @@ GAUNTLET_ROWS = [
     "test_212_high_entropy_lookups_raise_the_dns_tunnel_detector",
     "test_213_the_simulated_beacon_raises_exec_tmp_and_the_beacon_detector",
     "test_214_what_explain_suggests_works_and_raises_nothing",
+    "test_215_an_alert_that_comes_again_is_one_line_and_one_page",
     "test_301_an_exec_from_a_nested_subvolume_under_var_tmp_still_matches",
     "test_302_a_dev_shm_exec_in_a_user_namespace_is_denied",
     "test_303_a_private_tmp_service_matches_its_tmp_and_runs_usr_silently",

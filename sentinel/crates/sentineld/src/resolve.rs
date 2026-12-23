@@ -193,7 +193,7 @@ fn lexical(p: &str) -> String {
 /// Does the absolute path `p` name the reader's own files -- its fds, its
 /// executable? Followed in the daemon, `/dev/fd/N` is the daemon's fd N and
 /// `/proc/self/exe` its binary (review F3).
-fn reader_relative(p: &str) -> bool {
+pub(crate) fn reader_relative(p: &str) -> bool {
     let p = lexical(p);
     let under = |dir: &str| p == dir || p.starts_with(&format!("{dir}/"));
     under("/dev/fd")

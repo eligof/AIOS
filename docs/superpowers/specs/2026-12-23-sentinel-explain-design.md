@@ -271,9 +271,10 @@ A path, an argument, a module or unit name and a domain are any user's choice. S
 | in quarantine, a service's | frozen, and killed in N s unless released (core §6) |
 | in quarantine, killed | killed |
 | same boot, and a live process has the number and the start | still running, with its number |
-| same boot, and none has | no longer running |
+| same boot, and none has, or nobody has the number | ended; what it started may still run |
+| still running, and in a quarantine another alert is the cause of | frozen because of another alert |
 | another boot | ended: the computer has restarted since |
-| no start recorded, no `/proc`, or a container's process numbers | not known |
+| somebody has the number and no start was recorded, no `/proc`, or a container's process numbers | not known |
 
 A zombie counts as ended. A detector that ran out of room names the program that came last. Nothing
 is known against that one, so the page says nothing about it.
@@ -285,8 +286,9 @@ A suggested command is a fixed text, or one of these with a value from an allowl
 | Command | Value | When |
 |---|---|---|
 | `run0 sentinel quarantine kill ID`, `… release ID` | an alert id: 26 letters and digits | in quarantine |
-| `kill -9 PID`, or `run0 kill -9 PID` for another user's | a number | still running (§4.4), not a system program running as root, and not the user's service manager |
+| `kill -9 PID…`, or `run0 kill -9 PID…` for another user's | numbers; more than one for an alert that came again (alert grouping §6.3) | still running (§4.4), not a system program running as root, and not the user's service manager |
 | `sentinel show ID` | an alert id | always |
+| `sentinel alerts --of ID` | an alert id | the alert came more than once |
 
 Stopping one of the system's own root programs is never suggested. The guide names what to look
 at instead.
@@ -363,6 +365,6 @@ The journal message is unchanged.
 2. Alerts of one process family shown as one incident. Everyday programs showed how much it is
    needed (§4.6's test): one crashed browser tab raises 12 `high` alerts, each a line on every
    terminal; one `bpftool feature probe` 74 `critical` ones; one `ss` by a user three `medium`
-   ones. Whether the default rules should let the first and the last pass is a question of its
-   own.
+   ones. The same alert coming again is now one thing
+   (`2026-12-23-sentinel-alert-grouping-design.md`); different ones of a family still are not.
 3. The Cockpit shows `explain`'s sections in its Sentinel feed.

@@ -520,7 +520,7 @@ fn own_cgroup() -> Option<String> {
 }
 
 /// `CLOCK_BOOTTIME` now, in ns.
-fn boottime_ns_now() -> u64 {
+pub fn boottime_ns_now() -> u64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,

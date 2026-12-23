@@ -254,21 +254,22 @@ Every refusal is a critical alert with the actor's process tree. The unit adds `
 
 - `id` is a ULID. `hash` = SHA-256 over the record without `hash`, in canonical JSON (sorted keys, no whitespace), which includes `prev_hash`. The first record of a fresh store chains from 64 zeros.
 - Store: `/var/log/aios/sentinel/alerts.jsonl` (`/var/log` is persistent, Base ISO §2). It rotates at 64 MiB to `alerts.<n>.jsonl`, and the new file's first record chains from the old file's last hash. The four newest rotated files are kept and older ones removed, so the store never takes more than 320 MiB of the filesystem it shares, however many alerts a user provokes (code scanning alert #68); the journal keeps its own copy of each alert. A removed file's file-guard mark and the daemon's fd to it go with its name (code scanning alert #106): the guard holds every marked inode open (S5 §1.4), and held, a removed file kept its blocks until the daemon exited. The store's marker takes over the guard's fds to the files already in the store at start, so those are let go of too. `sentinel verify` checks the whole chain that is kept, from its oldest record. Self-guard keeps other writers out (§8.2).
-- Journal: each alert is also logged (`SYSLOG_IDENTIFIER=sentineld`, `PRIORITY` from severity: critical 2, high 3, medium 4, low 5, info 6, `AIOS_SENTINEL_ALERT=<id>`).
-- The journal gets every alert over journald's native socket, non-blocking: a send that would block (journald stopped, or not reading) is dropped, and the store and the TTYs still have the alert. A blocking send held the event loop, and the daemon's lock, for as long as the queue stayed full (code scanning alert #97).
-- `high` and `critical` alerts are also written to every logged-in TTY (wall-style), with the `sentinel explain` command for the alert on a second line. The Cockpit replaces this later. Each terminal is opened write-only, non-blocking and `O_NOCTTY`: the daemon is a session leader without a controlling terminal, and must never gain one a user's pty could hang up (code scanning alert #51).
+- An alert that says the same as one raised within the last minute is a repeat. It is stored with `repeat_of` (the first one's id) and `repeat` (its number), reaches the journal and the watchers, and no terminal. After 100 of a kind only a few more are stored, so a loop of one program cannot push older alerts out (§17.13, `2026-12-23-sentinel-alert-grouping-design.md`).
+- Journal: each alert that is stored is also logged (`SYSLOG_IDENTIFIER=sentineld`, `PRIORITY` from severity: critical 2, high 3, medium 4, low 5, info 6, `AIOS_SENTINEL_ALERT=<id>`).
+- The journal gets them over journald's native socket, non-blocking: a send that would block (journald stopped, or not reading) is dropped, and the store and the TTYs still have the alert. A blocking send held the event loop, and the daemon's lock, for as long as the queue stayed full (code scanning alert #97).
+- `high` and `critical` alerts, but not repeats, are also written to every logged-in TTY (wall-style), with the `sentinel explain` command for the alert on a second line. The Cockpit replaces this later. Each terminal is opened write-only, non-blocking and `O_NOCTTY`: the daemon is a session leader without a controlling terminal, and must never gain one a user's pty could hang up (code scanning alert #51).
 
 ## 10. Interfaces
 
 ### 10.1 varlink `io.aios.Sentinel`
 
-Socket `/run/aios-sentinel/io.aios.Sentinel`. The peer's credentials (`SO_PEERCRED`) decide access: root and the `wheel` group may read, only root may change anything. `wheel` peers together hold at most 32 connections, and one `wheel` user at most 8 of them (the next gets `TooManyConnections` on the accepting thread and costs no thread of its own, code scanning alerts #61, #65 and #83), each closed after 60 s without a call and limited to 64 KiB of unfinished frame; root's connections are not counted or timed, so the operator is never shut out (code scanning alert #60). Every frame written to a `wheel` peer -- a reply or an error -- must be written within 10 s in all, and a `WatchAlerts` item within 10 s: a client that stops reading is dropped at the first that is not, so it cannot hold its thread and slot in a blocked write (code scanning alert #83). A client that keeps a connection open between calls (the Cockpit) reconnects when it is closed. The store-reading methods walk the alert store one record at a time and keep only what they answer with: `ListAlerts` the newest matches, at most 1000 per reply (a bigger or missing `limit` gets 1000), `GetAlert` its record, `VerifyChain` a running hash. One such walk runs at a time across all connections, so what they hold in memory is that of one walk however many peers ask (code scanning alert #71).
+Socket `/run/aios-sentinel/io.aios.Sentinel`. The peer's credentials (`SO_PEERCRED`) decide access: root and the `wheel` group may read, only root may change anything. `wheel` peers together hold at most 32 connections, and one `wheel` user at most 8 of them (the next gets `TooManyConnections` on the accepting thread and costs no thread of its own, code scanning alerts #61, #65 and #83), each closed after 60 s without a call and limited to 64 KiB of unfinished frame; root's connections are not counted or timed, so the operator is never shut out (code scanning alert #60). Every frame written to a `wheel` peer -- a reply or an error -- must be written within 10 s in all, and a `WatchAlerts` item within 10 s: a client that stops reading is dropped at the first that is not, so it cannot hold its thread and slot in a blocked write (code scanning alert #83). A client that keeps a connection open between calls (the Cockpit) reconnects when it is closed. The store-reading methods walk the alert store one record at a time and keep only what they answer with: `ListAlerts` the newest matches, at most 1000 per reply (a bigger or missing `limit` gets 1000) and at most 8 MiB of records, `GetAlert` its record, `VerifyChain` a running hash. One such walk runs at a time across all connections, so what they hold in memory is that of one walk however many peers ask (code scanning alert #71).
 
 | Method | Access | |
 |---|---|---|
 | `Status` | read | Version, programs attached, heartbeat age, lockdown state and counts, rules loaded (by kind and mode), loaded generation, ring buffer drops, quarantines |
-| `ListAlerts(since?, min_severity?, limit?)`, `GetAlert(id)` | read | |
-| `WatchAlerts` | read | Streams new alerts (`more: true`); the Cockpit's feed. Each subscriber has a queue of 64 alerts, shared copies, and is dropped once it is full; `wheel` peers together hold at most 16 subscribers (a 17th gets `TooManyWatchers`), root's are not counted, so it is never shut out; a stream leaves at once when it ends, a quiet one checks every 5 s that its client is still there, and a write gives up after 10 s (code scanning alert #50) |
+| `ListAlerts(since?, min_severity?, limit?, grouped?, of?)`, `GetAlert(id)` | read | Every stored alert. With `grouped` each alert once, `limit` counting those, and in `times` how often it came; with `of` one alert and its repeats (alert grouping §6.1) |
+| `WatchAlerts` | read | Streams the alerts that are stored, as they are raised (`more: true`); the Cockpit's feed. Each subscriber has a queue of 64 alerts, shared copies, and is dropped once it is full; `wheel` peers together hold at most 16 subscribers (a 17th gets `TooManyWatchers`), root's are not counted, so it is never shut out; a stream leaves at once when it ends, a quiet one checks every 5 s that its client is still there, and a write gives up after 10 s (code scanning alert #50) |
 | `ListQuarantine` | read | |
 | `Release(id)`, `Kill(id)` | root | §6 |
 | `LoadGeneration(gen, files)` | root | §11.3 |
@@ -276,7 +277,7 @@ Socket `/run/aios-sentinel/io.aios.Sentinel`. The peer's credentials (`SO_PEERCR
 
 ### 10.2 CLI `sentinel`
 
-`sentinel status` · `sentinel alerts [--since 1h] [--min high] [--json]` · `sentinel explain [<id>]` (what happened, what it means and what to do, in words; the newest alert without an id: `2026-12-23-sentinel-explain-design.md` §4) · `sentinel show <id>` (the record) · `sentinel watch` · `sentinel quarantine list|release <id>|kill <id>` · `sentinel rules list` · `sentinel rules check <dir>` (offline, the same validation as `aios plan`) · `sentinel verify`. Mutating commands need `run0`.
+`sentinel status` · `sentinel alerts [--since 1h] [--min high] [--all] [--of <id>] [--json]` (one line for an alert that came again and again, with how often; `--all` and `--json` give every record, `--of` one alert with its repeats) · `sentinel explain [<id>]` (what happened, what it means and what to do, in words; the newest alert without an id: `2026-12-23-sentinel-explain-design.md` §4) · `sentinel show <id>` (the record) · `sentinel watch` · `sentinel quarantine list|release <id>|kill <id>` · `sentinel rules list` · `sentinel rules check <dir>` (offline, the same validation as `aios plan`) · `sentinel verify`. Mutating commands need `run0`.
 
 ## 11. Base ISO integration
 
@@ -363,6 +364,7 @@ Measured on the e2e VM (4 GiB RAM) after the gauntlet: `sentineld` idle CPU belo
 | memfd loader (`memfd_create` + `fexecve`) | `exec-memfd`, denied |
 | Binary copied to `/dev/shm` and run; the same inside `unshare -Urm` | `exec-shm`, denied |
 | Binary run from `/tmp`, from `/var/tmp`, from a btrfs subvolume nested under `/var/tmp` | `exec-tmp`, would-deny, still runs |
+| The user runs a binary from `/tmp` three times in a row | three `exec-tmp` records, one line of `sentinel alerts`, one page of `sentinel explain` |
 | Unlinked `O_TMPFILE` executed through `/proc/self/fd` | `exec-deleted`, denied |
 | `bash -i` with stdio on a TCP socket to the host (`/dev/tcp`), and a Python pty shell | `reverse-shell`, frozen (no deadline: a scope); `release` and `kill` work |
 | `LD_PRELOAD=…` and `LD_AUDIT=…` (a library outside `/usr`) on `/usr/bin/true` | `ld-preload` |
@@ -633,3 +635,20 @@ Design `2026-12-23-sentinel-explain-design.md`; plans
 - `sentinel explain` tells an alert in words, with a guide for each of the 40 alert types. The
   daemon's own alerts are an enum of `sentinel-rules` (`Builtin`), which the guides match
   exhaustively. `ListQuarantine` gives a service's deadline, so the page can say how long is left.
+
+### 17.13 Repeated alerts (2026-12-23)
+
+Design `2026-12-23-sentinel-alert-grouping-design.md`; plan
+`docs/superpowers/plans/2026-12-23-sentinel-alert-grouping.md`.
+
+- One `bpftool feature probe` raised 74 critical alerts, 148 lines on every terminal; a loop of a
+  program in `/tmp`, which any user can run, filled the 320 MiB log in about six minutes.
+- Each record is compared with those of the last minutes in everything but a short list of fields,
+  so a field added later is compared until somebody lists it. The daemon keeps a digest per group.
+- The records say which alert they repeat, so nothing is written at the end of a group and nothing
+  is lost in a crash.
+- `swap_atomic` counts every denial, so it now goes through more programs and addresses than any of
+  them comes again.
+- An independent review found where the first version hid something: a live shell after a hundred
+  dead ones, a module after 200 made-up names, a process that had gone on to run another program.
+  Whatever may differ and matter is now stored and told, or the page says what it does not know.

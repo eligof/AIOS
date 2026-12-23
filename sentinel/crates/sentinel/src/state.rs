@@ -12,6 +12,8 @@ pub enum Now {
     /// In quarantine. Sentinel kills it in so many ms when nobody decides, if
     /// it holds a service's process (core spec §6).
     Frozen(Option<u64>),
+    /// In a quarantine that another alert is the cause of.
+    Held,
     /// In quarantine, and killed there.
     Killed,
     Running,
@@ -143,15 +145,33 @@ pub fn now(a: &Value, quarantines: &[Value], m: &dyn Machine) -> Now {
         _ => return Now::Unknown,
     }
     let pid = process["pid"].as_u64().and_then(|p| u32::try_from(p).ok());
-    let (Some(pid), Some(started)) = (pid, process["started_ns"].as_u64()) else {
+    let Some(pid) = pid else {
         return Now::Unknown;
     };
-    match m.holder(pid) {
-        Holder::StartedAt(at) if at == started => Now::Running,
+    match (m.holder(pid), process["started_ns"].as_u64()) {
+        // Also when it ended before the daemon could note its start.
+        (Holder::Nobody, _) => Now::Ended,
+        (Holder::StartedAt(at), Some(started)) if at == started => {
+            if held_by(a, quarantines).is_some() {
+                Now::Held
+            } else {
+                Now::Running
+            }
+        }
         // The number is another process's by now.
-        Holder::StartedAt(_) | Holder::Nobody => Now::Ended,
-        Holder::Unreadable => Now::Unknown,
+        (Holder::StartedAt(_), Some(_)) => Now::Ended,
+        (Holder::StartedAt(_), None) | (Holder::Unreadable, _) => Now::Unknown,
     }
+}
+
+/// The quarantine that holds the process alert `a` is about. One that was
+/// killed stays on the list, with numbers that other processes have by now.
+pub fn held_by<'a>(a: &Value, quarantines: &'a [Value]) -> Option<&'a Value> {
+    let pid = &a["process"]["pid"];
+    quarantines.iter().find(|q| {
+        let pids = q["pids"].as_array();
+        q["killed"] != true && pids.is_some_and(|p| p.contains(pid))
+    })
 }
 
 #[cfg(test)]
@@ -234,6 +254,9 @@ pub(crate) mod tests {
         let mut old = a.clone();
         old["process"].as_object_mut().unwrap().remove("started_ns");
         assert_eq!(now(&old, &[], &here(same)), Now::Unknown);
+        // Nobody has its number, so it has ended, whenever it started.
+        assert_eq!(now(&old, &[], &here(Holder::Nobody)), Now::Ended);
+        assert_eq!(now(&old, &[], &here(Holder::Unreadable)), Now::Unknown);
 
         // A refused start never ran; a refused connection's program did.
         let mut start = alert("denied");
@@ -263,11 +286,13 @@ pub(crate) mod tests {
             let q = std::slice::from_ref(&service);
             assert_eq!(now(&a, q, &m), Now::Frozen(Some(left)));
         }
-        assert_eq!(
-            now(&a, &[q("A0", false)], &m),
-            Now::Running,
-            "released since"
-        );
+        // Released since; and frozen, but by what another alert found.
+        let mut other = q("A0", false);
+        assert_eq!(now(&a, std::slice::from_ref(&other), &m), Now::Held);
+        other["pids"] = json!([8]);
+        assert_eq!(now(&a, &[other], &m), Now::Running);
+        // Its number was one of a process that was killed in there.
+        assert_eq!(now(&a, &[q("A0", true)], &m), Now::Running);
     }
 
     #[test]

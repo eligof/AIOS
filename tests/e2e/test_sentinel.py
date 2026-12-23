@@ -771,6 +771,30 @@ def test_214_what_explain_suggests_works_and_raises_nothing(g: Gauntlet) -> None
     assert not loud, summarize(loud)
 
 
+def test_215_an_alert_that_comes_again_is_one_line_and_one_page(g: Gauntlet) -> None:
+    """A program the user runs from /tmp three times in a row (spec 2026-12-23 alert grouping):
+    three exec-tmp records, the later two naming the first, but one line of `sentinel alerts`
+    and one page of `sentinel explain`, asked by the user."""
+    row = g.begin("215")
+    path = f"/tmp/{row.token}"
+    try:
+        g.install_marker(path)
+        g.user_check(["/usr/bin/bash", "-c", f"for i in 1 2 3; do {path} {row.token}; done"])
+        raised = g.watch.wait(row, [Expect("exec-tmp", "would-deny")])["exec-tmp"]
+        first = raised[0]["id"]
+        marks = [(a.get("repeat_of"), a.get("repeat")) for a in raised]
+        assert marks == [(None, None), (first, 2), (first, 3)], f"{marks}\n{summarize(raised)}"
+        listed = g.user_check(["/usr/bin/sentinel", "alerts", "--since", "5m"])
+        about = [line for line in listed.splitlines() if path in line]
+        assert len(about) == 1 and about[0].startswith(first) and "×3 " in about[0], listed
+        page = g.user_check(["/usr/bin/sentinel", "explain", raised[-1]["id"]])
+        assert "· 3 times" in page and "2 more times within" in page, page
+        each = g.user_check(["/usr/bin/sentinel", "alerts", "--of", first])
+        assert [line.split()[0] for line in each.splitlines()] == [a["id"] for a in raised], each
+    finally:
+        g.shell.run(f"rm -f {path}")
+
+
 # --- 3. S5a re-checks on the installed system ----------------------------------------------
 
 

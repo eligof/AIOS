@@ -94,6 +94,11 @@ did. The rest were forks, routine BPF calls and systemd's memfds. The context no
 
 Every entry has `on`, `pid`, `exe`, `system` and `ago_ms`. A flag that does not hold is left out.
 
+The context is what came before the alert: the alert's own event is `event` and is not repeated.
+It covers the process, its ancestors, and every program it started, directly or not. That
+includes programs that have ended since. Until now an ended child took its events with it, so a
+script that had run `curl` a moment earlier did not show it.
+
 ### 3.2 Time
 
 `ago_ms` is how long before the alert's own event the entry happened. Both ends are the
@@ -102,18 +107,22 @@ stays five minutes, now counted on the same clock.
 
 ### 3.3 Limits, and saying so
 
-An alert still carries at most 20 entries. A program must not be able to push the telling one
-out by repeating itself:
+An alert still carries at most 20 entries, in the order they first happened. A program must not
+be able to push the telling one out by making noise:
 
 1. Entries that differ only in time become one, with `times` and `first_ago_ms`.
-2. Over 20, one entry at a time goes: from the kind with the most entries, the oldest that is
-   not of the alerting process or an ancestor; if there is none, the oldest of that kind. A tie
-   goes to the kind whose oldest entry is older.
-3. `context_left_out` counts the events step 2 removed.
+2. Over 20, one entry at a time goes, from the kind that has the most. Within the kind, those of
+   the programs it started go before its own and its ancestors', and older ones before newer. A
+   tie between kinds is broken in a fixed order, connections first.
+3. `context_left_out` counts the events left out.
 
-The ring itself is bounded by size, at most 32 MiB of entries (core §13), instead of by a count
-that could exceed it. When that bound, not age, removes an entry, alerts of the next five
-minutes carry `context_overflow: true`.
+The daemon keeps the events of the last five minutes in one queue per kind, each bounded to
+4 MiB, 32 MiB in all (core §13; the old bound, 200 000 events of any size, allowed more). A flood
+of one kind therefore cannot push out another. When the size bound, not age, removes an event
+that an alert's five minutes would have covered, the alert says so: `context_overflow: true`.
+
+Building a context costs one pass over the queues and holds at most 512 entries per kind and
+side (its own and its ancestors', or its descendants'), whatever the flood.
 
 ### 3.4 Programs of the system
 

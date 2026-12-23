@@ -352,5 +352,9 @@ The journal message is unchanged.
 ## 8. Follow-ups
 
 1. The general agent answers questions about an alert from the same data (vision, sub-project 4).
-2. Alerts of one process family shown as one incident.
+2. Alerts of one process family shown as one incident. Everyday programs showed how much it is
+   needed (§4.6's test): one crashed browser tab raises 12 `high` alerts, each a line on every
+   terminal; one `bpftool feature probe` 74 `critical` ones; one `ss` by a user three `medium`
+   ones. Whether the default rules should let the first and the last pass is a question of its
+   own.
 3. The Cockpit shows `explain`'s sections in its Sentinel feed.

@@ -124,8 +124,10 @@ RUNNING=$(pgrep -x napper | sort -n | tr '\n' ' ')
 RUNNING=${RUNNING% }
 [ "$(echo "$RUNNING" | wc -w)" -eq 2 ] || fail "running: '$RUNNING'"
 assert_contains $D/flat "Right now 2 of them are still running: "
-KILL=$(grep -E "^ +kill -9 " $D/x | sed 's/^ *//')
-[ "$KILL" = "kill -9 $RUNNING" ] || fail "printed '$KILL', running: $RUNNING"
+KILL=$(grep -E "^ +kill -9 [0-9 ]+$" $D/x | sed 's/^ *//')
+# In the order they were started, which need not be that of their numbers.
+[ "$(echo "${KILL#kill -9 }" | tr ' ' '\n' | sort -n | xargs)" = "$RUNNING" ] ||
+    fail "printed '$KILL', running: $RUNNING"
 $KILL
 wait $SCRIPT 2>/dev/null || true
 explained

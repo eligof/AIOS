@@ -77,6 +77,10 @@ pub trait Kernel: Send {
     /// planner asks too, so the daemon reports exactly what it left out.
     fn resolve_exe_on(&self, path: &str) -> crate::plan::ExeOn;
 
+    /// What `path` stands for in the tables in force: what it named when
+    /// `swap_rules`, or the load, looked.
+    fn exe_on_in_force(&self, path: &str) -> crate::plan::ExeOn;
+
     /// Re-resolve `/usr`'s filesystem and mount after a mount-table change
     /// (S5 §3.1), rewriting `CONFIG` when they moved. `Some(why)` when the
     /// filesystem just stopped being trusted, for a critical alert.
@@ -195,6 +199,8 @@ pub struct FakeKernel {
     pub lockdown_after_ns: u64,
     /// What `resolve_exe_on` answers, by path; `Missing` for any other.
     pub exe_on: HashMap<String, crate::plan::ExeOn>,
+    /// What it answered when the rules were last swapped in.
+    pub exe_on_in_force: HashMap<String, crate::plan::ExeOn>,
     /// What the next `refresh_usr` answers (then `None`).
     pub usr_alert: Option<String>,
     /// The home binds in place, by target (S5 §3.3).
@@ -257,6 +263,12 @@ impl Kernel for FakeKernel {
         self.rule_swaps += 1;
         self.record(format!("swap_rules {}", tables.rules.len()))?;
         self.rules_set = 1 - (self.rules_set & 1);
+        let looked = tables
+            .mounts
+            .iter()
+            .map(|p| (p.clone(), self.resolve_exe_on(p)))
+            .collect();
+        self.exe_on_in_force = looked;
         Ok(ActiveSet {
             set: self.rules_set,
             since_ns: self.monotonic_ns(),
@@ -264,6 +276,12 @@ impl Kernel for FakeKernel {
     }
     fn resolve_exe_on(&self, path: &str) -> crate::plan::ExeOn {
         self.exe_on
+            .get(path)
+            .copied()
+            .unwrap_or(crate::plan::ExeOn::Missing)
+    }
+    fn exe_on_in_force(&self, path: &str) -> crate::plan::ExeOn {
+        self.exe_on_in_force
             .get(path)
             .copied()
             .unwrap_or(crate::plan::ExeOn::Missing)

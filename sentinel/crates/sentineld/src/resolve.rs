@@ -11,6 +11,7 @@ use sentinel_common::wire::{
     EventHeader, ExecCommit, ExecPayload, FileId, KVerdict, RawEvent, ENV_WINDOW,
 };
 use sentinel_rules::matcher::ResolvedEvent;
+use sentinel_sys::names;
 
 use crate::proc::{argv_from_cmdline, ProcSource};
 use crate::table::Table;
@@ -171,7 +172,7 @@ fn render_addr(family: u16, addr: &[u8; 16]) -> String {
 /// A fixed-size, length-prefixed byte field as a string.
 fn field_str(buf: &[u8], len: usize) -> String {
     let n = len.min(buf.len());
-    String::from_utf8_lossy(&buf[..n]).into_owned()
+    names::text_of(&buf[..n])
 }
 
 /// `p` with `.`, `..` and repeated `/` resolved lexically.
@@ -391,7 +392,7 @@ pub(crate) fn test_commit(pid: u32, exe: &str, env: &[u8], stdio: bool) -> ExecC
 /// A NUL-terminated byte field as a string.
 fn cstr(buf: &[u8]) -> String {
     let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
-    String::from_utf8_lossy(&buf[..end]).into_owned()
+    names::text_of(&buf[..end])
 }
 
 impl Resolved {
@@ -1416,6 +1417,33 @@ mod tests {
         let r = Resolved::from_commit(&c, &t, &src);
         assert_eq!(r.exe, "/dev/fd/7");
         assert_eq!(r.detail["memfd"], true);
+    }
+
+    /// A name that is no text is no other's: what `/tmp/\xff` looked like led to a harmless
+    /// program, and that one was reported.
+    #[test]
+    fn a_name_that_is_no_text_is_kept_exactly() {
+        let (t, mut src) = fixture();
+        let odd = names::text_of(b"/tmp/\xff");
+        src.canonical
+            .insert("/tmp/\u{fffd}".to_string(), "/usr/bin/true".to_string());
+        src.canonical.insert(odd.clone(), odd.clone());
+        let mut c = test_commit(200, "/tmp/x", b"", false);
+        c.exe[5] = 0xff;
+        assert_eq!(Resolved::from_commit(&c, &t, &src).exe, odd);
+
+        let mut memfd = sentinel_common::wire::MemfdPayload {
+            name: [0; sentinel_common::wire::NAME_LEN],
+            flags: 0,
+            _pad: 0,
+        };
+        memfd.name[0] = 0xff;
+        let ev = RawEvent {
+            hdr: hdr(EventKind::Memfd, 200),
+            payload: EventPayload { memfd },
+        };
+        let r = Resolved::from_raw(&ev, &t, &src, &HomeBinds::default()).unwrap();
+        assert_eq!(r.detail["name"], names::text_of(b"\xff"));
     }
 
     #[test]

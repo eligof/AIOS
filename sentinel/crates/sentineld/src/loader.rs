@@ -271,11 +271,31 @@ pub fn pins_hold(root: &Path, links: &[&str]) -> bool {
 /// The cgroup v2 path out of a `/proc/<pid>/cgroup` body: its `0::` line
 /// (a cgroup v1 hierarchy, when one is mounted, is listed before it).
 pub fn cgroup_rel(body: &str) -> String {
-    body.lines()
-        .find_map(|l| l.strip_prefix("0::"))
+    crate::proc::cgroup_v2_line(body)
+        .strip_prefix("0::")
         .filter(|s| !s.is_empty())
         .unwrap_or("/")
         .to_string()
+}
+
+/// The path of the cgroup `rel`, as `/proc/<pid>/cgroup` names it. A user can
+/// nest cgroups until no path leads to them, and past 4095 bytes the kernel
+/// cuts `rel` itself. Such a one goes by the nearest above it that can be
+/// opened: a freeze then holds that, with all that is below it.
+fn cgroup_path(rel: &str) -> String {
+    // With the longest file name used in one, and the NUL.
+    const LONGEST: usize = libc::PATH_MAX as usize - "/cgroup.freeze".len() - 1;
+    let mut path = CGROUP_ROOT.to_string();
+    let mut bytes = path.len();
+    for name in rel.split('/').filter(|n| !n.is_empty()) {
+        bytes += 1 + names::bytes_of(name).len();
+        if bytes > LONGEST {
+            break;
+        }
+        path.push('/');
+        path.push_str(name);
+    }
+    path
 }
 
 /// The daemon's own cgroup v2 path, from its `/proc/self/cgroup` body;
@@ -2787,7 +2807,11 @@ pub fn resolve_exe_on_path(path: &str) -> std::io::Result<ExeOn> {
 /// What each `exe_on` path named when that could last be told. An error takes
 /// no rule away: the path stands for what it named before.
 #[derive(Default)]
-struct ExeOnSeen(std::collections::HashMap<String, ExeOn>);
+struct ExeOnSeen {
+    last: std::collections::HashMap<String, ExeOn>,
+    /// And what it stands for in the tables in force.
+    in_force: std::collections::HashMap<String, ExeOn>,
+}
 
 impl ExeOnSeen {
     /// What `path` stands for, `now` being the answer of
@@ -2795,11 +2819,11 @@ impl ExeOnSeen {
     fn look(&mut self, path: &str, now: std::io::Result<ExeOn>) -> ExeOn {
         match now {
             Ok(r) => {
-                self.0.insert(path.to_string(), r);
+                self.last.insert(path.to_string(), r);
                 r
             }
             Err(e) => {
-                let last = self.0.get(path).copied().unwrap_or(ExeOn::Missing);
+                let last = self.last.get(path).copied().unwrap_or(ExeOn::Missing);
                 eprintln!(
                     "sentineld: exe_on path {path} cannot be looked at ({e}): taken for what it \
                      was, {last:?}"
@@ -2830,7 +2854,14 @@ fn write_tables(
     t: &sentinel_rules::compile::Tables,
     seen: &std::cell::RefCell<ExeOnSeen>,
 ) -> Result<ActiveSet, KernelError> {
-    apply_tables(&mut BpfSink(bpf), t, |p| resolve_exe_on_logged(p, seen))
+    let looked = std::cell::RefCell::new(std::collections::HashMap::new());
+    let at = apply_tables(&mut BpfSink(bpf), t, |p| {
+        let r = resolve_exe_on_logged(p, seen);
+        looked.borrow_mut().insert(p.to_string(), r);
+        r
+    })?;
+    seen.borrow_mut().in_force = looked.into_inner();
+    Ok(at)
 }
 
 impl Kernel for RealKernel {
@@ -2841,6 +2872,11 @@ impl Kernel for RealKernel {
     fn resolve_exe_on(&self, path: &str) -> ExeOn {
         let now = resolve_exe_on_path(path);
         self.exe_on_seen.borrow_mut().look(path, now)
+    }
+
+    fn exe_on_in_force(&self, path: &str) -> ExeOn {
+        let seen = self.exe_on_seen.borrow();
+        seen.in_force.get(path).copied().unwrap_or(ExeOn::Missing)
     }
 
     fn refresh_usr(&mut self) -> Result<Option<String>, KernelError> {
@@ -3085,7 +3121,7 @@ impl Kernel for RealKernel {
     fn cgroup_of(&self, pid: u32) -> Result<String, KernelError> {
         let body = names::read(format!("/proc/{pid}/cgroup"))
             .map_err(|e| KernelError(format!("cgroup_of {pid}: {e}")))?;
-        Ok(format!("/sys/fs/cgroup{}", cgroup_rel(&body)))
+        Ok(cgroup_path(&cgroup_rel(&body)))
     }
 
     fn cgroup_children(&self, path: &str) -> Result<Vec<String>, KernelError> {
@@ -3880,6 +3916,31 @@ mod tests {
             odd.join("cgroup.freeze")
         );
         assert_eq!(child_dirs(d.path()).unwrap(), [names::text_of(b"x\xff")]);
+    }
+
+    /// A cgroup nested so deep that its path is too long to open, and that the kernel cuts, was
+    /// not held while the processes in it were frozen: they could fork away.
+    #[test]
+    fn a_control_group_nested_too_deep_goes_by_one_above_it() {
+        assert_eq!(cgroup_path("/"), "/sys/fs/cgroup");
+        assert_eq!(cgroup_path("/a.slice/x\r"), "/sys/fs/cgroup/a.slice/x\r");
+        assert_eq!(cgroup_rel("0::/a.slice/x\r\n"), "/a.slice/x\r");
+        let deep = format!("/{}", vec!["n".repeat(255); 20].join("/"));
+        for rel in [&deep[..], &deep[..4_095], &deep[..4_068], &deep[..4_067]] {
+            let path = cgroup_path(rel);
+            assert!(cgroup_file(&path, "cgroup.freeze").as_os_str().len() < 4_096);
+            let left_out = rel.len() + CGROUP_ROOT.len() - path.len();
+            assert!(
+                left_out <= rel.len() - 4_067 + 256,
+                "{left_out} of {}",
+                rel.len()
+            );
+            assert!(format!("{CGROUP_ROOT}{rel}/").starts_with(&format!("{path}/")));
+        }
+        // Counted in bytes, not in the characters that stand for them.
+        let odd = names::text_of(format!("/{}", vec!["n".repeat(255); 15].join("/")).as_bytes());
+        let odd = names::text_of(&[odd.as_bytes(), b"/", &[0xff; 200]].concat());
+        assert_eq!(cgroup_path(&odd), format!("{CGROUP_ROOT}{odd}"));
     }
 
     /// An error is not an answer: with a mount whose name was no text, every rule on /dev/shm

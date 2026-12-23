@@ -92,8 +92,10 @@ pub trait ProcSource: Send {
 /// is no `0::` line (not a cgroup v2 host, or the file was empty):
 /// callers must treat that as "unknown", not fall back to the root path.
 pub fn cgroup_v2_line(contents: &str) -> &str {
+    // Not `lines`, which takes a carriage return for a part of the line's end:
+    // a cgroup may be called `x\r`.
     contents
-        .lines()
+        .split('\n')
         .find(|l| l.starts_with("0::"))
         .unwrap_or("")
 }
@@ -155,7 +157,7 @@ pub fn flags_from_stat(stat: &str) -> Option<u64> {
 /// filtered out below. Acceptable here because `argv` is a display and
 /// glob-match string, not an identity field -- `Proc.exe` carries that.
 pub fn argv_from_cmdline(raw: &[u8]) -> String {
-    String::from_utf8_lossy(raw)
+    names::text_of(raw)
         .split('\0')
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
@@ -182,7 +184,7 @@ pub fn ld_libraries(env: &[u8]) -> Vec<String> {
         out.extend(
             val.split(|b| seps.contains(b))
                 .filter(|l| !l.is_empty())
-                .map(|l| String::from_utf8_lossy(l).into_owned()),
+                .map(names::text_of),
         );
     }
     out
@@ -195,7 +197,7 @@ pub fn ld_search_dirs(env: &[u8]) -> Vec<String> {
     env.split(|b| *b == 0)
         .filter_map(|e| e.strip_prefix(b"LD_LIBRARY_PATH="))
         .flat_map(|v| v.split(|b| *b == b':' || *b == b';'))
-        .map(|d| String::from_utf8_lossy(d).into_owned())
+        .map(names::text_of)
         .collect()
 }
 
@@ -279,8 +281,8 @@ fn vouched_exe_name(pid: u32) -> Option<(String, bool)> {
             })
         });
     let vouched = named.is_some();
-    let name = named.unwrap_or(shown).to_string_lossy().into_owned();
-    Some((name, vouched))
+    let name = named.unwrap_or(shown);
+    Some((names::text_of(name.as_os_str().as_encoded_bytes()), vouched))
 }
 
 /// The filesystem `/usr` is on, read once: the booted generation's does not
@@ -443,9 +445,9 @@ impl ProcSource for RealProc {
     }
 
     fn canonical_path(&self, path: &str) -> Option<String> {
-        std::fs::canonicalize(path)
+        std::fs::canonicalize(names::path_of(path))
             .ok()
-            .map(|p| p.to_string_lossy().into_owned())
+            .map(|p| names::text_of(p.as_os_str().as_encoded_bytes()))
     }
 
     fn exe_link(&self, pid: u32) -> Option<String> {
@@ -453,7 +455,7 @@ impl ProcSource for RealProc {
     }
 
     fn is_file(&self, path: &str, id: &sentinel_common::wire::FileId) -> bool {
-        let p = std::path::Path::new(path);
+        let p = &names::path_of(path);
         match sentinel_sys::fileid::of_path(p) {
             Ok(f) if f == *id => true,
             Ok(f) => {
@@ -466,7 +468,7 @@ impl ProcSource for RealProc {
     }
 
     fn is_on(&self, path: &str, fs: &sentinel_common::wire::FsId) -> bool {
-        let p = std::path::Path::new(path);
+        let p = &names::path_of(path);
         match sentinel_sys::fileid::of_path(p) {
             Ok(f) if f.fs() == *fs => true,
             Ok(_) => {
@@ -892,6 +894,43 @@ mod tests {
         }
     }
 
+    /// Two names that are no text are two names. Taken for one, a program called `\xff` could
+    /// have another file's name put into its alert: that of a link, called as both looked.
+    #[test]
+    fn a_path_that_is_no_text_names_its_own_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &[u8]| {
+            let mut p = dir.path().as_os_str().as_encoded_bytes().to_vec();
+            p.push(b'/');
+            p.extend_from_slice(name);
+            names::text_of(&p)
+        };
+        let harmless = path(b"harmless");
+        std::fs::write(names::path_of(&harmless), "").unwrap();
+        for look_alike in ["\u{fffd}", "\u{10f7ff}", "\\xff"] {
+            let link = path(look_alike.as_bytes());
+            std::os::unix::fs::symlink("harmless", names::path_of(&link)).unwrap();
+        }
+        let odd = path(b"\xff");
+        assert_eq!(RealProc.canonical_path(&odd), None, "it is not there yet");
+        std::fs::write(names::path_of(&odd), "").unwrap();
+        let canonical = RealProc.canonical_path(&odd).expect("it is there");
+        assert!(
+            canonical.ends_with(&names::text_of(b"/\xff")),
+            "{canonical:?}"
+        );
+        let id = |p: &str| sentinel_sys::fileid::of_path(&names::path_of(p)).unwrap();
+        assert!(RealProc.is_file(&odd, &id(&odd)));
+        assert!(!RealProc.is_file(&odd, &id(&harmless)));
+        assert!(RealProc.is_on(&odd, &id(&odd).fs()));
+        // As a program is told of what was started.
+        assert_ne!(argv_from_cmdline(b"\xff\0"), argv_from_cmdline(b"\xfe\0"));
+        assert_ne!(
+            ld_libraries(b"LD_PRELOAD=/h/\xff.so"),
+            ld_libraries(b"LD_PRELOAD=/h/\xfe.so")
+        );
+    }
+
     /// `kthreadd` is a kernel thread and this process is not (code scanning
     /// alert #94). Skipped where pid 2 is not `kthreadd` (a pid namespace).
     #[test]
@@ -977,6 +1016,18 @@ mod tests {
             "0::/user.slice/user-1000.slice/session-2.scope"
         );
         assert_eq!(unit_from_cgroup(body), "session-2.scope");
+    }
+
+    /// A cgroup's name may end in a carriage return, which `str::lines` drops.
+    #[test]
+    fn cgroup_v2_line_is_the_whole_line() {
+        let body = "7:memory:/\r\n0::/user.slice/x.scope\r\n";
+        assert_eq!(cgroup_v2_line(body), "0::/user.slice/x.scope\r");
+        assert_eq!(
+            unit_from_cgroup(body),
+            "user.slice",
+            "that is no scope's name"
+        );
     }
 
     #[test]

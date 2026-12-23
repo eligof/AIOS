@@ -7,34 +7,22 @@ use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
-/// U+10F780 to U+10F7FF, which no script uses, stand for the bytes 0x80 to
-/// 0xff where those are no UTF-8. Where a name has one of these characters
-/// itself, its bytes have stand-ins as well, so that no two names read alike.
-const STAND_INS: u32 = 0x10_f700;
+use sentinel_common::stand_in;
 
-fn stand_in(byte: u8) -> char {
-    char::from_u32(STAND_INS + u32::from(byte)).unwrap_or(char::REPLACEMENT_CHARACTER)
-}
-
-/// The byte `c` stands for, if it is a stand-in.
-fn stands_for(c: char) -> Option<u8> {
-    let byte = u8::try_from(u32::from(c).checked_sub(STAND_INS)?).ok()?;
-    (byte >= 0x80).then_some(byte)
-}
-
-/// `bytes` as text: UTF-8 as it is, any other byte as a stand-in.
-/// [`bytes_of`] turns it back.
+/// `bytes` as text: UTF-8 as it is, any other byte as a stand-in. Where a name
+/// has one of those characters itself, its bytes have stand-ins as well, so
+/// that no two names read alike. [`bytes_of`] turns it back.
 pub fn text_of(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len());
     for part in bytes.utf8_chunks() {
         for c in part.valid().chars() {
-            if stands_for(c).is_some() {
-                out.extend(c.encode_utf8(&mut [0; 4]).bytes().map(stand_in));
+            if stand_in::byte(c).is_some() {
+                out.extend(c.encode_utf8(&mut [0; 4]).bytes().map(stand_in::of));
             } else {
                 out.push(c);
             }
         }
-        out.extend(part.invalid().iter().copied().map(stand_in));
+        out.extend(part.invalid().iter().copied().map(stand_in::of));
     }
     out
 }
@@ -43,7 +31,7 @@ pub fn text_of(bytes: &[u8]) -> String {
 pub fn bytes_of(text: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len());
     for c in text.chars() {
-        match stands_for(c) {
+        match stand_in::byte(c) {
             Some(byte) => out.push(byte),
             None => out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
         }

@@ -5,13 +5,16 @@
 /// `\u{NN}`, and the Unicode bidirectional overrides and isolates, which reorder what a
 /// reader sees, as `\u{NNNN}`. An alert's executable path and message are any user's
 /// choice -- a file in /dev/shm may be named `\x1b]52;c;...\x07` -- and the TTY
-/// broadcast and `sentinel alerts` print them to root's terminal. Everything else,
-/// other non-ASCII text included, is kept as it is.
+/// broadcast and `sentinel alerts` print them to root's terminal. So is a byte of a name
+/// that is no text (`sentinel_common::stand_in`), as `\xNN`: what stands for it may show
+/// nothing. Everything else, other non-ASCII text included, is kept as it is.
 pub fn terminal_safe(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         let n = c as u32;
-        if n < 0x20 || n == 0x7f {
+        if let Some(byte) = sentinel_common::stand_in::byte(c) {
+            out.push_str(&format!("\\x{byte:02x}"));
+        } else if n < 0x20 || n == 0x7f {
             out.push_str(&format!("\\x{n:02x}"));
         } else if c.is_control() || is_bidi_control(c) {
             out.push_str(&format!("\\u{{{n:x}}}"));
@@ -46,6 +49,8 @@ mod tests {
         );
         assert_eq!(terminal_safe("\u{9b}2J"), r"\u{9b}2J");
         assert_eq!(terminal_safe("a\u{202e}b\u{2066}c"), r"a\u{202e}b\u{2066}c");
+        let odd = format!("/x{}", sentinel_common::stand_in::of(0xff));
+        assert_eq!(terminal_safe(&odd), r"/x\xff");
     }
 
     #[test]

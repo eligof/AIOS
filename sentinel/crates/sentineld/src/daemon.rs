@@ -365,7 +365,7 @@ impl Daemon {
         // S5 §3.1: what the new rules' exe_on paths name, said once; S5
         // §3.3: the binds in place.
         if let Ok(mut k) = kernel.lock() {
-            self.check_exe_on(k.as_ref());
+            self.check_exe_on(k.as_mut());
             self.refresh_binds(k.as_mut());
         }
         if let Some(new) = new_config {
@@ -1033,12 +1033,10 @@ impl Daemon {
     }
 
     /// Look at what every `exe_on` path of the loaded rules names now (S5
-    /// §3.1). A path that newly names no filesystem root is a critical
-    /// `exe-on-not-root`: the planner leaves it out of the kernel tables,
-    /// so its rules cannot widen to the filesystem it sits on. True when
-    /// anything differs from the last look (a mount-table change swaps the
-    /// rules in again then).
-    pub fn check_exe_on(&mut self, k: &dyn Kernel) -> bool {
+    /// §3.1), after a load. A path that newly names no filesystem root is a
+    /// critical `exe-on-not-root`: the planner leaves it out of the kernel
+    /// tables, so its rules cannot widen to the filesystem it sits on.
+    pub fn check_exe_on(&mut self, k: &mut dyn Kernel) {
         self.look_at_exe_on(k, ExeOnLook::Load)
     }
 
@@ -1048,7 +1046,13 @@ impl Daemon {
     /// at every shutdown -- which is a low `exe-on-root-gone`; a path
     /// that is no root at a load, or never was one, is the critical
     /// `exe-on-not-root`. Either way its rules match nothing there.
-    fn look_at_exe_on(&mut self, k: &dyn Kernel, look: ExeOnLook) -> bool {
+    ///
+    /// When a path stands for something else in the tables in force, the same
+    /// rules are swapped in again, and the planner looks once more: a load
+    /// that could not tell what a path is must not leave its rules out for as
+    /// long as nothing is mounted. After a failed swap the next look tries
+    /// again.
+    fn look_at_exe_on(&mut self, k: &mut dyn Kernel, look: ExeOnLook) {
         use crate::plan::ExeOn;
         let now: std::collections::BTreeMap<String, ExeOn> = self
             .rules
@@ -1073,31 +1077,27 @@ impl Daemon {
                 self.raise_exe_on_not_root(&path, &rules, now_ms);
             }
         }
-        let changed = now != self.exe_on;
+        let differs = now.iter().any(|(p, r)| k.exe_on_in_force(p) != *r);
         self.exe_on = now;
-        changed
-    }
-
-    /// The mount table changed (S5 §3.1): re-resolve every `exe_on` path and
-    /// swap the same rules in again when one names something else -- the
-    /// planner re-resolves on the swap -- and re-check `/usr`. A failed
-    /// swap keeps the old tables and the old view, so the next change tries
-    /// again. Called by the pin watch, which wakes on every change of the
-    /// daemon's mount table and every 5 s.
-    pub fn filesystems_changed(&mut self, k: &mut dyn Kernel) {
-        let before = self.exe_on.clone();
-        if self.look_at_exe_on(&*k, ExeOnLook::MountChange) {
-            match k.swap_rules(&self.rules.tables) {
-                Ok(at) => {
-                    self.kernel_rules.loaded(at, &self.rules);
-                    eprintln!("sentineld: exe_on re-resolved after a mount change");
-                }
-                Err(e) => {
-                    self.exe_on = before;
-                    eprintln!("sentineld: exe_on re-resolve failed, the old tables stay: {e}");
-                }
+        if !differs {
+            return;
+        }
+        match k.swap_rules(&self.rules.tables) {
+            Ok(at) => {
+                self.kernel_rules.loaded(at, &self.rules);
+                eprintln!("sentineld: exe_on re-resolved: a path names something else now");
+            }
+            Err(e) => {
+                eprintln!("sentineld: exe_on re-resolve failed, the old tables stay: {e}");
             }
         }
+    }
+
+    /// The mount table changed (S5 §3.1): re-resolve every `exe_on` path, and
+    /// re-check `/usr`. Called by the pin watch, which wakes on every change of
+    /// the daemon's mount table and every 5 s.
+    pub fn filesystems_changed(&mut self, k: &mut dyn Kernel) {
+        self.look_at_exe_on(k, ExeOnLook::MountChange);
         match k.refresh_usr() {
             Ok(Some(why)) => {
                 let now = k.wall_ms();
@@ -3935,15 +3935,11 @@ match = { exe_on = ["/home/x/dl", "/dev/shm"] }
     #[test]
     fn an_exe_on_path_that_is_no_filesystem_root_is_one_critical_alert() {
         let tmp = tempfile::tempdir().unwrap();
-        let (mut d, k) = dl_daemon(tmp.path());
-        assert!(
-            d.check_exe_on(k.as_ref()),
-            "the first look changes everything"
-        );
-        assert!(
-            !d.check_exe_on(k.as_ref()),
-            "the same answer again changes nothing"
-        );
+        let (mut d, mut k) = dl_daemon(tmp.path());
+        d.check_exe_on(k.as_mut());
+        assert_eq!(k.rule_swaps, 1, "nothing was in force");
+        d.check_exe_on(k.as_mut());
+        assert_eq!(k.rule_swaps, 1, "the same answer again changes nothing");
         let hits: Vec<_> = d
             .store
             .read_all()
@@ -3962,19 +3958,12 @@ match = { exe_on = ["/home/x/dl", "/dev/shm"] }
     fn a_path_that_becomes_a_root_and_stops_being_one_is_reported_again() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut d, mut k) = dl_daemon(tmp.path());
-        d.check_exe_on(k.as_ref());
-        k.exe_on.insert(
-            "/home/x/dl".to_string(),
-            crate::plan::ExeOn::Fs(sentinel_common::wire::FsId {
-                kind: sentinel_common::wire::FILE_ID_DEV,
-                dev: 11,
-                id: 11,
-            }),
-        );
-        assert!(d.check_exe_on(k.as_ref()));
+        d.check_exe_on(k.as_mut());
+        k.exe_on.insert("/home/x/dl".to_string(), shm(11));
+        d.check_exe_on(k.as_mut());
         k.exe_on
             .insert("/home/x/dl".to_string(), crate::plan::ExeOn::NotRoot);
-        assert!(d.check_exe_on(k.as_ref()));
+        d.check_exe_on(k.as_mut());
         let n = d
             .store
             .read_all()
@@ -4006,7 +3995,7 @@ match = { exe_on = ["/home/x/dl", "/dev/shm"] }
     fn a_mount_change_that_moves_an_exe_on_path_swaps_the_rules_in_again() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut d, mut k) = dl_daemon(tmp.path());
-        d.check_exe_on(k.as_ref()); // the start's look
+        d.check_exe_on(k.as_mut()); // the start's look
         let swaps = k.rule_swaps;
         d.filesystems_changed(k.as_mut());
         assert_eq!(k.rule_swaps, swaps, "nothing moved: no swap");
@@ -4022,11 +4011,30 @@ match = { exe_on = ["/home/x/dl", "/dev/shm"] }
         assert_eq!(k.rule_swaps, swaps + 1, "the planner re-resolves on a swap");
     }
 
+    /// The load could not tell what /dev/shm is, and the first look after it could. Nothing
+    /// changed after that, so no rule on /dev/shm was in force for the whole boot.
+    #[test]
+    fn a_look_that_differs_from_the_loads_swaps_the_rules_in_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = dl_daemon(tmp.path());
+        k.swap_rules(&d.rules.tables).unwrap();
+        k.exe_on_in_force
+            .insert("/dev/shm".to_string(), crate::plan::ExeOn::Missing);
+        let (swaps, known) = (k.rule_swaps, d.kernel_rules.len());
+        d.check_exe_on(k.as_mut());
+        assert_eq!(k.rule_swaps, swaps + 1);
+        assert_eq!(k.exe_on_in_force["/dev/shm"], shm(10));
+        assert_eq!(d.kernel_rules.len(), known + 1, "hits are read by them");
+        d.check_exe_on(k.as_mut());
+        d.filesystems_changed(k.as_mut());
+        assert_eq!(k.rule_swaps, swaps + 1);
+    }
+
     #[test]
     fn a_failed_re_resolve_is_tried_again_at_the_next_change() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut d, mut k) = dl_daemon(tmp.path());
-        d.check_exe_on(k.as_ref());
+        d.check_exe_on(k.as_mut());
         k.exe_on
             .insert("/dev/shm".to_string(), crate::plan::ExeOn::Missing);
         k.fail_all_prefixed = Some("swap_rules".to_string());
@@ -4260,7 +4268,7 @@ match = { managed_home = true }
         // Review F5: tmp.mount stops before the daemon at every shutdown.
         let tmp = tempfile::tempdir().unwrap();
         let (mut d, mut k) = dl_daemon(tmp.path());
-        d.check_exe_on(k.as_ref()); // the start: /home/x/dl is no root
+        d.check_exe_on(k.as_mut()); // the start: /home/x/dl is no root
         assert_eq!(count_rule(&d, "exe-on-not-root").len(), 1);
         k.exe_on
             .insert("/dev/shm".to_string(), crate::plan::ExeOn::NotRoot);
@@ -4296,7 +4304,7 @@ match = { managed_home = true }
         let (mut d, mut k) = dl_daemon(tmp.path());
         k.exe_on
             .insert("/dev/shm".to_string(), crate::plan::ExeOn::Missing);
-        d.check_exe_on(k.as_ref());
+        d.check_exe_on(k.as_mut());
         k.exe_on
             .insert("/dev/shm".to_string(), crate::plan::ExeOn::NotRoot);
         d.filesystems_changed(k.as_mut());

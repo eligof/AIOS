@@ -4,9 +4,12 @@
 # (here \377) must hide nothing from Sentinel, whose files of the kernel's hold
 # them:
 #   1. A victim in a control group called x\377 is frozen, and released into
-#      that very group. It used to count as gone, and ran on.
+#      that very group. It used to count as gone, and ran on. So is one in a
+#      group called x\r, which went by the name x.
 #   2. A victim whose program is called marker\377 is frozen as well, its alert
-#      says when it started, and `sentinel explain` finds it.
+#      says when it started, and `sentinel explain` finds it. A link called as
+#      the program's name once looked, marker and U+FFFD, does not lend it the
+#      name of the harmless program it leads to.
 #   3. With a mount on /tmp/m\377 the rules on /dev/shm and /tmp stay. They
 #      were taken out of the kernel: a start from /dev/shm went through.
 #   4. The daemon starts again with that mount in place. It could not.
@@ -85,15 +88,18 @@ denied() { ! /dev/shm/t 2>/dev/null; }
 start
 
 # --- 1. A control group ---------------------------------------------------------
-victim "x$ODD" $D/marker
-echo "frozen out of the odd control group: $QID"
-cli quarantine release "$QID"
-[ "$(cat /proc/$VICTIM/cgroup)" = "0::/x$ODD" ] ||
-    fail "released into $(cat -v /proc/$VICTIM/cgroup)"
-kill -9 $VICTIM
-wait $VICTIM 2>/dev/null || true
+for group in "x$ODD" "x$(printf '\r')"; do
+    victim "$group" $D/marker
+    echo "frozen out of $(printf %s "$group" | cat -v): $QID"
+    cli quarantine release "$QID"
+    [ "$(cat /proc/$VICTIM/cgroup)" = "0::/$group" ] ||
+        fail "released into $(cat -v /proc/$VICTIM/cgroup)"
+    kill -9 $VICTIM
+    wait $VICTIM 2>/dev/null || true
+done
 
 # --- 2. A program ---------------------------------------------------------------
+ln -s plain "$D/marker$(printf '\357\277\275')"
 victim plain "$D/marker$ODD"
 cli show "$QID" >$D/show
 grep -q '"started_ns": [1-9]' $D/show || fail "its alert does not say when it started" $D/show

@@ -82,7 +82,7 @@ assert_contains $D/x "started \"$D/systemd\""
 assert_contains $D/x "it is still running, as process $VICTIM"
 refuse "started systemd"
 KILL=$(printed "kill")
-[ "$KILL" = "kill $VICTIM" ] || { echo "ASSERT FAIL: printed '$KILL'"; exit 1; }
+[ "$KILL" = "kill -9 $VICTIM" ] || { echo "ASSERT FAIL: printed '$KILL'"; exit 1; }
 $KILL
 wait $VICTIM 2>/dev/null || true
 cli explain "$ID" >$D/x

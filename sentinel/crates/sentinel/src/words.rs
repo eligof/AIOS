@@ -4,43 +4,96 @@
 
 use std::net::IpAddr;
 
-/// The most columns a quoted text takes, its quotes aside: with them it fits a
-/// line of the page.
-const MAX_COLUMNS: usize = 58;
-/// Of a longer one, how much of its start and of its end.
-const HEAD: usize = 34;
-const TAIL: usize = 22;
-
 /// A space inside quotes, until the page is written. No line is broken there:
 /// words a program chose must not start a line, where Sentinel's commands
 /// stand. No text brings one itself, as `quoted` escapes it.
 pub const HARD_SPACE: char = '\u{a0}';
 
-/// `s` in double quotes. Quotes and backslashes in it are escaped, so it
-/// cannot end the quotes and go on as something Sentinel says; so is every
-/// character but printable ASCII and the letters and digits of other scripts.
-/// A long text loses its middle, and says how much.
-pub fn quoted(s: &str) -> String {
-    let chars: Vec<String> = s.chars().map(escaped).collect();
-    if chars.iter().map(|c| columns(c)).sum::<usize>() <= MAX_COLUMNS {
-        return format!("\"{}\"", chars.concat());
+/// How texts are shown on a page: a quoted one fits a line of it.
+#[derive(Debug, Clone, Copy)]
+pub struct Words {
+    /// The most columns a quoted text takes, its quotes aside.
+    room: usize,
+}
+
+impl Words {
+    /// For lines of `width` columns: the quotes, a bracket and a mark after
+    /// them have room too.
+    pub const fn new(width: usize) -> Words {
+        let room = width.saturating_sub(6);
+        Words {
+            room: if room < 12 { 12 } else { room },
+        }
     }
-    let fits = |room: usize, from: &mut dyn Iterator<Item = &String>| {
-        let mut used = 0;
-        from.take_while(|c| {
-            used += columns(c);
-            used <= room
-        })
-        .count()
-    };
-    let head = fits(HEAD, &mut chars.iter());
-    let tail = fits(TAIL, &mut chars.iter().rev());
-    format!(
-        "\"{}\" [{} characters left out] \"{}\"",
-        chars[..head].concat(),
-        chars.len() - head - tail,
-        chars[chars.len() - tail..].concat()
-    )
+
+    /// `s` in double quotes. Quotes and backslashes in it are escaped, so it
+    /// cannot end the quotes and go on as something Sentinel says; so is every
+    /// character that [`readable`] does not vouch for. A long text loses its
+    /// middle, and says how much.
+    pub fn quoted(&self, s: &str) -> String {
+        let chars: Vec<String> = s.chars().map(escaped).collect();
+        if chars.iter().map(|c| columns(c)).sum::<usize>() <= self.room {
+            return in_quotes(&chars);
+        }
+        let fits = |room: usize, from: &mut dyn Iterator<Item = &String>| {
+            let mut used = 0;
+            from.take_while(|c| {
+                used += columns(c);
+                used <= room
+            })
+            .count()
+        };
+        let head = fits(self.room * 3 / 5, &mut chars.iter());
+        let tail = fits(self.room * 2 / 5 - 1, &mut chars.iter().rev());
+        format!(
+            "{} [{} characters left out] {}",
+            in_quotes(&chars[..head]),
+            chars.len() - head - tail,
+            in_quotes(&chars[chars.len() - tail..])
+        )
+    }
+
+    /// A program: one of the system's by its file's name, any other by its
+    /// full path in quotes. A download named `systemd` must not read as
+    /// systemd.
+    pub fn program(&self, exe: &str, system: bool) -> String {
+        if exe.is_empty() {
+            return "an unknown program".to_string();
+        }
+        if system {
+            if let Some(name) = exe.rsplit('/').next().filter(|n| plain(n)) {
+                // systemd starts every service through this helper.
+                return name.strip_suffix("-executor").unwrap_or(name).to_string();
+            }
+        }
+        if exe.starts_with("/dev/fd/") || exe.starts_with("/proc/self/fd/") {
+            return format!("a program without a file name ({})", self.quoted(exe));
+        }
+        self.quoted(exe)
+    }
+
+    /// An address as a person writes it, and where that is.
+    pub fn address(&self, s: &str) -> (String, &'static str) {
+        match s.trim_matches(['[', ']']).parse::<IpAddr>() {
+            Ok(ip) => {
+                let ip = ip.to_canonical();
+                (ip.to_string(), place(ip))
+            }
+            Err(_) => (self.quoted(s), "address not understood"),
+        }
+    }
+}
+
+/// A part of a text, escaped, in quotes. Letters written from right to left
+/// would pull what stands next to them to their other side on a terminal that
+/// reorders text, so one with such letters is isolated from its neighbours.
+fn in_quotes(chars: &[String]) -> String {
+    let text = chars.concat();
+    if text.chars().any(|c| ('\u{5d0}'..='\u{64a}').contains(&c)) {
+        format!("\u{2066}\"{text}\"\u{2069}")
+    } else {
+        format!("\"{text}\"")
+    }
 }
 
 fn escaped(c: char) -> String {
@@ -48,21 +101,36 @@ fn escaped(c: char) -> String {
         '"' | '\\' => format!("\\{c}"),
         ' ' => HARD_SPACE.to_string(),
         '!'..='~' => c.to_string(),
-        c if c.is_alphanumeric() => c.to_string(),
+        c if readable(c) => c.to_string(),
         c => format!("\\u{{{:x}}}", c as u32),
     }
 }
 
+/// A letter or digit of a script whose characters stand alone and can be seen:
+/// Latin, Greek and Cyrillic, Hebrew and Arabic, Japanese, Chinese and Korean.
+/// A list of what is shown, not of what is not: other scripts hold marks that
+/// change their neighbours, and letters that show nothing.
+fn readable(c: char) -> bool {
+    c.is_alphanumeric()
+        && matches!(c,
+            '\u{c0}'..='\u{24f}'
+            | '\u{370}'..='\u{52f}'
+            | '\u{5d0}'..='\u{5ea}'
+            | '\u{620}'..='\u{64a}'
+            | '\u{3041}'..='\u{30ff}'
+            | '\u{3400}'..='\u{9fff}'
+            | '\u{ac00}'..='\u{d7a3}')
+}
+
 /// How wide `s` is on a terminal, or wider: many letters of other scripts take
 /// two columns.
-fn columns(s: &str) -> usize {
+pub fn columns(s: &str) -> usize {
     s.chars()
-        .map(|c| {
-            if c.is_ascii() || c == HARD_SPACE {
-                1
-            } else {
-                2
-            }
+        .map(|c| match c {
+            '\u{2066}' | '\u{2069}' => 0,
+            HARD_SPACE => 1,
+            c if c.is_ascii() => 1,
+            _ => 2,
         })
         .sum()
 }
@@ -75,35 +143,6 @@ pub fn plain(s: &str) -> bool {
         && !s.starts_with('-')
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._+-@".contains(&b))
-}
-
-/// A program: one of the system's by its file's name, any other by its full
-/// path in quotes. A download named `systemd` must not read as systemd.
-pub fn program(exe: &str, system: bool) -> String {
-    if exe.is_empty() {
-        return "an unknown program".to_string();
-    }
-    if system {
-        if let Some(name) = exe.rsplit('/').next().filter(|n| plain(n)) {
-            // systemd starts every service through this helper.
-            return name.strip_suffix("-executor").unwrap_or(name).to_string();
-        }
-    }
-    if exe.starts_with("/dev/fd/") || exe.starts_with("/proc/self/fd/") {
-        return format!("a program without a file name ({})", quoted(exe));
-    }
-    quoted(exe)
-}
-
-/// An address as a person writes it, and where that is.
-pub fn address(s: &str) -> (String, &'static str) {
-    match s.trim_matches(['[', ']']).parse::<IpAddr>() {
-        Ok(ip) => {
-            let ip = ip.to_canonical();
-            (ip.to_string(), place(ip))
-        }
-        Err(_) => (quoted(s), "address not understood"),
-    }
 }
 
 fn place(ip: IpAddr) -> &'static str {
@@ -160,6 +199,9 @@ pub fn count(n: u64, one: &str) -> String {
 mod tests {
     use super::*;
 
+    /// The page's usual width.
+    const W: Words = Words { room: 58 };
+
     #[test]
     fn quoted_text_cannot_leave_its_quotes_or_touch_the_terminal() {
         for (text, want) in [
@@ -186,52 +228,84 @@ mod tests {
                 "x\u{201d} \u{2028}\u{3000}",
                 r#""x\u{201d} \u{2028}\u{3000}""#,
             ),
-            ("/home/u/קובץ-é", "\"/home/u/קובץ-é\""),
+            ("/home/u/é-ж", "\"/home/u/é-ж\""),
             ("", r#""""#),
         ] {
-            assert_eq!(quoted(text).replace(HARD_SPACE, " "), want);
+            assert_eq!(W.quoted(text).replace(HARD_SPACE, " "), want);
         }
         // A hard space of its own is not one of ours.
-        assert_eq!(quoted("a\u{a0}b"), r#""a\u{a0}b""#);
+        assert_eq!(W.quoted("a\u{a0}b"), r#""a\u{a0}b""#);
     }
 
     #[test]
     fn a_long_text_loses_its_middle_and_says_so() {
-        let whole = "a".repeat(MAX_COLUMNS);
-        assert_eq!(quoted(&whole), format!("\"{whole}\""));
-        let long = format!(
-            "{}{}{}",
-            "h".repeat(HEAD),
-            "m".repeat(1_000),
-            "t".repeat(TAIL)
-        );
-        let (head, tail) = ("h".repeat(HEAD), "t".repeat(TAIL));
+        let whole = "a".repeat(58);
+        assert_eq!(W.quoted(&whole), format!("\"{whole}\""));
+        let (head, tail) = ("h".repeat(34), "t".repeat(22));
         assert_eq!(
-            quoted(&long),
+            W.quoted(&format!("{head}{}{tail}", "m".repeat(1_000))),
             format!("\"{head}\" [1000 characters left out] \"{tail}\"")
         );
         // One column over: something is always left out, never twice shown.
-        let over = "a".repeat(MAX_COLUMNS + 1);
-        assert!(quoted(&over).contains("[3 characters left out]"));
+        assert!(W
+            .quoted(&"a".repeat(59))
+            .contains("[3 characters left out]"));
         // A character is escaped whole or left out whole.
-        let bells = quoted(&"\x07".repeat(100));
+        let bells = W.quoted(&"\x07".repeat(100));
         assert!(bells.starts_with(r#""\u{7}\u{7}"#) && bells.ends_with(r#"\u{7}""#));
         assert!(!bells.contains('\x07'));
     }
 
-    /// No part of a quoted text is wider than a line of the page, whatever it is made of.
+    /// No part of a quoted text is wider than a line of the page, whatever it is made of and
+    /// however narrow the page.
     #[test]
     fn a_quoted_text_fits_a_line_and_is_never_broken() {
-        for unit in ["a", " ", "\"", "\x1b", "é", "漢", "x y", "\u{10fffd}"] {
-            for n in [1, 28, 29, 57, 58, 59, 60, 500] {
-                let q = quoted(&unit.repeat(n));
-                for part in q.split(' ') {
-                    assert!(columns(part) <= MAX_COLUMNS + 2, "{unit:?} x {n}: {part}");
+        for width in [0, 24, 40, 64] {
+            let w = Words::new(width);
+            for unit in ["a", " ", "\"", "\x1b", "é", "漢", "ש", "x y", "\u{10fffd}"] {
+                for n in [1, 11, 12, 13, 57, 58, 59, 500] {
+                    let q = w.quoted(&unit.repeat(n));
+                    for part in q.split(' ') {
+                        assert!(
+                            columns(part) <= w.room + 2,
+                            "{width} {unit:?} x {n}: {part}"
+                        );
+                    }
+                    for part in q.split(" [") {
+                        let part = part.trim_start_matches('\u{2066}');
+                        assert!(part.starts_with('"') || part.contains("left out"), "{q}");
+                    }
                 }
-                assert!(q
-                    .split(" [")
-                    .all(|p| p.starts_with('"') || p.contains("left out")));
             }
+        }
+    }
+
+    /// Nothing invisible, nothing that changes its neighbour, nothing that turns the line round.
+    #[test]
+    fn only_letters_that_can_be_seen_are_shown() {
+        for shown in ["é", "Ж", "λ", "漢", "カ", "한"] {
+            assert_eq!(W.quoted(shown), format!("\"{shown}\""));
+        }
+        assert_eq!(W.quoted("קובץ"), "\u{2066}\"קובץ\"\u{2069}", "set apart");
+        assert_eq!(W.quoted("ملف"), "\u{2066}\"ملف\"\u{2069}");
+        for hidden in [
+            '\u{3164}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{ffa0}',
+            '\u{5b0}',
+            '\u{345}',
+            '\u{e01}',
+            '\u{2067}',
+            '\u{2069}',
+            '\u{200d}',
+            '\u{feff}',
+            '\u{1f600}',
+        ] {
+            assert_eq!(
+                W.quoted(&hidden.to_string()),
+                format!("\"\\u{{{:x}}}\"", hidden as u32)
+            );
         }
     }
 
@@ -253,7 +327,7 @@ mod tests {
                 r#"a program without a file name ("/dev/fd/4")"#,
             ),
         ] {
-            assert_eq!(program(exe, system), want, "{exe}");
+            assert_eq!(W.program(exe, system), want, "{exe}");
         }
     }
 
@@ -304,7 +378,7 @@ mod tests {
                 "address not understood",
             ),
         ] {
-            let (addr, at) = address(s);
+            let (addr, at) = W.address(s);
             assert_eq!(
                 (addr.replace(HARD_SPACE, " ").as_str(), at),
                 (shown, place),

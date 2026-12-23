@@ -621,4 +621,4 @@ Design `2026-12-23-sentinel-explain-design.md`; plans
   records of a later version as tampered with. Unknown fields are now kept.
 - `sentinel explain` tells an alert in words, with a guide for each of the 40 alert types. The
   daemon's own alerts are an enum of `sentinel-rules` (`Builtin`), which the guides match
-  exhaustively.
+  exhaustively. `ListQuarantine` gives a service's deadline, so the page can say how long is left.

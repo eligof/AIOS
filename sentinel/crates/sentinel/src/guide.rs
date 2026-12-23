@@ -52,6 +52,9 @@ pub fn of(a: &Value) -> Guide {
     if text(&a["event"], "guard") == GuardReason::BpfLoad.name() {
         return KERNEL_PROGRAM;
     }
+    if id == Builtin::QuarantineExpired.id() && text(a, "outcome") == "failed" {
+        return STILL_FROZEN;
+    }
     match Builtin::from_id(id) {
         Some(b) => builtin(b),
         None => rule(id).unwrap_or_else(|| any_rule(text(&a["event"], "on"))),
@@ -85,11 +88,22 @@ const KERNEL_PROGRAM: Guide = Guide {
     commands: &["sentinel status", "sentinel verify"],
 };
 
+/// `quarantine-expired` when the kill did not work.
+const STILL_FROZEN: Guide = Guide {
+    means: "A background service was frozen, nobody decided in time, and Sentinel could not end \
+            it. It is still frozen, and may hold up the rest of the system.",
+    check: "The line above says why it failed. The alert that froze the service says what it did.",
+    harmless: &[],
+    act: "Kill it with run0 sentinel quarantine kill and its ID, which the list shows. If that \
+          fails too, restart the computer.",
+    commands: &["sentinel quarantine list"],
+};
+
 /// The guides for the rules of the default pack.
 pub fn rule(id: &str) -> Option<Guide> {
     Some(match id {
         "exec-memfd" => Guide {
-            means: "A program was started straight from memory, without a file on disk. Malware \
+            means: "Something tried to start a program straight from memory, without a file on disk. Malware \
                     does that so there is nothing left to find.",
             check: "What started it? A program you don't know, or one with no reason to start \
                     others, such as a document viewer, points to an attack.",
@@ -99,7 +113,7 @@ pub fn rule(id: &str) -> Option<Guide> {
             commands: &[],
         },
         "exec-deleted" => Guide {
-            means: "A program was started from a file that was already deleted. Malware deletes \
+            means: "Something tried to start a program from a file that was already deleted. Malware deletes \
                     its own file so that nobody finds it.",
             check: "What started it? A program you don't know points to an attack.",
             harmless: &[],
@@ -108,7 +122,7 @@ pub fn rule(id: &str) -> Option<Guide> {
             commands: &[],
         },
         "exec-shm" => Guide {
-            means: "A program was started from shared memory (/dev/shm). Nothing there survives \
+            means: "Something tried to start a program from shared memory (/dev/shm). Nothing there survives \
                     a restart and few people look there, which suits malware.",
             check: "What started it? Programs have no business there: one you can't explain is \
                     an attack.",
@@ -130,7 +144,7 @@ pub fn rule(id: &str) -> Option<Guide> {
                 },
                 Harmless {
                     cause: "git ran a hook of a repository that lies there.",
-                    confirm: "git started it, and you know the repository.",
+                    confirm: "git started it, and the hook is one you know.",
                     proof: "git_hook_in_tmp",
                 },
             ],
@@ -152,19 +166,18 @@ pub fn rule(id: &str) -> Option<Guide> {
                   read: change your passwords, from another device.",
             commands: &[],
         },
+        // Steam's overlay raises this for every game. No harmless cause says so:
+        // its library lies where any program of the user can write, so nothing
+        // here could tell it from a planted one.
         "ld-preload" => Guide {
-            means: "A program was told to load an extra library from outside the system. Such a \
-                    library sees and can change all the program does, passwords included.",
-            check: "Do you know the folder the library is in? A temporary folder, or one you \
-                    don't know, points to an attack.",
-            harmless: &[Harmless {
-                cause: "Steam adds its overlay to a game.",
-                confirm: "the library is gameoverlayrenderer.so in Steam's own folder, and you \
-                          started the game.",
-                proof: "steam_overlay",
-            }],
-            act: "If you don't know the library, stop the program and look at that file before \
-                  you start it again.",
+            means: "A program was started with an extra library that is not the system's, or \
+                    that can't be checked. It sees and can change all the program does, \
+                    passwords included.",
+            check: "Did you expect this program to load anything extra? Any program you run can \
+                    put such a library into your home folder.",
+            harmless: &[],
+            act: "If you didn't, stop the program, and find out what set LD_PRELOAD or LD_AUDIT \
+                  before you start it again.",
             commands: &[],
         },
         "ptrace-other" => Guide {
@@ -379,14 +392,13 @@ fn builtin(b: Builtin) -> Guide {
                     refuses less than it should.",
             check: "Did this begin with a new kernel or a new generation?",
             harmless: &[],
-            act: "Go back to the generation before (run0 aios rollback), which had all of them.",
-            commands: &["sentinel status", "journalctl -b -t sentineld -n 50"],
+            act: "If it began with a new generation, start the one before: run0 aios rollback NUMBER, then restart. If not, the log says what failed.",
+            commands: &["sentinel status", "journalctl -b -t sentineld -n 50", "run0 aios gen list"],
         },
         Builtin::UncleanRestart => Guide {
             means: "Sentinel stopped without being asked to, and was started again. It may have \
                     crashed, or something may have killed it.",
-            check: "Were there other alerts just before? The kernel kept unknown programs and \
-                    the network blocked in between.",
+            check: "Were there other alerts just before? If it was gone for more than a few seconds, the kernel kept unknown programs and the network blocked.",
             harmless: &[],
             act: "If there were none, keep an eye on it: one crash is a fault, several are an \
                   attack or a broken update.",
@@ -430,10 +442,8 @@ fn builtin(b: Builtin) -> Guide {
                 confirm: "the changes above are yours, and so is the time.",
                 proof: "test_306_live_config_tightens_now_and_loosens_after_reboot",
             }],
-            act: "If they aren't yours, someone with root rights made them. Go back to the \
-                  generation before (run0 aios rollback), and treat this computer as taken \
-                  over.",
-            commands: &["sentinel status"],
+            act: "If they aren't yours, someone with root rights made them: treat this computer as taken over. run0 aios rollback NUMBER starts an earlier generation next time.",
+            commands: &["sentinel status", "run0 aios gen list"],
         },
         Builtin::LiveConfigFailed => Guide {
             means: "A stricter setting of Sentinel could not be put to use, so the old, weaker \
@@ -515,9 +525,8 @@ fn builtin(b: Builtin) -> Guide {
                     it stops, the kernel's emergency block is less exact than it should be.",
             check: "Was something mounted over /usr?",
             harmless: &[],
-            act: "Restart the computer. If the alert comes back, go to the generation before \
-                  (run0 aios rollback).",
-            commands: &["findmnt /usr"],
+            act: "Restart the computer. If the alert comes back, start an earlier generation: run0 aios rollback NUMBER, then restart.",
+            commands: &["findmnt /usr", "run0 aios gen list"],
         },
         Builtin::ExeOnNotRoot => Guide {
             means: "A rule names a folder that is not a file system of its own, so the kernel \
@@ -567,6 +576,7 @@ mod tests {
         );
         all.push(("saturated".to_string(), SATURATED));
         all.push(("self-guard".to_string(), KERNEL_PROGRAM));
+        all.push(("quarantine-expired".to_string(), STILL_FROZEN));
         for on in ["exec", "connect", "listen", "open", "module"] {
             all.push((format!("any rule on {on}"), any_rule(on)));
         }
@@ -604,6 +614,22 @@ mod tests {
             (of("bpf-load"), of("signal"), of("file"), of("")),
             (1, 0, 0, 0)
         );
+    }
+
+    /// A kill that failed is not one that worked.
+    #[test]
+    fn an_expiry_that_failed_says_the_service_is_still_there() {
+        let of = |outcome: &str| {
+            of(&serde_json::json!({"rule": "quarantine-expired", "outcome": outcome})).means
+        };
+        assert!(of("killed").contains("Sentinel ended it"));
+        assert!(of("failed").contains("still frozen"));
+    }
+
+    /// The page can't tell a planted library from a launcher's: it must not try.
+    #[test]
+    fn a_library_anyone_can_plant_is_no_harmless_cause() {
+        assert!(rule("ld-preload").unwrap().harmless.is_empty());
     }
 
     /// A cause nobody has seen is a reason to look away that nobody has

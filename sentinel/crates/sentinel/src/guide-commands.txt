@@ -1,9 +1,10 @@
 # The fixed commands `sentinel explain` suggests (guide.rs). The e2e suite runs each on an
-# installed system: it must succeed and raise no alert of severity medium or above.
+# installed system, a run0 one as root: it must succeed and raise no alert of severity medium or above.
 df -h /var/log
 findmnt
 findmnt /usr
 journalctl -b -t sentineld -n 50
+run0 aios gen list
 sentinel alerts --since 1h
 sentinel quarantine list
 sentinel rules list

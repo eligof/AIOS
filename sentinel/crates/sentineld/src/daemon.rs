@@ -267,13 +267,18 @@ impl Daemon {
                 .list()
                 .iter()
                 .map(|q| {
-                    serde_json::json!({
+                    let mut v = serde_json::json!({
                         "id": q.alert_id,
                         "cgroup": q.cgroup,
                         "rootPid": q.root_pid,
                         "pids": q.pids,
                         "killed": q.killed,
-                    })
+                    });
+                    // When it is killed unless released first (S5 §2.3).
+                    if let Some(at) = q.deadline_ns {
+                        v["deadlineNs"] = at.into();
+                    }
+                    v
                 })
                 .collect(),
         }
@@ -3855,6 +3860,32 @@ match = { dest = ["10.0.2.99/32"], port = [9] }
             let out = String::from_utf8_lossy(&out);
             assert!(out.contains(&want), "{method}: {out}");
         }
+    }
+
+    #[test]
+    fn the_quarantine_list_says_when_a_service_is_killed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        let mut q = action::Quarantine {
+            alert_id: "A1".to_string(),
+            cgroup: String::new(),
+            cgroup_id: 1,
+            pids: vec![200],
+            original: Default::default(),
+            root_pid: 200,
+            killed: false,
+            frozen_at_ns: 1,
+            deadline_ns: None,
+        };
+        let listed = |d: &Daemon| {
+            let source = d.read_source(crate::varlink::StoreRead::Nothing);
+            source.quarantines[0].get("deadlineNs").cloned()
+        };
+        d.quarantines.insert(q.clone());
+        assert_eq!(listed(&d), None);
+        q.deadline_ns = Some(30_000_000_000);
+        d.quarantines.insert(q);
+        assert_eq!(listed(&d), Some(30_000_000_000u64.into()));
     }
 
     #[test]

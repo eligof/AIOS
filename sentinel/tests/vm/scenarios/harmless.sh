@@ -49,8 +49,8 @@ CASE() {
 have() { # have FILE: skip the case without it
     [ -e "$1" ] || { echo "SKIP $NAME: no $1"; SKIPPED="$SKIPPED $NAME"; return 1; }
 }
-# seen EXE: RULE was raised about a program whose path matches EXE ("" for
-# none), and its explanation gives a harmless cause.
+# seen EXE CAUSE: RULE was raised about a program whose path matches EXE ("" for
+# none), and its explanation gives this very cause.
 seen() {
     i=0
     until alerts && ID=$(python3 - $D/a.json "$SEEN" "$RULE" "$1" <<'PY'
@@ -70,14 +70,16 @@ PY
         sleep 0.3
     done
     ./target/debug/sentinel --socket $SOCK explain "$ID" >$D/explained
-    assert_contains $D/explained "Harmless if"
+    # The page breaks its lines: compare it as one.
+    tr -s ' \n' '  ' <$D/explained >$D/flat
+    assert_contains $D/flat "Harmless if $2"
     echo "$NAME: $RULE, explained"
 }
 
 CASE build_in_tmp exec-tmp
 if have /usr/bin/gcc; then
     user "cd $H && printf 'int main(void) { return 0; }' >a.c && gcc a.c -o a && ./a"
-    seen '*a'
+    seen '*a' "you just built it"
 fi
 
 CASE git_hook_in_tmp exec-tmp
@@ -85,22 +87,14 @@ if have /usr/bin/git; then
     user "git init -q $H/r && cd $H/r && printf '#!/bin/sh\nexit 0\n' >.git/hooks/pre-commit &&
         chmod +x .git/hooks/pre-commit &&
         git -c user.name=x -c user.email=x commit -q --allow-empty -m x"
-    seen '*.git/hooks/pre-commit'
+    seen '*.git/hooks/pre-commit' "git ran a hook"
 fi
 
 CASE shell_script_on_a_port reverse-shell
 if have /usr/bin/systemd-socket-activate; then
     user "systemd-socket-activate --accept --inetd -l 127.0.0.1:9001 /usr/bin/bash -c 'echo hello' &
         sleep 1; curl -s -m 3 telnet://127.0.0.1:9001 </dev/null"
-    seen /usr/bin/bash
-fi
-
-# The library Steam adds to a game, loaded as Steam loads it.
-CASE steam_overlay ld-preload
-OVERLAY=$(find /home/*/.local/share/Steam/ubuntu12_64/gameoverlayrenderer.so 2>/dev/null | head -1)
-if have "${OVERLAY:-/usr/games/steam}"; then
-    LD_PRELOAD=$OVERLAY setpriv --reuid=1000 --regid=1000 --init-groups /usr/bin/true
-    seen /usr/bin/true
+    seen /usr/bin/bash "you set up a script of your own"
 fi
 
 # A tab crashes (the signal a bug would end in), and the reporter reads it.
@@ -111,49 +105,52 @@ if have /opt/brave-bin/chrome_crashpad_handler; then
         i=0; until pkill -SEGV -u 1000 -f '[t]ype=renderer' || [ \$i -ge 20 ]; do
             sleep 1; i=\$((i + 1)); done
         sleep 4; pkill -u 1000 -x brave"
-    seen /opt/brave-bin/chrome_crashpad_handler
+    seen /opt/brave-bin/chrome_crashpad_handler "a browser or one of its tabs crashed"
 fi
 
 CASE takes_a_picture camera-open
 if have /usr/bin/ffmpeg && have /dev/video0; then
     user "ffmpeg -loglevel error -f v4l2 -i /dev/video0 -frames:v 1 -y $H/a.png"
-    seen /usr/bin/ffmpeg
+    seen /usr/bin/ffmpeg "you use a program that shows or records video"
 fi
 
 CASE records_sound mic-open
 if have /usr/bin/arecord && have /dev/snd/pcmC0D0c; then
     user "arecord -D hw:0 -d 1 $H/a.wav"
-    seen /usr/bin/aplay
+    seen /usr/bin/aplay "you use a program that records sound"
 fi
 
 CASE lists_connections module-autoload-user
 user "ss -tulpn"
-seen /usr/bin/ss
+seen /usr/bin/ss "you used a tool that needs that part of the kernel"
 
 CASE web_server user-listener
 user "timeout 5 python3 -m http.server 8000"
-seen '/usr/bin/python3*'
+seen '/usr/bin/python3*' "you started a server yourself"
 
 CASE polls_on_a_timer beacon
 user "i=0; while [ \$i -lt 8 ]; do curl -s -m 1 http://10.0.2.99/feed; sleep 2; i=\$((i + 1)); done"
-seen /usr/bin/curl
+seen /usr/bin/curl "a script or program of yours checks something"
 
 CASE probes_bpf_features bpf-probe-refused
 if have /usr/bin/bpftool; then
     bpftool feature probe kernel >/dev/null 2>&1 || true
-    seen /usr/bin/bpftool
+    seen /usr/bin/bpftool "a system tool looks at what the kernel can do"
 fi
 
 # The same tool also tries what only Sentinel may do, and means no harm.
 CASE inspects_the_kernel self-guard
 if have /usr/bin/bpftool; then
     bpftool feature probe kernel >/dev/null 2>&1 || true
-    seen /usr/bin/bpftool
+    seen /usr/bin/bpftool "you ran a tool that looks into the kernel"
 fi
 
 CASE unmounts_a_watched_folder exe-on-root-gone
 while umount /var/tmp 2>/dev/null; do :; done
-seen ''
+seen '' "the folder was unmounted"
 
-[ -z "$SKIPPED" ] || echo "not checked on this host:$SKIPPED"
-echo "harmless: PASS"
+if [ -n "$SKIPPED" ]; then
+    echo "harmless: PASS, but not checked on this host:$SKIPPED"
+else
+    echo "harmless: PASS"
+fi

@@ -9,8 +9,9 @@ pub enum Now {
     NoProgram,
     /// Its start was refused.
     NeverRan,
-    /// In quarantine.
-    Frozen,
+    /// In quarantine. Sentinel kills it in so many ms when nobody decides, if
+    /// it holds a service's process (core spec §6).
+    Frozen(Option<u64>),
     /// In quarantine, and killed there.
     Killed,
     Running,
@@ -33,23 +34,45 @@ pub enum Holder {
 
 /// The machine `explain` runs on.
 pub trait Machine {
-    fn boot(&self) -> String;
+    /// This boot's id, if it can be read.
+    fn boot(&self) -> Option<String>;
     fn holder(&self, pid: u32) -> Holder;
+    /// `CLOCK_BOOTTIME`, which a quarantine's deadline is on.
+    fn boottime_ns(&self) -> u64;
     /// The user who asks.
     fn uid(&self) -> u32;
 }
 
 /// This one.
-pub struct ThisMachine;
+pub struct ThisMachine {
+    /// Whether a pid means the same process here as to the daemon: not in a
+    /// container.
+    pub same_pids: bool,
+}
 
 impl Machine for ThisMachine {
-    fn boot(&self) -> String {
-        std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default()
+    fn boot(&self) -> Option<String> {
+        let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+        Some(id.trim().to_string()).filter(|id| !id.is_empty())
+    }
+
+    fn boottime_ns(&self) -> u64 {
+        let mut t = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `t` is a valid out-pointer.
+        unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut t) };
+        let (s, ns) = (u64::try_from(t.tv_sec), u64::try_from(t.tv_nsec));
+        s.unwrap_or(0)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(ns.unwrap_or(0))
     }
 
     fn holder(&self, pid: u32) -> Holder {
+        if !self.same_pids {
+            return Holder::Unreadable;
+        }
         // SAFETY: sysconf has no preconditions.
         let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
         match (
@@ -57,7 +80,14 @@ impl Machine for ThisMachine {
             u64::try_from(hz),
         ) {
             (Ok(stat), Ok(hz)) if hz > 0 => holder_from_stat(&stat, hz),
-            (Err(e), _) if e.kind() == std::io::ErrorKind::NotFound => Holder::Nobody,
+            // Nobody has it -- if /proc is there and shows other users'
+            // processes at all, as pid 1's.
+            (Err(e), _)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && std::path::Path::new("/proc/1/stat").exists() =>
+            {
+                Holder::Nobody
+            }
             _ => Holder::Unreadable,
         }
     }
@@ -95,19 +125,19 @@ pub fn now(a: &Value, quarantines: &[Value], m: &dyn Machine) -> Now {
     }
     // Before the outcome: a freeze that was refused later is not one.
     if let Some(q) = quarantines.iter().find(|q| q["id"] == a["id"]) {
-        return if q["killed"] == true {
-            Now::Killed
-        } else {
-            Now::Frozen
-        };
+        if q["killed"] == true {
+            return Now::Killed;
+        }
+        let left = |at: u64| at.saturating_sub(m.boottime_ns()) / 1_000_000;
+        return Now::Frozen(q["deadlineNs"].as_u64().map(left));
     }
     if a["outcome"] == "denied" && a["event"]["on"] == "exec" {
         return Now::NeverRan;
     }
-    match a["boot"].as_str().filter(|b| !b.is_empty()) {
-        None => return Now::Unknown,
-        Some(boot) if boot != m.boot() => return Now::EarlierBoot,
-        Some(_) => {}
+    match (a["boot"].as_str().filter(|b| !b.is_empty()), m.boot()) {
+        (Some(then), Some(now)) if then == now => {}
+        (Some(_), Some(_)) => return Now::EarlierBoot,
+        _ => return Now::Unknown,
     }
     let pid = process["pid"].as_u64().and_then(|p| u32::try_from(p).ok());
     let (Some(pid), Some(started)) = (pid, process["started_ns"].as_u64()) else {
@@ -127,14 +157,21 @@ pub(crate) mod tests {
     use serde_json::json;
 
     pub(crate) struct Fake {
+        /// "" when it cannot be read.
         pub boot: &'static str,
         pub holder: Holder,
         pub uid: u32,
     }
 
+    /// The fake's `CLOCK_BOOTTIME`.
+    pub(crate) const UPTIME_NS: u64 = 60_000_000_000;
+
     impl Machine for Fake {
-        fn boot(&self) -> String {
-            self.boot.to_string()
+        fn boot(&self) -> Option<String> {
+            Some(self.boot.to_string()).filter(|b| !b.is_empty())
+        }
+        fn boottime_ns(&self) -> u64 {
+            UPTIME_NS
         }
         fn holder(&self, _pid: u32) -> Holder {
             self.holder
@@ -172,6 +209,13 @@ pub(crate) mod tests {
             uid: 1000,
         };
         assert_eq!(now(&a, &[], &later), Now::EarlierBoot);
+        // Which boot this is cannot be read: that is not another one.
+        let blind = Fake {
+            boot: "",
+            holder: same,
+            uid: 1000,
+        };
+        assert_eq!(now(&a, &[], &blind), Now::Unknown);
 
         // Records that do not say enough.
         for missing in ["boot", "process"] {
@@ -204,8 +248,18 @@ pub(crate) mod tests {
         };
         let q = |id: &str, killed: bool| json!({"id": id, "killed": killed, "pids": [7]});
         let a = alert("frozen");
-        assert_eq!(now(&a, &[q("A0", false), q("A1", false)], &m), Now::Frozen);
+        assert_eq!(
+            now(&a, &[q("A0", false), q("A1", false)], &m),
+            Now::Frozen(None)
+        );
         assert_eq!(now(&a, &[q("A1", true)], &m), Now::Killed);
+        // A service's has a deadline, which may have just passed.
+        let mut service = q("A1", false);
+        for (at, left) in [(UPTIME_NS + 22_000_000_000, 22_000), (UPTIME_NS - 1, 0)] {
+            service["deadlineNs"] = at.into();
+            let q = std::slice::from_ref(&service);
+            assert_eq!(now(&a, q, &m), Now::Frozen(Some(left)));
+        }
         assert_eq!(
             now(&a, &[q("A0", false)], &m),
             Now::Running,
@@ -234,14 +288,19 @@ pub(crate) mod tests {
     #[test]
     fn this_process_is_running() {
         let me = std::process::id();
-        let Holder::StartedAt(started) = ThisMachine.holder(me) else {
+        let here = ThisMachine { same_pids: true };
+        let Holder::StartedAt(started) = here.holder(me) else {
             panic!("own /proc entry");
         };
         let mut a = alert("alerted");
-        a["boot"] = ThisMachine.boot().into();
+        a["boot"] = here.boot().into();
         a["process"]["pid"] = me.into();
         a["process"]["started_ns"] = started.into();
-        assert_eq!(now(&a, &[], &ThisMachine), Now::Running);
-        assert_eq!(ThisMachine.holder(u32::MAX), Holder::Nobody);
+        assert_eq!(now(&a, &[], &here), Now::Running);
+        assert_eq!(here.holder(u32::MAX), Holder::Nobody);
+        assert!(here.boottime_ns() >= started, "both on the same clock");
+        // In a container the same number is another process, or none.
+        let elsewhere = ThisMachine { same_pids: false };
+        assert_eq!(now(&a, &[], &elsewhere), Now::Unknown);
     }
 }

@@ -53,3 +53,12 @@ Spec: `docs/superpowers/specs/2026-12-23-sentinel-explain-design.md` §4 to §6.
 - [ ] **8. E2E.** `explain` on the reverse-shell row; every command of `guide-commands.txt` as the test
   user succeeds and raises nothing of severity `medium` or above.
 - [ ] **9.** Docs, `make check`, review, PR, CI, alerts, e2e, merge.
+
+### Review (2026-12-23)
+
+An independent review found no way out of the quotes and none into a command. What it found was
+wrong advice, all fixed with tests: a `kill` for whoever filled a detector's table; "until you
+decide" for services, which are killed after 30 s; Steam's library, which anyone can plant, as a
+harmless cause; an expiry that failed told as one that worked; a list of changes the page did not
+show; `aios rollback` without its number; "ended" where `/proc` or the boot could not be read. The
+page also broke lines by characters instead of columns, and ignored narrow terminals.

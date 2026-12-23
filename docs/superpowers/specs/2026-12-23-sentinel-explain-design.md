@@ -231,7 +231,8 @@ What to do      If you don't know it, kill it. Then assume that everything you
 Everything recorded: sentinel show 01KDABCDEFGHJKMNPQRSTVWXYZ
 ```
 
-Sections with nothing to say are left out. Lines wrap at 80 columns. An alert that names no
+Sections with nothing to say are left out. The program's command line has a row of its own,
+unless its start is the alert. Lines wrap at 80 columns, or at the terminal's width down to 40. An alert that names no
 process (a DNS tunnel, a configuration change) shows its message and its guide.
 
 The kernel reports a connection when it is attempted, so the page says "tried to reach", never
@@ -250,12 +251,15 @@ A path, an argument, a module or unit name and a domain are any user's choice. S
 - **Quotes.** Other such text is always inside double quotes, with `"` and `\` escaped inside
   them, so it cannot end its quotes and continue as Sentinel's own words. What a message of the
   daemon quotes is treated the same way.
-- **Characters.** Printable ASCII and the letters and digits of other scripts are shown. Everything
-  else is escaped: control characters, bidirectional controls, invisible spaces, look-alike
-  quotes.
+- **Characters.** A list says what is shown: printable ASCII, and the letters and digits of Latin,
+  Greek, Cyrillic, Hebrew, Arabic, Japanese, Chinese and Korean. Everything else is escaped:
+  control characters, bidirectional controls, invisible letters and spaces, marks that change
+  their neighbour, look-alike quotes. A text with letters written from right to left is isolated,
+  so that it cannot turn what stands next to it.
 - **Lines.** A quoted text is never broken across lines, and is short enough to fit one. A path
   with spaces could otherwise have its words start a line, where Sentinel's commands stand. Over
-  58 columns its middle is left out, and the page says how much. `sentinel show` has the whole.
+  58 columns (fewer in a narrower terminal) its middle is left out, and the page says how much.
+  Widths are counted in columns, where many letters take two. `sentinel show` has the whole.
 - **Commands** never contain such text (§4.5).
 
 ### 4.4 Right now
@@ -264,13 +268,15 @@ A path, an argument, a module or unit name and a domain are any user's choice. S
 |---|---|
 | the start was refused | blocked: it never ran |
 | in quarantine | frozen: it can't run or use the network until you decide |
+| in quarantine, a service's | frozen, and killed in N s unless released (core §6) |
 | in quarantine, killed | killed |
 | same boot, and a live process has the number and the start | still running, with its number |
 | same boot, and none has | no longer running |
 | another boot | ended: the computer has restarted since |
-| no start recorded | not known |
+| no start recorded, no `/proc`, or a container's process numbers | not known |
 
-A zombie counts as ended.
+A zombie counts as ended. A detector that ran out of room names the program that came last. Nothing
+is known against that one, so the page says nothing about it.
 
 ### 4.5 Commands
 
@@ -279,7 +285,7 @@ A suggested command is a fixed text, or one of these with a value from an allowl
 | Command | Value | When |
 |---|---|---|
 | `run0 sentinel quarantine kill ID`, `… release ID` | an alert id: 26 letters and digits | in quarantine |
-| `kill PID`, or `run0 kill PID` for another user's | a number | still running (§4.4), not a system program running as root, and not the user's service manager |
+| `kill -9 PID`, or `run0 kill -9 PID` for another user's | a number | still running (§4.4), not a system program running as root, and not the user's service manager |
 | `sentinel show ID` | an alert id | always |
 
 Stopping one of the system's own root programs is never suggested. The guide names what to look
@@ -299,7 +305,9 @@ parts, up to two harmless causes, and fixed commands that show more.
 - **Harmless if** and **To confirm**: an everyday cause, and how to tell that it is the one
   here. It is included only if a VM test raises this alert in that way with the real program and
   the real daemon. The guide names the test, and a unit test fails if that test does not exist.
-  Most alerts have no harmless cause yet: nobody has seen one.
+  Most alerts have no harmless cause yet: nobody has seen one. Steam's overlay does raise
+  `ld-preload`, but its library lies where any program of the user can write. Nothing on the page
+  could tell it from a planted one, so the guide does not offer it as harmless.
 
   The first run already corrected a guide. `bpftool feature probe` raises 74 critical
   `self-guard` alerts, each of which the guide would have called a takeover. A refused kernel

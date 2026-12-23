@@ -170,10 +170,11 @@ fn main() -> Result<()> {
                 .and_then(|q| q.as_array())
                 .cloned()
                 .unwrap_or_default();
-            print!(
-                "{}",
-                explain::explain(&alert, &quarantines, &state::ThisMachine, now_ms())
-            );
+            let here = state::ThisMachine {
+                same_pids: c.same_pids(),
+            };
+            let page = explain::explain(&alert, &quarantines, &here, now_ms(), width());
+            print!("{page}");
         }
         Cmd::Show { id } => {
             let p = c.call("GetAlert", serde_json::json!({ "id": id }))?;
@@ -280,6 +281,18 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The columns of the terminal on stdout; a page's own when it is none.
+fn width() -> usize {
+    // SAFETY: plain data; all-zero is a valid value.
+    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+    // SAFETY: `size` is a valid out-pointer for this request.
+    let r = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) };
+    match size.ws_col {
+        columns if r == 0 && columns > 0 => columns.into(),
+        _ => explain::WIDTH,
+    }
 }
 
 /// The wall clock, in ms since the epoch.

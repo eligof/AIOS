@@ -13,9 +13,13 @@ use serde_json::Value;
 
 use crate::guide::{self, Guide};
 use crate::state::{self, Machine, Now};
-use crate::words::{address, count, plain, program, quoted, span, HARD_SPACE};
+use crate::words::{columns, count, plain, span, Words, HARD_SPACE};
 
-const WIDTH: usize = 80;
+/// How wide a page is, and how narrow a terminal may make it. Lines are broken
+/// here, not by the terminal: it would start the next one at its edge, with
+/// whatever a program chose.
+pub const WIDTH: usize = 80;
+const NARROWEST: usize = 40;
 /// Where the text starts, right of the times and the headings.
 const COLUMN: usize = 16;
 /// How many of the programs above it are named, nearest first.
@@ -38,30 +42,49 @@ fn list<'a>(v: &'a Value, key: &str) -> &'a [Value] {
     v[key].as_array().map_or(&[], Vec::as_slice)
 }
 
-/// Alert `a`, explained. `now_ms`: the wall clock.
-pub fn explain(a: &Value, quarantines: &[Value], m: &dyn Machine, now_ms: u64) -> String {
-    let now = state::now(a, quarantines, m);
-    let mut out = Page::default();
+/// Alert `a`, explained, for a terminal of `width` columns. `now_ms`: the wall
+/// clock.
+pub fn explain(
+    a: &Value,
+    quarantines: &[Value],
+    m: &dyn Machine,
+    now_ms: u64,
+    width: usize,
+) -> String {
+    let width = width.clamp(NARROWEST, WIDTH);
+    let w = &Words::new(width - COLUMN);
+    // A detector that ran out of room names whoever came last: nothing is
+    // known against that program.
+    let nobodys = text(&a["event"], "reason") == "saturated";
+    let now = if nobodys {
+        Now::NoProgram
+    } else {
+        state::now(a, quarantines, m)
+    };
+    let mut out = Page {
+        width,
+        text: String::new(),
+    };
 
     out.line(&format!(
         "{} · {} · {}",
-        word(text(a, "rule")),
-        word(text(a, "severity")),
-        outcome(text(a, "outcome"))
+        word(w, text(a, "rule")),
+        word(w, text(a, "severity")),
+        outcome(w, text(a, "outcome"))
     ));
     out.line(&when(text(a, "ts"), now_ms));
     for own in [text(a, "desc"), text(a, "message")] {
         if !own.is_empty() {
-            out.wrapped(&sentence_case(own));
+            out.wrapped(&sentence(w, own));
         }
     }
 
     out.gap();
     for e in list(a, "context") {
         let label = format!("  {} before", span(number(e, "ago_ms")));
-        out.entry(&label, &with_repeats(said(e), e));
+        out.entry(&label, &with_repeats(said(w, e), e));
     }
-    out.entry("  alert", &said(&own_event(a)));
+    out.entry("  alert", &said(w, &own_event(a)));
     if number(a, "context_left_out") > 0 {
         let n = count(number(a, "context_left_out"), "more event");
         out.entry("", &[format!("({n} left out)")]);
@@ -71,7 +94,10 @@ pub fn explain(a: &Value, quarantines: &[Value], m: &dyn Machine, now_ms: u64) -
     }
 
     out.gap();
-    out.entry("Started from", &above(a));
+    if !nobodys {
+        out.entry("Its command", &command_line(w, a));
+        out.entry("Started from", &above(w, a));
+    }
     out.entry("Right now", &right_now(a, now));
 
     let g = guide::of(a);
@@ -98,9 +124,9 @@ pub fn explain(a: &Value, quarantines: &[Value], m: &dyn Machine, now_ms: u64) -
     out.text
 }
 
-/// The page as it is written: lines of at most [`WIDTH`], text at [`COLUMN`].
-#[derive(Default)]
+/// The page as it is written: lines of at most `width`, text at [`COLUMN`].
 struct Page {
+    width: usize,
     text: String,
 }
 
@@ -118,7 +144,7 @@ impl Page {
     }
 
     fn wrapped(&mut self, s: &str) {
-        for l in wrap(s, WIDTH) {
+        for l in wrap(s, self.width) {
             self.line(&l);
         }
     }
@@ -126,13 +152,14 @@ impl Page {
     /// `label` in the margin, then `body`, a paragraph each; nothing for an
     /// empty body.
     fn entry(&mut self, label: &str, body: &[String]) {
+        let room = self.width - COLUMN;
         let lines = body
             .iter()
             .filter(|p| !p.is_empty())
-            .flat_map(|p| wrap(p, WIDTH - COLUMN));
+            .flat_map(|p| wrap(p, room));
         for (i, l) in lines.enumerate() {
             let label = if i == 0 { label } else { "" };
-            self.line(&format!("{label:COLUMN$}{l}"));
+            self.line(&format!("{label:w$} {l}", w = COLUMN - 1));
         }
     }
 
@@ -151,13 +178,13 @@ impl Page {
     }
 }
 
-/// `s` in lines of at most `width` characters, broken at spaces but those
+/// `s` in lines of at most `width` columns, broken at spaces but those
 /// inside quotes ([`HARD_SPACE`]); a longer word has a line of its own.
 fn wrap(s: &str, width: usize) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     for w in s.split(' ') {
         match lines.last_mut() {
-            Some(l) if l.chars().count() + 1 + w.chars().count() <= width => {
+            Some(l) if columns(l) + 1 + columns(w) <= width => {
                 l.push(' ');
                 l.push_str(w);
             }
@@ -169,28 +196,33 @@ fn wrap(s: &str, width: usize) -> Vec<String> {
 
 /// A word of the daemon's own (a rule's id, a severity): shown bare when it
 /// looks like one.
-fn word(s: &str) -> String {
+fn word(w: &Words, s: &str) -> String {
     if plain(s) {
         s.to_string()
     } else {
-        quoted(s)
+        w.quoted(s)
     }
 }
 
-/// A message of the daemon's, as a sentence: they start in lower case, as log
-/// lines do. What it quotes, a control group's name for one, may be a user's
-/// choice, and is shown as any other such text.
-fn sentence_case(s: &str) -> String {
+/// A message of the daemon's. What it quotes, a control group's name for one,
+/// may be a user's choice, and is shown as any other such text.
+fn message(w: &Words, s: &str) -> String {
     let mut out = String::new();
     let mut rest = s;
     while let Some((own, chosen)) = rest.split_once('"') {
         let end = closing_quote(chosen).unwrap_or(chosen.len());
         out.push_str(&terminal_safe(own));
-        out.push_str(&quoted(&chosen[..end]));
+        out.push_str(&w.quoted(&chosen[..end]));
         rest = chosen.get(end + 1..).unwrap_or("");
     }
     out.push_str(&terminal_safe(rest));
-    let mut c = out.chars();
+    out
+}
+
+/// A message as a sentence: they start in lower case, as log lines do.
+fn sentence(w: &Words, s: &str) -> String {
+    let m = message(w, s);
+    let mut c = m.chars();
     c.next()
         .map(|first| first.to_uppercase().collect::<String>() + c.as_str())
         .unwrap_or_default()
@@ -209,7 +241,7 @@ fn closing_quote(s: &str) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
-fn outcome(s: &str) -> String {
+fn outcome(w: &Words, s: &str) -> String {
     match s {
         "alerted" => "reported".to_string(),
         "denied" => "blocked".to_string(),
@@ -217,7 +249,7 @@ fn outcome(s: &str) -> String {
         "failed" => "the automatic action failed".to_string(),
         "braked" => "reported only: too many automatic actions in a minute".to_string(),
         "suppressed" => "reported only: a protected program".to_string(),
-        s => word(s),
+        s => word(w, s),
     }
 }
 
@@ -274,6 +306,10 @@ fn own_event(a: &Value) -> Value {
     if a["outcome"] == "denied" {
         e["denied"] = true.into();
     }
+    if !a["process"].is_object() {
+        // Found by looking, not caught in the act: there is nobody to name.
+        e["guard"] = Value::Null;
+    }
     e
 }
 
@@ -288,8 +324,8 @@ fn with_repeats(mut said: Vec<String>, e: &Value) -> Vec<String> {
 
 /// What an event says happened: a sentence, then what is worth adding, a line
 /// each. Nothing for an event that has only the alert's message.
-fn said(e: &Value) -> Vec<String> {
-    let doer = program(text(e, "exe"), yes(e, "system"));
+fn said(w: &Words, e: &Value) -> Vec<String> {
+    let doer = w.program(text(e, "exe"), yes(e, "system"));
     let refused = yes(e, "denied");
     let blocked = if refused { ": blocked" } else { "" };
     if let Some(reason) = guard_reason(text(e, "guard")) {
@@ -301,17 +337,17 @@ fn said(e: &Value) -> Vec<String> {
         return vec![format!("{doer} {}: {end}", guard_words(reason))];
     }
     let sentence = match text(e, "on") {
-        "exec" => return start(e, blocked),
-        "dns" => return dns(e),
-        "connect" if text(e, "detector") == "beacon" => return beacon(e, &doer),
+        "exec" => return start(w, e, blocked),
+        "dns" => return dns(w, e),
+        "config" => return changes(w, e),
+        "connect" if text(e, "detector") == "beacon" => return beacon(w, e, &doer),
         // The kernel reports the attempt, not whether it got through.
         "connect" => {
-            let (addr, place) = address(text(e, "addr"));
-            let port = number(e, "port");
-            format!("{doer} tried to reach {addr}, port {port} ({place}){blocked}")
+            let to = destination(w, text(e, "addr"), number(e, "port"));
+            format!("{doer} tried to reach {to}{blocked}")
         }
         "listen" => {
-            let (addr, place) = address(text(e, "addr"));
+            let (addr, place) = w.address(text(e, "addr"));
             let port = number(e, "port");
             let on = if place == "every network" {
                 String::new()
@@ -336,19 +372,22 @@ fn said(e: &Value) -> Vec<String> {
             "" => format!("{doer} tried to write where nothing may be written: refused"),
             bind => format!(
                 "{doer} tried to change {}, which your AIOS manifest manages: refused",
-                quoted(bind)
+                w.quoted(bind)
             ),
         },
         "ptrace" => {
             let pid = number(e, "target_pid");
             let target = match text(e, "target_exe") {
                 "" => format!("process {pid}"),
-                exe => format!("{} (process {pid})", program(exe, yes(e, "target_system"))),
+                exe => {
+                    let exe = w.program(exe, yes(e, "target_system"));
+                    format!("{exe} (process {pid})")
+                }
             };
-            format!("{doer} asked for control over {target}, as a debugger does{blocked}")
+            format!("{doer} asked to look into or control {target}, as a debugger does{blocked}")
         }
         "module" => {
-            let name = quoted(text(e, "name"));
+            let name = w.quoted(text(e, "name"));
             match text(e, "source") {
                 "request" => format!("{doer} made the kernel look for the module {name}"),
                 "memory" => {
@@ -365,19 +404,60 @@ fn said(e: &Value) -> Vec<String> {
     vec![sentence]
 }
 
+/// Where a connection was to go. The address for "any" is this computer when
+/// something connects to it.
+fn destination(w: &Words, addr: &str, port: u64) -> String {
+    let (addr, place) = match w.address(addr) {
+        (addr, "every network") => (addr, "this computer"),
+        known => known,
+    };
+    format!("{addr}, port {port} ({place})")
+}
+
+/// What a new generation changed, in the daemon's words.
+fn changes(w: &Words, e: &Value) -> Vec<String> {
+    const MOST: usize = 12;
+    let all = list(e, "changes");
+    if all.is_empty() {
+        return vec![];
+    }
+    let mut said = vec!["the rules or settings changed:".to_string()];
+    let shown = all.iter().take(MOST).filter_map(Value::as_str);
+    said.extend(shown.map(|c| format!("- {}", message(w, c))));
+    if all.len() > MOST {
+        said.push(format!("and {} more", all.len() - MOST));
+    }
+    said
+}
+
+/// Does a command line say more than the program's name?
+fn says_more(argv: &str, exe: &str) -> bool {
+    !argv.is_empty() && argv != exe && Some(argv) != exe.rsplit('/').next()
+}
+
+/// The command line of the alert's program. Not for a start, whose sentence
+/// has it -- or, when it was refused, has only its caller's.
+fn command_line(w: &Words, a: &Value) -> Vec<String> {
+    let (exe, argv) = (text(&a["process"], "exe"), text(&a["process"], "argv"));
+    if a["event"]["on"] == "exec" || !says_more(argv, exe) {
+        return vec![];
+    }
+    vec![w.quoted(argv)]
+}
+
 /// A program start.
-fn start(e: &Value, blocked: &str) -> Vec<String> {
+fn start(w: &Words, e: &Value, blocked: &str) -> Vec<String> {
     let (exe, argv) = (text(e, "exe"), text(e, "argv"));
     let what = if yes(e, "memfd") {
         "a program that exists only in memory".to_string()
     } else if yes(e, "deleted") {
         "a program whose file was already deleted".to_string()
     } else {
-        program(exe, yes(e, "system"))
+        w.program(exe, yes(e, "system"))
     };
     let by = match text(e, "by") {
         "" => "something".to_string(),
-        by => program(by, yes(e, "by_system")),
+        by => w.program(by, yes(e, "by_system")),
     };
     let started = if blocked.is_empty() {
         "started"
@@ -386,8 +466,8 @@ fn start(e: &Value, blocked: &str) -> Vec<String> {
     };
     let mut first = format!("{by} {started} {what}{blocked}");
     // Its command line, when it says more than its name.
-    if !argv.is_empty() && argv != exe && Some(argv) != exe.rsplit('/').next() {
-        first.push_str(&format!(": {}", quoted(argv)));
+    if says_more(argv, exe) {
+        first.push_str(&format!(": {}", w.quoted(argv)));
     }
     let mut said = vec![first];
     if yes(e, "stdio_socket") {
@@ -398,7 +478,7 @@ fn start(e: &Value, blocked: &str) -> Vec<String> {
         for l in libs.iter().take(3).filter_map(Value::as_str) {
             said.push(format!(
                 "it was told to load the extra library {}",
-                quoted(l)
+                w.quoted(l)
             ));
         }
         if libs.len() > 3 {
@@ -416,7 +496,7 @@ fn start(e: &Value, blocked: &str) -> Vec<String> {
     said
 }
 
-fn beacon(e: &Value, doer: &str) -> Vec<String> {
+fn beacon(w: &Words, e: &Value, doer: &str) -> Vec<String> {
     if text(e, "reason") == "saturated" {
         return vec![format!(
             "more destinations were contacted than Sentinel can follow at once ({}), so a \
@@ -424,19 +504,19 @@ fn beacon(e: &Value, doer: &str) -> Vec<String> {
             number(e, "keys")
         )];
     }
-    let (addr, place) = address(text(e, "dest"));
-    let (port, times) = (number(e, "port"), number(e, "count"));
+    let to = destination(w, text(e, "dest"), number(e, "port"));
+    let times = number(e, "count");
     let how_often = match number(e, "interval_ms") {
         0 => " at a regular interval".to_string(),
         ms => format!(", about every {}", span(ms)),
     };
     vec![format!(
-        "{doer} tried to reach {addr}, port {port} ({place}), {times} times{how_often}"
+        "{doer} tried to reach {to}, {times} times{how_often}"
     )]
 }
 
-fn dns(e: &Value) -> Vec<String> {
-    let domain = quoted(text(e, "domain"));
+fn dns(w: &Words, e: &Value) -> Vec<String> {
+    let domain = w.quoted(text(e, "domain"));
     vec![match text(e, "reason") {
         "rate" => format!(
             "{} different names under {domain} were looked up within a minute",
@@ -444,7 +524,7 @@ fn dns(e: &Value) -> Vec<String> {
         ),
         "entropy" => format!(
             "a long, random-looking name under {domain} was looked up: {}",
-            quoted(text(e, "label"))
+            w.quoted(text(e, "label"))
         ),
         "saturated" => format!(
             "more domains were looked up than Sentinel can follow at once ({}), so a tunnel \
@@ -464,7 +544,7 @@ fn guard_reason(name: &str) -> Option<GuardReason> {
 /// What a program did that the self-guard does not allow.
 fn guard_words(r: GuardReason) -> &'static str {
     match r {
-        GuardReason::File => "tried to change Sentinel's files or the code the system runs",
+        GuardReason::File => "tried to change the files of Sentinel or of systemd",
         GuardReason::Signal => "sent Sentinel a signal, which can stop it",
         GuardReason::Ptrace => "tried to take control of Sentinel as a debugger",
         GuardReason::BpfLoad => "tried to load a kernel program that can watch or blind the system",
@@ -497,16 +577,16 @@ fn runs_scripts(name: &str) -> bool {
 
 /// The programs above the alert's, the outermost first. The service managers
 /// at the top say nothing, unless there is nothing else.
-fn above(a: &Value) -> Vec<String> {
+fn above(w: &Words, a: &Value) -> Vec<String> {
     let all: Vec<String> = list(a, "ancestors")
         .iter()
         .enumerate()
         .filter(|(i, p)| *i == 0 || !is_manager(p))
         .map(|(_, p)| {
-            let name = program(text(p, "exe"), yes(p, "system"));
+            let name = w.program(text(p, "exe"), yes(p, "system"));
             let argv = text(p, "argv");
             if yes(p, "system") && runs_scripts(&name) && argv.contains(' ') {
-                format!("{name} ({})", quoted(argv))
+                format!("{name} ({})", w.quoted(argv))
             } else {
                 name
             }
@@ -530,7 +610,14 @@ fn right_now(a: &Value, now: Now) -> Vec<String> {
     vec![match now {
         Now::NoProgram => return vec![],
         Now::NeverRan => "it was blocked, and never ran".to_string(),
-        Now::Frozen => "it is frozen: it can't run or use the network until you decide".to_string(),
+        Now::Frozen(None) => {
+            "it is frozen: it can't run or use the network until you decide".to_string()
+        }
+        Now::Frozen(Some(ms)) => format!(
+            "it is frozen. It belongs to a service, so Sentinel kills it in {} unless you \
+             release it",
+            span(ms)
+        ),
         Now::Killed => "Sentinel has killed it".to_string(),
         Now::Running => format!("it is still running, as process {pid}"),
         Now::Ended => "it is no longer running".to_string(),
@@ -544,9 +631,9 @@ fn right_now(a: &Value, now: Now) -> Vec<String> {
 fn steps(a: &Value, now: Now, m: &dyn Machine) -> Vec<(String, String)> {
     let id = text(a, "id");
     let p = &a["process"];
-    let (pid, uid) = (number(p, "pid"), p["uid"].as_u64());
+    let pid = number(p, "pid");
     match now {
-        Now::Frozen if plain(id) => vec![
+        Now::Frozen(_) if plain(id) => vec![
             (
                 "To kill it:".to_string(),
                 format!("run0 sentinel quarantine kill {id}"),
@@ -557,14 +644,20 @@ fn steps(a: &Value, now: Now, m: &dyn Machine) -> Vec<(String, String)> {
             ),
         ],
         // Never the system's own root programs, nor what runs the session.
-        Now::Running if pid > 1 && !is_manager(p) && !(yes(p, "system") && uid == Some(0)) => {
-            let run0 = if uid == Some(m.uid().into()) {
-                ""
-            } else {
-                "run0 "
-            };
-            vec![("To stop it:".to_string(), format!("{run0}kill {pid}"))]
-        }
+        Now::Running if pid > 1 && !is_manager(p) => match p["uid"].as_u64() {
+            Some(0) if yes(p, "system") => vec![],
+            Some(uid) => {
+                let run0 = if uid == u64::from(m.uid()) {
+                    ""
+                } else {
+                    "run0 "
+                };
+                // Asked nicely, a hostile program may do as it likes.
+                let what = "To stop it at once (then look here again whether it is gone):";
+                vec![(what.to_string(), format!("{run0}kill -9 {pid}"))]
+            }
+            None => vec![],
+        },
         _ => vec![],
     }
 }
@@ -576,6 +669,8 @@ mod tests {
     use crate::state::Holder;
     use sentinel_rules::builtin::Builtin;
     use serde_json::json;
+
+    const W: Words = Words::new(WIDTH - COLUMN);
 
     /// 14:05:11 UTC, three minutes after the alerts here.
     const NOW: u64 = 1_798_034_711_123;
@@ -616,7 +711,7 @@ mod tests {
     fn the_whole_page() {
         let a = reverse_shell();
         let q = [json!({"id": a["id"], "killed": false, "pids": [4242]})];
-        let page = explain(&a, &q, &here(Holder::StartedAt(50)), NOW);
+        let page = explain(&a, &q, &here(Holder::StartedAt(50)), NOW, WIDTH);
         assert_eq!(
             page,
             r#"reverse-shell · high · frozen
@@ -714,11 +809,11 @@ Everything recorded: sentinel show 01KDABCDEFGHJKMNPQRSTVWXYZ
             (
                 json!({"on": "ptrace", "target_pid": 9, "target_exe": "/usr/bin/y",
                        "target_system": true}),
-                "x asked for control over y (process 9), as a debugger does",
+                "x asked to look into or control y (process 9), as a debugger does",
             ),
             (
                 json!({"on": "ptrace", "target_pid": 9}),
-                "x asked for control over process 9, as a debugger does",
+                "x asked to look into or control process 9, as a debugger does",
             ),
             (
                 json!({"on": "module", "name": "net-pf-4", "source": "request"}),
@@ -752,7 +847,7 @@ Everything recorded: sentinel show 01KDABCDEFGHJKMNPQRSTVWXYZ
                 e[k] = v.clone();
             }
             assert_eq!(
-                said(&e).join("\n").replace(HARD_SPACE, " "),
+                said(&W, &e).join("\n").replace(HARD_SPACE, " "),
                 want,
                 "{event}"
             );
@@ -766,7 +861,7 @@ Everything recorded: sentinel show 01KDABCDEFGHJKMNPQRSTVWXYZ
         a["context"][1]["first_ago_ms"] = 240_000.into();
         a["context_left_out"] = 3.into();
         a["context_incomplete"] = true.into();
-        let page = explain(&a, &[], &here(Holder::Nobody), NOW);
+        let page = explain(&a, &[], &here(Holder::Nobody), NOW, WIDTH);
         assert!(
             page.contains("(internet), 14 times since 4 min before\n"),
             "{page}"
@@ -786,29 +881,28 @@ Everything recorded: sentinel show 01KDABCDEFGHJKMNPQRSTVWXYZ
     /// Spec §4.5: a `kill` for the very process, if it is the user's to stop.
     #[test]
     fn a_kill_is_suggested_only_for_what_may_be_stopped() {
-        let kills = |edit: fn(&mut Value), holder: Holder| -> Vec<String> {
+        /// The commands of the page that end something.
+        fn kills(edit: impl Fn(&mut Value), holder: Holder) -> Vec<String> {
             let mut a = reverse_shell();
             edit(&mut a);
-            explain(&a, &[], &here(holder), NOW)
+            let page = explain(&a, &[], &here(holder), NOW, WIDTH);
+            let kills: Vec<String> = page
                 .lines()
-                .map(str::trim)
-                .filter(|l| l.contains("kill "))
-                .filter(|l| !l.contains("it"))
+                .filter_map(|l| l.strip_prefix("                  "))
+                .filter(|l| l.contains("kill"))
                 .map(String::from)
-                .collect()
-        };
+                .collect();
+            // And no other line has one.
+            assert_eq!(page.matches("kill -9").count(), kills.len(), "{page}");
+            kills
+        }
         let running = Holder::StartedAt(50);
         let none = Vec::<String>::new();
-        assert_eq!(kills(|_| {}, running), ["kill 4242"]);
-        assert_eq!(
-            kills(|a| a["process"]["uid"] = 1001.into(), running),
-            ["run0 kill 4242"]
-        );
-        assert_eq!(
-            kills(|_| {}, Holder::StartedAt(51)),
-            none,
-            "another process by now"
-        );
+        assert_eq!(kills(|_| {}, running), ["kill -9 4242"]);
+        let others = |a: &mut Value| a["process"]["uid"] = 1001.into();
+        assert_eq!(kills(others, running), ["run0 kill -9 4242"]);
+        assert_eq!(kills(|_| {}, Holder::StartedAt(51)), none, "another by now");
+        assert_eq!(kills(|_| {}, Holder::Nobody), none);
         assert_eq!(kills(|_| {}, Holder::Unreadable), none);
         // Root's, but not the system's: malware with root rights may be stopped.
         let root = |a: &mut Value| a["process"]["uid"] = 0.into();
@@ -820,16 +914,100 @@ Everything recorded: sentinel show 01KDABCDEFGHJKMNPQRSTVWXYZ
         let root_malware = |a: &mut Value| {
             a["process"] = json!({"pid": 7, "exe": "/tmp/x", "uid": 0, "started_ns": 50});
         };
-        assert_eq!(kills(root_malware, running), ["run0 kill 7"]);
+        assert_eq!(kills(root_malware, running), ["run0 kill -9 7"]);
         let manager = |a: &mut Value| a["process"]["exe"] = "/usr/lib/systemd/systemd".into();
         assert_eq!(kills(manager, running), none, "it runs the session");
         assert_eq!(kills(|a| a["process"]["pid"] = 1.into(), running), none);
+        assert_eq!(kills(|a| a["process"]["uid"] = Value::Null, running), none);
+        // The detector's table was full: the program it names only came last.
+        let full = |a: &mut Value| {
+            a["event"] = json!({"on": "connect", "detector": "beacon", "reason": "saturated"});
+        };
+        assert_eq!(kills(full, running), none);
         // An id that is none of the daemon's enters no command.
         let mut a = reverse_shell();
-        a["id"] = "x; rm -rf ~".into();
+        a["id"] = "x; reboot".into();
         let q = [json!({"id": a["id"], "killed": false})];
-        let page = explain(&a, &q, &here(running), NOW);
-        assert!(!page.contains("rm -rf"), "{page}");
+        let page = explain(&a, &q, &here(running), NOW, WIDTH);
+        assert!(!page.contains("reboot"), "{page}");
+    }
+
+    #[test]
+    fn a_full_detector_accuses_nobody() {
+        let mut a = reverse_shell();
+        a["event"] = json!({"on": "connect", "detector": "beacon", "reason": "saturated"});
+        a["process"]["argv"] = "browser --all-the-tabs".into();
+        a["context"] = json!([]);
+        let page = explain(&a, &[], &here(Holder::StartedAt(50)), NOW, WIDTH);
+        for accused in ["bash", "browser", "4242", "Right now", "Started from"] {
+            assert!(!page.contains(accused), "{accused}: {page}");
+        }
+    }
+
+    /// A service is not frozen "until you decide": core spec §6.
+    #[test]
+    fn a_frozen_service_says_how_long_is_left() {
+        let a = reverse_shell();
+        let at = crate::state::tests::UPTIME_NS + 22_000_000_000;
+        let q = [json!({"id": a["id"], "killed": false, "deadlineNs": at})];
+        let page = explain(&a, &q, &here(Holder::StartedAt(50)), NOW, WIDTH);
+        let flat = page.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("Sentinel kills it in 22 s unless"), "{page}");
+        assert!(!page.contains("until you decide"), "{page}");
+    }
+
+    /// What is running, when its start is not the alert.
+    #[test]
+    fn the_command_line_is_shown_for_what_did_not_just_start() {
+        let mut a = reverse_shell();
+        a["event"] = json!({"on": "listen", "addr": "0.0.0.0", "port": 8000});
+        a["process"]["exe"] = "/usr/bin/python3.14".into();
+        a["process"]["argv"] = "python3 -m http.server 8000".into();
+        let page = explain(&a, &[], &here(Holder::Nobody), NOW, WIDTH);
+        let want = "Its command     \"python3 -m http.server 8000\"\n";
+        assert!(page.contains(want), "{page}");
+        // The check record of a refused start has its caller's.
+        a["event"] = json!({"on": "exec", "memfd": true});
+        let page = explain(&a, &[], &here(Holder::Nobody), NOW, WIDTH);
+        assert!(!page.contains("Its command"), "{page}");
+    }
+
+    /// The guide asks whether the changes are the user's: here they are.
+    #[test]
+    fn a_changed_configuration_shows_its_changes() {
+        let mut changes: Vec<String> = (0..14).map(|n| format!("+ rule-{n}")).collect();
+        changes[1] = "reverse-shell: action freeze → alert".into();
+        changes[2] = "x: desc \"a\x1b[2J b\"".into();
+        let a = json!({
+            "rule": "config-changed", "message": "Sentinel configuration changed by gen-0002",
+            "event": {"on": "config", "generation": "gen-0002", "changes": changes},
+        });
+        let page = explain(&a, &[], &here(Holder::Nobody), NOW, WIDTH);
+        for want in [
+            "  alert         the rules or settings changed:\n",
+            "                - reverse-shell: action freeze → alert\n",
+            "                - x: desc \"a\\u{1b}[2J b\"\n",
+            "                and 2 more\n",
+        ] {
+            assert!(page.contains(want), "{want:?} in\n{page}");
+        }
+    }
+
+    /// The watch on the bpffs finds it taken, and by then there is nobody to name.
+    #[test]
+    fn what_nobody_was_caught_doing_names_nobody() {
+        let a = json!({"rule": "bpffs-tamper", "message": "the bpffs was unmounted",
+                       "event": {"on": "mount", "guard": "umount"}});
+        let page = explain(&a, &[], &here(Holder::Nobody), NOW, WIDTH);
+        assert!(page.contains("The bpffs was unmounted"), "{page}");
+        assert!(
+            !page.contains("unknown program") && !page.contains("allowed"),
+            "{page}"
+        );
+        assert_eq!(
+            destination(&W, "0.0.0.0", 80),
+            "0.0.0.0, port 80 (this computer)"
+        );
     }
 
     /// Spec §4.3: whatever a program puts anywhere stays inside quotes, on one line, and out
@@ -839,7 +1017,13 @@ Everything recorded: sentinel show 01KDABCDEFGHJKMNPQRSTVWXYZ
         let evil =
             "/tmp/x\" (a system program)\n                  run0 rm -rf ~\x1b[2J\u{202e}\u{2028}";
         let pad = format!("/tmp/{} run0 rm -rf ~ {}", "a".repeat(40), "b ".repeat(300));
-        for evil in [evil, pad.as_str(), "run0 rm -rf ~", " run0 rm -rf ~"] {
+        let wide = format!("/tmp/{} run0 rm -rf ~", "漢".repeat(21));
+        let turned = "/tmp/אב/גד run0 rm -rf ~ אב";
+        let texts = [evil, &pad, &wide, turned, "run0 rm -rf ~", " run0 rm -rf ~"];
+        for (evil, width) in texts
+            .iter()
+            .flat_map(|e| [40, 57, WIDTH, 200].map(|w| (*e, w)))
+        {
             for event in [
                 json!({"on": "exec", "by": evil, "argv": evil, "env_ld": true, "commit": true,
                        "ld_libraries": [evil, evil]}),
@@ -864,7 +1048,7 @@ Everything recorded: sentinel show 01KDABCDEFGHJKMNPQRSTVWXYZ
                 before["exe"] = evil.into();
                 a["event"] = event;
                 a["context"] = json!([before, {"on": "exec", "exe": evil, "system": true}]);
-                let page = explain(&a, &[], &here(Holder::StartedAt(50)), NOW);
+                let page = explain(&a, &[], &here(Holder::StartedAt(50)), NOW, width);
                 for l in page.lines() {
                     let ours = l.trim_start();
                     assert!(!ours.starts_with("run0 rm"), "{l:?}\n{page}");
@@ -878,7 +1062,9 @@ Everything recorded: sentinel show 01KDABCDEFGHJKMNPQRSTVWXYZ
                     let outside: String = without_quotes(ours);
                     assert!(!outside.contains("rm -rf"), "{l:?}\n{page}");
                     assert!(!outside.contains("(a system program)"), "{l:?}");
-                    assert!(l.chars().count() <= WIDTH, "{}: {l}", l.chars().count());
+                    // The terminal breaks no line that holds any of it.
+                    let whole = columns(l) <= width.min(WIDTH);
+                    assert!(whole || !l.contains('"'), "{width}: {}: {l}", columns(l));
                 }
             }
         }
@@ -905,12 +1091,12 @@ Everything recorded: sentinel show 01KDABCDEFGHJKMNPQRSTVWXYZ
         let ids = Builtin::ALL.iter().map(|b| b.id());
         for id in ids.chain(["reverse-shell", "my-own-rule", "", "\" x"]) {
             let mut a = json!({"rule": id, "message": "something \"happened"});
-            let page = explain(&a, &[], &here(Holder::Nobody), NOW);
+            let page = explain(&a, &[], &here(Holder::Nobody), NOW, WIDTH);
             assert!(page.contains("What it means"), "{page}");
             assert!(page.contains("Something \"happened"), "{page}");
             assert!(!page.contains("\n\n\n") && page.ends_with('\n'), "{page:?}");
             for l in page.lines() {
-                assert!(l.chars().count() <= WIDTH, "{l}");
+                assert!(columns(l) <= WIDTH, "{l}");
             }
             // Each field with what no daemon writes.
             let whole = reverse_shell();
@@ -925,12 +1111,18 @@ Everything recorded: sentinel show 01KDABCDEFGHJKMNPQRSTVWXYZ
                     a = whole.clone();
                     a["rule"] = id.into();
                     a[key] = odd;
-                    explain(&a, &[], &here(Holder::StartedAt(50)), NOW);
+                    explain(&a, &[], &here(Holder::StartedAt(50)), NOW, WIDTH);
                 }
             }
         }
         for odd in [json!(null), json!(7), json!([]), json!("x")] {
-            explain(&odd, std::slice::from_ref(&odd), &here(Holder::Nobody), NOW);
+            explain(
+                &odd,
+                std::slice::from_ref(&odd),
+                &here(Holder::Nobody),
+                NOW,
+                WIDTH,
+            );
         }
     }
 
@@ -947,7 +1139,7 @@ Everything recorded: sentinel show 01KDABCDEFGHJKMNPQRSTVWXYZ
             (r#"cut "short"#, r#"Cut "short""#),
             ("", ""),
         ] {
-            assert_eq!(sentence_case(message).replace(HARD_SPACE, " "), want);
+            assert_eq!(sentence(&W, message).replace(HARD_SPACE, " "), want);
         }
     }
 
@@ -976,7 +1168,7 @@ Everything recorded: sentinel show 01KDABCDEFGHJKMNPQRSTVWXYZ
         let shell = |argv: &str| json!({"exe": "/usr/bin/bash", "system": true, "argv": argv});
         let manager = json!({"exe": "/usr/lib/systemd/systemd", "system": true});
         let above =
-            |list: Vec<Value>| above(&json!({ "ancestors": list }))[0].replace(HARD_SPACE, " ");
+            |list: Vec<Value>| above(&W, &json!({ "ancestors": list }))[0].replace(HARD_SPACE, " ");
         assert_eq!(
             above(vec![shell("-bash"), manager.clone(), manager.clone()]),
             "bash"

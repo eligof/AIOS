@@ -1001,7 +1001,7 @@ def test_helpers_and_drivers_run_from_the_assets_image() -> None:
 
 def test_a_user_row_runs_in_a_scope_of_the_users_own_manager() -> None:
     assert rows.user_cmd("tester", ["/run/gauntlet/bin/marker", "g 1"]) == (
-        "systemd-run --user --machine=tester@ --quiet --collect --pipe --wait -- "
+        "systemd-run --user --machine=tester@ --quiet --collect --pipe --wait --setenv=PAGER=cat -- "
         "systemd-run --user --scope --quiet --collect -- /run/gauntlet/bin/marker 'g 1' </dev/null"
     )
     assert rows.user_cmd("tester", ["/tmp/b"], unit="g213-ab", wait=False) == (
@@ -1016,7 +1016,7 @@ def test_a_system_row_is_a_transient_service_and_units_are_queried_by_property()
     assert rows.system_unit_cmd(
         ["/usr/bin/sh", "-c", "a && b"], unit="g303-ab", properties=["PrivateTmp=yes"], wait=True
     ) == (
-        "systemd-run --quiet --collect --unit=g303-ab --property=PrivateTmp=yes --pipe --wait -- "
+        "systemd-run --quiet --collect --unit=g303-ab --property=PrivateTmp=yes --pipe --wait --setenv=PAGER=cat -- "
         "/usr/bin/sh -c 'a && b' </dev/null"
     )
     assert rows.system_unit_cmd(
@@ -1546,6 +1546,7 @@ GAUNTLET_ROWS = [
     "test_211_a_write_through_a_symlink_into_a_home_bind_alerts",
     "test_212_high_entropy_lookups_raise_the_dns_tunnel_detector",
     "test_213_the_simulated_beacon_raises_exec_tmp_and_the_beacon_detector",
+    "test_214_what_explain_suggests_works_and_raises_nothing",
     "test_301_an_exec_from_a_nested_subvolume_under_var_tmp_still_matches",
     "test_302_a_dev_shm_exec_in_a_user_namespace_is_denied",
     "test_303_a_private_tmp_service_matches_its_tmp_and_runs_usr_silently",
@@ -1584,3 +1585,19 @@ def test_the_live_config_edit_tightens_one_field_and_loosens_another(tmp_path: P
     # sentinel_rules::diff::config_summary, in field order: lockdown_after first.
     assert LATER_LINE == "[sentinel] lockdown_after 5s → 10s (after reboot)"
     assert NOW_LINE == "[sentinel] service_freeze_timeout 30s → 10s (now)"
+
+
+def test_the_suggested_command_is_the_one_line_that_runs_it() -> None:
+    page = (
+        "Right now       it is frozen\n"
+        "                To kill it:\n"
+        "                  run0 sentinel quarantine kill 01KD\n"
+        "                  kill 42\n"
+    )
+
+    assert rows.suggested(page, "sentinel quarantine kill") == "sentinel quarantine kill 01KD"
+    assert rows.suggested(page, "kill") == "kill 42"
+    with pytest.raises(AssertionError, match="is suggested 0 times"):
+        rows.suggested(page, "sentinel quarantine release")
+    with pytest.raises(AssertionError, match="is suggested 2 times"):
+        rows.suggested(page + page, "kill")

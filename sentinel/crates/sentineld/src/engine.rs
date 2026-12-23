@@ -10,6 +10,7 @@ use sentinel_common::rule::KRule;
 use sentinel_common::wire::KVerdict;
 use sentinel_detect::beacon::{Beacon, BeaconConfig, BeaconReason};
 use sentinel_detect::dns_tunnel::{DnsReason, DnsTunnel, DnsTunnelConfig};
+use sentinel_rules::builtin::Builtin;
 use sentinel_rules::matcher::{compile_all, UserRule};
 use sentinel_rules::model::Rule;
 use sentinel_rules::validate::parse_duration_ms;
@@ -371,7 +372,7 @@ impl RuleSet {
 /// a restart), a generation older than the ones kept, or a position its
 /// rules lack. The hit is still reported -- a kernel denial is never dropped
 /// for want of a name.
-pub const PREVIOUS_GENERATION: &str = "previous-generation";
+pub const PREVIOUS_GENERATION: &str = Builtin::PreviousGeneration.id();
 
 /// At most this many generations of kernel rules are kept to name hits by.
 /// Events can sit in the ring across many quick swaps -- the drain shares the
@@ -564,7 +565,7 @@ impl StormBrake {
 /// A detector hit, shaped like a rule hit so the daemon handles both the same way.
 #[derive(Debug, Clone)]
 pub struct DetectorHit {
-    pub rule_id: &'static str,
+    pub rule: Builtin,
     pub severity: String,
     pub action: Action,
     pub event: serde_json::Value,
@@ -672,7 +673,7 @@ impl Detectors {
         });
         merge_json(&mut event, &detail);
         Some(DetectorHit {
-            rule_id: "beacon",
+            rule: Builtin::Beacon,
             severity,
             action,
             event,
@@ -704,7 +705,7 @@ impl Detectors {
         });
         merge_json(&mut event, &reason);
         Some(DetectorHit {
-            rule_id: "dns-tunnel",
+            rule: Builtin::DnsTunnel,
             severity,
             action,
             // Host-level: the alert names the domain, not a process (§5.4).
@@ -1468,7 +1469,7 @@ window = { count = 3, within = "60s", by = "uid" }
             fired = fired.or(d.on_connect("/usr/bin/implant", "10.0.2.2", 443, i * 5_000));
         }
         let hit = fired.expect("a perfectly periodic connect is a beacon");
-        assert_eq!(hit.rule_id, "beacon");
+        assert_eq!(hit.rule, Builtin::Beacon);
         assert_eq!(hit.severity, "high");
         assert_eq!(hit.action, Action::Alert);
         assert_eq!(hit.event["dest"], "10.0.2.2");
@@ -1511,7 +1512,7 @@ window = { count = 3, within = "60s", by = "uid" }
         let hit = d
             .on_dns("a7f3k9x2m4q8w1e5r6t0y.example.com", 0)
             .expect("a high-entropy label is a tunnel");
-        assert_eq!(hit.rule_id, "dns-tunnel");
+        assert_eq!(hit.rule, Builtin::DnsTunnel);
         assert_eq!(hit.event["domain"], "example.com");
     }
 

@@ -65,6 +65,16 @@ fn summary_raw(a: &Alert) -> String {
     }
 }
 
+/// What a terminal shows of an alert: its summary, and where the rest is
+/// (spec 2026-12-23 §4.7). An id is the daemon's own, never a program's.
+pub fn terminal_lines(a: &Alert) -> String {
+    format!(
+        "{}\r\nsentinel: what this means and what to do: sentinel explain {}",
+        summary(a),
+        a.id
+    )
+}
+
 /// Where alerts are reported, besides the store.
 pub trait Sink: Send {
     fn emit(&mut self, a: &Alert);
@@ -140,7 +150,7 @@ impl Sink for SystemSink {
             let _ = s.send(&payload);
         }
         if broadcasts(&a.severity) {
-            let line = format!("\r\n{msg}\r\n");
+            let line = format!("\r\n{}\r\n", terminal_lines(a));
             for t in Self::ttys() {
                 if let Ok(mut f) = open_tty(&t) {
                     let _ = f.write_all(line.as_bytes());
@@ -184,9 +194,9 @@ pub struct FakeSink {
 impl Sink for FakeSink {
     fn emit(&mut self, a: &Alert) {
         let msg = summary(a);
-        self.journal.push(msg.clone());
+        self.journal.push(msg);
         if broadcasts(&a.severity) {
-            self.tty.push(msg);
+            self.tty.push(terminal_lines(a));
         }
     }
 }
@@ -282,6 +292,10 @@ mod tests {
             s.tty[0]
         );
         assert!(s.tty[0].contains("frozen"));
+        assert!(
+            s.tty[0].ends_with("\r\nsentinel: what this means and what to do: sentinel explain A1")
+        );
+        assert!(!s.journal[0].contains("explain"), "one line there");
     }
 
     #[test]

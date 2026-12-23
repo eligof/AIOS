@@ -813,7 +813,14 @@ mod tests {
             .arg("30")
             .spawn()
             .expect("sleep starts");
-        // `spawn` returns once the exec has happened.
+        // The kernel lets `spawn` return a moment before it puts the new image
+        // in place, and /proc shows this test's until then.
+        let begun = std::time::Instant::now();
+        while exe_name(child.id()).as_deref() != sleep.to_str()
+            && begun.elapsed() < std::time::Duration::from_secs(10)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         let system = RealProc.runs_usr(child.id());
         let _ = child.kill();
         let _ = child.wait();

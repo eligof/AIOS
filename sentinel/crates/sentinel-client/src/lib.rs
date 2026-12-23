@@ -115,6 +115,12 @@ pub struct Client {
     pending: Vec<u8>,
 }
 
+impl std::os::fd::AsFd for Client {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.sock.as_fd()
+    }
+}
+
 impl Client {
     pub fn connect(path: &str) -> Result<Client> {
         let sock = UnixStream::connect(path)

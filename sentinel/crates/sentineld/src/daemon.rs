@@ -2,6 +2,7 @@
 
 use sentinel_common::event::{Action, EventKind};
 use sentinel_common::wire::{GuardReason, KVerdict, RawEvent};
+use sentinel_rules::builtin::Builtin;
 use sentinel_rules::config::SentinelConfig;
 
 use crate::action::{self, Registry};
@@ -266,13 +267,18 @@ impl Daemon {
                 .list()
                 .iter()
                 .map(|q| {
-                    serde_json::json!({
+                    let mut v = serde_json::json!({
                         "id": q.alert_id,
                         "cgroup": q.cgroup,
                         "rootPid": q.root_pid,
                         "pids": q.pids,
                         "killed": q.killed,
-                    })
+                    });
+                    // When it is killed unless released first (S5 §2.3).
+                    if let Some(at) = q.deadline_ns {
+                        v["deadlineNs"] = at.into();
+                    }
+                    v
                 })
                 .collect(),
         }
@@ -372,7 +378,7 @@ impl Daemon {
         if !changes.is_empty() {
             let commit = commit.filter(|c| !c.is_empty());
             let now = self.last_wall_ms;
-            let mut a = self.blank_alert("config-changed", "critical", "alerted");
+            let mut a = self.blank_alert(Builtin::ConfigChanged, "critical", "alerted");
             a.ts = Self::format_ts(now);
             a.message = match commit {
                 Some(c) => {
@@ -395,7 +401,7 @@ impl Daemon {
     /// (spec §5.4), and its action can only be alert — freezing a host-level
     /// detection has no process to freeze.
     pub fn raise_dns(&mut self, hit: crate::engine::DetectorHit, now_ms: u64) {
-        let mut a = self.blank_alert(hit.rule_id, &hit.severity, "alerted");
+        let mut a = self.blank_alert(hit.rule, &hit.severity, "alerted");
         a.ts = Self::format_ts(now_ms);
         a.event = hit.event;
         self.raise(a);
@@ -523,7 +529,7 @@ impl Daemon {
         }
         if let Some(was) = recovered {
             // Spec §12 asks for an alert once the store works again.
-            let mut note = self.blank_alert("store-recovered", "critical", "alerted");
+            let mut note = self.blank_alert(Builtin::StoreRecovered, "critical", "alerted");
             note.ts = a.ts.clone();
             note.message = format!("the alert store is writable again (was: {was})");
             let _ = self.store.append(note);
@@ -622,7 +628,7 @@ impl Daemon {
                     ),
                 ),
             };
-            let mut a = self.blank_alert("quarantine-expired", severity, outcome);
+            let mut a = self.blank_alert(Builtin::QuarantineExpired, severity, outcome);
             a.ts = Self::format_ts(k.wall_ms());
             a.action = "kill".to_string();
             a.message = message;
@@ -649,8 +655,12 @@ impl Daemon {
         pids: &[(u32, String)],
         wall_ms: u64,
     ) {
-        let list: Vec<String> = pids.iter().map(|(p, to)| format!("{p} in {to}")).collect();
-        let mut a = self.blank_alert("quarantine-release-race", "critical", "released");
+        // A user names the cgroups below their own as they like: in quotes.
+        let list: Vec<String> = pids
+            .iter()
+            .map(|(p, to)| format!("{p} in {to:?}"))
+            .collect();
+        let mut a = self.blank_alert(Builtin::QuarantineReleaseRace, "critical", "released");
         a.ts = Self::format_ts(wall_ms);
         a.action = "release".to_string();
         a.message = format!(
@@ -749,7 +759,7 @@ impl Daemon {
                 }
             );
             if orphan {
-                let mut a = self.blank_alert("quarantine-orphan", "critical", "frozen");
+                let mut a = self.blank_alert(Builtin::QuarantineOrphan, "critical", "frozen");
                 a.ts = Self::format_ts(k.wall_ms());
                 a.message = format!(
                     "quarantine cgroup {} had no record: adopted; it cannot be released (where \
@@ -845,7 +855,7 @@ impl Daemon {
     fn live_config_failed(&mut self, generation: &str, e: &str) {
         // What was applied before the failure must survive a restart too.
         self.save_snapshot(None, None);
-        let mut a = self.blank_alert("live-config-failed", "critical", "failed");
+        let mut a = self.blank_alert(Builtin::LiveConfigFailed, "critical", "failed");
         a.ts = Self::format_ts(self.last_wall_ms);
         a.message = format!(
             "{generation}: a stricter [sentinel] setting could not be put in force ({e}); \
@@ -887,7 +897,7 @@ impl Daemon {
     /// §2.4 (A)): they are ignored until a reboot -- a unit drop-in plus a
     /// crash cannot lower the protection.
     pub fn raise_restart_ignored(&mut self, fields: &[&str], now_ms: u64) {
-        let mut a = self.blank_alert("restart-config-ignored", "critical", "alerted");
+        let mut a = self.blank_alert(Builtin::RestartConfigIgnored, "critical", "alerted");
         a.ts = Self::format_ts(now_ms);
         a.message = format!(
             "this restart was told other settings than the first start of this boot ({}); \
@@ -901,7 +911,7 @@ impl Daemon {
     /// A restart found no usable snapshot (S5 §2.4 (A)): it runs from its
     /// own settings, CONFIG kept no looser than the pinned kernel side.
     pub fn raise_snapshot_missing(&mut self, why: &str, now_ms: u64) {
-        let mut a = self.blank_alert("restart-snapshot-missing", "critical", "alerted");
+        let mut a = self.blank_alert(Builtin::RestartSnapshotMissing, "critical", "alerted");
         a.ts = Self::format_ts(now_ms);
         a.message = format!(
             "this restart found no usable snapshot of the boot's first start ({why}): it runs \
@@ -913,12 +923,12 @@ impl Daemon {
 
     /// An alert that is not a rule hit: a lockdown report, a brake, an
     /// overflow, a configuration change.
-    pub fn blank_alert(&self, rule: &str, severity: &str, outcome: &str) -> Alert {
+    pub fn blank_alert(&self, rule: Builtin, severity: &str, outcome: &str) -> Alert {
         Alert {
             id: ulid::Ulid::generate().to_string(),
             ts: String::new(),
             boot: self.boot.clone(),
-            rule: rule.to_string(),
+            rule: rule.id().to_string(),
             severity: severity.to_string(),
             action: "alert".to_string(),
             mode: "enforce".to_string(),
@@ -942,8 +952,8 @@ impl Daemon {
     ) {
         let outcome = if refused { "denied" } else { "alerted" };
         let (rule, severity) = match reason {
-            GuardReason::BpfProbe => ("bpf-probe-refused", "low"),
-            _ => ("self-guard", "critical"),
+            GuardReason::BpfProbe => (Builtin::BpfProbeRefused, "low"),
+            _ => (Builtin::SelfGuard, "critical"),
         };
         let mut a = self.blank_alert(rule, severity, outcome);
         a.ts = Self::format_ts(now_ms);
@@ -971,7 +981,7 @@ impl Daemon {
         if off.is_empty() {
             return;
         }
-        let mut a = self.blank_alert("unguarded-start", "critical", "alerted");
+        let mut a = self.blank_alert(Builtin::UnguardedStart, "critical", "alerted");
         a.ts = Self::format_ts(now_ms);
         a.message = format!("sentineld started with {}", off.join(" and "));
         a.event = serde_json::json!({
@@ -984,7 +994,7 @@ impl Daemon {
 
     /// The previous instance of this boot died without a clean exit (S5 §2.2).
     pub fn raise_unclean_restart(&mut self, since_beat_ms: u64, now_ms: u64) {
-        let mut a = self.blank_alert("unclean-restart", "critical", "alerted");
+        let mut a = self.blank_alert(Builtin::UncleanRestart, "critical", "alerted");
         a.ts = Self::format_ts(now_ms);
         a.message = format!(
             "the previous sentineld of this boot stopped without a clean exit; its last \
@@ -1015,7 +1025,7 @@ impl Daemon {
     /// The pins' mount watch found Sentinel's bpffs taken, or the mounts it
     /// hangs on changed (S5 §1.2): critical, as every self-guard event.
     pub fn raise_bpffs(&mut self, what: &str, now_ms: u64) {
-        let mut a = self.blank_alert("bpffs-tamper", "critical", "alerted");
+        let mut a = self.blank_alert(Builtin::BpffsTamper, "critical", "alerted");
         a.ts = Self::format_ts(now_ms);
         a.message = what.to_string();
         a.event = serde_json::json!({ "on": "mount", "guard": "umount" });
@@ -1117,7 +1127,7 @@ impl Daemon {
 
     /// The critical `exe-on-not-root` (S5 §3.1).
     pub fn raise_exe_on_not_root(&mut self, path: &str, rules: &[String], now_ms: u64) {
-        let mut a = self.blank_alert("exe-on-not-root", "critical", "alerted");
+        let mut a = self.blank_alert(Builtin::ExeOnNotRoot, "critical", "alerted");
         a.ts = Self::format_ts(now_ms);
         a.message = format!(
             "exe_on path {path} is not the root of a filesystem (a mount of one, or a btrfs \
@@ -1134,7 +1144,7 @@ impl Daemon {
     /// again. Low, not medium: every clean shutdown unmounts `/tmp` before
     /// the daemon stops, and an alert on every reboot is fatigue.
     pub fn raise_exe_on_root_gone(&mut self, path: &str, rules: &[String], now_ms: u64) {
-        let mut a = self.blank_alert("exe-on-root-gone", "low", "alerted");
+        let mut a = self.blank_alert(Builtin::ExeOnRootGone, "low", "alerted");
         a.ts = Self::format_ts(now_ms);
         a.message = format!(
             "exe_on path {path} is no longer the root of a filesystem (it was unmounted, or its \
@@ -1147,7 +1157,7 @@ impl Daemon {
     /// The critical `usr-identity` (S5 §3.1): the lockdown keeps comparing
     /// mount ids, which a namespace copy renews.
     pub fn raise_usr_identity(&mut self, why: &str, now_ms: u64) {
-        let mut a = self.blank_alert("usr-identity", "critical", "alerted");
+        let mut a = self.blank_alert(Builtin::UsrIdentity, "critical", "alerted");
         a.ts = Self::format_ts(now_ms);
         a.message = format!(
             "the lockdown cannot trust /usr's filesystem identity ({why}); it allows exec only \
@@ -1165,7 +1175,7 @@ impl Daemon {
         if ids.is_empty() {
             return;
         }
-        let mut a = self.blank_alert("guard-decoy", "medium", "alerted");
+        let mut a = self.blank_alert(Builtin::GuardDecoy, "medium", "alerted");
         a.ts = Self::format_ts(now_ms);
         let list = ids
             .iter()
@@ -1218,7 +1228,7 @@ impl Daemon {
     }
 
     fn raise_overflow(&mut self, ring: &str, what: &str, lost: u64, total: u64, now_ms: u64) {
-        let mut a = self.blank_alert("sensor-overflow", "high", "alerted");
+        let mut a = self.blank_alert(Builtin::SensorOverflow, "high", "alerted");
         a.ts = Self::format_ts(now_ms);
         a.message = format!("{lost} {what} dropped by a full ring buffer");
         a.event = serde_json::json!({
@@ -1551,7 +1561,7 @@ impl Daemon {
     ) -> (Outcome, String, Option<action::Quarantine>) {
         if self.brake.trip(now_ms) {
             if self.brake.just_engaged() {
-                let mut a = self.blank_alert("storm-brake", "critical", "alerted");
+                let mut a = self.blank_alert(Builtin::StormBrake, "critical", "alerted");
                 a.ts = Self::format_ts(now_ms);
                 a.message = format!(
                     "storm brake engaged: more than {} automatic actions in a minute",
@@ -1672,7 +1682,7 @@ impl Daemon {
             }
         }
 
-        let mut a = self.blank_alert(hit.rule_id, &hit.severity, outcome.as_str());
+        let mut a = self.blank_alert(hit.rule, &hit.severity, outcome.as_str());
         a.ts = Self::format_ts(now_ms);
         a.action = Self::action_name(hit.action).to_string();
         a.message = message;
@@ -1799,7 +1809,7 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
         let (mut d, _k) = daemon(tmp.path());
         let hub = d.watch.clone();
         let sub = hub.subscribe(false).unwrap();
-        let a = d.blank_alert("store-recovered", "critical", "alerted");
+        let a = d.blank_alert(Builtin::StoreRecovered, "critical", "alerted");
         let id = d.raise(a);
         assert_eq!(sub.rx.try_recv().expect("the subscriber got it").id, id);
     }
@@ -1951,7 +1961,7 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
         let a = reverse_shell(&mut d, &mut k);
         assert_eq!(a.desc, "a shell on a socket");
         assert_eq!(a.boot, "0c5bf5a4-boot");
-        let own = d.blank_alert("lockdown-gap", "critical", "alerted");
+        let own = d.blank_alert(Builtin::LockdownGap, "critical", "alerted");
         assert_eq!(
             (own.boot.as_str(), own.desc.as_str()),
             ("0c5bf5a4-boot", "")
@@ -3850,6 +3860,32 @@ match = { dest = ["10.0.2.99/32"], port = [9] }
             let out = String::from_utf8_lossy(&out);
             assert!(out.contains(&want), "{method}: {out}");
         }
+    }
+
+    #[test]
+    fn the_quarantine_list_says_when_a_service_is_killed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        let mut q = action::Quarantine {
+            alert_id: "A1".to_string(),
+            cgroup: String::new(),
+            cgroup_id: 1,
+            pids: vec![200],
+            original: Default::default(),
+            root_pid: 200,
+            killed: false,
+            frozen_at_ns: 1,
+            deadline_ns: None,
+        };
+        let listed = |d: &Daemon| {
+            let source = d.read_source(crate::varlink::StoreRead::Nothing);
+            source.quarantines[0].get("deadlineNs").cloned()
+        };
+        d.quarantines.insert(q.clone());
+        assert_eq!(listed(&d), None);
+        q.deadline_ns = Some(30_000_000_000);
+        d.quarantines.insert(q);
+        assert_eq!(listed(&d), Some(30_000_000_000u64.into()));
     }
 
     #[test]

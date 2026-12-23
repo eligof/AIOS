@@ -1,7 +1,11 @@
-//! The `sentinel` CLI: status, alerts, watch, quarantine, rules, verify
-//! (spec §10.2).
+//! The `sentinel` CLI: status, alerts, explain, watch, quarantine, rules,
+//! verify (spec §10.2).
 
 mod client;
+mod explain;
+mod guide;
+mod state;
+mod words;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -36,6 +40,9 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// What happened, what it means and what to do: one alert in words, the
+    /// newest without an id.
+    Explain { id: Option<String> },
     /// One alert in full.
     Show { id: String },
     /// Stream alerts as they are raised.
@@ -113,11 +120,7 @@ fn main() -> Result<()> {
         } => {
             let mut params = serde_json::Map::new();
             if let Some(s) = since {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0);
-                match since_to_ts(&s, now) {
+                match since_to_ts(&s, now_ms()) {
                     Some(ts) => {
                         params.insert("since".to_string(), ts.into());
                     }
@@ -145,6 +148,33 @@ fn main() -> Result<()> {
                     println!("{}", alert_line(a));
                 }
             }
+        }
+        Cmd::Explain { id } => {
+            let alert = match id {
+                Some(id) => c
+                    .call("GetAlert", serde_json::json!({ "id": id }))?
+                    .get("alert")
+                    .cloned(),
+                None => c
+                    .call("ListAlerts", serde_json::json!({ "limit": 1 }))?
+                    .get("alerts")
+                    .and_then(|a| a.as_array()?.last().cloned()),
+            };
+            let Some(alert) = alert else {
+                println!("no alerts");
+                return Ok(());
+            };
+            let q = c.call("ListQuarantine", serde_json::json!({}))?;
+            let quarantines = q
+                .get("quarantines")
+                .and_then(|q| q.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let here = state::ThisMachine {
+                same_pids: c.same_pids(),
+            };
+            let page = explain::explain(&alert, &quarantines, &here, now_ms(), width());
+            print!("{page}");
         }
         Cmd::Show { id } => {
             let p = c.call("GetAlert", serde_json::json!({ "id": id }))?;
@@ -251,6 +281,26 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The columns of the terminal on stdout; a page's own when it is none.
+fn width() -> usize {
+    // SAFETY: plain data; all-zero is a valid value.
+    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+    // SAFETY: `size` is a valid out-pointer for this request.
+    let r = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) };
+    match size.ws_col {
+        columns if r == 0 && columns > 0 => columns.into(),
+        _ => explain::WIDTH,
+    }
+}
+
+/// The wall clock, in ms since the epoch.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// One `Status` field as plain text. `Value`'s own `Display` is JSON, so it

@@ -202,29 +202,41 @@ before it still reports records written after it.
 
 ```
 reverse-shell · high · frozen
-3 minutes ago (2026-12-23 14:02:11 UTC)
+3 min ago (2026-12-23 14:02:11 UTC)
 Shell or interpreter with stdio on a socket
 
-  2.1 s before   zsh started "/home/user/Downloads/x"
-  0.9 s before   "/home/user/Downloads/x" connected to 203.0.113.7, port 4444 (internet)
-  alert          "/home/user/Downloads/x" started bash: "bash -i"
-                 its input and output are a network connection
+  2.1 s before  zsh started "/home/user/Downloads/x"
+  0.9 s before  "/home/user/Downloads/x" tried to reach 203.0.113.7, port 4444
+                (internet)
+  alert         "/home/user/Downloads/x" started bash: "bash -i"
+                its input and output are a network connection
 
-Started from   konsole, zsh, "/home/user/Downloads/x"
-Right now      frozen: it can't run or use the network until you decide
+Started from    konsole, then zsh
+Right now       it is frozen: it can't run or use the network until you decide
 
-What it means  Whoever is on the other end of the connection can type commands as you.
-Check          …
-Harmless if    …
-To confirm     …
-What to do     …
-                 run0 sentinel quarantine kill 01KD…
+What it means   A shell takes its commands from a network connection. Whoever is
+                at the other end can do everything you can.
+Check           Do you know the program that started the shell, and the address
+                it tried to reach?
+Harmless if     you set up a script of your own to answer a network port.
+  to confirm    you know the command line above, and systemd or a tool you
+                started handed it the connection.
+What to do      If you don't know it, kill it. Then assume that everything you
+                can read was read: change your passwords, from another device.
+                To kill it:
+                  run0 sentinel quarantine kill 01KDABCDEFGHJKMNPQRSTVWXYZ
+                To let it go on, if you know it:
+                  run0 sentinel quarantine release 01KDABCDEFGHJKMNPQRSTVWXYZ
 
-Everything recorded: sentinel show 01KD…
+Everything recorded: sentinel show 01KDABCDEFGHJKMNPQRSTVWXYZ
 ```
 
-Sections with nothing to say are left out. Lines wrap at 80 columns. An alert that names no
+Sections with nothing to say are left out. The program's command line has a row of its own,
+unless its start is the alert. Lines wrap at 80 columns, or at the terminal's width down to 40. An alert that names no
 process (a DNS tunnel, a configuration change) shows its message and its guide.
+
+The kernel reports a connection when it is attempted, so the page says "tried to reach", never
+"connected".
 
 The sentence for the alert itself comes from the event's kind and facts, not from the rule's
 name, so custom rules get one too.
@@ -237,10 +249,17 @@ A path, an argument, a module or unit name and a domain are any user's choice. S
   path in double quotes. A download named `systemd` is `"/home/user/Downloads/systemd"`, never
   `systemd`. An image without a file is "a program that exists only in memory".
 - **Quotes.** Other such text is always inside double quotes, with `"` and `\` escaped inside
-  them, so it cannot end its quotes and continue as Sentinel's own words.
-- **Control characters** are escaped, as everywhere in the CLI (`terminal_safe`).
-- **Length.** Over 160 characters, the middle is cut and the cut is counted. `sentinel show` has
-  the whole.
+  them, so it cannot end its quotes and continue as Sentinel's own words. What a message of the
+  daemon quotes is treated the same way.
+- **Characters.** A list says what is shown: printable ASCII, and the letters and digits of Latin,
+  Greek, Cyrillic, Hebrew, Arabic, Japanese, Chinese and Korean. Everything else is escaped:
+  control characters, bidirectional controls, invisible letters and spaces, marks that change
+  their neighbour, look-alike quotes. A text with letters written from right to left is isolated,
+  so that it cannot turn what stands next to it.
+- **Lines.** A quoted text is never broken across lines, and is short enough to fit one. A path
+  with spaces could otherwise have its words start a line, where Sentinel's commands stand. Over
+  58 columns (fewer in a narrower terminal) its middle is left out, and the page says how much.
+  Widths are counted in columns, where many letters take two. `sentinel show` has the whole.
 - **Commands** never contain such text (§4.5).
 
 ### 4.4 Right now
@@ -249,13 +268,15 @@ A path, an argument, a module or unit name and a domain are any user's choice. S
 |---|---|
 | the start was refused | blocked: it never ran |
 | in quarantine | frozen: it can't run or use the network until you decide |
+| in quarantine, a service's | frozen, and killed in N s unless released (core §6) |
 | in quarantine, killed | killed |
 | same boot, and a live process has the number and the start | still running, with its number |
 | same boot, and none has | no longer running |
 | another boot | ended: the computer has restarted since |
-| no start recorded | not known |
+| no start recorded, no `/proc`, or a container's process numbers | not known |
 
-A zombie counts as ended.
+A zombie counts as ended. A detector that ran out of room names the program that came last. Nothing
+is known against that one, so the page says nothing about it.
 
 ### 4.5 Commands
 
@@ -264,7 +285,7 @@ A suggested command is a fixed text, or one of these with a value from an allowl
 | Command | Value | When |
 |---|---|---|
 | `run0 sentinel quarantine kill ID`, `… release ID` | an alert id: 26 letters and digits | in quarantine |
-| `kill PID`, or `run0 kill PID` for another user's | a number | still running (§4.4), not a system program running as root, and not the user's service manager |
+| `kill -9 PID`, or `run0 kill -9 PID` for another user's | a number | still running (§4.4), not a system program running as root, and not the user's service manager |
 | `sentinel show ID` | an alert id | always |
 
 Stopping one of the system's own root programs is never suggested. The guide names what to look
@@ -276,14 +297,21 @@ million numbers before it repeats one.
 
 ### 4.6 Guides
 
-Each of the 40 alert types (15 rules of the default pack, 25 built in) has a guide: two or three
-short parts, and up to two harmless causes.
+Each of the 40 alert types (15 rules of the default pack, 25 built in) has a guide: three short
+parts, up to two harmless causes, and fixed commands that show more.
 
 - **What it means**: the worst realistic reading, in one or two sentences.
 - **Check**: what separates an attack from a false alarm, using what the output shows.
 - **Harmless if** and **To confirm**: an everyday cause, and how to tell that it is the one
-  here. It is included only if a VM test raises this alert in that way with the real daemon. The
-  guide names the test, and a unit test fails if that test does not exist.
+  here. It is included only if a VM test raises this alert in that way with the real program and
+  the real daemon. The guide names the test, and a unit test fails if that test does not exist.
+  Most alerts have no harmless cause yet: nobody has seen one. Steam's overlay does raise
+  `ld-preload`, but its library lies where any program of the user can write. Nothing on the page
+  could tell it from a planted one, so the guide does not offer it as harmless.
+
+  The first run already corrected a guide. `bpftool feature probe` raises 74 critical
+  `self-guard` alerts, each of which the guide would have called a takeover. A refused kernel
+  program now has a guide of its own.
 - **What to do**: when it is not harmless.
 
 Completeness is checked at build time. The built-in alerts become an enum that the daemon raises
@@ -332,5 +360,9 @@ The journal message is unchanged.
 ## 8. Follow-ups
 
 1. The general agent answers questions about an alert from the same data (vision, sub-project 4).
-2. Alerts of one process family shown as one incident.
+2. Alerts of one process family shown as one incident. Everyday programs showed how much it is
+   needed (§4.6's test): one crashed browser tab raises 12 `high` alerts, each a line on every
+   terminal; one `bpftool feature probe` 74 `critical` ones; one `ss` by a user three `medium`
+   ones. Whether the default rules should let the first and the last pass is a question of its
+   own.
 3. The Cockpit shows `explain`'s sections in its Sentinel feed.

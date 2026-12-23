@@ -57,6 +57,13 @@ def sh(argv: Sequence[str]) -> str:
     return shlex.join(argv)
 
 
+# For a service the harness waits for: its output is the serial console itself, so journalctl or
+# systemctl cat would page there and wait for a key, and the pager would then take the lines the
+# harness types for later rows. The root shell's own PAGER=cat (serial.login_root_shell) does not
+# reach a service, which starts with a fresh environment.
+ON_THE_CONSOLE = ("--pipe", "--wait", "--setenv=PAGER=cat")
+
+
 def user_cmd(user: str, argv: Sequence[str], *, unit: str | None = None, wait: bool = True) -> str:
     """The line that runs argv as `user` in the user's own slice, in a scope (S5 §4.1): a
     transient service of the user's manager (systemd-run --user --machine=USER@) runs
@@ -74,7 +81,7 @@ def user_cmd(user: str, argv: Sequence[str], *, unit: str | None = None, wait: b
         outer.append(f"--unit={unit}")
         inner.append(f"--unit={unit}")
     if wait:
-        outer += ["--pipe", "--wait"]
+        outer += ON_THE_CONSOLE
     return f"{shlex.join([*outer, '--', *inner, '--', *argv])} </dev/null"
 
 
@@ -93,7 +100,7 @@ def system_unit_cmd(
         cmd.append(f"--slice={slice_}")
     cmd += [f"--property={p}" for p in properties]
     if wait:
-        cmd += ["--pipe", "--wait"]
+        cmd += ON_THE_CONSOLE
     return f"{shlex.join([*cmd, '--', *argv])} </dev/null"
 
 
@@ -726,6 +733,15 @@ REFUSALS: tuple[Refusal, ...] = (
 def fill(text: str, values: dict[str, str]) -> str:
     """A refusal's argv word or shell line with its placeholders filled."""
     return text.format_map(values)
+
+
+def suggested(page: str, command: str) -> str:
+    """The one line of a `sentinel explain` page that suggests `command`, without its run0: the
+    harness runs it on root's console."""
+    lines = [line.strip().removeprefix("run0 ") for line in page.splitlines()]
+    hits = [line for line in lines if line.startswith(command)]
+    assert len(hits) == 1, f"{command!r} is suggested {len(hits)} times in:\n{page}"
+    return hits[0]
 
 
 def dump_commands(cursor: Cursor | None) -> list[tuple[str, str]]:

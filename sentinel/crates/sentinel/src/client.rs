@@ -153,6 +153,30 @@ impl Client {
         Ok(Client(c))
     }
 
+    /// Whether the daemon's pids are this program's too. The kernel gives the
+    /// pid of the socket's other end as this side would write it, and 0 when
+    /// it has none here: in a container.
+    pub fn same_pids(&self) -> bool {
+        use std::os::fd::{AsFd, AsRawFd};
+        let mut peer = libc::ucred {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: `peer` and `len` are valid for the option's type.
+        let r = unsafe {
+            libc::getsockopt(
+                self.0.as_fd().as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&raw mut peer).cast(),
+                &mut len,
+            )
+        };
+        r == 0 && peer.pid > 0
+    }
+
     /// One call, one reply.
     pub fn call(
         &mut self,

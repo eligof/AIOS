@@ -1323,7 +1323,7 @@ mod tests {
         let c = commit_of(300, "/usr/bin/bash", ON_USR, &mut src);
         let r = Resolved::from_commit(&c, &t, &src);
         assert_eq!(r.detail["by"], "/home/u/x");
-        assert!(r.detail.get("by_system").is_none(), "{}", r.detail);
+        assert!(r.detail.get("by_system").is_none());
 
         // A process the table never saw: nobody is named.
         let c = commit_of(999, "/usr/bin/bash", ON_USR, &mut src);
@@ -1394,7 +1394,7 @@ mod tests {
         assert_eq!(r.detail["target_exe"], "/usr/bin/zsh");
         assert_eq!(r.detail["target_system"], true);
         let r = Resolved::from_raw(&attach(4000), &t, &src, &HomeBinds::default()).unwrap();
-        assert!(r.detail.get("target_exe").is_none(), "{}", r.detail);
+        assert!(r.detail.get("target_exe").is_none(), "nobody knows it");
     }
 
     #[test]

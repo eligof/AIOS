@@ -49,6 +49,10 @@ pub struct Daemon {
     /// Exec records were lost, and `/proc` has not been asked since what the
     /// processes run.
     refresh_due: bool,
+    /// Since when programs keep the daemon waiting, and when `kept-waiting` was
+    /// last raised.
+    stuck_since_ns: Option<u64>,
+    kept_waiting_ns: Option<u64>,
     /// When it was last asked, `CLOCK_MONOTONIC` ns.
     refreshed_ns: Option<u64>,
     pub procs: Box<dyn ProcSource>,
@@ -121,6 +125,12 @@ pub enum RuleSource {
 /// exec records keep getting lost: it takes the daemon's lock.
 const REFRESH_EVERY_NS: u64 = 30_000_000_000;
 
+/// How long programs keep the daemon waiting before that is told -- on a
+/// computer that is short of memory everything takes long for a moment -- and
+/// how often, at most.
+const KEPT_WAITING_AFTER_NS: u64 = 10_000_000_000;
+const KEPT_WAITING_EVERY_NS: u64 = 600_000_000_000;
+
 /// How many alerts stay in memory for watchers.
 const RECENT_CAP: usize = 256;
 
@@ -185,6 +195,10 @@ pub fn guard_message(reason: GuardReason) -> &'static str {
             "refused: mounting a cgroup v1 hierarchy (its cgroup.procs writes pass no hook: a v1 \
              freezer would stop sentineld)"
         }
+        GuardReason::Quarantine => {
+            "refused: moving a quarantined process to another cgroup, where it would run again \
+             (systemd does that for a process's own user who asks it to)"
+        }
     }
 }
 
@@ -213,6 +227,8 @@ impl Daemon {
             context: crate::context::Ring::default(),
             boot: String::new(),
             refresh_due: false,
+            stuck_since_ns: None,
+            kept_waiting_ns: None,
             refreshed_ns: None,
             procs,
             sink,
@@ -442,10 +458,12 @@ impl Daemon {
         });
     }
 
-    /// The start-up `/proc` scan (spec §4).
+    /// The start-up `/proc` scan (spec §4). What a program that took too long
+    /// to answer cost others is asked for again soon.
     pub fn seed_table(&mut self) {
         let src = &*self.procs;
         self.table.seed(src);
+        self.refresh_due = self.table.has_nameless();
     }
 
     /// RFC 3339 UTC with millisecond precision, from a wall-clock millisecond
@@ -1225,6 +1243,44 @@ impl Daemon {
             self.refresh_due = false;
             self.refreshed_ns = Some(now_ns);
         }
+        self.check_stuck(now_ns, k.wall_ms());
+    }
+
+    /// The high `kept-waiting` (spec §4): programs that never let go of what
+    /// the kernel needs to answer a question about them have taken every
+    /// thread that asks such questions. Nobody is asked now, and a rule that
+    /// goes by a name may miss a program that is no program of `/usr/bin`.
+    fn check_stuck(&mut self, now_ns: u64, now_ms: u64) {
+        let Some(pids) = self.procs.stuck() else {
+            self.stuck_since_ns = None;
+            return;
+        };
+        let since = *self.stuck_since_ns.get_or_insert(now_ns);
+        let told = |at: u64| now_ns.saturating_sub(at) < KEPT_WAITING_EVERY_NS;
+        if now_ns.saturating_sub(since) < KEPT_WAITING_AFTER_NS
+            || self.kept_waiting_ns.is_some_and(told)
+        {
+            return;
+        }
+        self.kept_waiting_ns = Some(now_ns);
+        let programs: Vec<serde_json::Value> = pids
+            .iter()
+            .map(|pid| {
+                let p = self.table.get_any(*pid);
+                let exe = p.map(|p| p.exe.as_str()).unwrap_or_default();
+                serde_json::json!({ "pid": pid, "exe": exe, "uid": p.map(|p| p.uid) })
+            })
+            .collect();
+        let list: Vec<String> = pids.iter().map(u32::to_string).collect();
+        let mut a = self.blank_alert(Builtin::KeptWaiting, "high", "alerted");
+        a.ts = Self::format_ts(now_ms);
+        a.message = format!(
+            "programs keep Sentinel waiting when it asks what they are, so many that it can ask \
+             about no other: pid {}",
+            list.join(", ")
+        );
+        a.event = serde_json::json!({ "on": "sensor", "programs": programs });
+        self.raise(a);
     }
 
     fn raise_overflow(&mut self, ring: &str, what: &str, lost: u64, total: u64, now_ms: u64) {
@@ -1577,7 +1633,11 @@ impl Daemon {
         // this later: never a process of the event's tree left out. The
         // queued forks' stamps move the same way.
         let to_boot = k.boottime_ns().saturating_sub(k.monotonic_ns());
-        let born_by_ns = r.ts_ns.saturating_add(to_boot);
+        let on = action::Trigger {
+            pid: r.pid,
+            born_by_ns: r.ts_ns.saturating_add(to_boot),
+            cgroup_id: r.cgroup_id,
+        };
         let mut ahead_boot = || -> Vec<action::Fork> {
             ahead()
                 .into_iter()
@@ -1587,16 +1647,7 @@ impl Daemon {
                 })
                 .collect()
         };
-        match action::freeze_with(
-            k,
-            &self.table,
-            src,
-            id,
-            r.pid,
-            kill,
-            born_by_ns,
-            &mut ahead_boot,
-        ) {
+        match action::freeze_with(k, &self.table, src, id, on, kill, &mut ahead_boot) {
             Ok(q) => (
                 if kill {
                     Outcome::Killed
@@ -2845,9 +2896,10 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
 
     #[test]
     fn every_guard_reason_has_a_message() {
-        for v in 1..=18u8 {
+        for v in 1..=19u8 {
             assert!(!guard_message(GuardReason::from_u8(v).unwrap()).is_empty());
         }
+        assert!(guard_message(GuardReason::Quarantine).starts_with("refused: "));
         assert!(guard_message(GuardReason::CgroupV1Mount).starts_with("refused: "));
         // A refusal says so; what could not be refused does not.
         assert!(guard_message(GuardReason::Sched).starts_with("refused: "));
@@ -3462,6 +3514,7 @@ match = { dest = ["10.0.2.99/32"], port = [9] }
             parent: 200,
             child: 300,
             ts_ns: c.hdr.ts_ns + 1,
+            cgroup_id: 0,
         }];
         d.on_record_with(&crate::Record::Commit(c), k.as_mut(), &mut || {
             queued.clone()
@@ -3478,6 +3531,21 @@ match = { dest = ["10.0.2.99/32"], port = [9] }
         let q = d.quarantines.get(&hit.id).expect("registered");
         assert_eq!(q.pids, vec![300]);
         assert!(k.frozen.contains(&q.cgroup));
+    }
+
+    /// Nothing of the tree is there to be looked up: the record says where it was.
+    #[test]
+    fn a_freeze_holds_the_cgroup_the_record_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(dir.path());
+        k.pid_cgroups.clear();
+        k.cgroups.insert("/where/it/was".to_string(), 78);
+        let mut c = commit_event(200);
+        c.hdr.cgroup_id = 78;
+        d.on_commit(&c, k.as_mut());
+        let held = "cgroup_freeze /where/it/was on".to_string();
+        assert!(k.calls.contains(&held), "{:?}", k.calls);
+        assert_eq!(newest(&d, "reverse-shell").outcome, "failed", "all gone");
     }
 
     /// Code scanning alert #96: journald's pid is never acted on while the
@@ -3757,6 +3825,84 @@ match = { dest = ["10.0.2.99/32"], port = [9] }
                 .any(|a| a.rule == "beacon"),
             "a periodic connect raises a beacon alert"
         );
+    }
+
+    /// Programs that hold up the kernel when it is asked about them can take every thread that
+    /// asks. That is told, and again after a while as long as it lasts.
+    #[test]
+    fn programs_that_keep_the_daemon_waiting_are_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(dir.path());
+        let told = |d: &Daemon| -> Vec<Alert> {
+            let all = d.store.read_all().unwrap();
+            all.into_iter()
+                .filter(|a| a.rule == "kept-waiting")
+                .collect()
+        };
+        d.check_drops(k.as_mut());
+        assert!(told(&d).is_empty());
+        d.procs = Box::new(FakeProc {
+            stuck: Some(vec![200, 4242]),
+            ..FakeProc::default()
+        });
+        d.check_drops(k.as_mut());
+        k.advance_ms(KEPT_WAITING_AFTER_NS / 1_000_000 - 1);
+        d.check_drops(k.as_mut());
+        assert!(told(&d).is_empty(), "it may be over in a moment");
+        for _ in 0..3 {
+            k.advance_ms(1);
+            d.check_drops(k.as_mut());
+        }
+        let all = told(&d);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].severity, "high");
+        assert!(all[0].message.ends_with("pid 200, 4242"), "{:?}", all[0]);
+        assert_eq!(
+            all[0].event["programs"],
+            serde_json::json!([
+                { "pid": 200, "exe": "/usr/bin/bash", "uid": 1000 },
+                { "pid": 4242, "exe": "", "uid": null },
+            ])
+        );
+        k.advance_ms(KEPT_WAITING_EVERY_NS / 1_000_000);
+        d.check_drops(k.as_mut());
+        assert_eq!(told(&d).len(), 2);
+        // It is over, and starts again.
+        d.procs = Box::new(FakeProc::default());
+        k.advance_ms(KEPT_WAITING_EVERY_NS / 1_000_000);
+        d.check_drops(k.as_mut());
+        d.procs = Box::new(FakeProc {
+            stuck: Some(vec![]),
+            ..FakeProc::default()
+        });
+        d.check_drops(k.as_mut());
+        assert_eq!(told(&d).len(), 2);
+    }
+
+    /// What could not be found out at the start is looked for again.
+    #[test]
+    fn a_program_without_a_name_is_looked_at_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(dir.path());
+        let with = |exe: &str| {
+            let mut src = FakeProc::default();
+            src.add(p(500, 1, ""));
+            if !exe.is_empty() {
+                src.exes.insert(500, exe.to_string());
+            }
+            Box::new(src)
+        };
+        d.procs = with("");
+        d.seed_table();
+        d.procs = with("/usr/bin/late");
+        d.check_drops(k.as_mut());
+        assert_eq!(d.table.get(500).unwrap().exe, "/usr/bin/late");
+        // With all of them known there is no need.
+        d.seed_table();
+        d.procs = with("/usr/bin/other");
+        k.advance_ms(REFRESH_EVERY_NS / 1_000_000);
+        d.check_drops(k.as_mut());
+        assert_eq!(d.table.get(500).unwrap().exe, "/usr/bin/late");
     }
 
     #[test]

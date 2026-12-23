@@ -12,6 +12,7 @@ typedef __u16 __le16; typedef __u32 __le32; typedef __u64 __le64;
 typedef __u16 __sum16; typedef __u32 __wsum;
 #pragma clang attribute push (__attribute__((preserve_access_index)), apply_to = record)
 struct hlist_node { struct hlist_node *next, **pprev; };
+struct list_head { struct list_head *next, *prev; };
 struct hlist_head { struct hlist_node *first; };
 /* seccomp.mode: 0 = SECCOMP_MODE_DISABLED. */
 struct seccomp { int mode; };
@@ -35,11 +36,14 @@ struct css_set { struct cgroup *dfl_cgrp; };
 /* Code scanning alert #63: signal->live counts the thread group's threads
  * not yet past do_exit's decrement of it. */
 typedef struct { int counter; } atomic_t;
-struct signal_struct { atomic_t live; };
+/* The threads of a process: signal->thread_head, by their thread_node. */
+struct signal_struct { atomic_t live; struct list_head thread_head; };
 struct fs_struct;
 struct task_struct {
+    unsigned int flags;
     int pid; int tgid;
     int exit_code;
+    struct list_head thread_node;
     struct signal_struct *signal;
     struct task_struct *real_parent;
     const struct cred *cred;
@@ -56,7 +60,6 @@ typedef struct { __u32 val; } kuid_t;
 struct cred { kuid_t uid; kuid_t euid; };
 /* exec-file info. mount.mnt_id confirmed in host BTF. */
 struct qstr { const unsigned char *name; };
-struct list_head { struct list_head *next, *prev; };
 struct inode;
 struct dentry { struct qstr d_name; struct inode *d_inode; struct dentry *d_parent; };
 /* S5 §3.1: the user namespace a superblock was mounted in; level 0 is

@@ -120,11 +120,15 @@ pub fn destroy_request(id: &SockId, protocol: u8, seq: u32) -> Vec<u8> {
 }
 
 /// Every socket inode held by these pids, read while `in_time` holds: a
-/// process may hold a million descriptors.
+/// process may hold a million descriptors. By a thread that runs: a main one
+/// that has ended holds none any more.
 fn socket_inodes_of(pids: &[u32], in_time: impl Fn() -> bool) -> HashSet<u32> {
     let mut out = HashSet::new();
     for pid in pids {
-        let Ok(rd) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        let Some(tid) = crate::proc::living_thread(*pid) else {
+            continue;
+        };
+        let Ok(rd) = std::fs::read_dir(format!("/proc/{pid}/task/{tid}/fd")) else {
             continue;
         };
         for ent in rd.flatten() {

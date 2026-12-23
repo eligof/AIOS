@@ -97,7 +97,10 @@ pub const JOURNALD_UNIT: &str = "systemd-journald.service";
 pub fn find_journald(src: &dyn crate::proc::ProcSource) -> Option<Journald> {
     src.pids().into_iter().find_map(|pid| {
         let p = src.read(pid)?;
-        if p.kthread || !p.system_unit || p.unit != JOURNALD_UNIT || p.exe != JOURNALD_EXE {
+        if p.kthread || !p.system_unit || p.unit != JOURNALD_UNIT {
+            return None;
+        }
+        if src.exe_link(pid).unwrap_or(p.exe) != JOURNALD_EXE {
             return None;
         }
         let start_ns = src.start_boot_ns(pid)?;

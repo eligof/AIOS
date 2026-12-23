@@ -96,6 +96,7 @@ unsafe extern "C" {
     fn shim_bpf_prog_type(attr: *const c_void, out: *mut u32) -> i32;
     fn shim_task_tgid(task: *const c_void, out: *mut u32) -> i32;
     fn shim_task_cgroup_id(task: *const c_void, out: *mut u64) -> i32;
+    fn shim_live_cgroup_id(task: *const c_void, out: *mut u64) -> i32;
     fn shim_task_exit_code(task: *const c_void, out: *mut i32) -> i32;
     fn shim_task_is_leader(task: *const c_void) -> i32;
     fn shim_task_group_dead(task: *const c_void) -> i32;
@@ -157,10 +158,15 @@ pub unsafe fn task_core(task: *const c_void) -> Option<TaskCore> {
     }
 }
 
-/// The cgroup v2 id of `task`.
-pub unsafe fn task_cgroup_id(task: *const c_void) -> Option<u64> {
+/// The cgroup v2 id of what runs of `task`'s process: `Ok(None)` when all of
+/// it has exited, an error when that cannot be told.
+pub unsafe fn live_cgroup_id(task: *const c_void) -> Result<Option<u64>, ()> {
     let mut id = 0u64;
-    (shim_task_cgroup_id(task, &mut id) == 0).then_some(id)
+    match shim_live_cgroup_id(task, &mut id) {
+        0 => Ok(Some(id)),
+        1 => Ok(None),
+        _ => Err(()),
+    }
 }
 
 /// Exec-file facts of a `linux_binprm*`.

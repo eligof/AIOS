@@ -93,14 +93,26 @@ pub struct Table {
 }
 
 impl Table {
-    /// Build the table from a full `/proc` scan (spec §4: at start).
+    /// Build the table from a full `/proc` scan (spec §4: at start). Root's
+    /// first: a user's programs can use up the time there is to wait for
+    /// answers, and must not cost the system's their names.
     pub fn seed(&mut self, src: &dyn ProcSource) {
-        for pid in src.pids() {
-            if let Some(mut p) = src.read(pid) {
-                p.system = src.runs_usr(pid);
-                self.insert(p);
+        let mut all: Vec<Proc> = src.pids().iter().filter_map(|pid| src.read(*pid)).collect();
+        all.sort_by_key(|p| p.uid != 0);
+        for mut p in all {
+            if let Some(exe) = src.exe_link(p.pid) {
+                p.exe = exe;
             }
+            p.argv = src.argv(p.pid);
+            p.system = src.runs_usr(p.pid);
+            self.insert(p);
         }
+    }
+
+    /// Whether what a process runs could not be found out.
+    pub fn has_nameless(&self) -> bool {
+        let nameless = |p: &Proc| !p.kthread && p.exe.is_empty();
+        self.procs.values().any(nameless)
     }
 
     /// How many processes are alive; tombstones do not count.
@@ -270,9 +282,7 @@ impl Table {
             p.exe = exe.to_string();
             p.system = system;
         }
-        if !argv.is_empty() {
-            p.argv = argv.to_string();
-        }
+        p.argv = argv.to_string();
         self.insert(p);
         self.committed_at.insert(pid, ts_ns);
         exited
@@ -485,7 +495,7 @@ impl Table {
             };
             if exe != p.exe {
                 p.exe = exe;
-                p.argv = src.read(*pid).map(|now| now.argv).unwrap_or_default();
+                p.argv = src.argv(*pid);
             }
             p.system = src.runs_usr(*pid);
         }
@@ -545,6 +555,111 @@ mod tests {
         let mut t = Table::default();
         t.seed(&src);
         (t, src)
+    }
+
+    /// Reading the command line of a program waits for as long as that likes, and this is done
+    /// for every program that starts. The record has it.
+    #[test]
+    fn a_commit_asks_for_no_command_line() {
+        struct Trap(FakeProc);
+        impl ProcSource for Trap {
+            fn read(&self, pid: u32) -> Option<Proc> {
+                self.0.read(pid)
+            }
+            fn pids(&self) -> Vec<u32> {
+                self.0.pids()
+            }
+            fn argv(&self, pid: u32) -> String {
+                panic!("asks {pid} for its command line")
+            }
+        }
+        let mut src = FakeProc::default();
+        let p = Proc {
+            pid: 7,
+            ppid: 1,
+            argv: "of its own making".to_string(),
+            ..Proc::default()
+        };
+        src.add(p.clone());
+        let mut t = Table::default();
+        t.insert(p);
+        let src = Trap(src);
+        for argv in ["sh -c x", ""] {
+            t.on_commit(7, 1, &src, Some(("/usr/bin/sh", true)), argv, 1);
+            assert_eq!(t.get(7).unwrap().argv, argv);
+        }
+        // It is gone, and what it ran before had one: that is not this one's.
+        t.on_commit(7, 1, &src, Some(("/usr/bin/sh", true)), "sh -c x", 2);
+        let nobody = FakeProc::default();
+        t.on_commit(7, 1, &nobody, Some(("/usr/bin/true", true)), "", 3);
+        assert_eq!(t.get(7).unwrap().argv, "");
+    }
+
+    /// A user's programs can use up the time there is to wait for answers. The system's were
+    /// asked before.
+    #[test]
+    fn the_first_look_is_at_the_systems_programs() {
+        /// Answers two questions.
+        struct Tired(FakeProc, std::sync::atomic::AtomicU32);
+        impl ProcSource for Tired {
+            fn read(&self, pid: u32) -> Option<Proc> {
+                self.0.read(pid)
+            }
+            fn pids(&self) -> Vec<u32> {
+                self.0.pids()
+            }
+            fn exe_link(&self, pid: u32) -> Option<String> {
+                let n = self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                (n < 2).then(|| format!("/usr/bin/{pid}"))
+            }
+        }
+        let mut src = FakeProc::default();
+        for (pid, uid) in [(5, 1000), (6, 1000), (7, 0), (8, 1000), (9, 0)] {
+            src.add(Proc {
+                pid,
+                ppid: 1,
+                uid,
+                ..Proc::default()
+            });
+        }
+        let mut t = Table::default();
+        assert!(!t.has_nameless());
+        t.seed(&Tired(src, 0.into()));
+        let named: Vec<u32> = (5..10)
+            .filter(|p| !t.get(*p).unwrap().exe.is_empty())
+            .collect();
+        assert_eq!((named, t.len()), (vec![7, 9], 5));
+        assert!(t.has_nameless());
+        for pid in [5, 6, 8] {
+            t.on_exit(pid);
+        }
+        assert!(!t.has_nameless());
+        t.insert(Proc {
+            pid: 2,
+            kthread: true,
+            ..Proc::default()
+        });
+        assert!(!t.has_nameless(), "a kernel thread has no program");
+    }
+
+    /// Those that started before the daemon left no record.
+    #[test]
+    fn the_first_look_and_a_refresh_ask_for_command_lines() {
+        let mut src = FakeProc::default();
+        src.add(Proc {
+            pid: 7,
+            ppid: 1,
+            exe: "/usr/bin/sh".to_string(),
+            argv: "sh -c x".to_string(),
+            ..Proc::default()
+        });
+        let mut t = Table::default();
+        t.seed(&src);
+        assert_eq!(t.get(7).unwrap().argv, "sh -c x");
+        src.exes.insert(7, "/usr/bin/true".to_string());
+        src.procs.get_mut(&7).unwrap().argv = "true".to_string();
+        t.refresh(&src);
+        assert_eq!(t.get(7).unwrap().argv, "true");
     }
 
     #[test]

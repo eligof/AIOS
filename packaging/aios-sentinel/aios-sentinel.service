@@ -19,6 +19,10 @@ Before=sysinit.target network-pre.target
 Wants=network-pre.target
 RefuseManualStop=yes
 IgnoreOnIsolate=yes
+# Started again however often it dies. Without a daemon the kernel side stays
+# locked down until a reboot, and by default systemd gives up after five deaths
+# in ten seconds.
+StartLimitIntervalSec=0
 # PID 1 mounts bpffs itself as an API filesystem and exposes no mount unit for
 # it, so Requires=sys-fs-bpf.mount would fail every boot. The daemon pins its
 # maps there and exits non-zero without it (§12); a failed assertion says so

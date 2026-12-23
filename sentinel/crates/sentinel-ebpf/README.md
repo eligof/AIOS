@@ -224,6 +224,7 @@ A self-guard event carries `hdr.guard`; the daemon raises a critical `self-guard
 | 15 | `Sched` | `sched` | Open | a change to the daemon's scheduling, or a write-open of its `autogroup`/`timerslack_ns` |
 | 16 | `CgroupV1` | `cgroup-v1` | Open | the daemon moved into a v1 hierarchy mounted before the guard (reported only) |
 | 17 | `CgroupV1Mount` | `cgroup-v1-mount` | Open | mounting a cgroup v1 hierarchy |
+| 19 | `Quarantine` | `quarantine` | Open | a move of a quarantined process to another cgroup, with the guard off too |
 
 ### What a program load may not do
 

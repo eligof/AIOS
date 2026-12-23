@@ -132,12 +132,13 @@ pub static DEV_CLASSES: HashMap<u32, u8> = HashMap::with_max_entries(MAX_DEV_CLA
 /// is refused to all but the daemon and PID 1.
 #[map]
 pub static DENY_KFUNCS: HashMap<u32, u8> = HashMap::with_max_entries(MAX_DENY_KFUNCS as u32, 0);
-/// The thread whose write to a `cgroup.procs` or `cgroup.threads` names one
-/// of the daemon's tasks, by `pid_tgid`, from the kernel's parse of the
-/// write to its permission check (S5 §1.5); 0 for none. One slot: the
-/// kernel holds `cgroup_mutex` across both, so no two such writes overlap.
+/// The thread whose write to a `cgroup.procs` or `cgroup.threads` is a move
+/// to refuse, by `pid_tgid`, from the kernel's parse of the write to its
+/// permission check (S5 §1.5); 0 for none. Then why, a `GuardReason`. One
+/// slot each: the kernel holds `cgroup_mutex` across both, so no two such
+/// writes overlap.
 #[map]
-pub static CGROUP_MOVE: Array<u64> = Array::with_max_entries(1, 0);
+pub static CGROUP_MOVE: Array<u64> = Array::with_max_entries(2, 0);
 
 /// The generation of loader marks (S5 §2.4): `exec_commit` folds it into a
 /// loader mark, the loader checks count a mark only under the same value,

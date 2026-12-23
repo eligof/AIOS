@@ -1,8 +1,26 @@
 //! Reading /proc, behind a trait (spec §7, §17.7).
 
 use std::collections::HashMap;
+use std::sync::Mutex;
 
-use sentinel_sys::names;
+use sentinel_common::wire::{FileId, FILE_ID_DEV};
+use sentinel_sys::{fileid, names};
+
+use crate::errands::{Budget, Errands, PATIENCE};
+
+/// How long programs may keep the daemon waiting that it asks something about.
+/// The thread that handles the events does not beat meanwhile, and the
+/// lockdown may come after 2 s without a beat. In the worst case this is 0.6 s
+/// of it, a look at paths 0.4 s (`loader::in_time`), and a freeze with a
+/// connection that cannot be closed 0.7 s.
+static WAITING: Mutex<Budget> = Mutex::new(Budget::new(PATIENCE.saturating_mul(3)));
+/// Questions that wait for an `execve` of the program to end.
+static STATE: Errands = Errands::new(&WAITING);
+/// Those that wait for its memory. A program that hangs with the file system it
+/// is on may hold that as well, and must not take the threads of the others.
+static MEMORY: Errands = Errands::new(&WAITING);
+/// Paths that a disk or a server is asked for, or that lead through a process.
+static PATHS: Errands = Errands::new(&WAITING);
 
 /// One process as the daemon knows it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -17,7 +35,7 @@ pub struct Proc {
     /// `never_act_on` exempt it.
     pub system_unit: bool,
     pub cgroup_id: u64,
-    /// A kernel thread: `PF_KTHREAD` in `/proc/<pid>/stat`'s flags. Never
+    /// A kernel thread: `Kthread` in `/proc/<pid>/status`. Never
     /// acted on (spec §6), and told apart by that flag, never by an empty
     /// `exe` (code scanning alert #94): a user process's `exe` can read
     /// empty too.
@@ -32,19 +50,27 @@ pub struct Proc {
     pub serial: u64,
 }
 
-/// `PF_KTHREAD` (`include/linux/sched.h`): the task is a kernel thread.
-/// Set by `kernel_clone` for `kthreadd`'s children only; a user-mode helper
-/// a kworker starts is a user process without it.
-pub const PF_KTHREAD: u64 = 0x0020_0000;
-
 /// Everything the daemon reads out of `/proc`.
 pub trait ProcSource: Send {
-    /// A full snapshot of one process, or `None` if it is already gone.
+    /// A snapshot of one process, or `None` if it is already gone: what the
+    /// kernel tells at once, whatever the process does. Not its program
+    /// ([`ProcSource::exe_link`]) nor its command line
+    /// ([`ProcSource::argv`]), which an exec's record has.
     fn read(&self, pid: u32) -> Option<Proc>;
+    /// The command line of `pid`; empty when there is none to be had.
+    fn argv(&self, _pid: u32) -> String {
+        String::new()
+    }
     /// Every pid currently alive (the start-up scan).
     fn pids(&self) -> Vec<u32>;
+    /// The parent of `pid`; `None` once it is gone. A freeze asks, of every
+    /// process there is, while a user's programs stand still.
+    fn ppid(&self, pid: u32) -> Option<u32> {
+        self.read(pid).map(|p| p.ppid)
+    }
     /// When the process now holding `pid` started, in `CLOCK_BOOTTIME` ns,
-    /// rounded down to a clock tick; `None` when that cannot be read (gone).
+    /// rounded down to a clock tick; `None` when that cannot be read: it is
+    /// gone, or does not let itself be looked at.
     fn start_boot_ns(&self, _pid: u32) -> Option<u64> {
         None
     }
@@ -62,8 +88,19 @@ pub trait ProcSource: Send {
         None
     }
     /// The name of the image a live process runs (review F3; [`exe_name`]);
-    /// `None` once it is gone. Callers check it is that image here.
+    /// `None` once it is gone, or when it does not let itself be looked at.
+    /// Callers check it is that image here.
     fn exe_link(&self, _pid: u32) -> Option<String> {
+        None
+    }
+    /// The program of `/usr/bin` that may be the file `id` names, by its inode
+    /// alone. No process is asked for it. Callers check it is that file.
+    fn program_of(&self, _id: &FileId) -> Option<String> {
+        None
+    }
+    /// Once so many programs do not let themselves be looked at that no other
+    /// is looked at either: those that are known.
+    fn stuck(&self) -> Option<Vec<u32>> {
         None
     }
     /// Whether `path`, followed here, is the file `id` names: the same
@@ -142,11 +179,49 @@ pub fn start_ticks_from_stat(stat: &str) -> Option<u64> {
     rest.split_whitespace().nth(22 - 3)?.parse().ok()
 }
 
-/// Field 9 of a `/proc/<pid>/stat` line, `flags`: the task's `PF_*` bits,
-/// counted from the last `)` as [`start_ticks_from_stat`] does.
-pub fn flags_from_stat(stat: &str) -> Option<u64> {
-    let (_, rest) = stat.rsplit_once(')')?;
-    rest.split_whitespace().nth(9 - 3)?.parse().ok()
+/// What `/proc/<pid>/status` says of `field`. The kernel answers this file at
+/// once, whatever the process does; `stat` waits for an `execve` of it to end.
+pub fn status_field<'a>(status: &'a str, field: &str) -> Option<&'a str> {
+    let of = |l: &'a str| l.strip_prefix(field)?.strip_prefix(':');
+    status.lines().find_map(of).map(str::trim)
+}
+
+fn status_of(pid: u32, tid: u32) -> Option<String> {
+    names::read(format!("/proc/{pid}/task/{tid}/status")).ok()
+}
+
+/// The process that the thread `tid` is one of.
+pub fn process_of(tid: u32) -> Option<u32> {
+    let status = names::read(format!("/proc/{tid}/status")).ok()?;
+    status_field(&status, "Tgid")?.parse().ok()
+}
+
+/// The threads of `pid`, the main one first.
+pub fn threads_of(pid: u32) -> Vec<u32> {
+    let Ok(dir) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return Vec::new();
+    };
+    let number = |e: std::fs::DirEntry| e.file_name().to_str()?.parse().ok();
+    let mut tids: Vec<u32> = dir.flatten().filter_map(number).collect();
+    tids.sort_unstable_by_key(|t| (*t != pid, *t));
+    tids
+}
+
+/// A thread of `pid` that runs: the main one, or another when a program has
+/// ended that one and goes on. A main thread that has ended stands for its
+/// process in name only: it stays behind in the cgroup it was in, and has no
+/// files any more. `None` when the process is gone.
+pub fn living_thread(pid: u32) -> Option<u32> {
+    let ended = |tid: u32| {
+        status_of(pid, tid)
+            .as_deref()
+            .and_then(|s| status_field(s, "State"))
+            .is_none_or(|s| s.starts_with(['Z', 'X']))
+    };
+    if !ended(pid) {
+        return Some(pid);
+    }
+    threads_of(pid).into_iter().skip(1).find(|t| !ended(*t))
 }
 
 /// `/proc/<pid>/cmdline` is NUL-separated; join with spaces.
@@ -262,16 +337,15 @@ pub fn exe_name(pid: u32) -> Option<String> {
 
 /// [`exe_name`], and whether the name is the image's here (not only shown).
 fn vouched_exe_name(pid: u32) -> Option<(String, bool)> {
-    use sentinel_sys::fileid;
     use std::os::fd::AsFd;
     let (link, shown) = exe_link_of(pid)?;
     let named = fileid::open_path(std::path::Path::new(&link))
         .ok()
         .and_then(|fd| {
             let vouched = |p: &std::path::Path| {
-                std::fs::canonicalize(p)
-                    .ok()
-                    .filter(|c| fileid::same_file(fd.as_fd(), c))
+                let there = fileid::open_named(p).ok()?;
+                let name = fileid::path_of(there.as_fd()).ok()?;
+                fileid::same_file(fd.as_fd(), &name).then_some(name)
             };
             vouched(&shown).or_else(|| {
                 fileid::own_name(fd.as_fd())
@@ -295,6 +369,30 @@ fn usr_fs() -> Option<sentinel_common::wire::FsId> {
             .ok()
             .map(|id| id.fs())
     })
+}
+
+/// The programs of `/usr/bin` by their inode, read once: the booted
+/// generation's do not change while it runs. Of two names of one file, the
+/// first.
+fn usr_programs() -> &'static HashMap<u64, String> {
+    static PROGRAMS: std::sync::OnceLock<HashMap<u64, String>> = std::sync::OnceLock::new();
+    PROGRAMS.get_or_init(|| programs_in("/usr/bin"))
+}
+
+fn programs_in(dir: &str) -> HashMap<u64, String> {
+    use std::os::unix::fs::DirEntryExt;
+    let mut out = HashMap::new();
+    for ent in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if !ent.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let name = names::text_of(ent.path().as_os_str().as_encoded_bytes());
+        let kept = out.entry(ent.ino()).or_insert_with(|| name.clone());
+        if name < *kept {
+            *kept = name;
+        }
+    }
+    out
 }
 
 /// The `exe` link of `pid` that reads, and what it shows. Once the thread
@@ -355,8 +453,8 @@ pub struct RealProc;
 
 impl ProcSource for RealProc {
     fn start_boot_ns(&self, pid: u32) -> Option<u64> {
-        let stat = names::read(format!("/proc/{pid}/stat")).ok()?;
-        let ticks = start_ticks_from_stat(&stat)?;
+        let stat = move || names::read(format!("/proc/{pid}/stat")).ok();
+        let ticks = start_ticks_from_stat(&STATE.ask(pid, stat)??)?;
         // SAFETY: sysconf has no preconditions.
         let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
         let hz = u64::try_from(hz).ok().filter(|h| *h > 0)?;
@@ -365,20 +463,13 @@ impl ProcSource for RealProc {
     fn read(&self, pid: u32) -> Option<Proc> {
         use std::os::unix::fs::MetadataExt;
         let status = names::read(format!("/proc/{pid}/status")).ok()?;
-        let mut ppid = 0u32;
-        let mut uid = 0u32;
-        for line in status.lines() {
-            if let Some(v) = line.strip_prefix("PPid:") {
-                ppid = v.trim().parse().unwrap_or(0);
-            } else if let Some(v) = line.strip_prefix("Uid:") {
-                // "Uid:\treal\teffective\tsaved\tfs"
-                uid = v
-                    .split_whitespace()
-                    .next()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0);
-            }
-        }
+        let number = |field: &str| {
+            // "Uid:\treal\teffective\tsaved\tfs"
+            let first = status_field(&status, field)?.split_whitespace().next()?;
+            first.parse::<u32>().ok()
+        };
+        let ppid = number("PPid").unwrap_or(0);
+        let uid = number("Uid").unwrap_or(0);
         let cgroup_file = names::read(format!("/proc/{pid}/cgroup")).unwrap_or_default();
         let unit = unit_from_cgroup(&cgroup_file);
         let system_unit = system_unit_from_cgroup(&cgroup_file);
@@ -403,22 +494,11 @@ impl ProcSource for RealProc {
         Some(Proc {
             pid,
             ppid,
-            exe: exe_name(pid).unwrap_or_default(),
-            argv: argv_from_cmdline(
-                &read_capped(
-                    std::path::Path::new(&format!("/proc/{pid}/cmdline")),
-                    MAX_PROC_ARGV,
-                )
-                .unwrap_or_default(),
-            ),
             uid,
             unit,
             system_unit,
             cgroup_id,
-            kthread: names::read(format!("/proc/{pid}/stat"))
-                .ok()
-                .and_then(|s| flags_from_stat(&s))
-                .is_some_and(|f| f & PF_KTHREAD != 0),
+            kthread: number("Kthread") == Some(1),
             ..Proc::default()
         })
     }
@@ -426,7 +506,8 @@ impl ProcSource for RealProc {
     fn runs_usr(&self, pid: u32) -> bool {
         // The name is the image's own here, under `/usr`, and on `/usr`'s
         // filesystem: something mounted below `/usr` is not the generation's.
-        vouched_exe_name(pid).is_some_and(|(exe, vouched)| {
+        let name = STATE.ask(pid, move || vouched_exe_name(pid));
+        name.flatten().is_some_and(|(exe, vouched)| {
             vouched && exe.starts_with("/usr/") && usr_fs().is_some_and(|fs| self.is_on(&exe, &fs))
         })
     }
@@ -444,40 +525,98 @@ impl ProcSource for RealProc {
         out
     }
 
+    fn argv(&self, pid: u32) -> String {
+        let line = move || {
+            let path = format!("/proc/{pid}/cmdline");
+            read_capped(path.as_ref(), MAX_PROC_ARGV)
+        };
+        let line = MEMORY.ask(pid, line).flatten();
+        argv_from_cmdline(&line.unwrap_or_default())
+    }
+
+    fn ppid(&self, pid: u32) -> Option<u32> {
+        let status = names::read(format!("/proc/{pid}/status")).ok()?;
+        status_field(&status, "PPid")?.parse().ok()
+    }
+
     fn canonical_path(&self, path: &str) -> Option<String> {
-        std::fs::canonicalize(names::path_of(path))
-            .ok()
-            .map(|p| names::text_of(p.as_os_str().as_encoded_bytes()))
+        let path = names::path_of(path);
+        match canonical(&path, fileid::open_at_once) {
+            Err(e) if takes_time(&e) => PATHS
+                .run(PATIENCE, move || canonical(&path, fileid::open_path).ok())
+                .flatten(),
+            found => found.ok(),
+        }
     }
 
     fn exe_link(&self, pid: u32) -> Option<String> {
-        exe_name(pid)
+        STATE.ask(pid, move || exe_name(pid)).flatten()
+    }
+
+    fn program_of(&self, id: &FileId) -> Option<String> {
+        usr_programs().get(&id.ino).cloned()
+    }
+
+    fn stuck(&self) -> Option<Vec<u32>> {
+        STATE.stuck()
     }
 
     fn is_file(&self, path: &str, id: &sentinel_common::wire::FileId) -> bool {
-        let p = &names::path_of(path);
-        match sentinel_sys::fileid::of_path(p) {
-            Ok(f) if f == *id => true,
-            Ok(f) => {
-                f.ino == id.ino
-                    && id.kind == sentinel_common::wire::FILE_ID_DEV
-                    && sentinel_sys::fileid::on_overlayfs(p).unwrap_or(false)
-            }
-            Err(_) => false,
-        }
+        let same = |f: &FileId| *f == *id;
+        let on_overlay = |f: &FileId| f.ino == id.ino && id.kind == FILE_ID_DEV;
+        names_one(path, same, on_overlay)
     }
 
     fn is_on(&self, path: &str, fs: &sentinel_common::wire::FsId) -> bool {
-        let p = &names::path_of(path);
-        match sentinel_sys::fileid::of_path(p) {
-            Ok(f) if f.fs() == *fs => true,
-            Ok(_) => {
-                fs.kind == sentinel_common::wire::FILE_ID_DEV
-                    && sentinel_sys::fileid::on_overlayfs(p).unwrap_or(false)
-            }
-            Err(_) => false,
-        }
+        let same = |f: &FileId| f.fs() == *fs;
+        let on_overlay = |_: &FileId| fs.kind == FILE_ID_DEV;
+        names_one(path, same, on_overlay)
     }
+}
+
+/// The canonical name of the file at `path`, which `open` opens.
+fn canonical(
+    path: &std::path::Path,
+    open: impl Fn(&std::path::Path) -> std::io::Result<std::os::fd::OwnedFd>,
+) -> std::io::Result<String> {
+    use std::os::fd::AsFd;
+    let name = fileid::path_of(open(path)?.as_fd())?;
+    Ok(names::text_of(name.as_os_str().as_encoded_bytes()))
+}
+
+/// Whether [`fileid::open_at_once`] failed for want of time: the path leads to
+/// what the kernel does not have at hand, or through a process.
+fn takes_time(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::EAGAIN | libc::ELOOP))
+}
+
+/// Whether the file at `path` is the `same`, or on overlayfs, whose identities
+/// are not the kernel's, one that may be it. Not when it cannot be looked at
+/// in time.
+fn names_one(
+    path: &str,
+    same: impl Fn(&FileId) -> bool,
+    on_overlay: impl Fn(&FileId) -> bool,
+) -> bool {
+    use std::os::fd::{AsFd, OwnedFd};
+    let look = |fd: std::io::Result<OwnedFd>| {
+        let fd = fd?;
+        let id = fileid::of_fd(fd.as_fd())?;
+        Ok::<_, std::io::Error>((fd, id))
+    };
+    let path = names::path_of(path);
+    let found = match look(fileid::open_at_once(&path)) {
+        Err(e) if takes_time(&e) => {
+            let later = move || look(fileid::open_named(&path)).ok();
+            PATHS.run(PATIENCE, later).flatten()
+        }
+        found => found.ok(),
+    };
+    let Some((fd, id)) = found else {
+        return false;
+    };
+    let overlay = move || fileid::is_overlayfs(fd.as_fd()).unwrap_or(false);
+    same(&id) || (on_overlay(&id) && PATHS.run(PATIENCE, overlay) == Some(true))
 }
 
 /// A `ProcSource` built from literals, for tests.
@@ -490,6 +629,10 @@ pub struct FakeProc {
     pub exes: HashMap<u32, String>,
     /// path -> the file it names, for `is_file`.
     pub files: HashMap<String, sentinel_common::wire::FileId>,
+    /// inode -> the program of `/usr/bin` with it, for `program_of`.
+    pub programs: HashMap<u64, String>,
+    /// For `stuck`.
+    pub stuck: Option<Vec<u32>>,
     /// pid -> when it started, for `start_boot_ns`.
     pub starts: HashMap<u32, u64>,
     /// The pids that run a file of `/usr`, for `runs_usr`.
@@ -504,7 +647,16 @@ impl FakeProc {
 
 impl ProcSource for FakeProc {
     fn read(&self, pid: u32) -> Option<Proc> {
-        self.procs.get(&pid).cloned()
+        let p = self.procs.get(&pid)?.clone();
+        Some(Proc {
+            argv: String::new(),
+            ..p
+        })
+    }
+    fn argv(&self, pid: u32) -> String {
+        self.procs
+            .get(&pid)
+            .map_or_else(String::new, |p| p.argv.clone())
     }
     fn pids(&self) -> Vec<u32> {
         let mut v: Vec<u32> = self.procs.keys().copied().collect();
@@ -516,6 +668,12 @@ impl ProcSource for FakeProc {
     }
     fn exe_link(&self, pid: u32) -> Option<String> {
         self.exes.get(&pid).cloned()
+    }
+    fn program_of(&self, id: &FileId) -> Option<String> {
+        self.programs.get(&id.ino).cloned()
+    }
+    fn stuck(&self) -> Option<Vec<u32>> {
+        self.stuck.clone()
     }
     fn runs_usr(&self, pid: u32) -> bool {
         self.usr.contains(&pid)
@@ -549,21 +707,6 @@ mod tests {
         }
         assert_eq!(start_ticks_from_stat("4242 (bash) S 1 2"), None);
         assert_eq!(start_ticks_from_stat(""), None);
-    }
-
-    #[test]
-    fn the_flags_are_field_9_counted_past_the_command_name() {
-        // A kworker's flags (PF_KTHREAD among them), then a shell's.
-        for (flags, kthread) in [(69_238_880u64, true), (4_194_560, false)] {
-            let tail = format!("S 2 0 0 0 -1 {flags} 0 0 0 0 0 0 0 0 20 0 1 0 98765 0 0");
-            for comm in ["kworker/0:1", "a) b (c", ") 7 7 7 7 7 7 7 ("] {
-                let line = format!("4242 ({comm}) {tail}\n");
-                assert_eq!(flags_from_stat(&line), Some(flags), "{line}");
-                assert_eq!(flags & PF_KTHREAD != 0, kthread, "{line}");
-            }
-        }
-        assert_eq!(flags_from_stat("4242 (bash) S 1 2 2 0 -1"), None);
-        assert_eq!(flags_from_stat(""), None);
     }
 
     /// This process started after boot and before now, on the clock the
@@ -847,8 +990,16 @@ mod tests {
         let me = std::process::id();
         let p = RealProc.read(me).expect("own /proc entry");
         assert_eq!(p.pid, me);
-        assert!(!p.exe.is_empty(), "exe should resolve for the test binary");
+        assert_eq!(p.ppid, std::os::unix::process::parent_id());
+        // SAFETY: no arguments, cannot fail.
+        assert_eq!(p.uid, unsafe { libc::getuid() });
         assert!(RealProc.pids().contains(&me));
+        // What waits for the process is asked for by itself.
+        assert_eq!((p.exe, p.argv), (String::new(), String::new()));
+        let exe = std::fs::canonicalize("/proc/self/exe").unwrap();
+        assert_eq!(RealProc.exe_link(me).as_deref(), exe.to_str());
+        let argv: Vec<String> = std::env::args().collect();
+        assert_eq!(RealProc.argv(me), argv.join(" "));
     }
 
     /// A process calls itself what it likes, and that need not be text: not even a file name in
@@ -881,6 +1032,7 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             };
             let (read, start) = (RealProc.read(pid), RealProc.start_boot_ns(pid));
+            let exe = RealProc.exe_link(pid);
             // SAFETY: our own child, killed and reaped.
             unsafe {
                 libc::kill(child, libc::SIGKILL);
@@ -889,9 +1041,41 @@ mod tests {
             assert!(odd, "its name is in there: {name:?}");
             let read = read.expect("its entry");
             assert_eq!(read.ppid, std::process::id());
-            assert!(!read.exe.is_empty());
-            assert!(start.is_some(), "when it started");
+            assert_eq!(exe, RealProc.exe_link(std::process::id()));
+            assert!(
+                exe.is_some() && start.is_some(),
+                "what it runs, and since when"
+            );
         }
+    }
+
+    /// The file system says which program an image is, whatever its process does.
+    #[test]
+    fn the_programs_are_known_by_their_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        std::fs::write(at("m"), b"").unwrap();
+        for name in ["z", "b", "x"] {
+            std::fs::hard_link(at("m"), at(name)).unwrap();
+        }
+        std::os::unix::fs::symlink("m", at("a")).unwrap();
+        std::fs::create_dir(at("d")).unwrap();
+        std::fs::write(at("other"), b"").unwrap();
+        let mut found: Vec<String> = programs_in(dir.path().to_str().unwrap())
+            .into_values()
+            .collect();
+        found.sort();
+        let text = |name: &str| at(name).to_str().unwrap().to_string();
+        assert_eq!(found, [text("b"), text("other")]);
+        assert!(programs_in("/nonexistent").is_empty());
+
+        let env = fileid::of_path(std::path::Path::new("/usr/bin/env")).unwrap();
+        let name = RealProc.program_of(&env).expect("a program");
+        assert!(name.starts_with("/usr/bin/") && RealProc.is_file(&name, &env));
+        let nobody = FileId { ino: 1, ..env };
+        assert!(!RealProc
+            .program_of(&nobody)
+            .is_some_and(|p| RealProc.is_file(&p, &env)));
     }
 
     /// Two names that are no text are two names. Taken for one, a program called `\xff` could
@@ -931,10 +1115,56 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_status_file_is_read_by_its_fields() {
+        let status = "Name:\tPPid: 7\nState:\tZ (zombie)\nTgid:\t12\nPPid:\t42\nKthread:\t0\n";
+        for (field, want) in [
+            ("State", Some("Z (zombie)")),
+            ("PPid", Some("42")),
+            ("Kthread", Some("0")),
+            ("Pid", None),
+            ("Tg", None),
+        ] {
+            assert_eq!(status_field(status, field), want, "{field}");
+        }
+        let me = std::process::id();
+        assert_eq!(RealProc.ppid(me), Some(std::os::unix::process::parent_id()));
+        assert_eq!(RealProc.ppid(u32::MAX), None);
+    }
+
+    /// Most programs have a main thread that runs. One that ends it goes on in another one.
+    #[test]
+    fn a_program_without_its_main_thread_still_runs() {
+        let me = std::process::id();
+        assert_eq!(living_thread(me), Some(me));
+        assert_eq!(threads_of(me).first(), Some(&me));
+        let other = std::thread::spawn(move || {
+            // SAFETY: no arguments, cannot fail.
+            let tid = unsafe { libc::gettid() } as u32;
+            assert!(tid != me && threads_of(me).contains(&tid));
+            assert_eq!(process_of(tid), Some(me));
+        });
+        other.join().unwrap();
+        assert_eq!(living_thread(u32::MAX), None);
+        assert_eq!((process_of(u32::MAX), threads_of(u32::MAX)), (None, vec![]));
+
+        let (pid, tid) = headless();
+        assert_eq!(living_thread(pid), Some(tid));
+        assert_eq!(process_of(tid), Some(pid));
+        // SAFETY: a child of this test, not waited for yet.
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        while living_thread(pid).is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(threads_of(pid), [pid], "it is dead, and still has a number");
+        // SAFETY: as above.
+        unsafe { libc::waitpid(pid as i32, std::ptr::null_mut(), 0) };
+    }
+
     /// `kthreadd` is a kernel thread and this process is not (code scanning
     /// alert #94). Skipped where pid 2 is not `kthreadd` (a pid namespace).
     #[test]
-    fn real_proc_tells_a_kernel_thread_by_its_flag() {
+    fn real_proc_tells_a_kernel_thread() {
         assert!(
             !RealProc
                 .read(std::process::id())
@@ -944,16 +1174,13 @@ mod tests {
         let comm = std::fs::read_to_string("/proc/2/comm").unwrap_or_default();
         if comm.trim() == "kthreadd" {
             let k = RealProc.read(2).expect("kthreadd's entry");
-            assert!(k.kthread, "kthreadd carries PF_KTHREAD");
-            assert!(k.exe.is_empty(), "and no image");
+            assert!(k.kthread);
+            assert_eq!(RealProc.exe_link(2), None, "and it has no image");
         }
     }
 
-    /// A multithreaded process whose main thread has exited runs on, and
-    /// its `/proc/<pid>/exe` no longer resolves; its image is still named,
-    /// through a thread that runs (code scanning alert #94).
-    #[test]
-    fn a_process_whose_leader_exited_is_still_named() {
+    /// A child of this test whose main thread has ended while another one goes on: the two.
+    fn headless() -> (u32, u32) {
         extern "C" fn linger(_: *mut libc::c_void) -> *mut libc::c_void {
             // SAFETY: sleep and _exit are async-signal-safe.
             unsafe {
@@ -980,25 +1207,40 @@ mod tests {
             }
         }
         let pid = child as u32;
-        let link = format!("/proc/{pid}/exe");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while std::fs::read_link(&link).is_ok() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(10));
+        let start = std::time::Instant::now();
+        loop {
+            match (living_thread(pid), &threads_of(pid)[..]) {
+                (Some(lives), [main, other]) if *main == pid && lives == *other => {
+                    return (pid, *other)
+                }
+                _ => assert!(
+                    start.elapsed().as_secs() < 10,
+                    "it never ended its main thread"
+                ),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
+    }
+
+    /// A multithreaded process whose main thread has exited runs on, and
+    /// its `/proc/<pid>/exe` no longer resolves; its image is still named,
+    /// through a thread that runs (code scanning alert #94).
+    #[test]
+    fn a_process_whose_leader_exited_is_still_named() {
+        let (pid, _) = headless();
+        let link = format!("/proc/{pid}/exe");
         let leader_gone = std::fs::read_link(&link).is_err();
         let named = exe_name(pid);
         let read = RealProc.read(pid);
         // SAFETY: our own child, killed and reaped.
         unsafe {
-            libc::kill(child, libc::SIGKILL);
-            libc::waitpid(child, std::ptr::null_mut(), 0);
+            libc::kill(pid as i32, libc::SIGKILL);
+            libc::waitpid(pid as i32, std::ptr::null_mut(), 0);
         }
         assert!(leader_gone, "the leader's exe link went with it");
         let me = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
         assert_eq!(named.as_deref(), Some(&*me.to_string_lossy()));
-        let read = read.expect("its entry");
-        assert_eq!(read.exe, me.to_string_lossy());
-        assert!(!read.kthread);
+        assert!(!read.expect("its entry").kthread);
     }
 
     // Review finding 2: a hybrid host's legacy v1 cgroup lines
@@ -1053,6 +1295,16 @@ mod tests {
             assert_eq!(got.as_deref(), Some(want.as_str()), "{spelling}");
         }
         assert_eq!(RealProc.canonical_path("/nonexistent/sentineld/x"), None);
+        // By way of a process, as a relative path of its is.
+        let root = format!("/proc/{}/root{}/bin/sh", std::process::id(), real.display());
+        assert_eq!(
+            RealProc.canonical_path(&root).as_deref(),
+            Some(want.as_str())
+        );
+        let id = fileid::of_path(&real.join("usr/bin/bash")).unwrap();
+        assert!(RealProc.is_file(&want, &id) && RealProc.is_on(&want, &id.fs()));
+        assert!(!RealProc.is_file(&root, &id), "a name, not a way there");
+        assert!(!RealProc.is_file("/nonexistent/sentineld/x", &id));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

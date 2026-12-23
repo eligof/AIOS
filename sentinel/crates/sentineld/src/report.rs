@@ -1,8 +1,13 @@
 //! Where an alert goes besides the store: the journal and the TTYs (spec §9).
 
+use std::collections::HashSet;
 use std::io::Write;
+use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::alert::Alert;
+use crate::errands::{Budget, Errands, PATIENCE};
 
 /// syslog priority from a severity name (spec §9).
 pub fn priority(severity: &str) -> u8 {
@@ -83,6 +88,105 @@ pub trait Sink: Send {
 /// The real sink: journald over its native socket, plus the TTYs.
 pub struct SystemSink {
     journal: Option<std::os::unix::net::UnixDatagram>,
+    /// The thread that writes to the TTYs, from the first alert on.
+    terminals: Option<SyncSender<Alert>>,
+}
+
+/// How many alerts wait for the terminals at most. More are not told there.
+const MAX_UNTOLD: usize = 64;
+
+/// Tell alerts on the terminals, on a thread of its own: to open one waits for
+/// every call on it to end, and its user decides how long those take
+/// (`errands`).
+fn terminals() -> std::io::Result<SyncSender<Alert>> {
+    static UNLIMITED: Mutex<Budget> = Mutex::new(Budget::new(Duration::from_secs(3_600)));
+    static LIMITED: Mutex<Budget> = Mutex::new(Budget::new(PATIENCE.saturating_mul(10)));
+    static ROOTS: Errands = Errands::new(&UNLIMITED);
+    static USERS: Errands = Errands::new(&LIMITED);
+    let (tell, told) = sync_channel::<Alert>(MAX_UNTOLD);
+    crate::threads::start("terminals", move || {
+        let to = Terminals::new(&ROOTS, &USERS);
+        for a in told {
+            let a = Arc::new(a);
+            let uid = a.process.as_ref().map(|p| p.uid);
+            to.tell(ttys(uid), move |tty| write_to(tty, &a));
+        }
+    })?;
+    Ok(tell)
+}
+
+/// A terminal, and whether it is root's.
+type Tty = (String, bool);
+
+/// Who tells the terminals. Users can use up the time there is for theirs, and
+/// must not cost root its own.
+struct Terminals {
+    roots: &'static Errands,
+    users: &'static Errands,
+    /// Those that what was written last did not come through to yet.
+    busy: Arc<Mutex<HashSet<String>>>,
+}
+
+impl Terminals {
+    fn new(roots: &'static Errands, users: &'static Errands) -> Terminals {
+        Terminals {
+            roots,
+            users,
+            busy: Arc::default(),
+        }
+    }
+
+    /// Have `write` tell each of `ttys`, but for the busy ones, which would
+    /// only keep another thread waiting.
+    fn tell(&self, ttys: Vec<Tty>, write: impl Fn(&str) + Clone + Send + 'static) {
+        /// Takes its terminal off the busy ones: when the errand is done, and
+        /// when nobody runs it.
+        struct Done(Arc<Mutex<HashSet<String>>>, String);
+        impl Drop for Done {
+            fn drop(&mut self) {
+                if let Ok(mut busy) = self.0.lock() {
+                    busy.remove(&self.1);
+                }
+            }
+        }
+        for (tty, roots) in ttys {
+            if !self.busy.lock().is_ok_and(|mut b| b.insert(tty.clone())) {
+                continue;
+            }
+            let (write, at) = (write.clone(), Done(self.busy.clone(), tty));
+            let who = if roots { self.roots } else { self.users };
+            who.run(PATIENCE, move || write(&at.1));
+        }
+    }
+}
+
+fn write_to(tty: &str, a: &Alert) {
+    if let Ok(mut f) = open_tty(tty) {
+        let _ = f.write_all(format!("\r\n{}\r\n", terminal_lines(a)).as_bytes());
+    }
+}
+
+/// Every TTY an alert is broadcast to (amendment 10): root's first, and last
+/// those of the user `about`, who could have each of them take its time.
+fn ttys(about: Option<u32>) -> Vec<Tty> {
+    use std::os::unix::fs::MetadataExt;
+    let mut paths = Vec::new();
+    if let Ok(rd) = std::fs::read_dir("/dev/pts") {
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().into_owned();
+            if name.chars().all(|c| c.is_ascii_digit()) {
+                paths.push(format!("/dev/pts/{name}"));
+            }
+        }
+    }
+    paths.extend((1..=12).map(|n| format!("/dev/tty{n}")));
+    let owner = |path: String| Some((std::fs::metadata(&path).ok()?.uid(), path));
+    let mut owned: Vec<(u32, String)> = paths.into_iter().filter_map(owner).collect();
+    owned.sort_by_cached_key(|(uid, path)| (*uid != 0, Some(*uid) == about, path.clone()));
+    owned
+        .into_iter()
+        .map(|(uid, path)| (path, uid == 0))
+        .collect()
 }
 
 impl Default for SystemSink {
@@ -107,28 +211,10 @@ impl SystemSink {
             .ok()
             .filter(|s| s.set_nonblocking(true).is_ok())
             .filter(|s| s.connect(path).is_ok());
-        SystemSink { journal }
-    }
-
-    /// Every TTY an alert is broadcast to (amendment 10).
-    fn ttys() -> Vec<String> {
-        let mut out = Vec::new();
-        if let Ok(rd) = std::fs::read_dir("/dev/pts") {
-            for ent in rd.flatten() {
-                let name = ent.file_name().to_string_lossy().into_owned();
-                if name.chars().all(|c| c.is_ascii_digit()) {
-                    out.push(format!("/dev/pts/{name}"));
-                }
-            }
+        SystemSink {
+            journal,
+            terminals: None,
         }
-        for n in 1..=12 {
-            let p = format!("/dev/tty{n}");
-            if std::path::Path::new(&p).exists() {
-                out.push(p);
-            }
-        }
-        out.sort();
-        out
     }
 }
 
@@ -150,11 +236,14 @@ impl Sink for SystemSink {
             let _ = s.send(&payload);
         }
         if broadcasts(&a.severity) {
-            let line = format!("\r\n{}\r\n", terminal_lines(a));
-            for t in Self::ttys() {
-                if let Ok(mut f) = open_tty(&t) {
-                    let _ = f.write_all(line.as_bytes());
+            if self.terminals.is_none() {
+                match terminals() {
+                    Ok(t) => self.terminals = Some(t),
+                    Err(e) => eprintln!("sentineld: {e}"),
                 }
+            }
+            if let Some(t) = &self.terminals {
+                let _ = t.try_send(a.clone());
             }
         }
     }
@@ -227,6 +316,88 @@ mod tests {
     }
 
     use super::*;
+
+    fn terminals_with(users: Duration) -> Terminals {
+        let new = |all| -> &'static Errands {
+            let budget = Box::leak(Box::new(Mutex::new(Budget::new(all))));
+            Box::leak(Box::new(Errands::new(budget)))
+        };
+        Terminals::new(new(Duration::from_secs(3_600)), new(users))
+    }
+
+    /// A user can have a terminal of theirs take as long as they like. The others are told, and
+    /// that one is not waited for again until it is through.
+    #[test]
+    fn a_terminal_that_takes_its_time_keeps_nobody_waiting() {
+        let to = terminals_with(10 * PATIENCE);
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Arc::new(Mutex::new(wait));
+        let tell = |names: &[&str]| {
+            let (told, wait) = (told.clone(), wait.clone());
+            let start = std::time::Instant::now();
+            let ttys = names.iter().map(|n| (n.to_string(), *n == "a")).collect();
+            to.tell(ttys, move |tty| {
+                if tty == "slow" {
+                    let _ = wait.lock().unwrap().recv();
+                }
+                told.lock().unwrap().push(tty.to_string());
+            });
+            start.elapsed()
+        };
+        tell(&["a", "slow", "b"]);
+        assert_eq!(*told.lock().unwrap(), ["a", "b"]);
+        assert_eq!(
+            *to.busy.lock().unwrap(),
+            HashSet::from(["slow".to_string()])
+        );
+        for _ in 0..5 {
+            assert!(tell(&["a", "slow", "b"]) < PATIENCE);
+        }
+        assert_eq!(told.lock().unwrap().len(), 12);
+        go.send(()).unwrap();
+        let start = std::time::Instant::now();
+        while !to.busy.lock().unwrap().is_empty() {
+            assert!(start.elapsed().as_secs() < 10, "it never came through");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        go.send(()).unwrap();
+        tell(&["slow"]);
+        assert_eq!(told.lock().unwrap()[12..], ["slow", "slow"]);
+    }
+
+    /// With enough terminals that take their time a user uses up the time there is. Root's are
+    /// told all the same.
+    #[test]
+    fn root_is_told_whatever_the_terminals_of_others_do() {
+        let to = terminals_with(Duration::from_millis(20));
+        let told = Arc::new(Mutex::new(Vec::new()));
+        for _ in 0..5 {
+            let told = told.clone();
+            let theirs = (0..40).map(|n| (format!("user's {n}"), false));
+            let ttys = std::iter::once(("root's".to_string(), true)).chain(theirs);
+            to.tell(ttys.collect(), move |tty| {
+                if tty != "root's" {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                told.lock().unwrap().push(tty.to_string());
+            });
+        }
+        let told = told.lock().unwrap();
+        let roots = told.iter().filter(|t| *t == "root's").count();
+        assert_eq!(roots, 5);
+        assert!(told.len() < 100, "there was no time for all of theirs");
+    }
+
+    /// Those of whom an alert is about come last.
+    #[test]
+    fn roots_terminals_come_first() {
+        for about in [None, Some(0), Some(1000)] {
+            let ttys = ttys(about);
+            let roots: Vec<bool> = ttys.iter().map(|(_, roots)| *roots).collect();
+            assert!(roots.is_sorted_by_key(|r| !*r), "{ttys:?}");
+        }
+    }
 
     #[test]
     fn priority_follows_severity() {

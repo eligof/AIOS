@@ -1,6 +1,8 @@
 //! The `io.aios.Sentinel` varlink service: framing, access control and the
 //! read-only methods (spec §10.1, amendment 7).
 
+use sentinel_sys::names;
+
 use crate::alert::Alert;
 
 /// The interface name every method and error is prefixed with.
@@ -136,8 +138,8 @@ pub fn peer_of(stream: &std::os::unix::net::UnixStream) -> std::io::Result<Peer>
         return Err(std::io::Error::last_os_error());
     }
     let (uid, gid) = (cred.uid as u32, cred.gid as u32);
-    let group_file = std::fs::read_to_string("/etc/group").unwrap_or_default();
-    let passwd_file = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let group_file = names::read("/etc/group").unwrap_or_default();
+    let passwd_file = names::read("/etc/passwd").unwrap_or_default();
     Ok(Peer {
         uid,
         gid,
@@ -774,7 +776,7 @@ pub fn bind(path: &std::path::Path) -> std::io::Result<UnixListener> {
 /// a host with no `wheel` group leaves the socket root-only, which fails
 /// closed — `sentinel` run by root still works.
 fn set_socket_group(path: &std::path::Path) {
-    let group_file = std::fs::read_to_string("/etc/group").unwrap_or_default();
+    let group_file = names::read("/etc/group").unwrap_or_default();
     let Some(gid) = wheel_gid(&group_file) else {
         return;
     };

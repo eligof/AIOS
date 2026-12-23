@@ -78,10 +78,11 @@ impl Machine for ThisMachine {
         // SAFETY: sysconf has no preconditions.
         let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
         match (
-            std::fs::read_to_string(format!("/proc/{pid}/stat")),
+            std::fs::read(format!("/proc/{pid}/stat")),
             u64::try_from(hz),
         ) {
-            (Ok(stat), Ok(hz)) if hz > 0 => holder_from_stat(&stat, hz),
+            // Its name need not be text.
+            (Ok(stat), Ok(hz)) if hz > 0 => holder_from_stat(&String::from_utf8_lossy(&stat), hz),
             // Nobody has it -- if /proc is there and shows other users'
             // processes at all, as pid 1's.
             (Err(e), _)
@@ -102,17 +103,19 @@ impl Machine for ThisMachine {
 
 /// The process a `/proc/<pid>/stat` line describes. Its command name (field 2)
 /// is any user's choice, parentheses included, so the fields count from the
-/// last `)`: `state` is the first after it, `starttime` the twentieth.
+/// last `)`: `state` is the first after it, `num_threads` the eighteenth,
+/// `starttime` the twentieth.
 fn holder_from_stat(stat: &str, hz: u64) -> Holder {
     let mut fields = stat
         .rsplit_once(')')
         .map_or("", |(_, r)| r)
         .split_whitespace();
-    match (
-        fields.next(),
-        fields.nth(18).and_then(|t| t.parse::<u64>().ok()),
-    ) {
-        (Some("Z" | "X" | "x"), _) => Holder::Nobody,
+    let state = fields.next();
+    let mut number = |skip: usize| fields.nth(skip).and_then(|n| n.parse::<u64>().ok());
+    let (threads, ticks) = (number(16), number(1));
+    match (state, ticks) {
+        // `state` is the main thread's, and others may run on without it.
+        (Some("Z" | "X" | "x"), _) if threads.is_none_or(|n| n < 2) => Holder::Nobody,
         // As `sentineld` turns ticks into `started_ns`: the two are compared.
         (Some(_), Some(ticks)) => Holder::StartedAt(ticks.saturating_mul(1_000_000_000 / hz)),
         _ => Holder::Unreadable,
@@ -298,8 +301,115 @@ pub(crate) mod tests {
             Holder::StartedAt(12_340_000_000)
         );
         assert_eq!(holder_from_stat(&line("x", "Z"), 100), Holder::Nobody);
+        let threads = line("x", "Z").replace(" 20 0 1 0 1234", " 20 0 2 0 1234");
+        assert_eq!(
+            holder_from_stat(&threads, 100),
+            Holder::StartedAt(12_340_000_000)
+        );
         assert_eq!(holder_from_stat("", 100), Holder::Unreadable);
         assert_eq!(holder_from_stat("7 (x) S 1 2", 100), Holder::Unreadable);
+    }
+
+    /// The state letter in the `/proc` entry of `pid`, once it is `want`.
+    fn wait_for_state(pid: u32, want: &str) {
+        let begun = std::time::Instant::now();
+        loop {
+            let stat = std::fs::read(format!("/proc/{pid}/stat")).unwrap();
+            let stat = String::from_utf8_lossy(&stat).into_owned();
+            let (_, rest) = stat.rsplit_once(')').unwrap();
+            if rest.trim_start().starts_with(want) {
+                return;
+            }
+            assert!(
+                begun.elapsed() < std::time::Duration::from_secs(10),
+                "{stat}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// A program can end its main thread and go on in another one. `/proc` then has a `Z` for
+    /// it, and the page said it was no longer running.
+    #[test]
+    fn a_program_without_its_main_thread_still_runs() {
+        extern "C" fn linger(_: *mut libc::c_void) -> *mut libc::c_void {
+            // SAFETY: sleep and _exit are async-signal-safe.
+            unsafe {
+                libc::sleep(30);
+                libc::_exit(0)
+            }
+        }
+        let here = ThisMachine { same_pids: true };
+        // SAFETY: the child calls only pthread_create, which glibc's fork leaves usable, then
+        // ends its main thread; it never returns here.
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0, "fork");
+        if child == 0 {
+            // SAFETY: a valid out-pointer and a thread entry point.
+            unsafe {
+                let mut t: libc::pthread_t = 0;
+                libc::pthread_create(&mut t, std::ptr::null(), linger, std::ptr::null_mut());
+                libc::syscall(libc::SYS_exit, 0);
+                libc::_exit(1);
+            }
+        }
+        let pid = child as u32;
+        wait_for_state(pid, "Z");
+        let holder = here.holder(pid);
+        // SAFETY: our own child.
+        unsafe { libc::kill(child, libc::SIGKILL) };
+        assert!(matches!(holder, Holder::StartedAt(_)), "{holder:?}");
+        // Killed, and waiting to be reaped, it has ended.
+        let begun = std::time::Instant::now();
+        while here.holder(pid) != Holder::Nobody {
+            assert!(begun.elapsed() < std::time::Duration::from_secs(10));
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        // SAFETY: our own child.
+        unsafe { libc::waitpid(child, std::ptr::null_mut(), 0) };
+        assert_eq!(here.holder(pid), Holder::Nobody);
+    }
+
+    /// Nor need its name be text: a file name in Hebrew is not, once the kernel has cut it at 15
+    /// bytes. The page could not tell whether such a program ran, and suggested no `kill`.
+    #[test]
+    fn a_program_whose_name_is_no_text_is_found() {
+        for name in [c"x\xff", c"שלוםעולם"] {
+            // SAFETY: the child makes only system calls, and never returns here.
+            let child = unsafe { libc::fork() };
+            assert!(child >= 0, "fork");
+            if child == 0 {
+                // SAFETY: a name that ends in a NUL, as PR_SET_NAME wants it.
+                unsafe {
+                    libc::prctl(libc::PR_SET_NAME, name.as_ptr());
+                    libc::sleep(30);
+                    libc::_exit(0)
+                }
+            }
+            let pid = child as u32;
+            let begun = std::time::Instant::now();
+            let odd = loop {
+                let stat = std::fs::read(format!("/proc/{pid}/stat")).unwrap();
+                if std::str::from_utf8(&stat).is_err() {
+                    break true;
+                }
+                if begun.elapsed() > std::time::Duration::from_secs(10) {
+                    break false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            };
+            let holder = ThisMachine { same_pids: true }.holder(pid);
+            // SAFETY: our own child, killed and reaped.
+            unsafe {
+                libc::kill(child, libc::SIGKILL);
+                libc::waitpid(child, std::ptr::null_mut(), 0);
+            }
+            assert!(odd, "its name is in there: {name:?}");
+            assert!(
+                matches!(holder, Holder::StartedAt(_)),
+                "{name:?}: {holder:?}"
+            );
+        }
     }
 
     #[test]

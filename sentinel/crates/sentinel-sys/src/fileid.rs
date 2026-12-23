@@ -201,10 +201,7 @@ pub fn fs_root(path: &Path) -> io::Result<Option<FsId>> {
     let shows = if magic == sentinel_common::wire::BTRFS_SUPER_MAGIC || !is_mount_root {
         None
     } else {
-        mountinfo_root(
-            &std::fs::read_to_string("/proc/self/mountinfo")?,
-            sx.stx_mnt_id,
-        )
+        mountinfo_root(&crate::names::read("/proc/self/mountinfo")?, sx.stx_mnt_id)
     };
     Ok(is_root_of_identity(magic, sx.stx_ino, is_mount_root, shows.as_deref()).then(|| id.fs()))
 }
@@ -259,8 +256,8 @@ pub fn mount_points(mountinfo: &str, major: u32, minor: u32) -> Vec<String> {
 
 /// The device a mount point shows, read without triggering an automount
 /// or asking a network filesystem's server.
-fn point_dev(point: &str) -> Option<(u32, u32)> {
-    let c = CString::new(point).ok()?;
+fn point_dev(point: &Path) -> Option<(u32, u32)> {
+    let c = cpath(point).ok()?;
     let flags = libc::AT_NO_AUTOMOUNT | libc::AT_STATX_DONT_SYNC | libc::AT_SYMLINK_NOFOLLOW;
     let sx = statx_at(libc::AT_FDCWD, &c, flags, libc::STATX_INO).ok()?;
     Some((sx.stx_dev_major, sx.stx_dev_minor))
@@ -306,9 +303,10 @@ pub fn own_name(fd: BorrowedFd<'_>) -> io::Result<Option<std::path::PathBuf>> {
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
-    let info = std::fs::read_to_string("/proc/self/mountinfo")?;
+    let info = crate::names::read("/proc/self/mountinfo")?;
     let dev = (want.stx_dev_major, want.stx_dev_minor);
     for point in mount_points(&info, dev.0, dev.1) {
+        let point = crate::names::path_of(&point);
         // Only a mount of the file's device is opened: never an automount
         // trigger or another filesystem's mount.
         if point_dev(&point) != Some(dev) {

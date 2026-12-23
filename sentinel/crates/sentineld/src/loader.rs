@@ -8,6 +8,7 @@ use crate::plan::{apply_tables, ExeOn, TableSink};
 use sentinel_common::rule::{cidr_slot, fs_key, port_slot, rule_slot, uid_slot, KRule};
 use sentinel_common::wire::{CidrEntry, FsId, PortRange};
 use sentinel_sys::marks::FileIdKey;
+use sentinel_sys::names;
 
 /// Where programs, links and maps are pinned (spec §8.1).
 pub const PIN_ROOT: &str = "/sys/fs/bpf/aios-sentinel";
@@ -289,7 +290,7 @@ pub fn own_cgroup_of(body: &str) -> Option<String> {
 /// The daemon's own cgroup (`own_cgroup_of`), read now: a restart may run
 /// in a new cgroup of the same unit.
 fn own_cgroup() -> Option<String> {
-    own_cgroup_of(&std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default())
+    own_cgroup_of(&names::read("/proc/self/cgroup").unwrap_or_default())
 }
 
 /// `CLOCK_BOOTTIME` now, in ns.
@@ -303,15 +304,19 @@ pub fn boottime_ns_now() -> u64 {
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
 }
 
+/// The file `name` of the cgroup `path`. Users name the cgroups below their
+/// own, not always in text: a path is as [`names::text_of`] has it.
+fn cgroup_file(path: &str, name: &str) -> PathBuf {
+    names::path_of(path).join(name)
+}
+
 /// The subdirectories of `dir`, sorted: a cgroup's child cgroups.
 pub fn child_dirs(dir: &Path) -> std::io::Result<Vec<String>> {
     let mut v = Vec::new();
     for e in std::fs::read_dir(dir)? {
         let e = e?;
         if e.file_type()?.is_dir() {
-            if let Some(n) = e.file_name().to_str() {
-                v.push(n.to_string());
-            }
+            v.push(names::text_of(e.file_name().as_encoded_bytes()));
         }
     }
     v.sort();
@@ -608,6 +613,8 @@ pub struct RealKernel {
     /// re-resolve on a mount-table change (S5 §3.1).
     usr_dir: PathBuf,
     usr: UsrCheck,
+    /// For an `exe_on` path that cannot be looked at.
+    exe_on_seen: std::cell::RefCell<ExeOnSeen>,
     /// The single-instance lock on the pin directory, held for the
     /// daemon's lifetime (taken again when the pins move to a new bpffs).
     _instance_lock: std::os::fd::OwnedFd,
@@ -892,6 +899,7 @@ impl RealKernel {
             usr_alert: st.usr.alert.clone(),
             usr_dir: st.usr_dir.clone(),
             usr: st.usr.clone(),
+            exe_on_seen: std::cell::RefCell::default(),
             trust_warning: trust_warning(st.on_overlayfs),
             decoys: sides.decoys,
             _instance_lock: lock,
@@ -977,7 +985,8 @@ impl RealKernel {
         // 2. Rules and lookup tables: ACTIVE_SET is 0 in a fresh object, so
         //    they land in set 1, which the flip makes live -- before anything
         //    is attached, so the swap's waits find no hook to wait for.
-        let rules_at = write_tables(&mut bpf, st.tables)?;
+        let exe_on_seen = std::cell::RefCell::default();
+        let rules_at = write_tables(&mut bpf, st.tables, &exe_on_seen)?;
 
         // 3. The file guard (S5 §1.4), before anything is attached: the
         //    alert store and the pin directory, and the guarded files; and
@@ -1125,6 +1134,7 @@ impl RealKernel {
             usr_alert: st.usr.alert.clone(),
             usr_dir: st.usr_dir.clone(),
             usr: st.usr.clone(),
+            exe_on_seen,
             trust_warning: trust_warning(st.on_overlayfs),
             decoys: sides.decoys,
             _instance_lock: lock,
@@ -2417,8 +2427,8 @@ fn with_own(
 fn mountpoints_of(
     chain: &[sentinel_sys::mounts::MountFacts],
 ) -> Result<Vec<sentinel_common::wire::FileId>, KernelError> {
-    let info = std::fs::read_to_string("/proc/self/mountinfo")
-        .map_err(|e| KernelError(format!("mountinfo: {e}")))?;
+    let info =
+        names::read("/proc/self/mountinfo").map_err(|e| KernelError(format!("mountinfo: {e}")))?;
     let points = mount_points(&info);
     let mut out = Vec::new();
     for w in chain.windows(2) {
@@ -2654,14 +2664,14 @@ fn settle_kernel_sides(pinned: Option<Pinned>) -> Result<Sides, KernelError> {
 /// mnt_id of the mount holding `<usr_dir>/bin` (longest matching mount
 /// point): the lockdown's check when `/usr`'s filesystem is not trusted.
 fn usr_mnt_id(usr_dir: &Path) -> Result<u32, KernelError> {
-    let info = std::fs::read_to_string("/proc/self/mountinfo")
-        .map_err(|e| KernelError(format!("mountinfo: {e}")))?;
+    let info =
+        names::read("/proc/self/mountinfo").map_err(|e| KernelError(format!("mountinfo: {e}")))?;
     let target = usr_dir.join("bin");
     let target = target.to_string_lossy();
     let target: &str = &target;
     let mut best: Option<(usize, u32)> = None;
     for line in info.lines() {
-        let f: Vec<&str> = line.split_whitespace().collect();
+        let f: Vec<&str> = line.split(' ').collect();
         if f.len() < 5 {
             continue;
         }
@@ -2762,18 +2772,47 @@ fn rcu_barrier(bpf: &aya::Ebpf) -> Result<(), KernelError> {
 }
 
 /// What an `exe_on` path names now (S5 §3.1): the root of a filesystem
-/// identity, a directory inside one, or nothing.
-pub fn resolve_exe_on_path(path: &str) -> ExeOn {
+/// identity, a directory inside one, or nothing. An error when that cannot be
+/// told.
+pub fn resolve_exe_on_path(path: &str) -> std::io::Result<ExeOn> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
     match sentinel_sys::fileid::fs_root(Path::new(path)) {
-        Ok(Some(fs)) => ExeOn::Fs(fs),
-        Ok(None) => ExeOn::NotRoot,
-        Err(_) => ExeOn::Missing,
+        Ok(Some(fs)) => Ok(ExeOn::Fs(fs)),
+        Ok(None) => Ok(ExeOn::NotRoot),
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Ok(ExeOn::Missing),
+        Err(e) => Err(e),
     }
 }
 
-/// `resolve_exe_on_path`, saying so when a path matches nothing.
-fn resolve_exe_on_logged(path: &str) -> ExeOn {
-    let r = resolve_exe_on_path(path);
+/// What each `exe_on` path named when that could last be told. An error takes
+/// no rule away: the path stands for what it named before.
+#[derive(Default)]
+struct ExeOnSeen(std::collections::HashMap<String, ExeOn>);
+
+impl ExeOnSeen {
+    /// What `path` stands for, `now` being the answer of
+    /// [`resolve_exe_on_path`].
+    fn look(&mut self, path: &str, now: std::io::Result<ExeOn>) -> ExeOn {
+        match now {
+            Ok(r) => {
+                self.0.insert(path.to_string(), r);
+                r
+            }
+            Err(e) => {
+                let last = self.0.get(path).copied().unwrap_or(ExeOn::Missing);
+                eprintln!(
+                    "sentineld: exe_on path {path} cannot be looked at ({e}): taken for what it \
+                     was, {last:?}"
+                );
+                last
+            }
+        }
+    }
+}
+
+/// [`ExeOnSeen::look`], saying so when a path matches nothing.
+fn resolve_exe_on_logged(path: &str, seen: &std::cell::RefCell<ExeOnSeen>) -> ExeOn {
+    let r = seen.borrow_mut().look(path, resolve_exe_on_path(path));
     match r {
         ExeOn::Fs(_) => {}
         ExeOn::NotRoot => eprintln!(
@@ -2789,8 +2828,9 @@ fn resolve_exe_on_logged(path: &str) -> ExeOn {
 fn write_tables(
     bpf: &mut aya::Ebpf,
     t: &sentinel_rules::compile::Tables,
+    seen: &std::cell::RefCell<ExeOnSeen>,
 ) -> Result<ActiveSet, KernelError> {
-    apply_tables(&mut BpfSink(bpf), t, resolve_exe_on_logged)
+    apply_tables(&mut BpfSink(bpf), t, |p| resolve_exe_on_logged(p, seen))
 }
 
 impl Kernel for RealKernel {
@@ -2799,7 +2839,8 @@ impl Kernel for RealKernel {
     }
 
     fn resolve_exe_on(&self, path: &str) -> ExeOn {
-        resolve_exe_on_path(path)
+        let now = resolve_exe_on_path(path);
+        self.exe_on_seen.borrow_mut().look(path, now)
     }
 
     fn refresh_usr(&mut self) -> Result<Option<String>, KernelError> {
@@ -2924,7 +2965,7 @@ impl Kernel for RealKernel {
         &mut self,
         tables: &sentinel_rules::compile::Tables,
     ) -> Result<ActiveSet, KernelError> {
-        write_tables(&mut self.bpf, tables)
+        write_tables(&mut self.bpf, tables, &self.exe_on_seen)
     }
 
     fn revoke_loaders(&mut self, keep: &[PathBuf]) -> Result<(), KernelError> {
@@ -2978,7 +3019,7 @@ impl Kernel for RealKernel {
     }
 
     fn cgroup_attach(&mut self, path: &str, pid: u32) -> Result<(), KernelError> {
-        std::fs::write(format!("{path}/cgroup.procs"), pid.to_string())
+        std::fs::write(cgroup_file(path, "cgroup.procs"), pid.to_string())
             .map_err(|e| KernelError(format!("cgroup_attach {path} {pid}: {e}")))
     }
 
@@ -2997,7 +3038,7 @@ impl Kernel for RealKernel {
         if !pidfd_exists(&fd).map_err(failed)? || here.is_ok_and(|c| c != from) {
             return Ok(Returned::Gone);
         }
-        let wrote = std::fs::write(format!("{to}/cgroup.procs"), pid.to_string());
+        let wrote = std::fs::write(cgroup_file(to, "cgroup.procs"), pid.to_string());
         // Unanswered counts as not proven.
         let exists = pidfd_exists(&fd).unwrap_or(false);
         match wrote {
@@ -3010,12 +3051,13 @@ impl Kernel for RealKernel {
     }
 
     fn cgroup_freeze(&mut self, path: &str, on: bool) -> Result<(), KernelError> {
-        std::fs::write(format!("{path}/cgroup.freeze"), if on { "1" } else { "0" })
+        let value = if on { "1" } else { "0" };
+        std::fs::write(cgroup_file(path, "cgroup.freeze"), value)
             .map_err(|e| KernelError(format!("cgroup_freeze {path}: {e}")))
     }
 
     fn cgroup_frozen(&self, path: &str) -> Result<bool, KernelError> {
-        std::fs::read_to_string(format!("{path}/cgroup.freeze"))
+        std::fs::read_to_string(cgroup_file(path, "cgroup.freeze"))
             .map(|v| v.trim() == "1")
             .map_err(|e| KernelError(format!("cgroup_frozen {path}: {e}")))
     }
@@ -3023,7 +3065,7 @@ impl Kernel for RealKernel {
     fn cgroup_settle(&self, path: &str, limit: std::time::Duration) -> bool {
         let start = std::time::Instant::now();
         loop {
-            match std::fs::read_to_string(format!("{path}/cgroup.events")) {
+            match std::fs::read_to_string(cgroup_file(path, "cgroup.events")) {
                 Ok(ev) if ev.lines().any(|l| l.trim() == "frozen 1") => return true,
                 Ok(_) => {}
                 Err(_) => return false,
@@ -3036,29 +3078,30 @@ impl Kernel for RealKernel {
     }
 
     fn cgroup_kill(&mut self, path: &str) -> Result<(), KernelError> {
-        std::fs::write(format!("{path}/cgroup.kill"), "1")
+        std::fs::write(cgroup_file(path, "cgroup.kill"), "1")
             .map_err(|e| KernelError(format!("cgroup_kill {path}: {e}")))
     }
 
     fn cgroup_of(&self, pid: u32) -> Result<String, KernelError> {
-        let body = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+        let body = names::read(format!("/proc/{pid}/cgroup"))
             .map_err(|e| KernelError(format!("cgroup_of {pid}: {e}")))?;
         Ok(format!("/sys/fs/cgroup{}", cgroup_rel(&body)))
     }
 
     fn cgroup_children(&self, path: &str) -> Result<Vec<String>, KernelError> {
-        child_dirs(Path::new(path)).map_err(|e| KernelError(format!("cgroup_children {path}: {e}")))
+        child_dirs(&names::path_of(path))
+            .map_err(|e| KernelError(format!("cgroup_children {path}: {e}")))
     }
 
     fn cgroup_procs(&self, path: &str) -> Result<Vec<u32>, KernelError> {
-        std::fs::read_to_string(format!("{path}/cgroup.procs"))
+        std::fs::read_to_string(cgroup_file(path, "cgroup.procs"))
             .map(|b| parse_procs(&b))
             .map_err(|e| KernelError(format!("cgroup_procs {path}: {e}")))
     }
 
     fn cgroup_id(&self, path: &str) -> Result<u64, KernelError> {
         use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(path)
+        std::fs::metadata(names::path_of(path))
             .map(|m| m.ino())
             .map_err(|e| KernelError(format!("cgroup_id {path}: {e}")))
     }
@@ -3814,6 +3857,64 @@ mod tests {
     fn the_heartbeat_handle_is_a_beat() {
         fn is_beat<T: crate::heartbeat::Beat>() {}
         is_beat::<HeartbeatWriter>();
+    }
+
+    /// A user names the control groups below their own as they like. One called `x\xff` hid what
+    /// was in it from every freeze.
+    #[test]
+    fn a_control_group_whose_name_is_no_text_is_found_again() {
+        let body = names::text_of(b"12:pids:/\n0::/user.slice/x\xff/y z\n");
+        let cgroup = format!("{CGROUP_ROOT}{}", cgroup_rel(&body));
+        assert_eq!(
+            names::bytes_of(&cgroup),
+            b"/sys/fs/cgroup/user.slice/x\xff/y z"
+        );
+        // The very directory, through each step a freeze and a release take.
+        let d = tempfile::tempdir().unwrap();
+        let odd = d.path().join(names::path_of(&names::text_of(b"x\xff")));
+        std::fs::create_dir(&odd).unwrap();
+        std::fs::write(odd.join("cgroup.freeze"), "0\n").unwrap();
+        let path = names::text_of(odd.as_os_str().as_encoded_bytes());
+        assert_eq!(
+            cgroup_file(&path, "cgroup.freeze"),
+            odd.join("cgroup.freeze")
+        );
+        assert_eq!(child_dirs(d.path()).unwrap(), [names::text_of(b"x\xff")]);
+    }
+
+    /// An error is not an answer: with a mount whose name was no text, every rule on /dev/shm
+    /// and /tmp was taken out of the kernel.
+    #[test]
+    fn an_exe_on_path_that_cannot_be_looked_at_keeps_what_it_named() {
+        let fs = |dev| {
+            ExeOn::Fs(FsId {
+                kind: sentinel_common::wire::FILE_ID_DEV,
+                dev,
+                id: dev.into(),
+            })
+        };
+        let error = || Err(std::io::Error::other("the mount table cannot be read"));
+        let mut seen = ExeOnSeen::default();
+        assert_eq!(seen.look("/dev/shm", error()), ExeOn::Missing, "never seen");
+        assert_eq!(seen.look("/dev/shm", Ok(fs(10))), fs(10));
+        assert_eq!(seen.look("/dev/shm", error()), fs(10));
+        assert_eq!(seen.look("/tmp", error()), ExeOn::Missing);
+        // What can be told is told: another filesystem, none, or nothing at all.
+        for now in [fs(11), ExeOn::NotRoot, ExeOn::Missing] {
+            assert_eq!(seen.look("/dev/shm", Ok(now)), now);
+            assert_eq!(seen.look("/dev/shm", error()), now);
+        }
+        // A path that is not there is an answer, any other failure is not.
+        assert_eq!(
+            resolve_exe_on_path("/nonexistent/exe-on").unwrap(),
+            ExeOn::Missing
+        );
+        assert_eq!(
+            resolve_exe_on_path("/proc/self/exe/x").unwrap(),
+            ExeOn::Missing
+        );
+        let long = format!("/{}", "x".repeat(300));
+        assert!(resolve_exe_on_path(&long).is_err());
     }
 
     #[test]

@@ -1,0 +1,81 @@
+name: Install
+
+# What only a whole system shows: the ISO is built, installed into a VM with Secure Boot and
+# a TPM, booted, updated, rolled back and tampered with, and then Sentinel is attacked on a
+# second installation (`make iso`, `make e2e`). The packages are those Arch and CachyOS ship
+# that night.
+
+on:
+  push:
+    branches: [try/install-test]
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: install-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  install:
+    name: install
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    # Neither the image nor a package is pinned: what is tested is that day's. The job holds
+    # no secret, and its token can only read this public repository. Privileged for /dev/kvm
+    # and for mkarchiso's mounts.
+    container:
+      image: cachyos/cachyos-v3:latest
+      options: --privileged
+    steps:
+      - name: Look for KVM
+        run: |
+          chmod 666 /dev/kvm
+          df -h / "$GITHUB_WORKSPACE" && free -m && nproc
+
+      - name: Install the build and VM tools
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git rustup clang llvm libbpf python sudo \
+            archiso arch-install-scripts erofs-utils libisoburn sbctl systemd-ukify \
+            qemu-base edk2-ovmf swtpm
+          # makepkg does not run as root. The rest does not need it, but for mkarchiso.
+          useradd --uid 1000 --create-home user
+          echo 'user ALL=(ALL) NOPASSWD: ALL' >/etc/sudoers.d/user
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # the packages' versions count the commits
+
+      - name: Install the toolchains
+        run: |
+          chown -R user: .
+          runuser -l user -c "cd '$PWD' && rustup toolchain install stable --profile minimal &&
+            rustup default stable && make tools"
+
+      - name: Build the ISO
+        run: |
+          runuser -l user -c "cd '$PWD' && make iso"
+          sudo rm -rf build/iso-work
+          df -h /
+
+      - name: Install it and test the system
+        run: runuser -l user -c "cd '$PWD' && make e2e"
+
+      - name: Keep the consoles of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: consoles
+          path: |
+            build/e2e/*.log
+            build/e2e/gauntlet/*.log
+            build/e2e/gauntlet/dumps/
+          retention-days: 14

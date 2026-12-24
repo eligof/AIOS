@@ -33,7 +33,7 @@ D=/tmp/sa
 CLI=./target/debug/sentinel
 SWAPS=100
 # Microseconds between attempts: about 100 execs (three events each: fork,
-# exec, exit) and 500 connects a second, well inside what the daemon drains.
+# exec, exit) and 100 connects a second, well inside what the daemon drains.
 EXEC_GAP=10000
 # Every denial must be stored: a rule has room for about a thousand of these at
 # once (spec 2026-12-24 log room), and the swaps have taken up to 4.5 s.

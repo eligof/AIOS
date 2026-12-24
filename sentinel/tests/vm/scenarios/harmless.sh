@@ -90,6 +90,12 @@ if have /usr/bin/git; then
     seen '*.git/hooks/pre-commit' "git ran a hook"
 fi
 
+# Before the next case: closing a frozen shell's connections loads the same
+# parts of the kernel, and ss would have nothing to ask for.
+CASE lists_connections module-autoload-user
+user "ss -tulpn"
+seen /usr/bin/ss "you used a tool that needs that part of the kernel"
+
 CASE shell_script_on_a_port reverse-shell
 if have /usr/bin/systemd-socket-activate; then
     user "systemd-socket-activate --accept --inetd -l 127.0.0.1:9001 /usr/bin/bash -c 'echo hello' &
@@ -119,10 +125,6 @@ if have /usr/bin/arecord && have /dev/snd/pcmC0D0c; then
     user "arecord -D hw:0 -d 1 $H/a.wav"
     seen /usr/bin/aplay "you use a program that records sound"
 fi
-
-CASE lists_connections module-autoload-user
-user "ss -tulpn"
-seen /usr/bin/ss "you used a tool that needs that part of the kernel"
 
 CASE web_server user-listener
 user "timeout 5 python3 -m http.server 8000"

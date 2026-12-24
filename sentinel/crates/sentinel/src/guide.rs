@@ -480,6 +480,16 @@ fn builtin(b: Builtin) -> Guide {
             act: "If not, stop those programs: whoever started them wants something hidden.",
             commands: &["sentinel alerts --since 1h"],
         },
+        Builtin::AlertFlood => Guide {
+            means: "One rule raised so many alerts that they have used up their room in the log. \
+                    Until there is room again, more of them are mostly counted, not stored. A \
+                    program can do this on purpose, to hide one alert among many.",
+            check: "Do you run something that starts thousands of programs? Look at the alerts \
+                    from before: they are still in the log.",
+            harmless: &[],
+            act: "If you don't know the program, stop it, and look at everything its user runs.",
+            commands: &["sentinel alerts --since 1h"],
+        },
         Builtin::StormBrake => Guide {
             means: "Sentinel froze or killed so many programs within a minute that it stopped \
                     doing so by itself. New alerts are only reported for now.",

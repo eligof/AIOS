@@ -59,6 +59,8 @@ builtins! {
     SensorOverflow = "sensor-overflow",
     /// Programs do not let themselves be looked at.
     KeptWaiting = "kept-waiting",
+    /// A kind of alert has used up its room in the log.
+    AlertFlood = "alert-flood",
     /// Too many automatic actions.
     StormBrake = "storm-brake",
     /// A quarantine's deadline passed.

@@ -252,6 +252,8 @@ pub struct Store {
     /// over the path (or an ancestor) cannot redirect the store (S5 §1.4).
     dir: Dir,
     last: String,
+    /// The bytes the last record took.
+    pub appended: u64,
     /// Bytes after which the live file rotates. Public so tests can shrink it.
     pub rotate_at: u64,
     /// Set by `open` when it dropped an incomplete final record left by a
@@ -283,6 +285,7 @@ impl Store {
         let mut s = Store {
             dir,
             last: GENESIS.to_string(),
+            appended: 0,
             rotate_at: ROTATE_AT,
             recovered_tail: None,
             links_warning: None,
@@ -573,6 +576,7 @@ impl Store {
             };
         }
         self.last = a.hash.clone();
+        self.appended = bytes.len() as u64;
         if good + bytes.len() as u64 >= self.rotate_at {
             if let Err(e) = self.rotate() {
                 eprintln!("sentineld: alert store: {e} (retried at the next alert)");

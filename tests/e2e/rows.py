@@ -397,7 +397,7 @@ class Frozen:
 
 # S5 §4.2's global invariants, checked after every row until the SysRq row.
 INVARIANT_PROPS = ("NRestarts", "MainPID", "ExecMainStartTimestampMonotonic", "ActiveState")
-FORBIDDEN_RULES = ("unclean-restart", "sensor-overflow", "kept-waiting", "lockdown-gap")
+FORBIDDEN_RULES = ("unclean-restart", "sensor-overflow", "kept-waiting", "alert-flood", "lockdown-gap")
 
 
 @dataclass(frozen=True)
@@ -411,7 +411,7 @@ class Invariants:
 
 def invariant_problems(base: Invariants, props: dict[str, str], alerts: Sequence[dict]) -> list[str]:
     """What breaks S5 §4.2's global invariants: a restart, another daemon, a unit not active,
-    or an unclean-restart, sensor-overflow, kept-waiting or lockdown-gap alert since the gauntlet
+    or an unclean-restart, sensor-overflow, kept-waiting, alert-flood or lockdown-gap alert since the gauntlet
     started."""
     problems = []
     if props.get("NRestarts") != "0":

@@ -257,4 +257,4 @@ e2e-gauntlet: tools
 # not part of `make check`; see sentinel/tests/vm/README.md.
 sentinel-vmtest: build/tools/.sentinel-ebpf-fetch
 	cd sentinel && PATH="$$HOME/.cargo/bin:$$PATH:$$PWD/../build/hosttools/root/usr/bin" \
-		$(CARGO) run -p xtask -- vmtest all
+		$(CARGO) run -p xtask -- vmtest all $(VMTEST_ARGS)

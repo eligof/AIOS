@@ -1,19 +1,65 @@
 # AIOS
 
-A personal, AI-driven, security-focused Linux distribution (Arch-based) with
-NixOS-style guarantees: read-only generations, an impermanent root, and a
-declarative manifest as the only way to change the system.
+[![CI](https://github.com/eligof/AIOS/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/eligof/AIOS/actions/workflows/ci.yml)
+[![Kernels](https://github.com/eligof/AIOS/actions/workflows/kernels.yml/badge.svg?branch=main)](https://github.com/eligof/AIOS/actions/workflows/kernels.yml)
+[![Install](https://github.com/eligof/AIOS/actions/workflows/install.yml/badge.svg?branch=main)](https://github.com/eligof/AIOS/actions/workflows/install.yml)
 
-- Vision: `docs/superpowers/specs/2026-11-03-aios-vision.md`
-- Base ISO design: `docs/superpowers/specs/2026-11-03-base-iso-design.md`
-- Plans: `docs/superpowers/plans/`
+A personal, security-focused Linux distribution based on Arch and CachyOS. The system is
+built from one manifest, starts clean at every boot, and watches itself for intruders.
+
+It is made for its author's own laptop. The installer erases a whole disk: try it in a VM
+first (see [Building and testing the ISO](#building-and-testing-the-iso)).
+
+## What it does
+
+- **One manifest.** Packages, services, users and settings are declared in a git repo.
+  `aios apply` builds a new generation from it, and `aios rollback` goes back to an older one.
+- **Starts clean.** `/etc` and the root are fresh at every boot. Only what the manifest lists
+  as persistent, `/home` and the logs stay.
+- **Verified boot.** Secure Boot with your own keys, a signed kernel image for each
+  generation, and a `/usr` that is checked against it as it is read (dm-verity). The disk is
+  encrypted and can be unlocked by the TPM.
+- **Sentinel.** A daemon that watches the system from inside the kernel (eBPF) and can refuse,
+  freeze or kill what looks like an intrusion.
+- **Private by default.** DNS goes over TLS to Quad9 or Cloudflare whatever a network says, the
+  MAC address differs between networks, and incoming connections are dropped.
+
+## Status
+
+| Part | State |
+|---|---|
+| Base system: installer, manifest, generations, verified boot | works, tested every night |
+| Sentinel: detection, blocking, alerts in plain words | works, tested every night |
+| Cockpit: the desktop | not built yet |
+| Agent runtime: the AI part the name promises | not built yet |
+| Ops engine: isolated security-testing sandboxes | not built yet |
+
+The plan as a whole is in the [vision](docs/superpowers/specs/2026-11-03-aios-vision.md). Each
+part has a design in [`docs/superpowers/specs/`](docs/superpowers/specs/).
+
+## Sentinel
+
+Sentinel looks for programs that run from memory or from `/tmp`, shells controlled over the
+network, regular calls to a server, data hidden in DNS lookups, access to camera, microphone and
+keyboard, and attempts to stop Sentinel itself. The rules are in the manifest
+([`default.toml`](manifest/sentinel/rules/default.toml)). Nothing it records leaves the machine.
+
+| Command | What it does |
+|---|---|
+| `sentinel status` | Whether it runs, and with which rules |
+| `sentinel alerts` | Recent alerts, one line each; repeats are counted |
+| `sentinel explain` | The newest alert in plain words: what happened, whether it is harmless, what to do. `sentinel explain ID` for another one |
+| `sentinel watch` | Alerts as they come |
+| `sentinel quarantine list` | Programs it has frozen |
+| `run0 sentinel quarantine release ID` | Let a frozen program run on (`kill ID` ends it) |
+| `sentinel verify` | Check that nobody has changed the alert log |
 
 ## Development
 
 ```bash
 make check      # Rust, shellcheck, bats, systemd-analyze verify, e2e harness unit tests; no root
 make tools      # fetch pinned shellcheck, bats (build/tools/) and pytest (build/venv/) if missing
-make repo       # build aios-base and aios-cli into build/repo/ (local pacman repo); no root needed
+make repo       # build aios-base, aios-cli and aios-sentinel into build/repo/ (local pacman repo); no root needed
 make iso-check  # check the archiso profile in iso/ without building it; no root needed
 ```
 
@@ -25,11 +71,13 @@ Only `make iso` uses root, and it asks `sudo` for the commands that need it.
 ### Prerequisites
 
 ```bash
-sudo pacman -S --needed archiso arch-install-scripts sbctl swtpm systemd-ukify python-pytest
+sudo pacman -S --needed base-devel git rustup clang llvm libbpf \
+  archiso arch-install-scripts erofs-utils sbctl systemd-ukify \
+  qemu-base edk2-ovmf swtpm libisoburn python-pytest
 ```
 
 - archiso 91 or 92 (or newer) is expected; `make iso SUDO=` needs 89 or newer.
-- `make e2e` also needs QEMU with OVMF Secure Boot firmware and read-write access to `/dev/kvm`.
+- The third line is for `make e2e`, which also needs read-write access to `/dev/kvm`.
 - `python-pytest` is optional: `make tools` builds a pinned pytest in `build/venv/` instead.
 
 ### Steps
@@ -38,25 +86,35 @@ sudo pacman -S --needed archiso arch-install-scripts sbctl swtpm systemd-ukify p
    pytest venv if needed. Run it once; it needs the network.
 2. `make check` runs everything that needs no root and no VM: Rust fmt, clippy and tests,
    shellcheck, the bats suites, `systemd-analyze verify`, and the e2e harness unit tests.
-3. `make repo` builds `aios-cli` and `aios-base` into `build/repo/` (the local pacman repo
-   the ISO and the installed system use). makepkg runs on copies of the PKGBUILDs in
-   `build/pkgbuild/`, so the tracked files are never rewritten.
+3. `make repo` builds `aios-base`, `aios-cli` and `aios-sentinel` into `build/repo/` (the local
+   pacman repo the ISO and the installed system use), signed with a key it makes on
+   first use. makepkg runs on copies of the PKGBUILDs in `build/pkgbuild/`, so the tracked
+   files are never rewritten.
 4. `make iso` first runs `make repo` (every time, so the ISO never ships packages older
    than the checkout), then builds `out/aios-YYYY.MM.DD-x86_64.iso`. Run it as yourself, not as
    `sudo make iso`: it writes `iso-build/` without root, then runs
    `sudo mkarchiso -v -w build/iso-work -o out iso-build/`. For an unprivileged archiso build
    (needs `/etc/subuid` and `/etc/subgid` ranges for your user) use `make iso SUDO=`.
 5. `make e2e` installs the newest `out/aios-*.iso` into a QEMU VM (KVM, OVMF Secure Boot in
-   Setup Mode, swtpm) unattended and checks spec section 1 (a) to (g) over the serial console.
-   It needs no root. Expect about an hour, and a download of about 2 GB (packages for the
-   installed system, fetched inside the VM). The VM disk is a sparse 20 GiB file in
+   Setup Mode, swtpm) unattended and tests it over the serial console: updates, rollback, a
+   tampered image, TPM unlock. Then it installs a second system and attacks Sentinel on it
+   (`make e2e-gauntlet` does only that). It needs no root, about 6 GB of free memory and 20 to
+   30 minutes, and each installation downloads its packages. The VM disks are sparse files in
    `build/e2e/`. For the first run use `make e2e E2E_ARGS=--keep-vm`, so the disk survives a
    pass too and you can boot it by hand. Without `--keep-vm`, the disk and TPM state are
    deleted only when every e2e test passed; a failed, partial or Ctrl-C'd run keeps them.
-   GitHub does steps 4 and 5 every night, and for each pull request that changes the
-   installed system (`.github/workflows/install.yml`, about 40 minutes). A failed run keeps
-   the consoles as an artifact.
 6. `make clean-iso` removes `iso-build/` and `build/iso-work/`.
+
+### What GitHub runs
+
+| Workflow | What | When |
+|---|---|---|
+| [`CI`](.github/workflows/ci.yml) | `make check` and an audit of the dependencies | every pull request, and pushes to `main` |
+| [`Kernels`](.github/workflows/kernels.yml) | Sentinel's VM scenarios (`make sentinel-vmtest`) on the newest CachyOS kernel, the LTS one and the next release candidate | every night, and for changes to Sentinel |
+| [`Install`](.github/workflows/install.yml) | `make iso` and `make e2e` | every night, and for changes to the installed system |
+
+The nightly runs are there because the packages change without a commit here. A failed `Install`
+run keeps the VM's consoles as an artifact.
 
 ### Logs
 
@@ -106,6 +164,8 @@ The manifest lives in `/persist/aios/config/` (a git repo). Change it, then:
 | `run0 aios rollback N` | Boot generation N at the next reboot (`--force` for one marked bad) |
 | `run0 aios gc` | Delete old generations (`--keep N`, default 5) |
 | `aios status` | Booted, default and bad generations, and runtime changes to `/etc` |
+| `run0 aios secureboot enroll` | Enroll this machine's Secure Boot keys |
+| `run0 aios tpm enroll` | Let the TPM unlock the disk |
 | `run0 aios passwd USER` | Set a user's password; used from the next `apply` |
 | `run0 aios-portal` | Log in to a network with a login page (hotel, train): its own DNS servers answer for ten minutes, or until `run0 aios-portal off` |
 
@@ -115,10 +175,12 @@ and the system falls back to the previous one.
 ## Layout
 
 - `aios-cli/`: Rust workspace for the `aios` command
+- `sentinel/`: Rust workspace for Sentinel: the daemon, its kernel programs, the `sentinel`
+  command, and the VM scenarios in `sentinel/tests/vm/`
 - `initrd/`: `aios-root.sh`, its initrd units and the `aios` mkinitcpio hook
 - `base/`: the `aios-base` payload (hardening, health check, network and swap defaults)
 - `manifest/`: the default manifest repo the installer copies
-- `packaging/`: PKGBUILDs for `aios-cli` and `aios-base`
+- `packaging/`: PKGBUILDs for `aios-base`, `aios-cli` and `aios-sentinel`
 - `installer/`: `aios-install` and its `lib/` (copied into the ISO), `gen-keys.sh`
 - `iso/`: the archiso profile (UEFI, systemd-boot) and `build-profile.sh`
 - `tests/bats/`: shell tests with fake `btrfs`, `mount`, `umount`, `findmnt` and installer tools
@@ -129,8 +191,9 @@ and the system falls back to the previous one.
 - `aios-cli`: the `aios` binary, installed to `/usr/bin/aios`
 - `aios-base`: hardening config, initrd hook and units, boot health check, and the default
   manifest under `/usr/share/aios/defaults/manifest/`
+- `aios-sentinel`: `sentineld`, its service and the `sentinel` command
 
-`make repo` builds both into `build/repo/`, with the database `aios-local.db.tar.gz`.
+`make repo` builds them into `build/repo/`, with the database `aios-local.db.tar.gz`.
 
 ## License
 

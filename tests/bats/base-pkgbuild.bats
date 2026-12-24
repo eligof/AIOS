@@ -1,7 +1,7 @@
 #!/usr/bin/env bats
 # packaging/aios-base: the root skeleton it ships in /usr/lib/aios/skeleton, built from
-# installer/lib/skeleton.sh's one list, and what the initrd hook and the health check need
-# (verified boot spec 2026-12-18 §4.1, §4.3, §4.4).
+# installer/lib/skeleton.sh's one list, what the initrd hook and the health check need
+# (verified boot spec 2026-12-18 §4.1, §4.3, §4.4), and whom the system asks for names.
 # shellcheck disable=SC1090
 
 setup() {
@@ -47,4 +47,28 @@ run_package() {
     [ "$status" -eq 0 ]
     printf '%s\n' "$output" | grep -qx cryptsetup
     printf '%s\n' "$output" | grep -qx device-mapper
+}
+
+# setting FILE SECTION KEY: the value KEY has in [SECTION] of a shipped file, its last one.
+setting() {
+    awk -v want="[$2]" -v key="$3" '
+        /^\[/ { on = ($0 == want) }
+        on && index($0, key "=") == 1 { value = substr($0, length(key) + 2) }
+        END { print value }' "$BATS_TEST_TMPDIR/pkg/usr/lib/$1"
+}
+
+@test "no network and no neighbour answers a lookup (code scanning alert #116)" {
+    run_package
+
+    [ "$status" -eq 0 ]
+    # Both: with dns=none alone NetworkManager still hands systemd-resolved every
+    # connection's servers and search domains.
+    nm=NetworkManager/conf.d/90-aios-dns.conf
+    [ "$(setting "$nm" main dns)" = none ]
+    [ "$(setting "$nm" main systemd-resolved)" = false ]
+    dot=systemd/resolved.conf.d/90-aios-dot.conf
+    [ "$(setting "$dot" Resolve DNSOverTLS)" = yes ]
+    [ "$(setting "$dot" Resolve LLMNR)" = no ]
+    [ "$(setting "$dot" Resolve MulticastDNS)" = no ]
+    [ "$(stat -c %a "$BATS_TEST_TMPDIR/pkg/usr/bin/aios-portal")" = 755 ]
 }

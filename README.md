@@ -104,6 +104,7 @@ The manifest lives in `/persist/aios/config/` (a git repo). Change it, then:
 | `run0 aios gc` | Delete old generations (`--keep N`, default 5) |
 | `aios status` | Booted, default and bad generations, and runtime changes to `/etc` |
 | `run0 aios passwd USER` | Set a user's password; used from the next `apply` |
+| `run0 aios-portal` | Log in to a network with a login page (hotel, train): its own DNS servers answer for ten minutes, or until `run0 aios-portal off` |
 
 Reboot to boot a new generation. A generation that fails to boot three times is marked bad
 and the system falls back to the previous one.

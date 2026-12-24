@@ -375,7 +375,9 @@ All system interaction goes through `CommandRunner` and `SystemProbe`, so no uni
 - `/usr/lib/systemd/system/aios-health.service` and `/usr/lib/aios/aios-health.sh`
 - `/usr/share/pacman/keyrings/aios.gpg` and `aios-trusted`: the aios-local signing key as a pacman keyring (see Packaging). The PKGBUILD refuses to build without them.
 - `/usr/lib/NetworkManager/conf.d/90-aios-privacy.conf`: `wifi.cloned-mac-address=stable`, `ethernet.cloned-mac-address=stable`, `wifi.scan-rand-mac-address=yes`, `ipv6.ip6-privacy=2`.
-- `/usr/lib/systemd/resolved.conf.d/90-aios-dot.conf`: `DNS=9.9.9.9#dns.quad9.net 149.112.112.112#dns.quad9.net 1.1.1.1#cloudflare-dns.com`, `DNSOverTLS=yes`, `DNSSEC=allow-downgrade`.
+- `/usr/lib/NetworkManager/conf.d/90-aios-dns.conf`: `[main] dns=none`, `systemd-resolved=false`. NetworkManager hands systemd-resolved no DNS server and no search domain, so no network chooses who answers the lookups (code scanning alert #116, §5.5).
+- `/usr/lib/systemd/resolved.conf.d/90-aios-dot.conf`: `DNS=9.9.9.9#dns.quad9.net 149.112.112.112#dns.quad9.net 1.1.1.1#cloudflare-dns.com`, `DNSOverTLS=yes`, `DNSSEC=allow-downgrade`, `LLMNR=no`, `MulticastDNS=no`. Neighbours are not asked: they would hear the machine's name and its lookups, and `nftables.conf` (§5.5) drops their answers.
+- `/usr/bin/aios-portal`: lets a network's own DNS servers answer for ten minutes, to log in to one with a login page (§5.5).
 - `/usr/lib/systemd/zram-generator.conf`: `zram-size = min(ram / 2, 8192)`, `compression-algorithm = zstd`.
 - `/usr/lib/systemd/system/usbguard.service.d/90-aios-rules.conf`: `ReadWritePaths=-/var/lib/usbguard`. The packaged unit makes `/` read-only, so without it saving a rule to the persisted rule file fails (§5.5).
 - `/usr/share/aios/defaults/manifest/`: the default manifest repo (`manifest.toml`, `files/`, `home/`). The installer copies it.
@@ -459,7 +461,11 @@ The renderer adds `lockdown=integrity` when `kernel.lockdown = "integrity"`, and
   - **Trade-off, containers and VMs:** `forward` policy `drop` blocks the NAT that rootful podman and libvirt set up. The ruleset starts with `flush ruleset`, so restarting `nftables.service` also wipes the tables netavark and libvirt added at runtime. Rootless podman (slirp4netns/pasta) is unaffected. Users who need rootful NAT add forward rules in their `files/nftables.conf`.
 - **Network trade-offs** (follow-up #6):
   - Strict reverse-path filtering (`rp_filter = 1`, §5.2) drops asymmetrically routed packets, which can break multi-homed hosts and some VPN setups.
-  - Strict DNS over TLS (`DNSOverTLS=yes`, §4.6) can't reach a captive portal's local resolver, so captive-portal networks need DoT relaxed until login.
+  - No network chooses the DNS servers (§4.6, code scanning alert #116). systemd-resolved asks the servers NetworkManager gives it next to its own, and only those for a name under a search domain the network sends; one with a certificate for its own address passes strict DNS over TLS. So a hostile network could read and answer the lookups. NetworkManager can't leave out just what the network names, so the servers of its VPNs, and those typed into a connection, are ignored too. To have a server of your own asked for the names under a domain of its own:
+    - If it speaks DNS over TLS: a file in the manifest's `[files]`, such as `/etc/systemd/dns-delegate.d/corp.dns-delegate`, with `[Delegate]`, `DNS=ADDRESS#NAME` and `Domains=corp.example`.
+    - If not, while the VPN is up, on its own link: `run0 resolvectl dns LINK ADDRESS`, `run0 resolvectl domain LINK '~corp.example'`, `run0 resolvectl dnsovertls LINK no`. The settings go away with the link.
+    - A file of your own at `/etc/NetworkManager/conf.d/90-aios-dns.conf` replaces the shipped one and gives every network its say back. It must be a regular file, if only a comment: with a symlink to `/dev/null` NetworkManager does not start.
+  - A network with a login page (captive portal) lets nothing out before the login, DNS over TLS included, so not even its page is found. `run0 aios-portal` lets the network's own DNS servers answer, unencrypted, for ten minutes or until `run0 aios-portal off`. It has to end by itself: settings on a link stay there, on the next network too. The servers see and answer every lookup of the machine meanwhile.
   - The DoT resolvers are IPv4 only, so IPv6-only networks have no DNS.
 - **USBGuard:**
   - `usbguard-daemon.conf`: `RuleFile=/var/lib/usbguard/rules.conf` (persisted), `AuditFilePath=/var/log/usbguard/usbguard-audit.log` (the unit's sandbox lets the daemon write only `/var/log/usbguard/` in `/var/log`), `ImplicitPolicyTarget=block`, `PresentDevicePolicy=apply-policy`, `InsertedDevicePolicy=apply-policy`, `IPCAllowedUsers=root`, `IPCAllowedGroups=` (empty).
@@ -631,7 +637,7 @@ AIOS/
 3. "Block USB while locked" (Cockpit).
 4. Offline install from the ISO's local repo.
 5. Managed home paths for the compositor chosen by the Cockpit, plus `~/.config/systemd/user.conf` (§4.4).
-6. Network trade-offs (§5.5): a manifest switch for loose `rp_filter` on multi-homed/VPN hosts, a captive-portal flow under strict DoT, IPv6 DoT resolvers, and opt-in forward rules for rootful container/VM NAT.
+6. Network trade-offs (§5.5): a manifest switch for loose `rp_filter` on multi-homed/VPN hosts, IPv6 DoT resolvers, and opt-in forward rules for rootful container/VM NAT. A captive portal's login: `aios-portal`; letting only the browser that logs in use the network's DNS servers would keep the machine's other lookups from them.
 7. Done (code scanning alert #56): `aios home bind` (§4.4) replaced the fstab home binds. It runs once per boot, before `systemd-user-sessions.service`: no user code runs before it, and once it has run the user can neither unmount a bind nor rename a pinned parent, so the per-login re-check this item first planned has nothing left to catch.
 8. Done: apply and bootstrap load, validate, plan, build and commit one manifest tree, checked out from git into a private tmpfs (§4.3 step 1).
 9. Done: each signature is checked with `sbctl --disable-landlock verify --json` (§4.3 step 9).

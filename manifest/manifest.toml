@@ -55,8 +55,8 @@ mask    = ["systemd-soft-reboot.service", "mkinitcpio-generate-shutdown-ramfs.se
 # `aios apply` signs the UKIs on the host; the candidate chroot has no sbctl keys.
 "/etc/pacman.d/hooks/zz-sbctl.hook"              = { symlink = "/dev/null" }
 # Route all lookups through systemd-resolved (DNS over TLS, 90-aios-dot.conf). The
-# `filesystem` package ships a plain /etc/resolv.conf, which NetworkManager would fill
-# with the DHCP servers instead.
+# `filesystem` package ships an /etc/resolv.conf that names no server, which is all that a
+# program reading it by itself (dig, Go's resolver) would go by.
 "/etc/resolv.conf" = { symlink = "/run/systemd/resolve/stub-resolv.conf" }
 
 [persist]

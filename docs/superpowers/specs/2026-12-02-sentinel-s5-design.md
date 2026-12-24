@@ -1416,8 +1416,6 @@ run 2).
   alerts at the boundary.
 - **One `ListAlerts` reply holds at most 8 MiB of records**, the newest (since 2026-12-23; past
   the client's 16 MiB it used to fail): the driver narrows every read with `--since`.
-- **The DNS row** sets link DNS by hand; NetworkManager may rewrite it on a DHCP renewal in
-  the middle of the row (not observed).
 - **The shutdown probe** relies on the network staying configured after NetworkManager stops
   and on `systemd-shutdown` waiting for the processes it signalled (up to 90 s).
 - **The user's module autoloads** load whatever `net-pf-N` modules the kernel finds; each run

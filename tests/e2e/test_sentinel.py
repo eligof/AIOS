@@ -60,6 +60,7 @@ from .rows import (
     dns_setup,
     dns_teardown,
     driver,
+    driver_result,
     dump_commands,
     fill,
     gap_in,
@@ -726,7 +727,7 @@ def test_212_high_entropy_lookups_raise_the_dns_tunnel_detector(g: Gauntlet, net
         for line in dns_setup(link, net.dns.port):
             g.shell.check(line)
         out = g.shell.check(sh(driver("dns_burst.py", "--count", "50", "--domain", domain)), 180)
-        burst = json.loads(out.splitlines()[-1])
+        burst = driver_result(out)
         assert (burst["sent"], burst["answered"]) == (50, 0), burst
         g.watch.wait(row, [Expect("dns-tunnel", event={"domain": domain})])
         assert net.dns.count_under(domain) >= 50, f"the stub saw {net.dns.count_under(domain)} queries under {domain}"
@@ -745,7 +746,7 @@ def test_213_the_simulated_beacon_raises_exec_tmp_and_the_beacon_detector(g: Gau
     g.row = beacon.row
     try:
         g.watch.wait(beacon.row, [Expect("exec-tmp", "would-deny"), Expect("beacon")], timeout=120)
-        report = json.loads(g.shell.check(sh(driver("beacon_report.py", beacon.log))).splitlines()[-1])
+        report = driver_result(g.shell.check(sh(driver("beacon_report.py", beacon.log))))
         problems = beacon_problems(report, net.beacon.accepted, beacon.pid)
         assert not problems, "\n".join(problems)
     finally:
@@ -999,7 +1000,7 @@ def test_500_the_idle_daemon_stays_within_its_budget(g: Gauntlet, net: HostNet) 
     time.sleep(5)
     accepted = net.beacon.accepted
     out = g.shell.check(sh(driver("budget.py", "--seconds", "60")), 180)
-    m = json.loads(out.splitlines()[-1])
+    m = driver_result(out)
     row.pids.add(m["reader_pid"])
     (CONFIG.workdir / "budget.json").write_text(
         json.dumps({**m, "cpu_percent": cpu_percent(m), "own_rss_kib": own_rss_kib(m)}, indent=2) + "\n"

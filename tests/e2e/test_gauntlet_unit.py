@@ -193,6 +193,14 @@ def test_a_holding_counter_keeps_its_connections_open_until_it_closes() -> None:
     conn.close()
 
 
+def test_a_drivers_result_is_found_before_a_terminal_message() -> None:
+    # The console of the run of 2026-12-24: the alert the driver provoked came after its result.
+    told = "\r\nsentinel: dns-tunnel [high] alerted\r\n          sentinel explain 01MAKD\r\n"
+    assert rows.driver_result('{"sent": 1}\n{"sent": 50}\r\n' + told) == {"sent": 50}
+    with pytest.raises(AssertionError, match="no result"):
+        rows.driver_result(told)
+
+
 def test_a_question_is_answered_nxdomain_with_its_id_question_and_edns() -> None:
     query = dns_query("AbC.g212-ab12cd34.test")
 

@@ -1,10 +1,9 @@
 name: CI
 
-# Portable regression gate. The ISO build (`make iso`) and end-to-end tests
-# (`make e2e`) need an Arch host with pacstrap/mkarchiso and KVM, which GitHub's
-# hosted runners do not provide, so they stay local-only. `make check` is the
-# subset that runs anywhere: the Rust workspaces (aios-cli on stable, sentinel on
-# its pinned nightly), shellcheck, bats, systemd unit verification, and pytest.
+# Portable regression gate. `make check` is what runs anywhere: the Rust workspaces
+# (aios-cli on stable, sentinel on its pinned nightly), shellcheck, bats, systemd unit
+# verification, and pytest. Sentinel's VM scenarios run in kernels.yml. The ISO build
+# (`make iso`) and the end-to-end tests (`make e2e`) run on the developer's Arch host only.
 
 on:
   push:

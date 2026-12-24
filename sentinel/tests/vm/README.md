@@ -67,7 +67,10 @@ make sentinel-vmtest VMTEST_ARGS=--keep-going
 `all` runs `maps` and `selftest` first, then the rest in byte order; it stops at
 the first failure, prints PASS/FAIL/SKIP per scenario and exits non-zero on failure.
 With `--keep-going` it runs them all, each for 15 minutes at most.
-`make sentinel-vmtest` needs KVM and is **not** part of `make check` (nor CI).
+`make sentinel-vmtest` needs KVM and is **not** part of `make check`. The `Kernels`
+workflow (`.github/workflows/kernels.yml`) runs it every night, in a container with
+CachyOS's packages of that day, on the newest `linux-cachyos`, `linux-cachyos-lts`
+and, once it is ahead of `linux-cachyos`, `linux-cachyos-rc`.
 
 ## Scenarios
 

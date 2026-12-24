@@ -253,8 +253,9 @@ e2e-gauntlet: tools
 	cd tests && $(PYTHON) -m e2e.assets --check-tools
 	$(PYTEST) -p no:cacheprovider -v -rs tests/e2e/test_sentinel.py $(E2E_ARGS)
 
-# Every Sentinel eBPF VM scenario under virtme-ng (needs KVM, a few minutes). Local only,
-# not part of `make check`; see sentinel/tests/vm/README.md.
+# Every Sentinel eBPF VM scenario under virtme-ng (needs KVM, a few minutes). Not part of
+# `make check`; GitHub runs it every night on the kernels AIOS installs
+# (.github/workflows/kernels.yml). See sentinel/tests/vm/README.md.
 sentinel-vmtest: build/tools/.sentinel-ebpf-fetch
 	cd sentinel && PATH="$$HOME/.cargo/bin:$$PATH:$$PWD/../build/hosttools/root/usr/bin" \
 		$(CARGO) run -p xtask -- vmtest all $(VMTEST_ARGS)

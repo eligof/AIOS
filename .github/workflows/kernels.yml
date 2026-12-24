@@ -1,0 +1,103 @@
+name: Kernels
+
+# Sentinel hooks functions inside the kernel, so a new kernel can stop it: loudly, when the
+# verifier refuses a program and only root can log in, or silently, when the kernel calls
+# another function instead and nothing is reported. AIOS installs linux-cachyos and
+# linux-cachyos-lts as CachyOS ships them that day. Every night the VM scenarios
+# (sentinel/tests/vm) run on both, and on linux-cachyos-rc: the next kernel, weeks before
+# its release.
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/kernels.yml
+      - sentinel/**
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: kernels-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  list:
+    name: which kernels
+    runs-on: ubuntu-latest
+    container: cachyos/cachyos-v3:latest
+    outputs:
+      kernels: ${{ steps.list.outputs.kernels }}
+    steps:
+      - id: list
+        run: |
+          pacman -Sy --noconfirm
+          version() { pacman -Si "$1" | sed -n 's/^Version *: //p' | head -n 1; }
+          kernels='"linux-cachyos", "linux-cachyos-lts"'
+          # Between a release and the next release candidate the old one is still there.
+          if [ "$(vercmp "$(version linux-cachyos-rc)" "$(version linux-cachyos)")" -gt 0 ]; then
+            kernels="$kernels, \"linux-cachyos-rc\""
+          fi
+          echo "kernels=[$kernels]" | tee -a "$GITHUB_OUTPUT"
+
+  scenarios:
+    name: ${{ matrix.kernel }}
+    needs: list
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        kernel: ${{ fromJSON(needs.list.outputs.kernels) }}
+    # The VM runs on the files of this container: CachyOS's user space, as on AIOS, and as
+    # it is today, so neither the image nor a package is pinned. The job holds no secret,
+    # and its token can only read this public repository. Privileged for /dev/kvm.
+    container:
+      image: cachyos/cachyos-v3:latest
+      options: --privileged
+    env:
+      KERNEL: ${{ matrix.kernel }}
+    steps:
+      - name: Look for KVM
+        run: test -w /dev/kvm
+
+      - name: Install the kernel and what the scenarios use
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git rustup clang llvm libbpf bpf liburing \
+            python uv qemu-base virtiofsd busybox kmod btrfs-progs erofs-utils attr iproute2 curl \
+            ffmpeg alsa-utils
+          useradd --uid 1000 --create-home user
+          # Without its dependencies: no initramfs is built, virtme-ng makes its own.
+          pacman -S --noconfirm --nodeps --nodeps "$KERNEL"
+          modules=$(dirname "$(grep -lxF "$KERNEL" /usr/lib/modules/*/pkgbase)")
+          echo "VM_KERNEL=${modules##*/}" >>"$GITHUB_ENV"
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install the toolchains
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          make tools
+
+      - name: Run the scenarios
+        run: |
+          log=$RUNNER_TEMP/vmtest.log
+          # The run's page then says which kernel it was and what failed.
+          sum_up() {
+            echo '```'
+            pacman -Q "$KERNEL"
+            sed -n '/^=== vmtest summary/,$p' "$log" | grep -v ^PASS
+            echo '```'
+          }
+          trap 'sum_up >>"$GITHUB_STEP_SUMMARY"' EXIT
+          make sentinel-vmtest VMTEST_ARGS=--keep-going 2>&1 | tee "$log"

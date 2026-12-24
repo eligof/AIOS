@@ -230,6 +230,14 @@ class Cursor:
 CURSOR_CMD = f"{shlex.join(driver('alerts.py', 'cursor'))}; journalctl -n1 -o cat --show-cursor --no-pager"
 
 
+def driver_result(output: str) -> dict:
+    """The last line of `output` that is a JSON object: a driver's result. An alert it provoked
+    may be broadcast to the console after it."""
+    lines = [line for line in output.splitlines() if line.startswith("{")]
+    assert lines, f"no result in {output!r}"
+    return json.loads(lines[-1])
+
+
 def parse_cursor(output: str) -> Cursor:
     alert = ts = journal = ""
     for line in output.splitlines():
@@ -397,7 +405,7 @@ class Frozen:
 
 # S5 §4.2's global invariants, checked after every row until the SysRq row.
 INVARIANT_PROPS = ("NRestarts", "MainPID", "ExecMainStartTimestampMonotonic", "ActiveState")
-FORBIDDEN_RULES = ("unclean-restart", "sensor-overflow", "kept-waiting", "lockdown-gap")
+FORBIDDEN_RULES = ("unclean-restart", "sensor-overflow", "kept-waiting", "alert-flood", "lockdown-gap")
 
 
 @dataclass(frozen=True)
@@ -411,7 +419,7 @@ class Invariants:
 
 def invariant_problems(base: Invariants, props: dict[str, str], alerts: Sequence[dict]) -> list[str]:
     """What breaks S5 §4.2's global invariants: a restart, another daemon, a unit not active,
-    or an unclean-restart, sensor-overflow, kept-waiting or lockdown-gap alert since the gauntlet
+    or an unclean-restart, sensor-overflow, kept-waiting, alert-flood or lockdown-gap alert since the gauntlet
     started."""
     problems = []
     if props.get("NRestarts") != "0":

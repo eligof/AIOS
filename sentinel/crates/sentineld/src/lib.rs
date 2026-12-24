@@ -34,6 +34,7 @@ pub mod proc;
 pub mod repeats;
 pub mod report;
 pub mod resolve;
+pub mod room;
 pub mod rundir;
 pub mod sockdestroy;
 pub mod status;

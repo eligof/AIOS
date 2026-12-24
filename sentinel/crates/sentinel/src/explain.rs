@@ -47,13 +47,15 @@ fn list<'a>(v: &'a Value, key: &str) -> &'a [Value] {
 
 /// An alert, explained, for a terminal of `width` columns. `group`: the alert,
 /// then each time it came again, as far as that was stored (spec 2026-12-23
-/// alert grouping §6.3). `now_ms`: the wall clock.
+/// alert grouping §6.3). `now_ms`: the wall clock. `flooded`: later ones may be
+/// in no log, as their kind had used up its room.
 pub fn explain(
     group: &[Value],
     quarantines: &[Value],
     m: &dyn Machine,
     now_ms: u64,
     width: usize,
+    flooded: bool,
 ) -> String {
     let [a, ..] = group else {
         return String::new();
@@ -63,7 +65,8 @@ pub fn explain(
     let w = &Words::new(width - COLUMN);
     // A detector that ran out of room names whoever came last: nothing is
     // known against that program.
-    let nobodys = text(&a["event"], "reason") == "saturated";
+    // Nor against the last one whose alert the log had no room for.
+    let nobodys = text(&a["event"], "reason") == "saturated" || text(a, "rule") == "alert-flood";
     let processes = if nobodys {
         vec![]
     } else {
@@ -102,6 +105,10 @@ pub fn explain(
         let n = count(number(a, "context_left_out"), "more event");
         out.entry("", &[format!("({n} left out)")]);
     }
+    if yes(a, "shortened") {
+        let short = "(stored in a short form: what led to it is missing here)";
+        out.entry("", &[short.to_string()]);
+    }
     if yes(a, "context_incomplete") {
         out.entry("", &["(other events may be missing here)".to_string()]);
     }
@@ -111,7 +118,7 @@ pub fn explain(
         out.entry("Its command", &command_line(w, a));
         out.entry("Started from", &above(w, a));
     }
-    let all_here = times <= group.len() as u64 && times < ALL_STORED;
+    let all_here = times <= group.len() as u64 && times < ALL_STORED && !flooded;
     out.entry("Right now", &right_now(w, &processes, all_here));
 
     let g = guide::of(a);
@@ -865,7 +872,7 @@ mod tests {
 
     /// The page of one alert that came once.
     fn explain(a: &Value, q: &[Value], m: &dyn Machine, now_ms: u64, width: usize) -> String {
-        super::explain(std::slice::from_ref(a), q, m, now_ms, width)
+        super::explain(std::slice::from_ref(a), q, m, now_ms, width, false)
     }
 
     /// A machine on which these processes run, as they did when the alerts were raised.
@@ -909,7 +916,7 @@ mod tests {
             edit(n, &mut r);
             r
         }));
-        super::explain(&group, &[], &Running(running), NOW, WIDTH)
+        super::explain(&group, &[], &Running(running), NOW, WIDTH, false)
     }
 
     /// `bpftool feature probe`, which tries one kernel program after the other.
@@ -1232,7 +1239,7 @@ Right now       it has ended. What it started may still run.
             group.push(r);
         }
         for width in 40..=90 {
-            let page = super::explain(&group, &[], &here(Holder::StartedAt(50)), NOW, width);
+            let page = super::explain(&group, &[], &here(Holder::StartedAt(50)), NOW, width, false);
             let kills: Vec<&str> = page.lines().filter(|l| l.contains("kill -9")).collect();
             assert!(!kills.is_empty(), "{page}");
             for l in kills {
@@ -1263,6 +1270,7 @@ Right now       it has ended. What it started may still run.
             &Running(&[100]),
             NOW,
             WIDTH,
+            false,
         );
         assert_eq!(
             told(one.clone()),
@@ -1282,7 +1290,7 @@ Right now       it has ended. What it started may still run.
         let mut quarantines: Vec<Value> = (1..=7).map(|n| q(n, false)).collect();
         quarantines.push(q(8, true));
         let running = Running(&[100, 101, 102, 103, 104, 105, 106, 107]);
-        let page = super::explain(&group, &quarantines, &running, NOW, WIDTH);
+        let page = super::explain(&group, &quarantines, &running, NOW, WIDTH, false);
         assert_eq!(
             told(page.clone()),
             (
@@ -1303,7 +1311,7 @@ Right now       it has ended. What it started may still run.
         quarantines[0]["pids"] = json!([100, 102, 104]);
         quarantines[2]["pids"] = json!([103]);
         quarantines[2]["id"] = "x; rm -rf ~".into();
-        let page = super::explain(&group, &quarantines, &running, NOW, WIDTH);
+        let page = super::explain(&group, &quarantines, &running, NOW, WIDTH, false);
         assert_eq!(
             after(&page, what),
             ["sentinel explain 01KDOTHER1", "sentinel explain 01KDOTHER2"]
@@ -1325,7 +1333,7 @@ Right now       it has ended. What it started may still run.
                     r
                 })
                 .collect();
-            super::explain(&group, &[], &Running(&[]), NOW, WIDTH)
+            super::explain(&group, &[], &Running(&[]), NOW, WIDTH, false)
         };
         let caveat = "Others may still run: not each of these alerts is known here.\n";
         // The first is there, five are not.
@@ -1372,7 +1380,7 @@ Right now       it has ended. What it started may still run.
             let mut last = probe();
             last["repeat"] = 2.into();
             last["ts"] = ts.into();
-            let page = super::explain(&[probe(), last], &[], &Running(&[]), NOW, WIDTH);
+            let page = super::explain(&[probe(), last], &[], &Running(&[]), NOW, WIDTH, false);
             assert!(
                 page.contains(&format!("  again         {want}")),
                 "{ts}: {page}"
@@ -1641,6 +1649,23 @@ Everything recorded: sentinel show 01KDABCDEFGHJKMNPQRSTVWXYZ
         }
     }
 
+    /// The log had no room for later alerts of its kind: others may run that no record names.
+    #[test]
+    fn after_a_flood_the_page_does_not_say_that_nothing_runs() {
+        let mut a = reverse_shell();
+        a["outcome"] = "alerted".into();
+        let page = |flooded| {
+            let group = std::slice::from_ref(&a);
+            super::explain(group, &[], &here(Holder::Nobody), NOW, WIDTH, flooded)
+        };
+        assert!(!page(false).contains("Others may still run"));
+        assert!(
+            page(true).contains("Others may still run"),
+            "{}",
+            page(true)
+        );
+    }
+
     /// A service is not frozen "until you decide": core spec §6.
     #[test]
     fn a_frozen_service_says_how_long_is_left() {
@@ -1751,7 +1776,14 @@ Everything recorded: sentinel show 01KDABCDEFGHJKMNPQRSTVWXYZ
                 b["process"]["pid"] = 4243.into();
                 b["process"]["exe"] = format!("{evil}2").into();
                 b["event"]["name"] = format!("{evil}2").into();
-                let page = super::explain(&[a, b], &[], &here(Holder::StartedAt(50)), NOW, width);
+                let page = super::explain(
+                    &[a, b],
+                    &[],
+                    &here(Holder::StartedAt(50)),
+                    NOW,
+                    width,
+                    false,
+                );
                 for l in page.lines() {
                     let ours = l.trim_start();
                     assert!(!ours.starts_with("run0 rm"), "{l:?}\n{page}");
@@ -1816,8 +1848,8 @@ Everything recorded: sentinel show 01KDABCDEFGHJKMNPQRSTVWXYZ
                     a[key] = odd;
                     let m = here(Holder::StartedAt(50));
                     explain(&a, &[], &m, NOW, WIDTH);
-                    super::explain(&[whole.clone(), a.clone()], &[], &m, NOW, WIDTH);
-                    super::explain(&[a.clone(), whole.clone()], &[], &m, NOW, WIDTH);
+                    super::explain(&[whole.clone(), a.clone()], &[], &m, NOW, WIDTH, false);
+                    super::explain(&[a.clone(), whole.clone()], &[], &m, NOW, WIDTH, false);
                 }
             }
         }

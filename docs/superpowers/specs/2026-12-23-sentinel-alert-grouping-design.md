@@ -253,6 +253,6 @@ attempts that differ: more names and more addresses than repeats.
 
 ## 9. Follow-ups
 
-1. Room of their own for `high` and `critical` alerts, so that a flood of others cannot push them
-   out.
+1. Done, another way: `2026-12-24-sentinel-log-room-design.md`. Room for `high` and `critical` alerts
+   would not have helped, as any user's program can raise critical ones.
 2. Different alerts of one process family shown as one incident (explain design §8).

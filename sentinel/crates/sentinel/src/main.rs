@@ -199,7 +199,14 @@ fn main() -> Result<()> {
             let here = state::ThisMachine {
                 same_pids: c.same_pids(),
             };
-            let page = explain::explain(&group, &quarantines, &here, now_ms(), width());
+            // Ids are in the order of time.
+            let floods = serde_json::json!({ "rule": "alert-flood" });
+            let floods = list(&c.call("ListAlerts", floods)?, "alerts");
+            let flooded = floods.iter().any(|f| {
+                f["event"]["rule"] == group[0]["rule"]
+                    && explain::text(f, "id") > explain::text(&group[0], "id")
+            });
+            let page = explain::explain(&group, &quarantines, &here, now_ms(), width(), flooded);
             print!("{page}");
         }
         Cmd::Show { id } => {

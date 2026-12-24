@@ -47,6 +47,8 @@ pub struct Daemon {
     pub context: crate::context::Ring,
     /// The alerts of the last minutes, for those that say the same again.
     repeats: crate::repeats::Repeats,
+    /// What each kind of alert may still take of the log.
+    room: crate::room::Room,
     /// This boot's id, which every alert carries (spec 2026-12-23 §3.6).
     pub boot: String,
     /// Exec records were lost, and `/proc` has not been asked since what the
@@ -229,6 +231,7 @@ impl Daemon {
             table: Table::default(),
             context: crate::context::Ring::default(),
             repeats: crate::repeats::Repeats::default(),
+            room: crate::room::Room::default(),
             boot: String::new(),
             refresh_due: false,
             stuck_since_ns: None,
@@ -481,6 +484,9 @@ impl Daemon {
             uid: r.uid,
             ..ProcRef::default()
         });
+        // The table does not know that a process became another user without a
+        // new program, nor whose it is when its start was lost.
+        p.uid = r.uid;
         if r.kind == EventKind::Exec && !r.commit && !r.exe.is_empty() {
             p.exe = r.exe.clone();
             p.system = r.system;
@@ -507,8 +513,10 @@ impl Daemon {
     /// marked, and most of a flood of those is only counted
     /// (`crate::repeats`): the id returned is then in no record.
     pub fn raise(&mut self, mut a: Alert) -> String {
-        if !self.is_worth_a_record(&mut a) {
-            return a.id;
+        match self.kept(&mut a) {
+            Kept::Not => return a.id,
+            Kept::Short => crate::room::shorten(&mut a),
+            Kept::Whole => {}
         }
         self.record(a)
     }
@@ -517,25 +525,87 @@ impl Daemon {
     /// looked up only for one that is stored: a flood must not keep the
     /// daemon from its events.
     fn raise_about(&mut self, mut a: Alert, r: &Resolved) {
-        if !self.is_worth_a_record(&mut a) {
-            return;
+        match self.kept(&mut a) {
+            Kept::Not => return,
+            Kept::Short => crate::room::shorten(&mut a),
+            Kept::Whole => {
+                let before = self.context.before(r);
+                a.context = before.entries;
+                a.context_left_out = before.left_out;
+                a.context_incomplete = before.incomplete;
+            }
         }
-        let before = self.context.before(r);
-        a.context = before.entries;
-        a.context_left_out = before.left_out;
-        a.context_incomplete = before.incomplete;
         self.record(a);
     }
 
-    /// Mark `a` if it is a repeat; `false` if it is only counted.
-    fn is_worth_a_record(&mut self, a: &mut Alert) -> bool {
+    /// Mark `a` if it is a repeat, and say how much of it is stored: nothing of
+    /// most of a flood, nor when its kind has used up its room in the log.
+    fn kept(&mut self, a: &mut Alert) -> Kept {
         let now_ms = crate::loader::boottime_ns_now() / 1_000_000;
-        self.repeats.mark(a, now_ms)
+        if !self.repeats.mark(a, now_ms) {
+            return Kept::Not;
+        }
+        if self.room.is_there_for(a, now_ms) {
+            return Kept::Whole;
+        }
+        if crate::room::acted(a) {
+            return Kept::Short;
+        }
+        // No log has it: nothing may be told of as its repeat.
+        let first = if a.repeat_of.is_empty() {
+            &a.id
+        } else {
+            &a.repeat_of
+        };
+        self.repeats.forget(first);
+        self.room.leave_out(a, now_ms);
+        self.tell_floods(now_ms, &a.ts);
+        Kept::Not
+    }
+
+    /// The high `alert-flood` for each kind of alert that found no room in the
+    /// log. Always stored: there is one for a kind in an hour.
+    fn tell_floods(&mut self, now_ms: u64, ts: &str) {
+        for t in self.room.floods(now_ms) {
+            let mut a = self.blank_alert(Builtin::AlertFlood, "high", "alerted");
+            a.ts = ts.to_string();
+            let last = t.process.as_ref().map_or(0, |p| p.pid);
+            let more = match t.left_out {
+                1 => "until there is room again, most are only counted".to_string(),
+                n => format!("since {}, {n} more were only counted", t.since),
+            };
+            a.message =
+                format!(
+                "the {} alerts about {} programs{} have used up their room in the log: {more}, \
+                 the last about pid {last}",
+                t.kind.rule,
+                if t.kind.root { "root's" } else { "users'" },
+                if t.kind.let_run { " that the storm brake let run" } else { "" },
+            );
+            a.event = serde_json::json!({
+                "on": "flood",
+                "rule": t.kind.rule,
+                "root": t.kind.root,
+                "let_run": t.kind.let_run,
+                "since": t.since,
+                "left_out": t.left_out,
+            });
+            a.process = t.process;
+            if let Some(p) = &mut a.process {
+                crate::room::shorten_process(p);
+            }
+            self.record(a);
+        }
     }
 
     /// Store, remember and emit one alert. A store failure is recorded for
     /// `Status` but never stops the journal or the TTYs (spec §12).
     fn record(&mut self, mut a: Alert) -> String {
+        // It serialises: see `Alert::compute_hash`.
+        let bytes = serde_json::to_string(&a).expect("Alert serialises").len();
+        if bytes > crate::room::LARGEST {
+            crate::room::shorten(&mut a);
+        }
         // Read the chain head before the append: that is what this record is
         // sealed onto, so the in-memory copy can mirror the on-disk one
         // without re-reading the log to find its predecessor.
@@ -543,6 +613,8 @@ impl Daemon {
         let mut recovered = None;
         match self.store.append(a.clone()) {
             Ok(hash) => {
+                let now_ms = crate::loader::boottime_ns_now() / 1_000_000;
+                self.room.take(&a, self.store.appended, now_ms);
                 a.prev_hash = prev;
                 a.hash = hash;
                 recovered = self.store_failing.take();
@@ -1253,6 +1325,8 @@ impl Daemon {
             self.refreshed_ns = Some(now_ns);
         }
         self.check_stuck(now_ns, k.wall_ms());
+        let boot_ms = crate::loader::boottime_ns_now() / 1_000_000;
+        self.tell_floods(boot_ms, &format_ts(k.wall_ms()));
     }
 
     /// The high `kept-waiting` (spec §4): programs that never let go of what
@@ -1757,6 +1831,14 @@ impl Daemon {
     }
 }
 
+/// How much of an alert is stored.
+enum Kept {
+    Whole,
+    /// See [`crate::room::shorten`].
+    Short,
+    Not,
+}
+
 /// Where `aios apply` writes the booted generation's metadata.
 pub const GENERATION_FILE: &str = "/etc/aios/generation.toml";
 
@@ -1951,6 +2033,121 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
             k.as_mut(),
         );
         assert_eq!(newest(&d, "self-guard").event["guard"], "signal");
+    }
+
+    /// Spec 2026-12-24 log room: alerts that all differ take no more of the log than their kind
+    /// may. One alert tells of it; other kinds, and what Sentinel acts on, are stored as ever.
+    #[test]
+    fn alerts_that_all_differ_use_up_their_own_room_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        let told = Told::default();
+        d.sink = Box::new(told.clone());
+        d.room.at_once = 50_000;
+        let alert = |d: &Daemon, rule: &str, outcome: &str, n: u32| {
+            let mut a = d.blank_alert(Builtin::SelfGuard, "critical", outcome);
+            a.rule = rule.into();
+            a.ts = "T".into();
+            a.process = Some(crate::alert::ProcRef {
+                pid: n,
+                exe: format!("/tmp/{n}"),
+                argv: "x".repeat(1000),
+                uid: 1000,
+                ..Default::default()
+            });
+            a
+        };
+        for n in 0..500 {
+            d.raise(alert(&d, "exec-memfd", "denied", n));
+        }
+        d.raise(alert(&d, "exec-memfd", "frozen", 600));
+        d.raise(alert(&d, "ptrace-other", "alerted", 601));
+        let all = d.store.read_all().unwrap();
+        let of = |rule: &str| all.iter().filter(|a| a.rule == rule).collect::<Vec<_>>();
+        let flood = of("alert-flood");
+        assert_eq!(flood.len(), 1);
+        assert_eq!(flood[0].event["rule"], "exec-memfd");
+        let denied = of("exec-memfd")
+            .iter()
+            .filter(|a| a.outcome == "denied")
+            .count();
+        assert!((25..60).contains(&denied), "{denied}");
+        // The program whose alert was the first without room, which no other has.
+        assert_eq!(flood[0].process.as_ref().unwrap().pid, denied as u32);
+        let frozen = of("exec-memfd")
+            .into_iter()
+            .find(|a| a.outcome == "frozen")
+            .unwrap();
+        assert!(frozen.process.as_ref().unwrap().argv.ends_with("x…"));
+        assert_eq!(
+            of("ptrace-other")[0].process.as_ref().unwrap().argv.len(),
+            1000
+        );
+        assert_eq!(d.store.verify().unwrap(), all.len());
+        assert_eq!(told.0.lock().unwrap().journal.len(), all.len());
+    }
+
+    /// An alert that was only counted is no first: once there is room, the next like it is told.
+    /// And a flood that went on is told of without another alert of its kind.
+    #[test]
+    fn what_was_left_out_is_told_later() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        d.room.at_once = 0;
+        let load = guard_event(EventKind::Bpf, 200, GuardReason::BpfLoad, true);
+        d.on_event(&load, k.as_mut());
+        d.room = crate::room::Room::default();
+        d.on_event(&load, k.as_mut());
+        assert_eq!(newest(&d, "self-guard").repeat, 0);
+
+        let a = newest(&d, "self-guard").clone();
+        d.room.leave_out(&a, 0);
+        d.check_drops(k.as_mut());
+        let floods = d.store.read_all().unwrap();
+        let floods = floods.iter().filter(|a| a.rule == "alert-flood");
+        assert_eq!(floods.count(), 2);
+    }
+
+    /// The room is that of the user the kernel names: the table keeps an older one, or, when a
+    /// start was lost, root.
+    #[test]
+    fn an_alert_goes_by_the_user_the_kernel_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        for uid in [0, 1000] {
+            let mut ev = guard_event(EventKind::Signal, 200, GuardReason::Signal, true);
+            ev.hdr.uid = uid;
+            d.on_event(&ev, k.as_mut());
+            let a = newest(&d, "self-guard");
+            assert_eq!(a.process.as_ref().unwrap().uid, uid);
+        }
+    }
+
+    /// One alert takes 64 KiB at most, and a repeat that was left out ends its group: the first
+    /// one's page would not know of it.
+    #[test]
+    fn a_giant_is_cut_and_a_repeat_left_out_ends_its_group() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        let mut a = d.blank_alert(Builtin::SelfGuard, "critical", "denied");
+        a.process = Some(crate::alert::ProcRef {
+            pid: 1,
+            exe: "/x".into(),
+            argv: "\u{1}".repeat(1 << 20),
+            ..Default::default()
+        });
+        let again = |d: &mut Daemon| {
+            let id = ulid::Ulid::generate().to_string();
+            d.raise(Alert { id, ..a.clone() });
+        };
+        again(&mut d);
+        assert!(d.store.appended < 5_000 && newest(&d, "self-guard").shortened);
+        let room = std::mem::take(&mut d.room);
+        d.room.at_once = 0;
+        again(&mut d);
+        d.room = room;
+        again(&mut d);
+        assert_eq!(newest(&d, "self-guard").repeat, 0);
     }
 
     /// Spec 2026-12-23 alert grouping §3.4: with no log to look into, a terminal is told each

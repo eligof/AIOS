@@ -483,7 +483,18 @@ mod tests {
         assert_eq!(errno(open_named(link)), Some(libc::ELOOP));
         let me = path_of(open_path(link).unwrap().as_fd()).unwrap();
         assert_eq!(me, std::env::current_exe().unwrap());
-        for open in [open_at_once, open_named, open_path] {
+        // The kernel may also say "not at once" because another test changes a directory now.
+        let at_once = |p: &Path| {
+            let tries = std::iter::repeat_with(|| open_at_once(p)).take(1000);
+            let mut said =
+                tries.skip_while(|r| matches!(r, Err(e) if e.raw_os_error() == Some(libc::EAGAIN)));
+            said.next().expect("an answer in a thousand tries")
+        };
+        for open in [
+            &at_once as &dyn Fn(&Path) -> io::Result<OwnedFd>,
+            &open_named,
+            &open_path,
+        ] {
             assert_eq!(path_of(open(&me).unwrap().as_fd()).unwrap(), me);
             assert_eq!(errno(open(Path::new("/nonexistent"))), Some(libc::ENOENT));
         }

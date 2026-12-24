@@ -484,6 +484,9 @@ impl Daemon {
             uid: r.uid,
             ..ProcRef::default()
         });
+        // The table does not know that a process became another user without a
+        // new program, nor whose it is when its start was lost.
+        p.uid = r.uid;
         if r.kind == EventKind::Exec && !r.commit && !r.exe.is_empty() {
             p.exe = r.exe.clone();
             p.system = r.system;
@@ -549,7 +552,12 @@ impl Daemon {
             return Kept::Short;
         }
         // No log has it: nothing may be told of as its repeat.
-        self.repeats.forget(&a.id);
+        let first = if a.repeat_of.is_empty() {
+            &a.id
+        } else {
+            &a.repeat_of
+        };
+        self.repeats.forget(first);
         self.room.leave_out(a, now_ms);
         self.tell_floods(now_ms, &a.ts);
         Kept::Not
@@ -561,19 +569,24 @@ impl Daemon {
         for t in self.room.floods(now_ms) {
             let mut a = self.blank_alert(Builtin::AlertFlood, "high", "alerted");
             a.ts = ts.to_string();
+            let last = t.process.as_ref().map_or(0, |p| p.pid);
             let more = match t.left_out {
                 1 => "until there is room again, most are only counted".to_string(),
                 n => format!("since {}, {n} more were only counted", t.since),
             };
-            a.message = format!(
-                "the {} alerts about {} programs have used up their room in the log: {more}",
-                t.rule,
-                if t.root { "root's" } else { "users'" },
+            a.message =
+                format!(
+                "the {} alerts about {} programs{} have used up their room in the log: {more}, \
+                 the last about pid {last}",
+                t.kind.rule,
+                if t.kind.root { "root's" } else { "users'" },
+                if t.kind.let_run { " that the storm brake let run" } else { "" },
             );
             a.event = serde_json::json!({
                 "on": "flood",
-                "rule": t.rule,
-                "root": t.root,
+                "rule": t.kind.rule,
+                "root": t.kind.root,
+                "let_run": t.kind.let_run,
                 "since": t.since,
                 "left_out": t.left_out,
             });
@@ -588,6 +601,11 @@ impl Daemon {
     /// Store, remember and emit one alert. A store failure is recorded for
     /// `Status` but never stops the journal or the TTYs (spec §12).
     fn record(&mut self, mut a: Alert) -> String {
+        // It serialises: see `Alert::compute_hash`.
+        let bytes = serde_json::to_string(&a).expect("Alert serialises").len();
+        if bytes > crate::room::LARGEST {
+            crate::room::shorten(&mut a);
+        }
         // Read the chain head before the append: that is what this record is
         // sealed onto, so the in-memory copy can mirror the on-disk one
         // without re-reading the log to find its predecessor.
@@ -2088,6 +2106,48 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
         let floods = d.store.read_all().unwrap();
         let floods = floods.iter().filter(|a| a.rule == "alert-flood");
         assert_eq!(floods.count(), 2);
+    }
+
+    /// The room is that of the user the kernel names: the table keeps an older one, or, when a
+    /// start was lost, root.
+    #[test]
+    fn an_alert_goes_by_the_user_the_kernel_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        for uid in [0, 1000] {
+            let mut ev = guard_event(EventKind::Signal, 200, GuardReason::Signal, true);
+            ev.hdr.uid = uid;
+            d.on_event(&ev, k.as_mut());
+            let a = newest(&d, "self-guard");
+            assert_eq!(a.process.as_ref().unwrap().uid, uid);
+        }
+    }
+
+    /// One alert takes 64 KiB at most, and a repeat that was left out ends its group: the first
+    /// one's page would not know of it.
+    #[test]
+    fn a_giant_is_cut_and_a_repeat_left_out_ends_its_group() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(tmp.path());
+        let mut a = d.blank_alert(Builtin::SelfGuard, "critical", "denied");
+        a.process = Some(crate::alert::ProcRef {
+            pid: 1,
+            exe: "/x".into(),
+            argv: "\u{1}".repeat(1 << 20),
+            ..Default::default()
+        });
+        let again = |d: &mut Daemon| {
+            let id = ulid::Ulid::generate().to_string();
+            d.raise(Alert { id, ..a.clone() });
+        };
+        again(&mut d);
+        assert!(d.store.appended < 5_000 && newest(&d, "self-guard").shortened);
+        let room = std::mem::take(&mut d.room);
+        d.room.at_once = 0;
+        again(&mut d);
+        d.room = room;
+        again(&mut d);
+        assert_eq!(newest(&d, "self-guard").repeat, 0);
     }
 
     /// Spec 2026-12-23 alert grouping §3.4: with no log to look into, a terminal is told each

@@ -86,6 +86,9 @@ pub struct Alert {
     /// the alert, or whose they were could not be told (§3.3).
     #[serde(default, skip_serializing_if = "is_false")]
     pub context_incomplete: bool,
+    /// Cut to a short form (`crate::room::shorten`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub shortened: bool,
     pub prev_hash: String,
     pub hash: String,
     /// The fields this version does not know. A later one wrote them, and generations roll

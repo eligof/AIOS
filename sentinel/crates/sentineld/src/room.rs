@@ -17,12 +17,22 @@ const DAY_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
 const TELL_EVERY_MS: u64 = 60 * 60 * 1000;
 /// The bytes a string of a shortened alert may take in the log.
 const SHORT: usize = 200;
+/// No alert takes more: a deep chain of programs with long names would.
+pub const LARGEST: usize = 64 * 1024;
 /// The programs above, and the entries of a list, that a shortened alert keeps.
 const SHORT_LIST: usize = 2;
 
-/// The rule, and whether the alert is about root's program: a user's flood
-/// does not take root's room. Not by uid: a user has thousands of them.
-type Kind = (String, bool);
+/// What shares one room.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Kind {
+    pub rule: String,
+    /// About root's program: a user's flood does not take root's room. Not by
+    /// uid: a user has thousands of them.
+    pub root: bool,
+    /// The storm brake let the program run, which the rule should have
+    /// stopped: the others of the rule must not hide it.
+    pub let_run: bool,
+}
 
 pub struct Room {
     kinds: HashMap<Kind, Share>,
@@ -51,8 +61,7 @@ struct Flood {
 /// What there is to tell of a flood.
 #[derive(Debug, PartialEq)]
 pub struct Told {
-    pub rule: String,
-    pub root: bool,
+    pub kind: Kind,
     pub since: String,
     pub left_out: u64,
     pub process: Option<ProcRef>,
@@ -68,8 +77,11 @@ impl Default for Room {
 }
 
 fn kind(a: &Alert) -> Kind {
-    let root = a.process.as_ref().is_some_and(|p| p.uid == 0);
-    (a.rule.clone(), root)
+    Kind {
+        rule: a.rule.clone(),
+        root: a.process.as_ref().is_some_and(|p| p.uid == 0),
+        let_run: a.outcome == "braked",
+    }
 }
 
 impl Room {
@@ -79,9 +91,14 @@ impl Room {
         self.share(a, at_ms).left > 0.0
     }
 
-    /// `a` took `bytes` of the log.
+    /// `a` took `bytes` of the log. One stored though there was no room, in
+    /// its short form, is not owed: else frozen shells would keep the others of
+    /// their rule out for days.
     pub fn take(&mut self, a: &Alert, bytes: u64, at_ms: u64) {
-        self.share(a, at_ms).left -= bytes as f64;
+        let share = self.share(a, at_ms);
+        if share.left > 0.0 {
+            share.left -= bytes as f64;
+        }
     }
 
     /// `a` is only counted.
@@ -103,15 +120,14 @@ impl Room {
     /// was told every hour. Those that are over are forgotten.
     pub fn floods(&mut self, at_ms: u64) -> Vec<Told> {
         let mut out = Vec::new();
-        for ((rule, root), share) in &mut self.kinds {
+        for (kind, share) in &mut self.kinds {
             let Some(f) = &mut share.flood else { continue };
             let rested = at_ms.saturating_sub(f.told_ms) >= TELL_EVERY_MS;
             if f.told == 0 || (f.left_out > f.told && rested) {
                 f.told = f.left_out;
                 f.told_ms = at_ms;
                 out.push(Told {
-                    rule: rule.clone(),
-                    root: *root,
+                    kind: kind.clone(),
                     since: f.since.clone(),
                     left_out: f.left_out,
                     process: f.process.clone(),
@@ -146,8 +162,9 @@ pub fn acted(a: &Alert) -> bool {
 /// `a` with nothing in it that a program can make long. A string that was cut
 /// ends in `…`.
 pub fn shorten(a: &mut Alert) {
+    a.shortened = true;
     a.context.clear();
-    a.context_incomplete = true;
+    a.context_left_out = 0;
     a.ancestors.truncate(SHORT_LIST);
     for p in a.process.iter_mut().chain(&mut a.ancestors) {
         shorten_process(p);
@@ -227,9 +244,20 @@ mod tests {
         assert!(r.is_there_for(&about("exec-tmp", 0), 0), "root's");
         assert!(r.is_there_for(&about("reverse-shell", 1000), 0));
         assert!(
-            !r.is_there_for(&Alert { process: None, ..a }, 0),
+            !r.is_there_for(
+                &Alert {
+                    process: None,
+                    ..a.clone()
+                },
+                0
+            ),
             "nobody's"
         );
+        let let_run = Alert {
+            outcome: "braked".into(),
+            ..a
+        };
+        assert!(r.is_there_for(&let_run, 0), "it still runs");
     }
 
     #[test]
@@ -244,6 +272,11 @@ mod tests {
         let later = 100 * DAY_MS as u64;
         r.take(&a, 4 * MIB, later);
         assert!(!r.is_there_for(&a, later));
+        // What is stored without room does not count.
+        r.take(&a, 90 * MIB, later);
+        assert!(r.is_there_for(&a, later + 1000));
+        r.take(&a, 1000, later + 1000);
+        let later = later + 1000;
         // A clock that stands still or goes back gives nothing.
         assert!(!r.is_there_for(&a, 0) && !r.is_there_for(&a, later));
     }
@@ -256,9 +289,9 @@ mod tests {
         r.leave_out(&a, 5);
         let told = r.floods(5);
         assert_eq!(told.len(), 1);
-        assert_eq!((told[0].left_out, told[0].root), (1, false));
+        assert_eq!((told[0].left_out, told[0].kind.root), (1, false));
         assert_eq!(
-            (told[0].rule.as_str(), told[0].since.as_str()),
+            (told[0].kind.rule.as_str(), told[0].since.as_str()),
             ("exec-tmp", "T")
         );
         assert_eq!(told[0].process.as_ref().unwrap().pid, 7);
@@ -297,7 +330,7 @@ mod tests {
         shorten(&mut a);
         let line = serde_json::to_string(&a).unwrap();
         assert!(line.len() < 5_000, "{}", line.len());
-        assert!(a.context_incomplete);
+        assert!(a.shortened);
         let p = a.process.unwrap();
         assert!(p.exe.ends_with('…'));
         assert_eq!((a.id.as_str(), p.pid, p.started_ns), ("ID", 7, 9));

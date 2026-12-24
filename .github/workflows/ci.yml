@@ -2,8 +2,8 @@ name: CI
 
 # Portable regression gate. `make check` is what runs anywhere: the Rust workspaces
 # (aios-cli on stable, sentinel on its pinned nightly), shellcheck, bats, systemd unit
-# verification, and pytest. Sentinel's VM scenarios run in kernels.yml. The ISO build
-# (`make iso`) and the end-to-end tests (`make e2e`) run on the developer's Arch host only.
+# verification, and pytest. Sentinel's VM scenarios run in kernels.yml, the ISO build
+# (`make iso`) and the end-to-end tests (`make e2e`) in install.yml.
 
 on:
   push:

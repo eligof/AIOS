@@ -53,6 +53,9 @@ sudo pacman -S --needed archiso arch-install-scripts sbctl swtpm systemd-ukify p
    `build/e2e/`. For the first run use `make e2e E2E_ARGS=--keep-vm`, so the disk survives a
    pass too and you can boot it by hand. Without `--keep-vm`, the disk and TPM state are
    deleted only when every e2e test passed; a failed, partial or Ctrl-C'd run keeps them.
+   GitHub does steps 4 and 5 every night, and for each pull request that changes the
+   installed system (`.github/workflows/install.yml`, about 40 minutes). A failed run keeps
+   the consoles as an artifact.
 6. `make clean-iso` removes `iso-build/` and `build/iso-work/`.
 
 ### Logs

@@ -42,6 +42,8 @@ package() {
   install -Dm644 "$_root/base/aios-health.service" "$lib/systemd/system/aios-health.service"
   install -Dm644 "$_root/base/NetworkManager/conf.d/90-aios-privacy.conf" \
     "$lib/NetworkManager/conf.d/90-aios-privacy.conf"
+  install -Dm644 "$_root/base/NetworkManager/conf.d/90-aios-dns.conf" \
+    "$lib/NetworkManager/conf.d/90-aios-dns.conf"
   install -Dm644 "$_root/base/resolved.conf.d/90-aios-dot.conf" \
     "$lib/systemd/resolved.conf.d/90-aios-dot.conf"
   install -Dm644 "$_root/base/zram-generator.conf" "$lib/systemd/zram-generator.conf"

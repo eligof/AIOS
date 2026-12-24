@@ -20,7 +20,7 @@ root's program or another's, by the kernel's word. It is not the uid: a user has
 (`/etc/subuid`). What the storm brake let run, though its rule would have stopped it, is a kind of
 its own.
 
-- 4 MiB at once, which is some thousand alerts, and 2 MiB more each day, never above 4 MiB.
+- 4 MiB at once, which is one to two thousand alerts, and 2 MiB more each day, never above 4 MiB.
 - An alert is stored while anything is left. What it takes too much is owed. No alert takes more
   than 64 KiB: a longer one is stored short.
 - Without room it is only counted: no log, journal, terminal or `WatchAlerts`. What Sentinel does

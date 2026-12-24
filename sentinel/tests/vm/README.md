@@ -8,7 +8,7 @@ and status (read with the `sentinel` CLI), or on enforcement results.
 ## Requirements
 
 - KVM: `/dev/kvm` must be accessible to your user (world-rw here, so no root needed).
-- virtme-ng, fetched on demand via `uvx --from virtme-ng vng`.
+- virtme-ng, fetched on demand by `uvx` in the version `harness.sh` names.
 - `busybox` on `PATH` (`build/hosttools/root/usr/bin` is appended by the harness and the Makefile).
 - A built toolchain for the object (`make tools`: bpf-linker, clang).
 - Host tools the scenarios run inside the VM: a C compiler and `clang -target bpf`
@@ -18,6 +18,8 @@ and status (read with the `sentinel` CLI), or on enforcement results.
   the host kernel's `dummy` module (`module`, `module_sources`; the latter unpacks it
   with `zstdcat`, `xzcat` or `zcat`) and loop devices, `chattr`/`lsattr`,
   `setfattr`/`getfattr`, `ip` (iproute2) and liburing (`sendto_deny`).
+- A user with uid 1000 (`harmless`), as every installed system has. The same scenario
+  names the everyday programs it has no case for on this host (ffmpeg, arecord, Brave).
 
 ## How it works
 
@@ -59,11 +61,16 @@ cd sentinel
 cargo run -p xtask -- vmtest <scenario>   # one scenario, e.g. exec
 cargo run -p xtask -- vmtest all          # whole suite, fail-fast, prints a summary
 make sentinel-vmtest                      # same as `all`, from the repo root
+make sentinel-vmtest VMTEST_ARGS=--keep-going
 ```
 
 `all` runs `maps` and `selftest` first, then the rest in byte order; it stops at
 the first failure, prints PASS/FAIL/SKIP per scenario and exits non-zero on failure.
-`make sentinel-vmtest` needs KVM and is **not** part of `make check` (nor CI).
+With `--keep-going` it runs them all, each for 15 minutes at most.
+`make sentinel-vmtest` needs KVM and is **not** part of `make check`. The `Kernels`
+workflow (`.github/workflows/kernels.yml`) runs it every night, in a container with
+CachyOS's packages of that day, on the newest `linux-cachyos`, `linux-cachyos-lts`
+and, once it is ahead of `linux-cachyos`, `linux-cachyos-rc`.
 
 ## Scenarios
 

@@ -15,5 +15,5 @@ export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH:$ROOT/build/hosttools/root/
     cargo build --target x86_64-unknown-linux-gnu -p sentineld )
 cd "$ROOT"
 # virtme-ng shares the host fs at identical absolute paths; the scenario runs as root.
-uvx --from virtme-ng vng --run "${VM_KERNEL:-$(uname -r)}" --user root \
-    --exec "sh $ROOT/sentinel/tests/vm/scenarios/${SCEN}.sh"
+uvx --from virtme-ng==1.42 vng --run "${VM_KERNEL:-$(uname -r)}" --user root \
+    --exec "uname -r && sh $ROOT/sentinel/tests/vm/scenarios/${SCEN}.sh"

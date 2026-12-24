@@ -408,18 +408,40 @@ def test_02_gen1_boots_with_secure_boot_and_plan_is_clean(machine: Machine) -> N
 def test_02b_no_network_chooses_the_dns_servers(machine: Machine) -> None:
     """Code scanning alert #116: QEMU's DHCP server names a DNS server. NetworkManager knows
     it, systemd-resolved never hears of it: lookups go over TLS to the servers of
-    90-aios-dot.conf, and none to the neighbours."""
+    90-aios-dot.conf, and none to the neighbours. For a login page `aios-portal` lets the
+    network's server answer, until it is told to stop or its time is up (spec §5.5)."""
     shell = machine.shell
     assert shell is not None
     link = shell.check("ip -4 route show default | sed -n 's/.* dev \\([^ ]*\\).*/\\1/p' | head -n 1")
+    lookup = "resolvectl query --cache=no archlinux.org"
+
+    def assert_ours() -> None:
+        for what in ("dns", "domain"):
+            assert re.fullmatch(r"Link \d+ \(\S+\):", shell.check(f"resolvectl {what} {link}"))
+        assert "encrypted transport: yes" in shell.check(lookup)
+
+    def assert_the_networks() -> None:
+        assert shell.check(f"resolvectl dns {link}").endswith(f": {NETWORK_DNS}")
+        assert "encrypted transport: no" in shell.check(lookup)
+
     # The control: this network does name one.
     assert shell.check(f"nmcli -g IP4.DNS device show {link}") == NETWORK_DNS
-    for what in ("dns", "domain"):
-        assert re.fullmatch(r"Link \d+ \(\S+\):", shell.check(f"resolvectl {what} {link}"))
-    assert "encrypted transport: yes" in shell.check("resolvectl query --cache=no archlinux.org")
+    assert_ours()
     for protocol in ("llmnr", "mdns"):
         answers = shell.check(f"resolvectl {protocol}").splitlines()
         assert answers and all(line.endswith(": no") for line in answers), answers
+
+    shell.check("aios-portal")
+    assert_the_networks()
+    assert shell.check("systemctl is-active aios-portal.timer") == "active"
+    shell.check("aios-portal off")
+    assert_ours()
+    assert shell.run("systemctl is-active aios-portal.timer").output == "inactive"
+    # Forgotten, it ends by itself.
+    shell.check("AIOS_PORTAL_SECONDS=20 aios-portal")
+    assert_the_networks()
+    time.sleep(25)
+    assert_ours()
 
 
 def test_03_runtime_state_is_ephemeral_and_declared_state_persists(machine: Machine) -> None:

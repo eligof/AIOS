@@ -46,6 +46,7 @@ package() {
     "$lib/NetworkManager/conf.d/90-aios-dns.conf"
   install -Dm644 "$_root/base/resolved.conf.d/90-aios-dot.conf" \
     "$lib/systemd/resolved.conf.d/90-aios-dot.conf"
+  install -Dm755 "$_root/base/aios-portal.sh" "$pkgdir/usr/bin/aios-portal"
   install -Dm644 "$_root/base/zram-generator.conf" "$lib/systemd/zram-generator.conf"
   install -Dm644 "$_root/base/usbguard.service.d/90-aios-rules.conf" \
     "$lib/systemd/system/usbguard.service.d/90-aios-rules.conf"

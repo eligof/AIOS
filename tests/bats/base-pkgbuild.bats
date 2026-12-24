@@ -70,4 +70,5 @@ setting() {
     [ "$(setting "$dot" Resolve DNSOverTLS)" = yes ]
     [ "$(setting "$dot" Resolve LLMNR)" = no ]
     [ "$(setting "$dot" Resolve MulticastDNS)" = no ]
+    [ "$(stat -c %a "$BATS_TEST_TMPDIR/pkg/usr/bin/aios-portal")" = 755 ]
 }

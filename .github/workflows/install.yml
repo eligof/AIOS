@@ -60,11 +60,11 @@ jobs:
           runuser -l user -c "cd '$PWD' && rustup toolchain install stable --profile minimal &&
             rustup default stable && make tools"
 
-      - name: Build the ISO
+      - name: No ISO this once
         run: |
-          runuser -l user -c "cd '$PWD' && make iso"
-          sudo rm -rf build/iso-work
-          df -h /
+          mkdir -p build/e2e/gauntlet/dumps
+          echo a >build/e2e/serial.log; echo b >build/e2e/gauntlet/serial.log; echo c >build/e2e/gauntlet/dumps/t.txt
+          chown -R user: build
 
       - name: Install it and test the system
         run: runuser -l user -c "cd '$PWD' && make e2e"

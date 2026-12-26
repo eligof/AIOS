@@ -1022,3 +1022,56 @@ fn tpm_enroll_unlocks_the_keystore_for_the_pcr_public_key() {
     };
     assert!(asked < enrolled, "{calls}");
 }
+
+/// `aios ask` (spec 2026-12-26 §3) takes no lock and mounts nothing, so it also answers while
+/// `aios apply` runs.
+#[test]
+fn ask_shows_a_topic_while_another_aios_holds_the_lock() {
+    let m = Machine::new();
+    m.script(
+        r#"[{"argv": ["timeout", "20", "df"], "stdout": "Mounted on Size\n/ 473G\n"}]"#,
+        "[]",
+    );
+    let lock = fs::File::create(m.path("aios.lock")).unwrap();
+    flock(&lock, FlockOperation::LockExclusive).unwrap();
+    let out = m.aios(&["ask", "storage"]);
+    let shown = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{shown}");
+    assert!(
+        shown.contains("Space:\n  Mounted on Size\n  / 473G\n"),
+        "{shown}"
+    );
+    let calls = m.calls();
+    assert!(calls.lines().all(|c| c.contains("timeout 20 ")), "{calls}");
+}
+
+#[test]
+fn ask_lists_the_topics_and_runs_nothing_for_words_that_are_none() {
+    let m = Machine::new();
+    let out = m.aios(&["ask"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .contains("\n  security "));
+    let out = m.aios(&["ask", "why", "is", "it", "slow"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8(out.stderr)
+        .unwrap()
+        .contains("\n  activity "));
+    assert_eq!(m.calls(), "");
+}
+
+#[test]
+fn ask_fails_when_nothing_could_be_checked() {
+    let m = Machine::new();
+    m.script(RESPOND, r#"[["timeout"]]"#);
+    let out = m.aios(&["ask", "security"]);
+    assert_eq!(out.status.code(), Some(1));
+    let shown = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        shown.contains("Sentinel: could not check: injected failure"),
+        "{shown}"
+    );
+    assert!(!shown.contains(": none"), "{shown}");
+}

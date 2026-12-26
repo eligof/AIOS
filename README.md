@@ -31,7 +31,7 @@ first (see [Building and testing the ISO](#building-and-testing-the-iso)).
 | Base system: installer, manifest, generations, verified boot | works, tested every night |
 | Sentinel: detection, blocking, alerts in plain words | works, tested every night |
 | Cockpit: the desktop | not built yet |
-| Agent runtime: the AI part the name promises | not built yet |
+| Agent runtime: the AI part the name promises | started: `aios ask` looks things up, without AI so far |
 | Ops engine: isolated security-testing sandboxes | not built yet |
 
 The plan as a whole is in the [vision](docs/superpowers/specs/2026-11-03-aios-vision.md). Each
@@ -53,6 +53,13 @@ keyboard, and attempts to stop Sentinel itself. The rules are in the manifest
 | `sentinel quarantine list` | Programs it has frozen |
 | `run0 sentinel quarantine release ID` | Let a frozen program run on (`kill ID` ends it) |
 | `sentinel verify` | Check that nobody has changed the alert log |
+
+## Asking the computer
+
+`aios ask` lists what can be looked up: storage, activity, security, logins, connections and
+more. `aios ask storage` shows one of them. It needs no root, changes nothing and sends nothing,
+and says "could not check" where it could not. `aios ask why is it so slow` is to follow, with a
+local AI model that picks what to look at ([design](docs/superpowers/specs/2026-12-26-aios-ask-design.md)).
 
 ## Development
 

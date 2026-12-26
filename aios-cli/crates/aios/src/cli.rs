@@ -74,6 +74,13 @@ pub enum Command {
         #[command(subcommand)]
         command: HomeCommand,
     },
+    /// Look something up on this computer: read-only, offline, no root needed. Without a
+    /// topic: the list of topics
+    Ask {
+        /// A topic, e.g. `storage`
+        #[arg(value_name = "TOPIC")]
+        question: Vec<String>,
+    },
     /// Installer only: build gen-1 in a mounted btrfs top level
     Bootstrap {
         /// Mount point of the new filesystem's top level (subvolid=5)
@@ -197,6 +204,7 @@ mod tests {
             &["passwd", "eli"][..],
             // Its binds are for the host's namespace (base ISO spec §4.4).
             &["home", "bind"],
+            &["ask", "storage"],
         ] {
             assert!(!needs_private_mounts(args), "{args:?}");
         }

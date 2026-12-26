@@ -11,6 +11,7 @@ use rustix::thread::UnshareFlags;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// The manifest's name in its repo.
 pub const MANIFEST_FILE: &str = "manifest.toml";
@@ -54,6 +55,8 @@ pub struct Context {
     pub fake: bool,
     zoneinfo: PathBuf,
     hardening_file: PathBuf,
+    /// Where `aios ask` finds `proc`, `sys` and `etc`.
+    ask_root: PathBuf,
 }
 
 impl Context {
@@ -69,6 +72,7 @@ impl Context {
                 "AIOS_HARDENING_CMDLINE_FILE",
                 "/usr/lib/aios/cmdline-hardening",
             ),
+            ask_root: hook_path("AIOS_ASK_ROOT", "/"),
         })
     }
 
@@ -93,7 +97,18 @@ impl Context {
         self.runner.as_ref()
     }
 
-    /// Every command mounts, writes secrets or changes boot state, so all need root.
+    /// This computer, for `aios ask`.
+    pub fn machine(&self) -> aios_ask::Machine<'_> {
+        aios_ask::Machine {
+            runner: self.runner(),
+            root: &self.ask_root,
+            home: std::env::var_os("HOME").map_or_else(|| "/".into(), PathBuf::from),
+            uid: rustix::process::geteuid().as_raw(),
+            pause: Duration::from_secs(u64::from(!self.fake)),
+        }
+    }
+
+    /// Every command but `ask` mounts, writes secrets or changes boot state, so all need root.
     pub fn require_root(&self) -> Result<(), Failure> {
         if self.fake || rustix::process::geteuid().is_root() {
             Ok(())

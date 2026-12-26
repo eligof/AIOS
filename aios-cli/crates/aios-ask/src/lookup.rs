@@ -1,0 +1,822 @@
+//! What each topic runs and reads. The commands are fixed: the question only chooses which
+//! packages `software` shows, by comparing names here.
+
+use crate::{hardware, programs, sockets, Found, Report, Section, Topic};
+use aios_exec::{Cmd, CommandRunner};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// A command that takes longer is given up.
+const SECONDS: &str = "20";
+
+/// The computer a lookup is about.
+pub struct Machine<'a> {
+    pub runner: &'a dyn CommandRunner,
+    /// Where `proc`, `sys` and `etc` are: `/`.
+    pub root: &'a Path,
+    /// The home directory of the user who asks.
+    pub home: PathBuf,
+    pub uid: u32,
+    /// How long the processor is watched.
+    pub pause: Duration,
+}
+
+pub fn look(m: &Machine, topic: Topic, question: &[String]) -> Report {
+    let (sections, mut notes) = match topic {
+        Topic::Storage => storage(m),
+        Topic::Activity => activity(m),
+        Topic::Service => service(m),
+        Topic::Log => log(m),
+        Topic::Security => security(m),
+        Topic::Logins => logins(m),
+        Topic::Listening => listening(m),
+        Topic::Connections => connections(m),
+        Topic::Network => network(m),
+        Topic::Software => software(m, question),
+        Topic::System => system(m),
+        Topic::Devices => devices(m),
+    };
+    let more = match topic {
+        Topic::Storage => "looks at every home, the logs and /persist",
+        Topic::Listening | Topic::Connections => "names the programs of other users too",
+        _ => "",
+    };
+    if m.uid != 0 && !more.is_empty() {
+        notes.push(format!("`run0 aios ask {}` {more}.", topic.name()));
+    }
+    Report {
+        topic,
+        sections,
+        notes,
+    }
+}
+
+type Answer = (Vec<Section>, Vec<String>);
+
+fn section(heading: &'static str, max: usize, found: Found) -> Section {
+    Section {
+        heading,
+        max,
+        found,
+    }
+}
+
+fn notes(lines: &[&str]) -> Vec<String> {
+    lines.iter().map(|l| l.to_string()).collect()
+}
+
+/// Run a command: the lines it printed, and what went wrong if anything did.
+fn run(m: &Machine, argv: &[&str]) -> Found {
+    let (found, _) = run_status(
+        m,
+        Cmd::new("timeout").arg(SECONDS).args(argv.iter().copied()),
+        argv[0],
+    );
+    found
+}
+
+fn run_status(m: &Machine, cmd: Cmd, program: &str) -> (Found, i32) {
+    let out = match m.runner.run(&cmd.env("LC_ALL", "C.UTF-8")) {
+        Ok(out) => out,
+        Err(e) => return (Found::failed(e.to_string()), -1),
+    };
+    let stderr = out.stderr_text();
+    let problem = match (out.signal, out.status) {
+        (None, 0) => None,
+        (None, 124) => Some(format!("{program} took longer than {SECONDS} s")),
+        (None, 127) => Some(format!("{program} is not installed")),
+        _ => Some(match stderr.lines().rfind(|l| !l.trim().is_empty()) {
+            Some(line) => line.trim().to_string(),
+            None => format!("{program} failed"),
+        }),
+    };
+    let text = out.stdout_text();
+    let lines = text.lines().filter(|l| !l.trim().is_empty());
+    let found = Found {
+        lines: lines.map(str::to_string).collect(),
+        problem,
+    };
+    // journalctl's warning that it shows only a part comes with status 0.
+    let partial = stderr.contains("not seeing messages from other users");
+    match (partial, found.problem.is_none()) {
+        (true, true) => {
+            let why = "only root and administrators (wheel) may read the whole log";
+            let problem = Some(why.to_string());
+            (Found { problem, ..found }, out.status)
+        }
+        _ => (found, out.status),
+    }
+}
+
+/// `journalctl` with these arguments.
+fn journal(m: &Machine, args: &[&str]) -> Found {
+    let cmd = Cmd::new("timeout")
+        .args([SECONDS, "journalctl", "--no-pager", "--output=short-iso"])
+        .args(args.iter().copied());
+    let (mut found, status) = run_status(m, cmd, "journalctl");
+    // "-- No entries --", "-- Boot … --"; an entry starts with its time.
+    let said_none = found.lines.iter().any(|l| l == "-- No entries --");
+    found.lines.retain(|l| !l.starts_with("-- "));
+    // A pattern that matches nothing ends with 1, and says so.
+    if status == 1 && said_none && found.problem.as_deref() == Some("journalctl failed") {
+        found.problem = None;
+    }
+    found
+}
+
+fn storage(m: &Machine) -> Answer {
+    let mut space = run(
+        m,
+        &[
+            "df",
+            "--human-readable",
+            "--output=target,size,used,avail,pcent",
+            "--exclude-type=tmpfs",
+            "--exclude-type=devtmpfs",
+            "--exclude-type=efivarfs",
+            // The system's own images are always exactly full.
+            "--exclude-type=erofs",
+            "--exclude-type=squashfs",
+            "--exclude-type=overlay",
+        ],
+    );
+    // The subvolumes of a btrfs file system share its space: one line for all.
+    let mut seen: Vec<String> = Vec::new();
+    space.lines.retain(|line| {
+        let numbers = line
+            .split_whitespace()
+            .rev()
+            .take(4)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let new = !seen.contains(&numbers);
+        seen.push(numbers);
+        new
+    });
+    let home = m.home.display().to_string();
+    let places = match m.uid {
+        0 => vec!["/home", "/persist", "/var/log"],
+        _ => vec![home.as_str()],
+    };
+    let mut du = vec![
+        "du",
+        "--all",
+        "--one-file-system",
+        "--block-size=1K",
+        "--null",
+        "--threshold=100M",
+        "--",
+    ];
+    du.extend(&places);
+    let mut big = run(m, &du);
+    big.lines = biggest(&big.lines.join("\n"), &places);
+    let sections = vec![
+        section("Space", 12, space),
+        section("Biggest folders and files, from 100 MiB", 20, big),
+    ];
+    (sections, vec![])
+}
+
+/// `du`'s `SIZE\tPATH\0` rows, biggest first, without `places` themselves and without a folder
+/// that is little more than one thing in it.
+fn biggest(du: &str, places: &[&str]) -> Vec<String> {
+    let mut rows: Vec<(u64, &str)> = du
+        .split('\0')
+        .filter_map(|row| {
+            let (kb, path) = row.trim_start_matches('\n').split_once('\t')?;
+            Some((kb.parse().ok()?, path))
+        })
+        .filter(|(_, path)| !places.contains(path))
+        .collect();
+    rows.sort_by_key(|&(kb, _)| std::cmp::Reverse(kb));
+    rows.truncate(1000);
+    let mostly_one = |&(kb, path): &(u64, &str)| {
+        rows.iter().any(|(inner_kb, inner)| {
+            let inside = inner.strip_prefix(path).is_some_and(|r| r.starts_with('/'));
+            inside && inner_kb * 10 >= kb * 9
+        })
+    };
+    rows.iter()
+        .filter(|row| !mostly_one(row))
+        .map(|&(kb, path)| format!("{:>9}  {path}", programs::size(kb)))
+        .collect()
+}
+
+fn activity(m: &Machine) -> Answer {
+    let processor = programs::read(m.root).and_then(|before| {
+        std::thread::sleep(m.pause);
+        Ok(programs::processor(&before, &programs::read(m.root)?))
+    });
+    let sections = vec![
+        section(
+            "Processor, over one second",
+            11,
+            processor.unwrap_or_else(Found::failed),
+        ),
+        section("Memory", 2, programs::memory(m.root)),
+        section(
+            "Programs that hold most memory",
+            10,
+            programs::biggest(m.root),
+        ),
+        section("Temperature", 10, hardware::temperature(m.root)),
+    ];
+    let note = "Memory that processes of a program share is counted for each of them.";
+    (sections, notes(&[note]))
+}
+
+/// Services people ask about.
+const COMMON: &[&str] = &[
+    "NetworkManager.service",
+    "systemd-resolved.service",
+    "nftables.service",
+    "usbguard.service",
+    "aios-sentinel.service",
+    "bluetooth.service",
+    "cups.service",
+    "sshd.service",
+    "fwupd.service",
+];
+const COMMON_USER: &[&str] = &[
+    "pipewire.service",
+    "pipewire-pulse.service",
+    "wireplumber.service",
+];
+
+/// `systemctl` for the system, or for the services of the user who asks.
+fn systemctl(m: &Machine, user: bool, args: &[&str]) -> Found {
+    let mut cmd = Cmd::new("timeout").args([SECONDS, "systemctl", "--no-pager"]);
+    if user {
+        cmd = cmd
+            .env("XDG_RUNTIME_DIR", format!("/run/user/{}", m.uid))
+            .arg("--user");
+    }
+    run_status(m, cmd.args(args.iter().copied()), "systemctl").0
+}
+
+fn failed_units(m: &Machine, user: bool) -> Found {
+    systemctl(
+        m,
+        user,
+        &["list-units", "--failed", "--plain", "--no-legend"],
+    )
+}
+
+fn unit_states(m: &Machine, user: bool, units: &[&str]) -> Found {
+    let mut args = vec!["show", "--property=Id,LoadState,ActiveState,SubState"];
+    args.extend(units);
+    let mut found = systemctl(m, user, &args);
+    let value = |line: &str, key: &str| line.strip_prefix(key).map(str::to_string);
+    let (mut lines, mut id, mut there, mut active) = (vec![], String::new(), false, String::new());
+    // The properties come in systemd's order, which is Id, LoadState, ActiveState, SubState.
+    for line in &found.lines {
+        if let Some(v) = value(line, "Id=") {
+            id = v;
+        } else if let Some(v) = value(line, "LoadState=") {
+            there = v != "not-found";
+        } else if let Some(v) = value(line, "ActiveState=") {
+            active = v;
+        } else if let (Some(sub), true) = (value(line, "SubState="), there) {
+            lines.push(format!("{id}: {active} ({sub})"));
+        }
+    }
+    found.lines = lines;
+    found
+}
+
+fn service(m: &Machine) -> Answer {
+    let failed = failed_units(m, false);
+    let mut logs = Found::default();
+    for unit in failed.lines.iter().take(5) {
+        let Some(unit) = unit.split_whitespace().next() else {
+            continue;
+        };
+        let end = journal(m, &["--boot", "--lines=10", &format!("--unit={unit}")]);
+        logs.lines.extend(end.lines);
+        logs.problem = logs.problem.or(end.problem);
+    }
+    let any_failed = !failed.lines.is_empty();
+    let mut sections = vec![section("Failed system services", 20, failed)];
+    if any_failed {
+        sections.push(section("The end of their logs", 50, logs));
+    }
+    if m.uid != 0 {
+        sections.push(section(
+            "Your own failed services",
+            20,
+            failed_units(m, true),
+        ));
+    }
+    sections.push(section(
+        "Common system services",
+        20,
+        unit_states(m, false, COMMON),
+    ));
+    if m.uid != 0 {
+        sections.push(section("Sound", 5, unit_states(m, true, COMMON_USER)));
+    }
+    (sections, vec![])
+}
+
+fn log(m: &Machine) -> Answer {
+    let disk = "i/o error|medium error|nvme.*(error|timeout|reset)|ata[0-9.]+: .*(error|failed)\
+                |btrfs.*(error|corrupt)";
+    let sections = vec![
+        section(
+            "Errors since the start, the last 30",
+            30,
+            journal(m, &["--boot", "--priority=err", "--lines=30"]),
+        ),
+        section(
+            "Disk errors since the start, the last 20",
+            20,
+            journal(m, &["--dmesg", "--lines=20", &format!("--grep={disk}")]),
+        ),
+        section(
+            "The end of the log before this start",
+            20,
+            journal(m, &["--boot=-1", "--lines=20"]),
+        ),
+    ];
+    let note = "Many errors here are harmless. After a crash the log before this start ends \
+                without a shutdown.";
+    (sections, notes(&[note]))
+}
+
+fn security(m: &Machine) -> Answer {
+    let mut alerts = run(m, &["sentinel", "alerts", "--since", "7d"]);
+    let mut frozen = run(m, &["sentinel", "quarantine", "list"]);
+    for found in [&mut alerts, &mut frozen] {
+        found
+            .lines
+            .retain(|l| l != "no alerts" && l != "no quarantines");
+    }
+    let sections = vec![
+        section("Sentinel", 30, run(m, &["sentinel", "status"])),
+        section("Alerts of the last 7 days, newest first", 15, alerts),
+        section("Frozen programs", 10, frozen),
+    ];
+    let lines = [
+        "Sentinel sees much, not everything: no alert does not prove that nothing happened.",
+        "`sentinel explain` tells what the newest alert means, `sentinel explain ID` another one.",
+    ];
+    (sections, notes(&lines))
+}
+
+fn logins(m: &Machine) -> Answer {
+    // Both facilities of login programs; a filter on program names would miss some.
+    let of = |pattern: &str| {
+        let pattern = format!("--grep={pattern}");
+        let args = [
+            "--since=-7d",
+            "--lines=30",
+            &pattern,
+            "SYSLOG_FACILITY=4",
+            "SYSLOG_FACILITY=10",
+        ];
+        journal(m, &args)
+    };
+    let sections = vec![
+        section(
+            "Logged in now",
+            20,
+            run(
+                m,
+                &["loginctl", "list-sessions", "--no-legend", "--no-pager"],
+            ),
+        ),
+        section(
+            "Refused in the last 7 days, the last 30",
+            30,
+            of(
+                "failed password|authentication failure|invalid user|failed login\
+                |password check failed|access denied|maximum authentication attempts",
+            ),
+        ),
+        section(
+            "Logins of the last 7 days, the last 30",
+            30,
+            of("new session|accepted (password|publickey|keyboard)"),
+        ),
+    ];
+    let note = "A refused password is often your own typing mistake: look at the time.";
+    (sections, notes(&[note]))
+}
+
+/// Said of every list of sockets.
+const CONTAINERS: &str = "Programs in containers with a network of their own are not listed.";
+
+fn listening(m: &Machine) -> Answer {
+    let sections = vec![
+        section(
+            "Open to other computers, unless the firewall stops them",
+            30,
+            sockets::waiting(m.root, false),
+        ),
+        section(
+            "Open to this computer only",
+            30,
+            sockets::waiting(m.root, true),
+        ),
+        section("Firewall", 1, unit_states(m, false, &["nftables.service"])),
+    ];
+    let note = "The firewall AIOS comes with drops every connection from outside. Its rules are \
+                in the manifest's files/nftables.conf.";
+    (sections, notes(&[note, CONTAINERS]))
+}
+
+fn connections(m: &Machine) -> Answer {
+    let sections = vec![section(
+        "Connected to other computers now",
+        60,
+        sockets::connected(m.root),
+    )];
+    let note = "This is one moment: a program that calls out now and then may be missing. \
+                Port 443 is encrypted web traffic, 853 encrypted DNS.";
+    (sections, notes(&[note, CONTAINERS]))
+}
+
+fn network(m: &Machine) -> Answer {
+    let mut routes = run(m, &["ip", "-4", "route", "show", "default"]);
+    let v6 = run(m, &["ip", "-6", "route", "show", "default"]);
+    routes.lines.extend(v6.lines);
+    routes.problem = routes.problem.or(v6.problem);
+    let warnings = [
+        "--boot",
+        "--lines=15",
+        "--priority=warning",
+        "--unit=NetworkManager.service",
+        "--unit=systemd-resolved.service",
+        "--unit=wpa_supplicant.service",
+        "--unit=iwd.service",
+    ];
+    let sections = vec![
+        section(
+            "Devices",
+            20,
+            run(m, &["nmcli", "--colors", "no", "device", "status"]),
+        ),
+        section("Addresses", 20, run(m, &["ip", "-brief", "address"])),
+        section("Way to the internet", 5, routes),
+        section(
+            "DNS servers",
+            10,
+            run(m, &["resolvectl", "--no-pager", "dns"]),
+        ),
+        section(
+            "Warnings since the start, the last 15",
+            15,
+            journal(m, &warnings),
+        ),
+    ];
+    let lines = [
+        "Nothing was sent to test the connection: `ping 9.9.9.9` does.",
+        "On a network with a login page, `run0 aios-portal` lets the page open.",
+    ];
+    (sections, notes(&lines))
+}
+
+/// `word` names the package: its whole name, or a part of it between dashes.
+fn names(package: &str, word: &str) -> bool {
+    let package = package.to_lowercase();
+    package == word
+        || package.split(['-', '_']).any(|part| part == word)
+        || (word.chars().count() >= 4 && package.starts_with(word))
+}
+
+fn software(m: &Machine, question: &[String]) -> Answer {
+    let words: Vec<String> = question
+        .iter()
+        .flat_map(|w| w.split(|c: char| !(c.is_alphanumeric() || "+-_.".contains(c))))
+        .map(|w| w.trim_matches('.').to_lowercase())
+        .filter(|w| w.chars().count() >= 3)
+        .collect();
+    let mut sections = Vec::new();
+    if !words.is_empty() {
+        let mut named = run(m, &["pacman", "--query"]);
+        named.lines.retain(|line| {
+            let package = line.split_whitespace().next().unwrap_or_default();
+            words.iter().any(|w| names(package, w))
+        });
+        sections.push(section(
+            "Packages with a word of your question in the name",
+            30,
+            named,
+        ));
+    }
+    let chosen = run(m, &["pacman", "--query", "--explicit"]);
+    sections.push(section("Packages chosen in the manifest", 60, chosen));
+    let apps = run(
+        m,
+        &[
+            "flatpak",
+            "list",
+            "--app",
+            "--columns=name,application,version",
+        ],
+    );
+    sections.push(section("Flatpak apps", 60, apps));
+    let lines = [
+        "Programs in your home folder that no package manager put there are not listed.",
+        "Everything is updated together: `run0 aios apply --upgrade`, then a restart.",
+    ];
+    (sections, notes(&lines))
+}
+
+fn system(m: &Machine) -> Answer {
+    let read = |path: &str| {
+        let path = m.root.join(path);
+        std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
+    };
+    let generation = read("proc/cmdline").and_then(|cmdline| {
+        let gen = aios_gen::gen_from_cmdline(&cmdline);
+        gen.map(|g| vec![format!("gen-{g}")])
+            .ok_or_else(|| "the kernel was not started by AIOS".to_string())
+    });
+    let kernel = read("proc/sys/kernel/osrelease").map(|k| vec![k.trim().to_string()]);
+    let up = read("proc/uptime").and_then(|text| {
+        let seconds = text.split('.').next().and_then(|s| s.parse::<u64>().ok());
+        let seconds = seconds.ok_or("proc/uptime: not understood")?;
+        let (days, hours, minutes) = (seconds / 86400, seconds / 3600 % 24, seconds / 60 % 60);
+        Ok(vec![format!(
+            "{days} days, {hours} hours, {minutes} minutes"
+        )])
+    });
+    let found = |r: Result<Vec<String>, String>| r.map_or_else(Found::failed, Found::all);
+    let sections = vec![
+        section("Running generation", 1, found(generation)),
+        section("Kernel", 1, found(kernel)),
+        section("Running for", 1, found(up)),
+    ];
+    let lines = [
+        "`run0 aios gen list` lists the generations with their dates, `run0 aios status` shows \
+         which one starts next and which failed.",
+        "`run0 aios rollback N` goes back to generation N at the next start.",
+    ];
+    (sections, notes(&lines))
+}
+
+fn devices(m: &Machine) -> Answer {
+    let sections = vec![
+        section("USB devices", 40, hardware::usb(m.root)),
+        section("Battery", 5, hardware::battery(m.root)),
+        section("Graphics", 5, hardware::graphics(m.root)),
+    ];
+    let note = "USBGuard blocks USB devices it does not know. `run0 usbguard list-devices` gives \
+                their numbers, `run0 usbguard allow-device NUMBER` allows one.";
+    (sections, notes(&[note]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aios_exec::{FakeRunner, Output};
+    use tempfile::TempDir;
+
+    fn ask(fake: &FakeRunner, topic: Topic, question: &str) -> Report {
+        ask_as(fake, topic, question, 1000)
+    }
+
+    fn ask_as(fake: &FakeRunner, topic: Topic, question: &str, uid: u32) -> Report {
+        let root = TempDir::new().unwrap();
+        let m = Machine {
+            runner: fake,
+            root: root.path(),
+            home: "/home/eli".into(),
+            uid,
+            pause: Duration::ZERO,
+        };
+        let words: Vec<String> = question.split_whitespace().map(str::to_string).collect();
+        look(&m, topic, &words)
+    }
+
+    fn found<'a>(report: &'a Report, heading: &str) -> &'a Found {
+        let section = report
+            .sections
+            .iter()
+            .find(|s| s.heading.starts_with(heading));
+        &section
+            .unwrap_or_else(|| panic!("no {heading:?} in\n{report}"))
+            .found
+    }
+
+    const T: [&str; 2] = ["timeout", "20"];
+
+    #[test]
+    fn no_word_of_the_question_reaches_a_command() {
+        for topic in Topic::ALL {
+            let (plain, asked) = (FakeRunner::new(), FakeRunner::new());
+            ask(&plain, topic, "");
+            ask(&asked, topic, "zqx --help ; $(reboot) /etc/zqx");
+            let calls = asked.calls();
+            assert!(
+                !calls
+                    .iter()
+                    .any(|c| c.contains("zqx") || c.contains("reboot")),
+                "{calls:?}"
+            );
+            if topic != Topic::Software {
+                assert_eq!(plain.calls(), calls);
+            }
+        }
+    }
+
+    #[test]
+    fn every_command_has_a_time_limit() {
+        for topic in Topic::ALL {
+            let fake = FakeRunner::new();
+            ask(&fake, topic, "firefox");
+            for cmd in fake.commands() {
+                assert_eq!(cmd.argv().take(2).collect::<Vec<_>>(), T, "{cmd}");
+            }
+        }
+    }
+
+    /// A false "none" is the one answer that must never come.
+    #[test]
+    fn nothing_that_fails_is_shown_as_none() {
+        for topic in Topic::ALL {
+            for (status, stderr) in [(127, ""), (124, ""), (1, ""), (1, "Error: refused\n")] {
+                let mut fake = FakeRunner::new();
+                fake.respond(&T, Output::failed(status, stderr));
+                let report = ask(&fake, topic, "firefox");
+                for s in &report.sections {
+                    assert!(s.found.problem.is_some(), "{status} {stderr:?}: {s}");
+                }
+                assert!(!report.shows_something(), "{report}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_log_without_a_match_is_none_and_one_that_is_closed_is_not() {
+        let mut fake = FakeRunner::new();
+        let nothing = Output {
+            status: 1,
+            stdout: b"-- No entries --\n".to_vec(),
+            ..Output::default()
+        };
+        fake.respond(&["timeout", "20", "journalctl"], nothing.clone());
+        assert_eq!(
+            found(&ask(&fake, Topic::Logins, ""), "Refused"),
+            &Found::all(vec![])
+        );
+        for status in [0, 1] {
+            let mut fake = FakeRunner::new();
+            let hint =
+                "Hint: You are currently not seeing messages from other users and the system.\n";
+            let closed = Output {
+                status,
+                stderr: hint.into(),
+                ..nothing.clone()
+            };
+            fake.respond(&["timeout", "20", "journalctl"], closed);
+            assert!(found(&ask(&fake, Topic::Logins, ""), "Refused")
+                .problem
+                .is_some());
+        }
+    }
+
+    #[test]
+    fn storage_shows_each_disk_once_and_the_folder_that_matters() {
+        let mut fake = FakeRunner::new();
+        fake.respond(
+            &["timeout", "20", "df"],
+            Output::ok("Mounted on Size Used Avail Use%\n/ 473G 385G 86G 82%\n/home 473G 385G 86G 82%\n/efi 2.0G 300M 1.7G 15%\n"),
+        );
+        fake.respond(
+            &["timeout", "20", "du"],
+            Output::ok(
+                "204800\t/home/eli/a b\0\
+                        9000000\t/home/eli/.local/share/Steam\09100000\t/home/eli/.local/share\0\
+                        9200000\t/home/eli/.local\09500000\t/home/eli\0",
+            ),
+        );
+        let report = ask(&fake, Topic::Storage, "");
+        assert_eq!(found(&report, "Space").lines.len(), 3);
+        assert_eq!(
+            found(&report, "Biggest").lines,
+            [
+                "  8.6 GiB  /home/eli/.local/share/Steam",
+                "  200 MiB  /home/eli/a b"
+            ]
+        );
+        assert!(report
+            .notes
+            .iter()
+            .any(|n| n.contains("run0 aios ask storage")));
+        assert!(ask_as(&fake, Topic::Storage, "", 0).notes.is_empty());
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_read_makes_the_list_incomplete() {
+        let mut fake = FakeRunner::new();
+        let partly = Output {
+            status: 1,
+            stdout: b"204800\t/home/eli/a\0".to_vec(),
+            stderr: b"du: cannot read directory '/home/eli/x': Permission denied\n".to_vec(),
+            ..Output::default()
+        };
+        fake.respond(&["timeout", "20", "du"], partly);
+        let report = ask(&fake, Topic::Storage, "");
+        let big = found(&report, "Biggest");
+        assert_eq!((big.lines.len(), big.problem.is_some()), (1, true));
+    }
+
+    #[test]
+    fn a_failed_service_comes_with_the_end_of_its_log() {
+        let mut fake = FakeRunner::new();
+        let list = ["timeout", "20", "systemctl", "--no-pager", "list-units"];
+        fake.respond(
+            &list,
+            Output::ok("cups.service loaded failed failed CUPS\n"),
+        );
+        let show = ["timeout", "20", "systemctl", "--no-pager", "show"];
+        fake.respond(
+            &show,
+            Output::ok(
+                "Id=cups.service\nLoadState=loaded\nActiveState=failed\nSubState=failed\n\n\
+                 Id=sshd.service\nLoadState=not-found\nActiveState=inactive\nSubState=dead\n",
+            ),
+        );
+        fake.respond(
+            &["timeout", "20", "journalctl"],
+            Output::ok("2026-12-26 cupsd: no\n"),
+        );
+        let report = ask(&fake, Topic::Service, "");
+        assert_eq!(found(&report, "The end").lines, ["2026-12-26 cupsd: no"]);
+        assert_eq!(
+            found(&report, "Common").lines,
+            ["cups.service: failed (failed)"]
+        );
+        assert!(fake
+            .calls()
+            .iter()
+            .any(|c| c.contains("--unit=cups.service")));
+    }
+
+    #[test]
+    fn sentinel_that_does_not_answer_is_not_a_quiet_week() {
+        let mut fake = FakeRunner::new();
+        fake.respond(
+            &["timeout", "20", "sentinel", "alerts"],
+            Output::ok("no alerts\n"),
+        );
+        assert_eq!(
+            found(&ask(&fake, Topic::Security, ""), "Alerts"),
+            &Found::all(vec![])
+        );
+        fake.fail_on(&["timeout", "20", "sentinel"]);
+        fake.fail_on(&["timeout", "20", "sentinel", "alerts"]);
+        let shown = ask(&fake, Topic::Security, "").to_string();
+        assert!(!shown.contains(": none"), "{shown}");
+        assert!(
+            shown.contains("could not check: injected failure"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn software_finds_the_package_the_question_names() {
+        let mut fake = FakeRunner::new();
+        let all = "firefox 146.0-1\nfile 5.46-1\nlib32-mesa 1\nqt6-base 6\nthe-silver 2\n";
+        fake.respond(&["timeout", "20", "pacman", "--query"], Output::ok(all));
+        let named = |q: &str| {
+            found(&ask(&fake, Topic::Software, q), "Packages with")
+                .lines
+                .clone()
+        };
+        assert_eq!(named("which version of Firefox?"), ["firefox 146.0-1"]);
+        assert_eq!(named("is mesa here"), ["lib32-mesa 1"]);
+        assert!(named("blender").is_empty());
+        let report = ask(&fake, Topic::Software, "");
+        assert!(!report
+            .sections
+            .iter()
+            .any(|s| s.heading.starts_with("Packages with")));
+    }
+
+    #[test]
+    fn system_reads_the_generation_from_the_kernel_command_line() {
+        let root = TempDir::new().unwrap();
+        std::fs::create_dir_all(root.path().join("proc/sys/kernel")).unwrap();
+        std::fs::write(root.path().join("proc/cmdline"), "quiet aios.gen=0007\n").unwrap();
+        std::fs::write(root.path().join("proc/sys/kernel/osrelease"), "7.4.0\n").unwrap();
+        std::fs::write(root.path().join("proc/uptime"), "93780.12 1.0\n").unwrap();
+        let fake = FakeRunner::new();
+        let m = Machine {
+            runner: &fake,
+            root: root.path(),
+            home: "/root".into(),
+            uid: 0,
+            pause: Duration::ZERO,
+        };
+        let report = look(&m, Topic::System, &[]);
+        assert_eq!(found(&report, "Running gen").lines, ["gen-0007"]);
+        assert_eq!(found(&report, "Kernel").lines, ["7.4.0"]);
+        assert_eq!(
+            found(&report, "Running for").lines,
+            ["1 days, 2 hours, 3 minutes"]
+        );
+    }
+}

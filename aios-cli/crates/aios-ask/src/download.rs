@@ -38,23 +38,16 @@ pub fn get_model(runner: &dyn CommandRunner, dir: &Path, model: &Model) -> Resul
     if file.exists() && sha256_file(&file)? == model.sha256 {
         return Ok(false);
     }
-    // `-q` first: no .curlrc.
-    let curl = Cmd::new("curl")
-        .args([
-            "-q",
-            "--fail",
-            "--location",
-            "--proto",
-            "=https",
-            "--continue-at",
-            "-",
-        ])
-        .args(["--max-filesize", &model.bytes.to_string(), "--output"])
-        .arg_path(&part)
-        .arg(model.url)
-        .interactive();
-    let complete = fs::metadata(&part).is_ok_and(|m| m.len() >= model.bytes);
-    if !complete {
+    // curl prints and aios writes, as AppArmor keeps curl out of this directory. `-q` first:
+    // no .curlrc.
+    let have = fs::metadata(&part).map_or(0, |m| m.len());
+    if have < model.bytes {
+        let curl = Cmd::new("curl")
+            .args(["-q", "--fail", "--location", "--proto", "=https"])
+            .args(["--max-filesize", &model.bytes.to_string()])
+            .args(["--continue-at", &have.to_string()])
+            .arg(model.url)
+            .append_to(&part);
         run_ok(runner, &curl)?;
     }
     let got = sha256_file(&part)?;
@@ -76,7 +69,7 @@ pub fn get_model(runner: &dyn CommandRunner, dir: &Path, model: &Model) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aios_exec::{sha256_hex, FakeRunner};
+    use aios_exec::{sha256_hex, FakeRunner, Output};
     use tempfile::TempDir;
 
     fn small() -> Model {
@@ -87,23 +80,17 @@ mod tests {
         }
     }
 
-    /// What curl does: writes the file after `--output`.
-    fn curl(argv: &[&str]) {
-        let at = argv.iter().position(|a| *a == "--output").unwrap();
-        fs::write(argv[at + 1], "model").unwrap();
-    }
-
-    fn other(argv: &[&str]) {
-        let at = argv.iter().position(|a| *a == "--output").unwrap();
-        fs::write(argv[at + 1], "m0del").unwrap();
+    fn printing(text: &str) -> FakeRunner {
+        let mut fake = FakeRunner::new();
+        fake.respond(&["curl"], Output::ok(text));
+        fake
     }
 
     #[test]
     fn a_checked_file_gets_the_name_and_is_not_fetched_twice() {
         let d = TempDir::new().unwrap();
         let dir = d.path().join("models");
-        let mut fake = FakeRunner::new();
-        fake.on_success(&["curl"], curl);
+        let fake = printing("model");
         assert_eq!(get_model(&fake, &dir, &small()), Ok(true));
         assert_eq!(fs::read(dir.join(FILE)).unwrap(), b"model");
         assert!(!dir.join(PART).exists());
@@ -121,8 +108,7 @@ mod tests {
     fn a_wrong_file_is_deleted_and_the_old_one_stays() {
         let d = TempDir::new().unwrap();
         fs::write(d.path().join(FILE), "older").unwrap();
-        let mut fake = FakeRunner::new();
-        fake.on_success(&["curl"], other);
+        let fake = printing("m0del");
         let e = get_model(&fake, d.path(), &small()).unwrap_err();
         assert!(e.to_string().contains("not the expected file"), "{e}");
         assert!(!d.path().join(PART).exists());
@@ -134,11 +120,26 @@ mod tests {
         let d = TempDir::new().unwrap();
         fs::write(d.path().join(PART), "mod").unwrap();
         let mut fake = FakeRunner::new();
-        fake.fail_on(&["curl"]);
+        fake.respond(
+            &["curl"],
+            Output {
+                stdout: b"e".to_vec(),
+                ..Output::failed(56, "")
+            },
+        );
         assert!(get_model(&fake, d.path(), &small()).is_err());
-        assert_eq!(fs::read(d.path().join(PART)).unwrap(), b"mod");
-        // One that broke off after its last byte needs no more of it.
+        assert_eq!(fs::read(d.path().join(PART)).unwrap(), b"mode");
+        let rest = printing("l");
+        assert_eq!(get_model(&rest, d.path(), &small()), Ok(true));
+        assert!(
+            rest.calls()[0].contains("--continue-at 4 "),
+            "{:?}",
+            rest.calls()
+        );
+        // One that broke off after its last byte asks for no more.
+        fs::write(d.path().join(FILE), "older").unwrap();
         fs::write(d.path().join(PART), "model").unwrap();
+        fake.fail_on(&["curl"]);
         assert_eq!(get_model(&fake, d.path(), &small()), Ok(true));
     }
 }

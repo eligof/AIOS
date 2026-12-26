@@ -117,6 +117,8 @@ model = true
 2.7 GB (Qwen3.5-4B, Q4_K_M, Apache 2.0) that `run0 aios ask --get-model` makes once, from a fixed
 revision and checked against a SHA-256 in the code, into `/persist/aios/models/`.
 
+- `curl` only prints the file and `aios` writes it: the AppArmor profile Arch ships lets `curl`
+  write to home directories and `/tmp` alone. An interrupted download goes on where it stopped.
 - `aios-model.socket` starts a proxy (`systemd-socket-proxyd`, as the server cannot be started by
   a socket), and that the server. Both stop after 5 idle minutes; until the file is there,
   the socket stays closed.

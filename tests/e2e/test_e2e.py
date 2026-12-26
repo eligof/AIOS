@@ -666,8 +666,9 @@ def test_06b_a_question_goes_to_a_model_that_is_locked_in(machine: Machine) -> N
     assert off.rc == 1 and "aios ask --get-model" in off.output, off.output
 
     model = "/persist/aios/models/ask.gguf"
-    fetch = f"curl -fsSL --retry 5 --retry-all-errors --create-dirs -o {model} {TOY_MODEL}"
-    shell.check(fetch, 300)
+    # As --get-model does it: AppArmor keeps curl itself out of /persist.
+    shell.check("mkdir -p /persist/aios/models")
+    shell.check(f"curl -fsSL --retry 5 --retry-all-errors {TOY_MODEL} | cat > {model}", 300)
     shell.check(f"echo '{TOY_MODEL_SHA256}  {model}' | sha256sum -c")
     shell.check("systemctl start aios-model.socket")
     assert shell.check("stat -c '%a %U %G' /run/aios-model.sock") == "660 root wheel"

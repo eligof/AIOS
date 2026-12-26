@@ -1557,6 +1557,7 @@ GAUNTLET_ROWS = [
     "test_213_the_simulated_beacon_raises_exec_tmp_and_the_beacon_detector",
     "test_214_what_explain_suggests_works_and_raises_nothing",
     "test_215_an_alert_that_comes_again_is_one_line_and_one_page",
+    "test_216_what_aios_ask_runs_works_and_raises_nothing",
     "test_301_an_exec_from_a_nested_subvolume_under_var_tmp_still_matches",
     "test_302_a_dev_shm_exec_in_a_user_namespace_is_denied",
     "test_303_a_private_tmp_service_matches_its_tmp_and_runs_usr_silently",

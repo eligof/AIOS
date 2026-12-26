@@ -796,6 +796,33 @@ def test_215_an_alert_that_comes_again_is_one_line_and_one_page(g: Gauntlet) -> 
         g.shell.run(f"rm -f {path}")
 
 
+def test_216_what_aios_ask_runs_works_and_raises_nothing(g: Gauntlet) -> None:
+    """Every topic of `aios ask`, asked by the user (spec 2026-12-26 §4.1, §7): each check works
+    on the installed system, and together they raise no alert of severity medium or above."""
+    row = g.begin("216")
+    listed = g.user_check(["/usr/bin/aios", "ask"])
+    topics = re.findall(r"^  ([a-z]+) ", listed, re.M)
+    assert len(topics) == 12, listed
+    for topic in topics:
+        shown = g.user_check(["/usr/bin/aios", "ask", topic])
+        assert f"== {topic}: " in shown, shown
+        # There may be no earlier start to show the log of.
+        failed = [
+            line
+            for line in shown.splitlines()
+            if ": could not check: " in line and not line.startswith("The end of the log before")
+        ]
+        assert not failed, shown
+    # A user's own program is named, another user's is not and says how to see it.
+    shown = g.user_check(["/usr/bin/aios", "ask", "listening"])
+    assert "a program of systemd-resolve" in shown and "run0 aios ask listening" in shown, shown
+    root = g.shell.check("aios ask listening")
+    assert "/usr/lib/systemd/systemd-resolved" in root, root
+    time.sleep(3)
+    loud = [a for a in g.alerts_after(row.cursor) if a["severity"] in ("medium", "high", "critical")]
+    assert not loud, summarize(loud)
+
+
 # --- 3. S5a re-checks on the installed system ----------------------------------------------
 
 

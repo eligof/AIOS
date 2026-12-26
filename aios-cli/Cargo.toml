@@ -6,6 +6,7 @@ members = [
     "crates/aios-render",
     "crates/aios-plan",
     "crates/aios-exec",
+    "crates/aios-ask",
     "crates/aios",
 ]
 

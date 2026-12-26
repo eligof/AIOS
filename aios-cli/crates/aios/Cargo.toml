@@ -22,6 +22,7 @@ test-hooks = ["aios-exec/test-hooks"]
 
 [dependencies]
 aios-exec = { path = "../aios-exec" }
+aios-ask = { path = "../aios-ask" }
 aios-gen = { path = "../aios-gen" }
 aios-manifest = { path = "../aios-manifest" }
 clap.workspace = true

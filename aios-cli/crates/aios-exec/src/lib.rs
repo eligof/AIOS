@@ -26,8 +26,8 @@ pub use layout::{generation_etc, hardening_cmdline, skeleton, Layout};
 pub use manifest_tree::{freeze_manifest, ManifestTree};
 pub use probe::{parse_unit_state, read_etc_entry, DirProbe};
 pub use runner::{
-    run_ok, status_error, Cmd, CommandRunner, Effect, FakeRunner, Output, RealRunner,
-    SUBVOLUME_ROOT_INO,
+    escape_unprintable, run_ok, status_error, Cmd, CommandRunner, Effect, FakeRunner, Output,
+    RealRunner, SUBVOLUME_ROOT_INO,
 };
 pub use steps::{Step, StepError};
 pub use sys::{

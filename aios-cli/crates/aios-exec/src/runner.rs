@@ -253,7 +253,7 @@ fn tail(bytes: &[u8]) -> String {
 
 /// `text` with every control or other unprintable character written as its escape
 /// (`\n`, `\u{1b}`), so it can't forge or rewrite a line of output.
-pub(crate) fn escape_unprintable(text: &str) -> String {
+pub fn escape_unprintable(text: &str) -> String {
     let mut escaped = String::new();
     for c in text.chars() {
         if unprintable(c) {

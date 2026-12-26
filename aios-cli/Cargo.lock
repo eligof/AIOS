@@ -15,6 +15,7 @@ dependencies = [
 name = "aios"
 version = "0.1.0"
 dependencies = [
+ "aios-ask",
  "aios-exec",
  "aios-gen",
  "aios-manifest",
@@ -22,6 +23,15 @@ dependencies = [
  "clap",
  "rpassword",
  "rustix",
+ "tempfile",
+]
+
+[[package]]
+name = "aios-ask"
+version = "0.1.0"
+dependencies = [
+ "aios-exec",
+ "aios-gen",
  "tempfile",
 ]
 

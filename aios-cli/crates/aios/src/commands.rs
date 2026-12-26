@@ -2,6 +2,7 @@ use crate::cli::{Command, EnrollCommand, GenCommand, HomeCommand, KeysCommand};
 use crate::context::{Context, MANIFEST_FILE};
 use crate::failure::Failure;
 use crate::passphrase;
+use aios_ask::Topic;
 use aios_exec::{apply, keystore, ops, ApplyCtx, Mode};
 use aios_gen::GenId;
 use std::io::{self, Write};
@@ -10,11 +11,16 @@ use std::time::SystemTime;
 
 pub fn run(command: Command) -> Result<(), Failure> {
     let cx = Context::new()?;
+    if let Command::Ask { question } = &command {
+        return ask(&cx, question);
+    }
     cx.require_root()?;
     if command.needs_private_mounts() {
         cx.private_mounts()?;
     }
     match command {
+        // Answered above: it needs no root.
+        Command::Ask { .. } => Ok(()),
         Command::Plan => plan(&cx),
         Command::Apply { yes, upgrade } => apply_cmd(&cx, yes, upgrade),
         Command::Status => status(&cx),
@@ -57,6 +63,33 @@ pub fn run(command: Command) -> Result<(), Failure> {
             luks_uuid,
             keys,
         } => bootstrap(cx, &target, esp, &manifest, luks_uuid, &keys),
+    }
+}
+
+/// `aios ask` (spec 2026-12-26 §3): a topic, or the list of them.
+fn ask(cx: &Context, question: &[String]) -> Result<(), Failure> {
+    let topics = || {
+        let rows = Topic::ALL.map(|t| format!("  {:<12} {}\n", t.name(), t.about()));
+        format!("Topics, for `aios ask TOPIC`:\n{}", rows.concat())
+    };
+    let topic = match question {
+        [] => {
+            print!("{}", topics());
+            return Ok(());
+        }
+        [first, ..] => Topic::from_name(first).ok_or_else(|| {
+            Failure::op(format!(
+                "aios: this is no topic, and questions in your own words do not work yet\n{}",
+                topics().trim_end()
+            ))
+        })?,
+    };
+    let report = aios_ask::look(&cx.machine(), topic, &question[1..]);
+    print!("{report}");
+    if report.shows_something() {
+        Ok(())
+    } else {
+        Err(Failure::op("aios: nothing could be checked"))
     }
 }
 

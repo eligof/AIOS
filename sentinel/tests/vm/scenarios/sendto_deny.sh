@@ -9,7 +9,8 @@
 #      address (DNS-style, port 53) and to loopback goes out, unrecorded;
 #   B. with the daemon dead, the lockdown refuses them to a non-loopback
 #      IPv4, IPv4-mapped or IPv6 address, lets loopback through, and leaves
-#      netlink alone (ip(8) still works).
+#      netlink alone, a connect of a netlink socket included (ip(8) still
+#      works), but not a TCP socket whose address claims to be netlink's.
 # The old hook checked only the quarantine: every one of these went out.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -39,6 +40,7 @@ CC=$(command -v cc || command -v clang)
 # On /usr, so it runs during the lockdown.
 "$CC" -O2 -o /usr/bin/sd-send-probe tests/vm/payloads/send_probe.c -luring
 P=/usr/bin/sd-send-probe
+"$CC" -O2 -o /usr/bin/sd-netlink-connect tests/vm/payloads/netlink_connect.c
 # A route, so a send the hook lets through goes out (0) instead of failing
 # with ENETUNREACH: 10.0.2.0/24 and 2001:db8::/64 on a dummy link.
 ip link add sd0 type dummy
@@ -130,7 +132,15 @@ want sendto ::ffff:127.0.0.1 9 sent lockdown
 after=$(sendmsg_lockdowns)
 [ $((after - before)) -eq 16 ] || { echo "ASSERT FAIL: the sendmsg lockdown count moved $before -> $after, not by 16"; exit 1; }
 echo "LOCKDOWN_COUNTS sendmsg: $before -> $after"
-# A netlink send names a sockaddr_nl: not a network destination.
+# A netlink socket reaches the kernel, not the network: its connect passes.
+# The socket decides, not the address: a TCP socket cannot claim to be one.
+got=$(/usr/bin/sd-netlink-connect netlink)
+[ "$got" = 0 ] || { echo "ASSERT FAIL: a netlink connect was refused during the lockdown (errno $got)"; exit 1; }
+got=$(/usr/bin/sd-netlink-connect disguise)
+[ "$got" = 1 ] || { echo "ASSERT FAIL: a TCP connect under AF_NETLINK was not refused during the lockdown (errno $got)"; exit 1; }
+echo "lockdown: netlink connects, TCP under AF_NETLINK does not"
+# ip(8) connects its netlink socket since iproute2 7.4, and before only sent
+# on it: a netlink send names a sockaddr_nl, not a network destination.
 ip -br link show sd0 >$D/ip.out || { echo "ASSERT FAIL: ip(8) failed during the lockdown"; exit 1; }
 echo "lockdown: ip -br link: $(cat $D/ip.out)"
 echo "sendto_deny: PASS"

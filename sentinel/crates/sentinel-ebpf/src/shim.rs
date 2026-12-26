@@ -69,6 +69,7 @@ unsafe extern "C" {
     fn shim_sockaddr(address: *const c_void, out: *mut SockAddr) -> i32;
     fn shim_sock_laddr(sock: *const c_void, out: *mut SockAddr) -> i32;
     fn shim_sock_type(sock: *const c_void, out: *mut u16) -> i32;
+    fn shim_sock_family(sock: *const c_void, out: *mut u16) -> i32;
     fn shim_msg_dest(msg: *const c_void, out: *mut SockAddr) -> i32;
     fn shim_current_core(task: *const c_void, out: *mut TaskCore) -> i32;
     fn shim_exec_info(bprm: *const c_void, out: *mut ExecInfo) -> i32;
@@ -252,6 +253,16 @@ pub unsafe fn sock_type(sock: *const c_void) -> Option<u16> {
     let mut t = 0u16;
     if shim_sock_type(sock, &mut t) == 0 {
         Some(t)
+    } else {
+        None
+    }
+}
+
+/// The family the socket itself has, not the one an address claims.
+pub unsafe fn sock_family(sock: *const c_void) -> Option<u16> {
+    let mut f = 0u16;
+    if shim_sock_family(sock, &mut f) == 0 {
+        Some(f)
     } else {
         None
     }

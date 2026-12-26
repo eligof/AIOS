@@ -2,16 +2,20 @@ use crate::cli::{Command, EnrollCommand, GenCommand, HomeCommand, KeysCommand};
 use crate::context::{Context, MANIFEST_FILE};
 use crate::failure::Failure;
 use crate::passphrase;
-use aios_ask::Topic;
-use aios_exec::{apply, keystore, ops, ApplyCtx, Mode};
+use aios_ask::{NoPick, Topic};
+use aios_exec::{apply, keystore, ops, run_ok, ApplyCtx, Cmd, Mode};
 use aios_gen::GenId;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 pub fn run(command: Command) -> Result<(), Failure> {
     let cx = Context::new()?;
-    if let Command::Ask { question } = &command {
+    if let Command::Ask {
+        question,
+        get_model: false,
+    } = &command
+    {
         return ask(&cx, question);
     }
     cx.require_root()?;
@@ -19,8 +23,8 @@ pub fn run(command: Command) -> Result<(), Failure> {
         cx.private_mounts()?;
     }
     match command {
-        // Answered above: it needs no root.
-        Command::Ask { .. } => Ok(()),
+        // A question was answered above: it needs no root.
+        Command::Ask { .. } => get_model(&cx),
         Command::Plan => plan(&cx),
         Command::Apply { yes, upgrade } => apply_cmd(&cx, yes, upgrade),
         Command::Status => status(&cx),
@@ -66,31 +70,93 @@ pub fn run(command: Command) -> Result<(), Failure> {
     }
 }
 
-/// `aios ask` (spec 2026-12-26 §3): a topic, or the list of them.
+/// The list `aios ask` prints without a question.
+fn topics() -> String {
+    let rows = Topic::ALL.map(|t| format!("\n  {:<12} {}", t.name(), t.about()));
+    format!("Topics, for `aios ask TOPIC`:{}", rows.concat())
+}
+
+/// How long a question waits for the model, which may have to be read from the disk first.
+const MODEL_PATIENCE: Duration = Duration::from_secs(90);
+
+/// `aios ask` (spec 2026-12-26 §3): a topic, a question the local model finds topics for, or
+/// the list of them.
 fn ask(cx: &Context, question: &[String]) -> Result<(), Failure> {
-    let topics = || {
-        let rows = Topic::ALL.map(|t| format!("  {:<12} {}\n", t.name(), t.about()));
-        format!("Topics, for `aios ask TOPIC`:\n{}", rows.concat())
-    };
-    let topic = match question {
-        [] => {
-            print!("{}", topics());
+    let first = question.first().and_then(|w| Topic::from_name(w));
+    let picked = match (question, first) {
+        ([], _) => {
+            println!("{}", topics());
             return Ok(());
         }
-        [first, ..] => Topic::from_name(first).ok_or_else(|| {
-            Failure::op(format!(
-                "aios: this is no topic, and questions in your own words do not work yet\n{}",
-                topics().trim_end()
-            ))
-        })?,
+        ([_], Some(topic)) => vec![topic],
+        _ => pick(cx, &question.join(" "), first)?,
     };
-    let report = aios_ask::look(&cx.machine(), topic, &question[1..]);
-    print!("{report}");
-    if report.shows_something() {
+    if question.len() > 1 {
+        let names: Vec<&str> = picked.iter().map(|t| t.name()).collect();
+        println!("Looked at: {}\n", names.join(", "));
+    }
+    let machine = cx.machine();
+    let mut shown = false;
+    for (at, topic) in picked.into_iter().enumerate() {
+        let report = aios_ask::look(&machine, topic, question);
+        print!("{}{report}", if at == 0 { "" } else { "\n" });
+        shown |= report.shows_something();
+    }
+    if shown {
         Ok(())
     } else {
         Err(Failure::op("aios: nothing could be checked"))
     }
+}
+
+/// The topics the model finds for `question`. Without the model a question that starts with
+/// the name of a topic, `first`, still shows that one.
+fn pick(cx: &Context, question: &str, first: Option<Topic>) -> Result<Vec<Topic>, Failure> {
+    let failed = |why: &str| Failure::op(format!("aios: {why}\n\n{}", topics()));
+    if io::stderr().is_terminal() {
+        eprintln!("Looking for what fits (the first question takes longer) ...");
+    }
+    match aios_ask::pick(&cx.model_socket, question, MODEL_PATIENCE) {
+        Ok(picked) if picked.is_empty() => Err(failed("no topic fits this question")),
+        Ok(picked) => Ok(picked),
+        Err(NoPick::Off) => first.map(|t| vec![t]).ok_or_else(|| {
+            failed(
+                "questions in your own words need the local AI model, which is not running. To \
+                 turn it on:\n  \
+                 1. add to /persist/aios/config/manifest.toml:  [ask]\n     \
+                 and below it:                                model = true\n  \
+                 2. run0 aios ask --get-model   (downloads 2.7 GB)\n  \
+                 3. run0 aios apply, then restart",
+            )
+        }),
+        Err(NoPick::Refused) => Err(failed(
+            "only root and administrators (wheel) may ask the local model",
+        )),
+        Err(NoPick::Failed(why)) => Err(failed(&why)),
+    }
+}
+
+/// `aios ask --get-model` (spec 2026-12-26 §6).
+fn get_model(cx: &Context) -> Result<(), Failure> {
+    let dir = cx.layout.persist.join("aios/models");
+    if aios_ask::get_model(cx.runner(), &dir, &aios_ask::MODEL)? {
+        println!("the model is in {}", dir.display());
+    } else {
+        println!("the model is there already");
+    }
+    // The socket's condition was false at boot, when the file was not there yet.
+    let systemctl = |args: [&str; 2]| cx.runner().run(&Cmd::new("systemctl").args(args));
+    let enabled = systemctl(["is-enabled", aios_manifest::MODEL_UNIT])?;
+    if enabled.stdout_text().trim() == "enabled" {
+        let start = Cmd::new("systemctl").args(["start", aios_manifest::MODEL_UNIT]);
+        run_ok(cx.runner(), &start)?;
+        println!("ready: aios ask why is it so slow");
+    } else {
+        println!(
+            "to use it, set `model = true` in the manifest's [ask], run `aios apply` and restart"
+        );
+    }
+    Ok(())
 }
 
 /// `aios home bind` (base ISO spec §4.4): each displaced object is a warning, each target

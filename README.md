@@ -31,7 +31,7 @@ first (see [Building and testing the ISO](#building-and-testing-the-iso)).
 | Base system: installer, manifest, generations, verified boot | works, tested every night |
 | Sentinel: detection, blocking, alerts in plain words | works, tested every night |
 | Cockpit: the desktop | not built yet |
-| Agent runtime: the AI part the name promises | started: `aios ask` looks things up, without AI so far |
+| Agent runtime: the AI part the name promises | started: `aios ask` answers questions about the computer |
 | Ops engine: isolated security-testing sandboxes | not built yet |
 
 The plan as a whole is in the [vision](docs/superpowers/specs/2026-11-03-aios-vision.md). Each
@@ -58,8 +58,16 @@ keyboard, and attempts to stop Sentinel itself. The rules are in the manifest
 
 `aios ask` lists what can be looked up: storage, activity, security, logins, connections and
 more. `aios ask storage` shows one of them. It needs no root, changes nothing and sends nothing,
-and says "could not check" where it could not. `aios ask why is it so slow` is to follow, with a
-local AI model that picks what to look at ([design](docs/superpowers/specs/2026-12-26-aios-ask-design.md)).
+and says "could not check" where it could not.
+
+`aios ask why is it so slow` works too, once you turn on the local AI model. It only picks what
+to look at; the answer is what the computer really shows. It has no internet access and never
+sees the results ([design](docs/superpowers/specs/2026-12-26-aios-ask-design.md)). To turn it on:
+
+1. Set `model = true` under `[ask]` in the manifest (add the section if it is missing).
+2. `run0 aios ask --get-model` downloads the model once (2.7 GB). It takes about 4.4 GB of memory
+   while in use and stops after 5 idle minutes.
+3. `run0 aios apply`, then restart.
 
 ## Development
 

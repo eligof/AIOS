@@ -1,0 +1,44 @@
+# The local model of `aios ask` (spec 2026-12-26 §6). It reads a question and a list of topics
+# and names some of them. It has no network, no devices, no files but its own and no log of
+# what it is asked, so a model file that attacks its reader gains nothing here.
+
+[Unit]
+Description=AIOS: the local model that picks what aios ask looks at
+StopWhenUnneeded=yes
+
+[Service]
+# Errors only (1): the log must not hold questions. No page, no list of what is in memory.
+ExecStart=/usr/bin/llama-server --model /persist/aios/models/ask.gguf --host /run/aios-model-server/model.sock --ctx-size 4096 --parallel 1 --offline --no-ui --no-slots --log-verbosity 1
+Restart=on-failure
+RestartSec=5
+RuntimeDirectory=aios-model-server
+RuntimeDirectoryMode=0700
+User=aios-model
+DynamicUser=yes
+CapabilityBoundingSet=
+# The model takes about 4.4 GB.
+MemoryMax=5G
+Nice=5
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+PrivateDevices=yes
+PrivateUsers=yes
+ProtectHome=yes
+TemporaryFileSystem=/persist:ro /var:ro
+BindReadOnlyPaths=/persist/aios/models/ask.gguf
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged

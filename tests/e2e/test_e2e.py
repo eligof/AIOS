@@ -63,6 +63,14 @@ ISO_SERIAL_KEY = "2"
 MANIFEST = "/persist/aios/config/manifest.toml"
 # (d): add tree to the package list. (f): the test-only cmdline flag that fails aios-health.
 ADD_TREE = f"sed -i 's/^  \"pacman-contrib\",$/  \"pacman-contrib\", \"tree\",/' {MANIFEST}"
+# `[ask] model = true` (spec 2026-12-26 §6), and a toy in place of the 2.7 GB model: 1.2 MB,
+# picks at random, but only from the list, as the server holds any model to it.
+TURN_MODEL_ON = f"sed -i 's/^model = false$/model = true/' {MANIFEST}"
+TOY_MODEL = (
+    "https://huggingface.co/ggml-org/test-model-stories260K/resolve/"
+    "479896ec924af6d40fd419ab8f4d1eb2101de00d/stories260K-f32.gguf"
+)
+TOY_MODEL_SHA256 = "270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d"
 ADD_FAIL_HEALTH = (
     f"sed -i 's/^extra_cmdline = \\[\"console=ttyS0,115200\"\\]/"
     f"extra_cmdline = [\"console=ttyS0,115200\", \"aios.test.fail_health=1\"]/' {MANIFEST}"
@@ -626,6 +634,7 @@ def test_06_apply_builds_gen2_with_a_new_package(machine: Machine) -> None:
     shell = machine.shell
     assert shell is not None
     shell.check(ADD_TREE)
+    shell.check(TURN_MODEL_ON)
     applied = shell.check(apply(), APPLY_TIMEOUT)
     assert "reboot to activate gen-0002" in applied, applied
     assert "aios: sentinel: persistence-write: severity medium \u2192 low" in applied, applied
@@ -644,6 +653,44 @@ def test_06_apply_builds_gen2_with_a_new_package(machine: Machine) -> None:
     assert shell.check("systemctl is-active aios-sentinel.service") == "active"
     rule = shell.check(f"grep -A4 'persistence-write' {SENTINEL_RULES}")
     assert 'severity = "low"' in rule, rule
+
+
+def test_06b_a_question_goes_to_a_model_that_is_locked_in(machine: Machine) -> None:
+    """Spec 2026-12-26 §6, with a toy model: without the file there is no socket; with it a
+    question starts the server, which has no network and sees none of the user's files; the
+    question is in no log; and the server ends with the proxy that needs it."""
+    shell = machine.shell
+    assert shell is not None
+    question = "aios ask what about zqxmarker"
+    off = shell.run(question)
+    assert off.rc == 1 and "aios ask --get-model" in off.output, off.output
+
+    model = "/persist/aios/models/ask.gguf"
+    fetch = f"curl -fsSL --retry 5 --retry-all-errors --create-dirs -o {model} {TOY_MODEL}"
+    shell.check(fetch, 300)
+    shell.check(f"echo '{TOY_MODEL_SHA256}  {model}' | sha256sum -c")
+    shell.check("systemctl start aios-model.socket")
+    assert shell.check("stat -c '%a %U %G' /run/aios-model.sock") == "660 root wheel"
+    assert shell.run("systemctl is-active aios-model-server").output == "inactive"
+
+    asked = shell.run(question, 180)
+    status = shell.run("systemctl status --no-pager aios-model aios-model-server").output
+    # A toy may also pick nothing.
+    assert "Looked at: " in asked.output or "no topic fits" in asked.output, (
+        f"{asked.output}\n{status}"
+    )
+    pid = shell.check("systemctl show -P MainPID aios-model-server")
+    assert pid != "0", status
+    assert shell.check(f"stat -c %U /proc/{pid}") != "root"
+    links = shell.check(f"nsenter -t {pid} -n ip -brief link").splitlines()
+    assert len(links) == 1 and links[0].startswith("lo "), links
+    seen = shell.check(f"nsenter -t {pid} -m find /persist /home /root -type f 2>/dev/null; true")
+    assert seen.split() == [model], seen
+    shell.check("journalctl --sync")
+    assert shell.run("journalctl -b -u 'aios-model*' | grep -c zqxmarker").output == "0"
+
+    shell.check("systemctl stop aios-model.service")
+    wait_for_output(shell, "systemctl is-active aios-model-server; true", "inactive")
 
 
 def test_07_rollback_boots_gen1_without_the_package(machine: Machine) -> None:

@@ -57,6 +57,8 @@ pub struct Context {
     hardening_file: PathBuf,
     /// Where `aios ask` finds `proc`, `sys` and `etc`.
     ask_root: PathBuf,
+    /// The local model's socket.
+    pub model_socket: PathBuf,
 }
 
 impl Context {
@@ -73,6 +75,7 @@ impl Context {
                 "/usr/lib/aios/cmdline-hardening",
             ),
             ask_root: hook_path("AIOS_ASK_ROOT", "/"),
+            model_socket: hook_path("AIOS_MODEL_SOCKET", "/run/aios-model.sock"),
         })
     }
 
@@ -108,7 +111,7 @@ impl Context {
         }
     }
 
-    /// Every command but `ask` mounts, writes secrets or changes boot state, so all need root.
+    /// Every command but a question mounts, writes secrets or changes boot state, so all need root.
     pub fn require_root(&self) -> Result<(), Failure> {
         if self.fake || rustix::process::geteuid().is_root() {
             Ok(())

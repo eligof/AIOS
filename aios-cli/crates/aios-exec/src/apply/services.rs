@@ -1,6 +1,5 @@
 use super::Run;
 use crate::{run_ok, unit_file_name, Cmd, ExecError};
-use aios_manifest::CORE_UNITS;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -30,7 +29,7 @@ impl Run<'_> {
                 wanted.insert(unit_file_name(unit), want);
             }
         }
-        for unit in CORE_UNITS {
+        for unit in self.ctx.manifest.aios_units() {
             wanted.insert(unit.to_string(), Want::Enable);
         }
         let select = |keep: &dyn Fn(&str, Want) -> bool| -> Vec<String> {

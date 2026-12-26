@@ -207,6 +207,7 @@ impl Machine {
             ("AIOS_SBCTL", "sbctl"),
             ("AIOS_TPM", "tpmrm0"),
             ("AIOS_MANIFEST_TREE", "manifest-tree"),
+            ("AIOS_MODEL_SOCKET", "model.sock"),
         ] {
             cmd.env(var, self.path(rel));
         }
@@ -1074,4 +1075,70 @@ fn ask_fails_when_nothing_could_be_checked() {
         "{shown}"
     );
     assert!(!shown.contains(": none"), "{shown}");
+}
+
+/// Answer one question at the model's socket with this choice.
+fn model(m: &Machine, choice: &'static str) -> std::thread::JoinHandle<String> {
+    use std::io::Read;
+    let listener = std::os::unix::net::UnixListener::bind(m.path("model.sock")).unwrap();
+    std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let (mut asked, mut buffer) = (Vec::new(), [0; 8192]);
+        // The request ends with the schema's `"required":["lookups"],...`; wait for a pause.
+        s.set_read_timeout(Some(std::time::Duration::from_millis(300)))
+            .unwrap();
+        while let Ok(n @ 1..) = s.read(&mut buffer) {
+            asked.extend_from_slice(&buffer[..n]);
+        }
+        let body =
+            format!(r#"{{"choices":[{{"message":{{"content":"{{\"lookups\":{choice}}}"}}}}]}}"#);
+        s.write_all(format!("HTTP/1.1 200 OK\r\n\r\n{body}").as_bytes())
+            .unwrap();
+        String::from_utf8(asked).unwrap()
+    })
+}
+
+/// Spec 2026-12-26 §6: the model chooses, code shows, and what was looked at is said first.
+#[test]
+fn ask_shows_what_the_model_picked() {
+    let m = Machine::new();
+    let server = model(&m, r#"[\"system\",\"storage\"]"#);
+    let out = m.aios(&["ask", "is", "it", "full?"]);
+    let shown = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{shown}");
+    assert!(
+        shown.starts_with("Looked at: system, storage\n\n== system: "),
+        "{shown}"
+    );
+    assert!(shown.contains("\n\n== storage: "), "{shown}");
+    assert!(server.join().unwrap().contains(r#""is it full?""#));
+    assert!(!m.calls().contains("full?"));
+}
+
+#[test]
+fn ask_lists_the_topics_when_the_model_finds_none() {
+    let m = Machine::new();
+    let server = model(&m, "[]");
+    let out = m.aios(&["ask", "tell", "me", "a", "joke"]);
+    server.join().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let said = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        said.contains("no topic fits") && said.contains("\n  storage "),
+        "{said}"
+    );
+    assert_eq!(m.calls(), "");
+}
+
+#[test]
+fn ask_without_the_model_says_how_to_turn_it_on() {
+    let m = Machine::new();
+    let out = m.aios(&["ask", "why", "is", "it", "slow"]);
+    let said = String::from_utf8(out.stderr).unwrap();
+    assert!(said.contains("run0 aios ask --get-model"), "{said}");
+    let out = m.aios(&["ask", "software", "firefox"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .starts_with("Looked at: software\n"));
 }

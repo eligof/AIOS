@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 aios-exec = { path = "../aios-exec" }
 aios-gen = { path = "../aios-gen" }
+serde_json.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

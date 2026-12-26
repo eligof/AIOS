@@ -35,7 +35,8 @@ BATS_FILES := tests/bats/aios-root.bats tests/bats/install-hook.bats tests/bats/
 	tests/bats/pacstrap-layout.bats tests/bats/sentinel-pkgbuild.bats tests/bats/repo-signing.bats \
 	tests/bats/base-pkgbuild.bats tests/bats/aios-portal.bats
 UNITS := initrd/aios-root.service initrd/sysroot-etc.mount base/aios-health.service \
-	packaging/aios-cli/aios-home.service \
+	packaging/aios-cli/aios-home.service packaging/aios-cli/aios-model.socket \
+	packaging/aios-cli/aios-model.service packaging/aios-cli/aios-model-server.service \
 	packaging/aios-sentinel/aios-sentinel.service packaging/aios-sentinel/aios_sentinel.slice \
 	iso/airootfs/etc/systemd/system/aios-install-auto.service
 

@@ -541,6 +541,16 @@ fn services_follow_the_manifest_plus_core_units() {
 }
 
 #[test]
+fn the_local_models_socket_is_enabled_when_the_manifest_asks_for_it() {
+    let mut fx = Fixture::booted();
+    fx.manifest.ask.model = true;
+    fx.run().unwrap();
+    let calls = span(&fx, "systemctl", "systemctl --root={cand} mask");
+    let enable = calls.iter().find(|c| c.contains(" enable -- ")).unwrap();
+    assert!(enable.contains(" aios-model.socket "), "{enable}");
+}
+
+#[test]
 fn masked_units_are_unmasked_and_missing_units_are_not_disabled() {
     let fx = Fixture::booted();
     let units = fx.layout.cand.join("etc/systemd/system");

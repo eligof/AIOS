@@ -55,6 +55,11 @@ package() {
   install -Dm755 "$srcdir/target/release/aios" "$pkgdir/usr/bin/aios"
   install -Dm644 "$_root/packaging/aios-cli/aios-home.service" \
     "$pkgdir/usr/lib/systemd/system/aios-home.service"
+  # The local model of `aios ask`, off until the manifest turns it on (spec 2026-12-26 §6).
+  local unit
+  for unit in aios-model.socket aios-model.service aios-model-server.service; do
+    install -Dm644 "$_root/packaging/aios-cli/$unit" "$pkgdir/usr/lib/systemd/system/$unit"
+  done
   # A user with a managed home path left unbound can't log in (code scanning alert #95):
   # system-login's pam_access reads the list aios home bind writes in /run.
   install -Dm644 "$_root/packaging/aios-cli/aios-home-access.tmpfiles" \

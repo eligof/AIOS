@@ -2,7 +2,7 @@ mod common;
 
 use aios_manifest::{
     locate, locate_key, locate_section, locate_value, offset_to_line_col, parse, Lockdown,
-    CORE_PACKAGES,
+    CORE_PACKAGES, CORE_UNITS, MODEL_PACKAGE, MODEL_UNIT,
 };
 use common::VALID;
 
@@ -222,4 +222,15 @@ fn locate_key_finds_key_under_commented_header() {
 fn locate_value_skips_comment_lines() {
     let raw = "[kernel]\n# default = \"x\"\n  # more \"x\"\ndefault = \"x\"\n";
     assert_eq!(locate_value(raw, "kernel", "\"x\""), (4, 11));
+}
+
+#[test]
+fn the_local_model_is_off_until_the_manifest_turns_it_on() {
+    let off = parse(VALID).unwrap();
+    assert!(!off.package_set().contains(&MODEL_PACKAGE.to_string()));
+    assert_eq!(off.aios_units(), CORE_UNITS);
+    let on = parse(&format!("{VALID}\n[ask]\nmodel = true\n")).unwrap();
+    assert!(on.package_set().contains(&MODEL_PACKAGE.to_string()));
+    assert!(on.aios_units().contains(&MODEL_UNIT));
+    assert!(parse(&format!("{VALID}\n[ask]\nmodell = true\n")).is_err());
 }

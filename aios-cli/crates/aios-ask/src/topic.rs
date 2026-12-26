@@ -66,6 +66,24 @@ impl Topic {
         }
     }
 
+    /// What the model reads to choose it. After a change the picking test (spec §7) must pass.
+    pub fn hint(self) -> &'static str {
+        match self {
+            Topic::Storage => "How full the disks are and what takes the space, down to the big folders and files",
+            Topic::Activity => "What uses the processor and memory now: slowness, noise, heat, low memory",
+            Topic::Service => "Whether system services work, and the log of those that failed: bluetooth, sound, printing and so on",
+            Topic::Log => "Errors in the system log: crashes, freezes, sudden restarts, a disk that is broken, failing or dying",
+            Topic::Security => "What Sentinel, the security guard, saw or blocked, its alerts and warnings about programs and scripts, and whether it is still running: attacks, malware, suspicious programs, camera, microphone and keyboard spying",
+            Topic::Logins => "Who logged in or tried to, on this computer or over SSH",
+            Topic::Listening => "Which programs accept connections from other computers: open ports, servers",
+            Topic::Connections => "Which programs talk to the internet now, and to whom",
+            Topic::Network => "Whether the network works: addresses, wifi, DNS, VPN",
+            Topic::Software => "Which programs are installed, and their versions",
+            Topic::System => "Which version (generation) of the system and kernel runs and since when, updates, going back",
+            Topic::Devices => "Connected and blocked hardware: USB devices, graphics card, battery",
+        }
+    }
+
     pub fn from_name(name: &str) -> Option<Topic> {
         Topic::ALL.into_iter().find(|t| t.name() == name)
     }

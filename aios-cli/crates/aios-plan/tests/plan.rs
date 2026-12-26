@@ -548,3 +548,16 @@ fn a_tightening_change_is_worded_now_and_a_loosening_one_after_reboot() {
         ["[sentinel] lockdown_after 5s → 10s (after reboot)"]
     );
 }
+
+#[test]
+fn turning_the_local_model_on_adds_its_package_and_socket() {
+    let probe = FakeProbe::synced(&fixture());
+    let fx = fixture_with(&format!("{MANIFEST}\n[ask]\nmodel = true\n"));
+    let plan = build_plan(&fx.inputs(), &probe).unwrap();
+    assert_eq!(plan.packages_add, ["llama-cpp"]);
+    let missing = UnitState::NotFound;
+    assert_eq!(
+        plan.unit_changes,
+        [unit("aios-model.socket", missing, UnitState::Enabled)]
+    );
+}

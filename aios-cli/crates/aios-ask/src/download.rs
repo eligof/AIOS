@@ -1,0 +1,144 @@
+//! Getting the model (spec 2026-12-26 §6): one file, from a fixed revision, checked against
+//! the checksum here before it gets its name.
+
+use aios_exec::{run_ok, sha256_file, Cmd, CommandRunner, ExecError};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+/// A model file at a fixed address.
+pub struct Model {
+    pub url: &'static str,
+    pub sha256: &'static str,
+    pub bytes: u64,
+}
+
+/// Qwen3.5-4B, Q4_K_M, Apache 2.0. A change needs the picking test (spec §7).
+pub const MODEL: Model = Model {
+    url: "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/\
+          e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf",
+    sha256: "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4",
+    bytes: 2_740_937_888,
+};
+
+/// The name `aios-model-server.service` reads it by.
+const FILE: &str = "ask.gguf";
+const PART: &str = "ask.gguf.part";
+
+/// Put `model` into `dir`; `false` if it was there already. An interrupted download goes on
+/// where it stopped.
+pub fn get_model(runner: &dyn CommandRunner, dir: &Path, model: &Model) -> Result<bool, ExecError> {
+    let (file, part) = (dir.join(FILE), dir.join(PART));
+    fs::create_dir_all(dir).map_err(|e| ExecError::io(dir, e))?;
+    let mode = |path: &Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+            .map_err(|e| ExecError::io(path, e))
+    };
+    mode(dir, 0o755)?;
+    if file.exists() && sha256_file(&file)? == model.sha256 {
+        return Ok(false);
+    }
+    // `-q` first: no .curlrc.
+    let curl = Cmd::new("curl")
+        .args([
+            "-q",
+            "--fail",
+            "--location",
+            "--proto",
+            "=https",
+            "--continue-at",
+            "-",
+        ])
+        .args(["--max-filesize", &model.bytes.to_string(), "--output"])
+        .arg_path(&part)
+        .arg(model.url)
+        .interactive();
+    let complete = fs::metadata(&part).is_ok_and(|m| m.len() >= model.bytes);
+    if !complete {
+        run_ok(runner, &curl)?;
+    }
+    let got = sha256_file(&part)?;
+    if got != model.sha256 {
+        fs::remove_file(&part).map_err(|e| ExecError::io(&part, e))?;
+        return Err(ExecError::new(format!(
+            "the download is not the expected file (SHA-256 {got}); it was deleted"
+        )));
+    }
+    mode(&part, 0o644)?;
+    fs::File::open(&part)
+        .and_then(|f| f.sync_all())
+        .and_then(|()| fs::rename(&part, &file))
+        .map_err(|e| ExecError::io(&part, e))?;
+    runner.sync_dir(dir)?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aios_exec::{sha256_hex, FakeRunner};
+    use tempfile::TempDir;
+
+    fn small() -> Model {
+        Model {
+            url: "https://example.org/m",
+            sha256: Box::leak(sha256_hex(b"model").into_boxed_str()),
+            bytes: 5,
+        }
+    }
+
+    /// What curl does: writes the file after `--output`.
+    fn curl(argv: &[&str]) {
+        let at = argv.iter().position(|a| *a == "--output").unwrap();
+        fs::write(argv[at + 1], "model").unwrap();
+    }
+
+    fn other(argv: &[&str]) {
+        let at = argv.iter().position(|a| *a == "--output").unwrap();
+        fs::write(argv[at + 1], "m0del").unwrap();
+    }
+
+    #[test]
+    fn a_checked_file_gets_the_name_and_is_not_fetched_twice() {
+        let d = TempDir::new().unwrap();
+        let dir = d.path().join("models");
+        let mut fake = FakeRunner::new();
+        fake.on_success(&["curl"], curl);
+        assert_eq!(get_model(&fake, &dir, &small()), Ok(true));
+        assert_eq!(fs::read(dir.join(FILE)).unwrap(), b"model");
+        assert!(!dir.join(PART).exists());
+        assert_eq!(get_model(&fake, &dir, &small()), Ok(false));
+        assert_eq!(
+            fake.calls()
+                .iter()
+                .filter(|c| c.starts_with("curl -q "))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_wrong_file_is_deleted_and_the_old_one_stays() {
+        let d = TempDir::new().unwrap();
+        fs::write(d.path().join(FILE), "older").unwrap();
+        let mut fake = FakeRunner::new();
+        fake.on_success(&["curl"], other);
+        let e = get_model(&fake, d.path(), &small()).unwrap_err();
+        assert!(e.to_string().contains("not the expected file"), "{e}");
+        assert!(!d.path().join(PART).exists());
+        assert_eq!(fs::read(d.path().join(FILE)).unwrap(), b"older");
+    }
+
+    #[test]
+    fn an_interrupted_download_keeps_what_it_has() {
+        let d = TempDir::new().unwrap();
+        fs::write(d.path().join(PART), "mod").unwrap();
+        let mut fake = FakeRunner::new();
+        fake.fail_on(&["curl"]);
+        assert!(get_model(&fake, d.path(), &small()).is_err());
+        assert_eq!(fs::read(d.path().join(PART)).unwrap(), b"mod");
+        // One that broke off after its last byte needs no more of it.
+        fs::write(d.path().join(PART), "model").unwrap();
+        assert_eq!(get_model(&fake, d.path(), &small()), Ok(true));
+    }
+}

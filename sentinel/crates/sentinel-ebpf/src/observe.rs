@@ -332,6 +332,7 @@ unsafe fn net_payload(p: *mut RawEvent, a: &shim::SockAddr, port: u16) {
 const AF_UNIX: u16 = 1;
 const AF_INET: u16 = 2;
 const AF_INET6: u16 = 10;
+const AF_NETLINK: u16 = 16;
 
 /// 127.0.0.0/8, ::1, and ::ffff:127.0.0.0/104 -- an IPv4-mapped loopback
 /// address, which the shims already report as IPv4.
@@ -369,6 +370,13 @@ unsafe fn try_connect(ctx: &LsmContext) -> Result<i32, i32> {
         return Ok(0);
     };
     if a.family == AF_UNIX || is_loopback(&a) {
+        return Ok(0);
+    }
+    // A netlink socket talks to the kernel, not to a network destination, and
+    // its sends pass too (`judge_send`). ip(8) connects one since iproute2
+    // 7.4: refusing it broke network repair during the lockdown. The socket
+    // says what it is; an address only claims it.
+    if shim::sock_family(ctx.arg(0)) == Some(AF_NETLINK) {
         return Ok(0);
     }
     decide_dest(&a, 0, true)

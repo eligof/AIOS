@@ -735,6 +735,10 @@ of §2 (`9a63aea`); routes closed since are not listed.
 - Only IPv4 and IPv6 sends are judged. Packet sockets (`AF_PACKET`) send unjudged, by the
   rules and the lockdown alike, and netlink and the other non-IP families are not refused
   during the lockdown (systemd and `ip` need netlink).
+- A connect of a netlink socket passes as its sends do, unjudged and unrecorded, by the
+  socket's own family: a TCP socket whose address says `AF_NETLINK` is still judged. Until
+  2026-12-26 it was refused during the lockdown, and iproute2 7.4, whose `ip` connects,
+  showed it.
 - Every send that names its destination (every unconnected UDP send) pays the rule walk;
   only a refused or matched one is recorded.
 - A prefix rule shorter than /96 that covers `::ffff:0:0/96` (`::/0`, say) no longer

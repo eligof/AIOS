@@ -179,6 +179,16 @@ int shim_sock_type(const void *sock, unsigned short *type) {
     return e;
 }
 
+/* The address family of a struct socket's own sock: what the socket is,
+ * whatever a caller's sockaddr says. */
+int shim_sock_family(const void *sock, unsigned short *family) {
+    const struct socket *so = sock;
+    const struct sock *sk = 0;
+    int e = BPF_CORE_READ_INTO(&sk, so, sk);
+    if (!sk) return -1;
+    return e | BPF_CORE_READ_INTO(family, sk, __sk_common.skc_family);
+}
+
 /* The destination a send names (struct msghdr*): msg_name, the kernel's
  * copy of what sendto(2), sendmsg(2), sendmmsg(2) or io_uring was given --
  * read as shim_sockaddr reads a connect's, an IPv4-mapped address as IPv4.

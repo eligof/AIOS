@@ -32,6 +32,6 @@ pub use runner::{
 pub use steps::{Step, StepError};
 pub use sys::{
     days_since_epoch, luks_uuid_from_cmdline, parse_df_avail, parse_efivar_utf16, rfc3339_utc,
-    sha256_hex, unit_file_name,
+    sha256_file, sha256_hex, unit_file_name,
 };
 pub use trust::check_trusted_dirs;

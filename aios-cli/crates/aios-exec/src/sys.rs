@@ -1,4 +1,8 @@
+use crate::ExecError;
 use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::Read;
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// `O_NOFOLLOW`, for `OpenOptionsExt::custom_flags`: opening a symlink fails with `ELOOP`.
@@ -74,6 +78,18 @@ fn civil_from_days(days: u64) -> (u64, u64, u64) {
 /// Lowercase hex sha256.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     hex(&Sha256::digest(bytes))
+}
+
+/// The SHA-256 of the file at `path`, in lowercase hex, read piece by piece.
+pub fn sha256_file(path: &Path) -> Result<String, ExecError> {
+    let mut file = fs::File::open(path).map_err(|e| ExecError::io(path, e))?;
+    let (mut hash, mut buffer) = (Sha256::new(), vec![0; 1 << 20]);
+    loop {
+        match file.read(&mut buffer).map_err(|e| ExecError::io(path, e))? {
+            0 => return Ok(hex(&hash.finalize())),
+            n => hash.update(&buffer[..n]),
+        }
+    }
 }
 
 /// `bytes` in lowercase hex, two digits each.

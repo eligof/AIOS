@@ -1,0 +1,15 @@
+# The local model behind `aios ask` (spec 2026-12-26 §6), started by the first question.
+# Enabled with `[ask] model = true` in the manifest. Without the downloaded file there is no
+# socket, and `aios ask` says how to get it.
+
+[Unit]
+Description=AIOS: questions to the local model
+ConditionPathExists=/persist/aios/models/ask.gguf
+
+[Socket]
+ListenStream=/run/aios-model.sock
+SocketMode=0660
+SocketGroup=wheel
+
+[Install]
+WantedBy=sockets.target

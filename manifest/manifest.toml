@@ -71,6 +71,11 @@ directories = [
 ]
 files = []
 
+[ask]
+# `aios ask` in your own words: a local AI model picks what to look at. true adds llama-cpp;
+# `run0 aios ask --get-model` downloads the model once (2.7 GB).
+model = false
+
 [users.@USERNAME@]
 uid    = 1000
 # No `input`: it reads every keyboard, other users' and the signing passphrase included;

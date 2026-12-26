@@ -550,7 +550,7 @@ fn debug_redacts_stdin() {
     assert_eq!(
         debug,
         "Cmd { program: \"mkpasswd\", args: [\"-s\"], env: [], stdin: Some(<8 bytes redacted>), \
-         interactive: false }"
+         interactive: false, append_to: None }"
     );
 }
 
@@ -571,4 +571,20 @@ fn display_escapes_control_characters() {
         .arg("\u{202e}gpj")
         .to_string()
         .contains('\u{202e}'));
+}
+
+#[test]
+fn what_a_command_prints_is_appended_to_a_file_as_far_as_it_came() {
+    let d = tempfile::tempdir().unwrap();
+    let file = d.path().join("f");
+    std::fs::write(&file, "a").unwrap();
+    let cmd = Cmd::new("sh")
+        .args(["-c", "printf bc; exit 3"])
+        .append_to(&file);
+    let out = RealRunner.run(&cmd).unwrap();
+    assert_eq!((out.status, out.stdout.len()), (3, 0));
+    assert_eq!(std::fs::read(&file).unwrap(), b"abc");
+    // A full disk ends the command and is an error.
+    let endless = Cmd::new("yes").append_to("/dev/full");
+    assert!(RealRunner.run(&endless).is_err());
 }

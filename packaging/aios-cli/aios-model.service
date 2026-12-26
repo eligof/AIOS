@@ -1,0 +1,31 @@
+# Passes the questions on to the model server, which cannot be started by a socket itself.
+# After 5 idle minutes it ends, and the server with it (StopWhenUnneeded=).
+
+[Unit]
+Description=AIOS: way to the local model
+Requires=aios-model-server.service aios-model.socket
+After=aios-model-server.service aios-model.socket
+
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd --exit-idle-time=5min /run/aios-model-server/model.sock
+# The same user as the server, whose directory nobody else may enter.
+User=aios-model
+DynamicUser=yes
+CapabilityBoundingSet=
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+PrivateDevices=yes
+ProtectHome=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged

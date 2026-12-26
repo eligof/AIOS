@@ -36,6 +36,10 @@ pub const CORE_UNITS: &[&str] = &[
     "aios-sentinel.service",
 ];
 
+/// The server of the local model, and the socket that starts it, with `[ask] model = true`.
+pub const MODEL_PACKAGE: &str = "llama-cpp";
+pub const MODEL_UNIT: &str = "aios-model.socket";
+
 /// Kernel packages the manifest may name in `[kernel]`.
 pub const KNOWN_KERNELS: &[&str] = &["linux-cachyos", "linux-cachyos-lts", "linux", "linux-lts"];
 
@@ -59,6 +63,17 @@ pub struct Manifest {
     /// manifest asked for the defaults explicitly".
     #[serde(default)]
     pub sentinel: Option<Sentinel>,
+    #[serde(default)]
+    pub ask: Ask,
+}
+
+/// `[ask]`: the local model behind `aios ask` (spec 2026-12-26 §6).
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ask {
+    /// Install the model server and enable its socket.
+    #[serde(default)]
+    pub model: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -168,6 +183,15 @@ impl Manifest {
             set.insert(fallback.clone());
         }
         set.extend(self.packages.install.iter().cloned());
+        if self.ask.model {
+            set.insert(MODEL_PACKAGE.to_string());
+        }
         set.into_iter().collect()
+    }
+
+    /// Units enabled whatever `[services]` says.
+    pub fn aios_units(&self) -> Vec<&'static str> {
+        let model = self.ask.model.then_some(MODEL_UNIT);
+        CORE_UNITS.iter().copied().chain(model).collect()
     }
 }

@@ -1,6 +1,6 @@
 use crate::{desired_etc, EtcEntry, Inputs, PlanError, SystemProbe, UnitState};
 use crate::{MANAGED_FILES, PKGDIRS_CONF};
-use aios_manifest::Lockdown;
+use aios_manifest::{Lockdown, MODEL_UNIT};
 use aios_render::{parse_managed_list, RULES_DIR, SENTINEL_TOML};
 use sentinel_rules::config::SentinelConfig;
 use sentinel_rules::model::Rule;
@@ -134,6 +134,10 @@ pub fn build_plan(inputs: &Inputs, probe: &dyn SystemProbe) -> Result<Plan, Plan
         for unit in units {
             wanted.insert(unit_name(unit), state);
         }
+    }
+    // The core units are enabled in every generation; this one follows the manifest.
+    if m.ask.model {
+        wanted.insert(MODEL_UNIT.to_string(), UnitState::Enabled);
     }
     let mut unit_changes = Vec::new();
     for (unit, to) in wanted {

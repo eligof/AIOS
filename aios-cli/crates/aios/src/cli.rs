@@ -75,11 +75,15 @@ pub enum Command {
         command: HomeCommand,
     },
     /// Look something up on this computer: read-only, offline, no root needed. Without a
-    /// topic: the list of topics
+    /// question: the list of topics
     Ask {
-        /// A topic, e.g. `storage`
-        #[arg(value_name = "TOPIC")]
+        /// A topic, e.g. `storage`, or a question in your own words, which needs the local
+        /// model (`[ask] model = true` in the manifest)
+        #[arg(value_name = "QUESTION")]
         question: Vec<String>,
+        /// Download the local model, 2.7 GB (root)
+        #[arg(long, conflicts_with = "question")]
+        get_model: bool,
     },
     /// Installer only: build gen-1 in a mounted btrfs top level
     Bootstrap {

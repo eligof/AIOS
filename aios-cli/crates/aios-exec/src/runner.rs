@@ -22,6 +22,8 @@ pub struct Cmd {
     /// The child talks to the user: it inherits all three standard streams (nothing is
     /// captured), except that `stdin` bytes, if any, still go through a pipe.
     pub interactive: bool,
+    /// See [`Cmd::append_to`].
+    pub append_to: Option<PathBuf>,
 }
 
 impl Cmd {
@@ -32,6 +34,7 @@ impl Cmd {
             env: Vec::new(),
             stdin: None,
             interactive: false,
+            append_to: None,
         }
     }
 
@@ -72,6 +75,14 @@ impl Cmd {
         self
     }
 
+    /// aios appends what the command prints to `file`, as it comes; the command itself needs no
+    /// right to write there (AppArmor lets `curl` write only to homes and `/tmp`). Its
+    /// standard error, such as a progress bar, goes to the user.
+    pub fn append_to(mut self, file: impl Into<PathBuf>) -> Cmd {
+        self.append_to = Some(file.into());
+        self
+    }
+
     /// The program followed by its arguments.
     pub fn argv(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.program.as_str()).chain(self.args.iter().map(String::as_str))
@@ -108,6 +119,7 @@ impl fmt::Debug for Cmd {
             .field("env", &self.env)
             .field("stdin", &self.stdin.as_ref().map(|b| Redacted(b.len())))
             .field("interactive", &self.interactive)
+            .field("append_to", &self.append_to)
             .finish()
     }
 }
@@ -306,12 +318,40 @@ impl CommandRunner for RealRunner {
             (None, true) => Stdio::inherit(),
             (None, false) => Stdio::null(),
         };
+        let mut file = match &cmd.append_to {
+            Some(path) => {
+                let open = fs::OpenOptions::new().create(true).append(true).open(path);
+                Some(open.map_err(|e| ExecError::io(path, e))?)
+            }
+            None => None,
+        };
+        let stderr = if file.is_some() {
+            Stdio::inherit()
+        } else {
+            stream()
+        };
+        let stdout = if file.is_some() {
+            Stdio::piped()
+        } else {
+            stream()
+        };
         let mut child = command
             .stdin(stdin)
-            .stdout(stream())
-            .stderr(stream())
+            .stdout(stdout)
+            .stderr(stderr)
             .spawn()
             .map_err(fail)?;
+        if let Some(file) = &mut file {
+            // Closed before the wait: a child that still prints then ends too.
+            let copied = match child.stdout.take() {
+                Some(mut printed) => std::io::copy(&mut printed, file),
+                None => Ok(0),
+            };
+            if let Err(e) = copied {
+                let _ = child.wait();
+                return Err(fail(e));
+            }
+        }
         let pipe = child.stdin.take();
         // Feed stdin from its own thread while this one drains stdout and stderr, so a
         // child that writes before it has read all of its input cannot deadlock us.
@@ -602,6 +642,12 @@ impl CommandRunner for FakeRunner {
             .max_by_key(|(prefix, _)| prefix.len())
             .map(|(_, out)| out.clone())
             .unwrap_or_default();
+        if let Some(path) = &cmd.append_to {
+            let mut options = fs::OpenOptions::new();
+            let file = options.create(true).append(true).open(path);
+            file.and_then(|mut f| f.write_all(&output.stdout))
+                .map_err(|e| ExecError::io(path, e))?;
+        }
         if output.status == 0 && self.emulate_subvolumes {
             self.emulate(&argv)?;
         }

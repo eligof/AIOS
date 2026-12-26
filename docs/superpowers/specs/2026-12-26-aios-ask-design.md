@@ -42,7 +42,8 @@ Two pull requests: the lookups without any AI (§3 to §5), then the model (§6)
 |---|---|
 | `aios ask` | Lists the topics |
 | `aios ask TOPIC` | Shows that topic; never uses the model |
-| `aios ask WORDS…` | The model picks up to 3 topics (§6). Without the model: says that it is off, and lists the topics |
+| `aios ask WORDS…` | The model picks up to 3 topics (§6). Without the model: shows the topic the first word names, if any; else says how to turn the model on, and lists the topics |
+| `run0 aios ask --get-model` | Downloads the model (§6) |
 
 It runs as the user who asks. It is the only `aios` command that does not need root; it takes no
 lock and mounts nothing. What only root may read is named, together with the command that shows
@@ -116,13 +117,20 @@ model = true
 2.7 GB (Qwen3.5-4B, Q4_K_M, Apache 2.0) that `run0 aios ask --get-model` makes once, from a fixed
 revision and checked against a SHA-256 in the code, into `/persist/aios/models/`.
 
-- The model server starts with the first question and stops after 5 idle minutes. It uses up
+- `curl` only prints the file and `aios` writes it: the AppArmor profile Arch ships lets `curl`
+  write to home directories and `/tmp` alone. An interrupted download goes on where it stopped.
+- `aios-model.socket` starts a proxy (`systemd-socket-proxyd`, as the server cannot be started by
+  a socket), and that the server. Both stop after 5 idle minutes; until the file is there,
+  the socket stays closed.
+- The model server starts with the first question. It uses up
   to about 4.5 GB of memory while it runs.
 - It runs as a user of its own, without network, devices, home directories or capabilities, with
   a memory limit and no log of the questions. `wheel` may use its socket.
 - It gets the question and the list of topics, nothing else, and its answer is held to a list of
   topic names. The client checks this again: a name that is no topic is an error. The worst a
   wrong or tampered model can do is to show the wrong topic.
+- Measured with the finished command, on the processor: 50 of the 50 questions of §1.1 and 44 of 45
+  new ones, written before the texts the model reads; median 1.1 s, 7 s for the first question.
 - The answer starts with what was looked at: `Looked at: activity, log`.
 - An empty choice prints the list of topics.
 

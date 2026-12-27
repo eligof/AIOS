@@ -5,6 +5,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
+/// In a process's flags: `include/linux/sched.h`.
+const PF_KTHREAD: u64 = 0x0020_0000;
+
 /// One reading of `/proc`.
 #[derive(Debug, Default)]
 pub struct Reading {
@@ -21,6 +24,24 @@ struct Process {
     ticks: u64,
     /// Tells a process from a later one with the same number.
     started: u64,
+    /// A thread of the kernel, which runs no file.
+    kernel: bool,
+}
+
+/// What to call a process: a process chooses its name itself, so the name stands alone only
+/// if the system's own file of that name runs.
+fn label(name: &str, runs: Option<String>) -> String {
+    let Some(runs) = runs else {
+        return format!("{name}  (its own word)");
+    };
+    let file = runs.rsplit('/').next().unwrap_or_default();
+    let installed = runs.starts_with("/usr/") || runs.starts_with("/opt/");
+    // The kernel cuts a name after 15 bytes; a marked path has a space.
+    if installed && !runs.contains(' ') && file.starts_with(name) {
+        file.to_string()
+    } else {
+        format!("{name}  ({runs})")
+    }
 }
 
 pub fn read(root: &Path) -> Result<Reading, String> {
@@ -48,7 +69,10 @@ pub fn read(root: &Path) -> Result<Reading, String> {
     };
     for (pid, dir) in crate::sockets::processes(root) {
         // One that ended since is not there any more.
-        if let Some(p) = fs::read(dir.join("stat")).ok().and_then(|s| process(&s)) {
+        if let Some(mut p) = fs::read(dir.join("stat")).ok().and_then(|s| process(&s)) {
+            if !p.kernel {
+                p.name = label(&p.name, crate::sockets::program(&dir));
+            }
             reading.processes.insert(pid, p);
         }
     }
@@ -65,6 +89,7 @@ fn process(stat: &[u8]) -> Option<Process> {
         name: before.split_once('(')?.1.to_string(),
         ticks: number(11)? + number(12)?,
         started: number(19)?,
+        kernel: number(6)? & PF_KTHREAD != 0,
     })
 }
 
@@ -143,7 +168,8 @@ pub fn biggest(root: &Path) -> Found {
             continue;
         };
         let kb = kb.split_whitespace().next().and_then(|n| n.parse().ok());
-        let entry = by_name.entry(name.trim().to_string()).or_default();
+        let name = label(name.trim(), crate::sockets::program(&dir));
+        let entry = by_name.entry(name).or_default();
         entry.0 += kb.unwrap_or(0);
         entry.1 += 1;
     }
@@ -178,7 +204,10 @@ mod tests {
     use tempfile::TempDir;
 
     fn stat(pid: u32, name: &str, ticks: u64, started: u64) -> String {
-        format!("{pid} ({name}) S 1 1 1 0 -1 0 0 0 0 0 {ticks} 0 0 0 20 0 1 0 {started} 0 0\n")
+        let flags = PF_KTHREAD;
+        format!(
+            "{pid} ({name}) I 2 0 0 0 -1 {flags} 0 0 0 0 {ticks} 0 0 0 20 0 1 0 {started} 0 0\n"
+        )
     }
 
     fn machine(cpu: &str, processes: &[(u32, &str, u64, u64, &str)]) -> TempDir {
@@ -221,6 +250,26 @@ mod tests {
     }
 
     #[test]
+    fn a_name_stands_alone_only_for_the_systems_own_file() {
+        let runs = |path: &str| Some(path.to_string());
+        assert_eq!(
+            label("NetworkManager-", runs("/usr/bin/NetworkManager-x")),
+            "NetworkManager-x"
+        );
+        for (name, path) in [
+            ("systemd", "/home/eli/.cache/systemd"),
+            ("systemd", "/usr/bin/python3.13"),
+            ("systemd", "/usr/bin/systemd (in a container)"),
+        ] {
+            assert_eq!(label(name, runs(path)), format!("systemd  ({path})"));
+        }
+        assert_eq!(label("systemd", None), "systemd  (its own word)");
+        // A program that may be read is not taken at its word.
+        let user = process(b"5 (kworker) S 1 1 1 0 -1 4194304 0 0 0 0 1 0 0 0 20 0 1 0 7 0 0");
+        assert!(!user.unwrap().kernel);
+    }
+
+    #[test]
     fn an_unreadable_proc_is_a_failure_not_an_idle_machine() {
         let d = TempDir::new().unwrap();
         assert!(read(d.path()).is_err());
@@ -244,7 +293,10 @@ mod tests {
         );
         assert_eq!(
             biggest(m.path()).lines,
-            ["  1.5 GiB  brave  (2 processes)", "    5 MiB  zsh"]
+            [
+                "  1.5 GiB  brave  (its own word)  (2 processes)",
+                "    5 MiB  zsh  (its own word)"
+            ]
         );
         let meminfo = "MemTotal: 16777216 kB\nMemFree: 1 kB\nMemAvailable: 4194304 kB\n\
                        SwapTotal: 0 kB\nSwapFree: 0 kB\n";

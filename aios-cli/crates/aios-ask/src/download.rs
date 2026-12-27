@@ -44,7 +44,11 @@ pub fn get_model(runner: &dyn CommandRunner, dir: &Path, model: &Model) -> Resul
     if have < model.bytes {
         let curl = Cmd::new("curl")
             .args(["-q", "--fail", "--location", "--proto", "=https"])
-            .args(["--max-filesize", &model.bytes.to_string()])
+            // Counted without what is there already.
+            .args(["--max-filesize", &(model.bytes - have).to_string()])
+            // A server that falls silent: give up below 1 kB/s for a minute.
+            .args(["--connect-timeout", "30"])
+            .args(["--speed-limit", "1000", "--speed-time", "60"])
             .args(["--continue-at", &have.to_string()])
             .arg(model.url)
             .append_to(&part);
@@ -132,7 +136,8 @@ mod tests {
         let rest = printing("l");
         assert_eq!(get_model(&rest, d.path(), &small()), Ok(true));
         assert!(
-            rest.calls()[0].contains("--continue-at 4 "),
+            rest.calls()[0].contains("--max-filesize 1 ")
+                && rest.calls()[0].contains("--continue-at 4 "),
             "{:?}",
             rest.calls()
         );

@@ -818,6 +818,13 @@ def test_216_what_aios_ask_runs_works_and_raises_nothing(g: Gauntlet) -> None:
     assert "a program of systemd-resolve" in shown and "run0 aios ask listening" in shown, shown
     root = g.shell.check("aios ask listening")
     assert "/usr/lib/systemd/systemd-resolved" in root, root
+    # A login the user makes up is shown, but not as the system's word; the real one is.
+    made_up = f"Accepted password for root from {row.token}"
+    g.user_check(["/usr/bin/logger", "--priority", "auth.info", made_up])
+    g.shell.check("journalctl --sync")
+    shown = g.user_check(["/usr/bin/aios", "ask", "logins"])
+    system, others = shown.split("Logins of the last 7 days, say other programs", 1)
+    assert "New session" in system and made_up not in system and made_up in others, shown
     time.sleep(3)
     loud = [a for a in g.alerts_after(row.cursor) if a["severity"] in ("medium", "high", "critical")]
     assert not loud, summarize(loud)

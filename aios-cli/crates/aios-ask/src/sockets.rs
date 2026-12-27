@@ -5,6 +5,7 @@ use crate::Found;
 use std::collections::BTreeMap;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 const ESTABLISHED: u8 = 0x01;
@@ -28,6 +29,24 @@ pub fn processes(root: &Path) -> Vec<(u32, PathBuf)> {
         .flatten()
         .filter_map(|e| Some((e.file_name().to_str()?.parse().ok()?, e.path())))
         .collect()
+}
+
+/// The file a process runs, as a process can call itself anything; `None` if this user may not
+/// see it. In a container of its own a program can give its file any path, so the path is
+/// marked unless it leads to the same file here.
+pub fn program(process: &Path) -> Option<String> {
+    let exe = process.join("exe");
+    let path = fs::read_link(&exe).ok()?;
+    let shown = path.to_string_lossy().into_owned();
+    let same = match (fs::metadata(&exe), fs::metadata(&path)) {
+        (Ok(runs), Ok(here)) => (runs.dev(), runs.ino()) == (here.dev(), here.ino()),
+        _ => false,
+    };
+    Some(if same {
+        shown
+    } else {
+        format!("{shown} (in a container, or replaced since)")
+    })
 }
 
 /// The address `/proc/net` writes as 32-bit words in the byte order of the machine, in hex.
@@ -110,11 +129,7 @@ fn holders(root: &Path) -> BTreeMap<u64, String> {
         if inodes.is_empty() {
             continue;
         }
-        // The file it runs: a process can call itself anything.
-        let name = match fs::read_link(dir.join("exe")) {
-            Ok(exe) => exe.to_string_lossy().into_owned(),
-            Err(_) => format!("process {pid}"),
-        };
+        let name = program(&dir).unwrap_or_else(|| format!("process {pid}"));
         for inode in inodes {
             found.entry(inode).or_insert_with(|| name.clone());
         }
@@ -201,7 +216,8 @@ mod tests {
             .unwrap();
         }
         fs::write(d.path().join("etc/passwd"), "root:x:0:0::/root:/bin/sh\n").unwrap();
-        symlink("/usr/bin/brave", d.path().join("proc/77/exe")).unwrap();
+        fs::write(d.path().join("brave"), "").unwrap();
+        symlink(d.path().join("brave"), d.path().join("proc/77/exe")).unwrap();
         symlink("socket:[501]", d.path().join("proc/77/fd/3")).unwrap();
         symlink("socket:[502]", d.path().join("proc/77/fd/4")).unwrap();
         symlink("/dev/null", d.path().join("proc/77/fd/0")).unwrap();
@@ -229,7 +245,7 @@ mod tests {
         assert_eq!(
             waiting(m.path(), false),
             Found::all(vec![
-                "/usr/bin/brave  tcp port 8080 on 0.0.0.0".into(),
+                format!("{}/brave  tcp port 8080 on 0.0.0.0", m.path().display()),
                 "a program of root  tcp port 22 on ::".into(),
                 "a program of user 5  udp port 5353 on 0.0.0.0".into(),
             ])
@@ -250,9 +266,21 @@ mod tests {
         assert_eq!(
             connected(m.path()),
             Found::all(vec![
-                "/usr/bin/brave  tcp 203.0.0.10:443  ×2".into(),
+                format!("{}/brave  tcp 203.0.0.10:443  ×2", m.path().display()),
                 "a program of root  tcp 203.0.0.10:443".into(),
             ])
+        );
+    }
+
+    #[test]
+    fn a_path_that_leads_to_another_file_here_is_marked() {
+        let d = TempDir::new().unwrap();
+        assert_eq!(program(d.path()), None);
+        symlink("/usr/bin/no such file", d.path().join("exe")).unwrap();
+        let shown = program(d.path()).unwrap();
+        assert!(
+            shown.starts_with("/usr/bin/no such file (in a container"),
+            "{shown}"
         );
     }
 

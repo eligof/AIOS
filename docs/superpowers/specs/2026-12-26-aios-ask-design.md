@@ -77,6 +77,13 @@ Exit codes: 0 something was shown, 1 nothing could be.
   succeeded and found nothing.
 - **Cut lists say so:** `… 12 more`.
 - **Time limit** of 20 s for a command.
+- **The system's word and a program's are kept apart.** A sender chooses the name, facility and
+  priority of a log entry itself. `log` and `logins` therefore show first what only the system
+  can have written (journald's own `_` fields: uid 0, `system.slice`, the kernel), with a limit of
+  its own, so made-up entries cannot push it out. The rest comes under `other programs`: a screen
+  lock reports a wrong password that way, so leaving it out would be a false "none".
+- **A process is named by the file it runs**, as it can call itself anything. A path in a
+  container that is not the same file here is marked, and so is a name that cannot be checked.
 - **No alerts of its own.** `ss` makes the kernel load modules and raises three `medium` Sentinel
   alerts when a user runs it, so `listening` and `connections` read `/proc/net` and `/proc/PID/fd`.
   An e2e test runs every topic as the user and allows no alert of `medium` or above.

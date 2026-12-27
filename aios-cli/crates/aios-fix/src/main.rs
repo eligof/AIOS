@@ -27,17 +27,16 @@ fn serve() -> Result<(), String> {
     // Who connected, as the kernel saw it; this also fails if standard input is no socket.
     let peer = rustix::net::sockopt::socket_peercred(&connection).map_err(|e| io(e.into()))?;
     let mut stream = UnixStream::from(connection);
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .map_err(io)?;
+    // Before anything is read, so that no later process can have the number by then.
+    let peer = Peer::new(peer.pid, peer.uid)?;
     let guard = Guard {
         runner: &RealRunner,
         log: Path::new(LOG),
         now: SystemTime::now,
         pause: Duration::from_secs(2),
     };
-    let reply = match read_request(&stream) {
-        Ok(request) => guard.answer(&Peer::new(peer.pid, peer.uid)?, request),
+    let reply = match read_request(&stream, Duration::from_secs(5)) {
+        Ok(request) => guard.answer(&peer, request),
         Err(why) => Reply::Refused(why),
     };
     let mut line = serde_json::to_vec(&reply).map_err(|e| e.to_string())?;

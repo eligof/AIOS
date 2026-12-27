@@ -51,8 +51,8 @@ programs, changing settings. There is no way to express them in a request.
 
 ### 3.1 USB devices
 
-A device describes itself and may lie, so the prompt shows its number, its kind as the kernel would
-use it, and its name marked as its own claim. Names are cut down to letters, digits and a few signs:
+A device describes itself and may lie, so the prompt shows its number, and its ID, kind and name as
+what it says it is. Names are cut down to letters, digits and a few signs:
 a desktop's prompt may render markup, and polkit replaces `$(…)`.
 
 A device that can type (interface class 03) or act as a network card (02, e0) comes with a warning.
@@ -84,8 +84,9 @@ and imitates a password prompt to steal the password, which is true of every pro
 - HASH is the SHA-256 of the hash before it and the rest of the line. An entry that was changed, or
   one removed from the middle, does not fit any more. `run0 aios fix --log` shows and checks them.
 - `approved` is on the disk before anything is done. If it cannot be written, nothing is done.
-- Every entry also goes to the journal, as a second copy.
-- Refusals take 2 seconds each, one request at a time, and are no longer added once the file has
+- Every entry also goes to the journal, as a second copy: `journalctl _UID=0 -t aios-guard`. Without
+  `_UID=0` it would show what any program writes under that name.
+- Refusals take 2 seconds each and are no longer added once the file has
   16 MiB, so that nobody can fill the disk with them. Nothing is ever deleted: a flood must not
   push out what was done.
 
@@ -95,8 +96,10 @@ then says something else, unless that was rewritten too.
 ## 6. The guard
 
 `aios-guard.socket` listens on `/run/aios-guard.sock`, for root and `wheel` (0660), and starts
-`aios-guard@.service` for each connection. One JSON line in, one out, at most 4 KiB in, 5 seconds to
-send it. A lock lets one repair wait for its answer at a time; a second one is told so.
+`aios-guard@.service` for each connection. One JSON line in, one out, at most 4 KiB in, 5 seconds
+for all of it. A lock lets one repair wait for its answer at a time; a second one waits 2 seconds
+and is then told so. A program of an administrator can still keep the guard busy, which stops
+repairs and nothing else.
 
 It has no network, no home directories, no devices and no capabilities, and can write only to its
 log. The tools it runs do their work through daemons that check for root: `systemctl`, `usbguard`,

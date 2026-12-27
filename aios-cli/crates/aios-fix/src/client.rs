@@ -12,7 +12,7 @@ use std::time::Duration;
 /// Longest reply, in bytes.
 const REPLY_MAX: u64 = 1 << 20;
 /// Longer than the guard waits for the password and works.
-const PATIENCE: Duration = Duration::from_secs(360);
+const PATIENCE: Duration = Duration::from_secs(660);
 
 #[derive(Debug, PartialEq)]
 pub enum NoGuard {
@@ -38,8 +38,9 @@ pub fn ask(socket: &Path, request: Request) -> Result<Reply, NoGuard> {
         .and_then(|()| stream.write_all(format!("{line}\n").as_bytes()))
         .and_then(|()| stream.take(REPLY_MAX).read_to_end(&mut reply))
         .map_err(|e| failed(e.to_string()))?;
-    serde_json::from_slice(&reply)
-        .map_err(|_| failed("`journalctl -t aios-guard` may tell why".into()))
+    serde_json::from_slice(&reply).map_err(|_| {
+        failed("it may be busy; `journalctl _UID=0 -t aios-guard` may tell why".into())
+    })
 }
 
 /// polkit's password prompt on this terminal, for as long as this lives. A desktop's own prompt

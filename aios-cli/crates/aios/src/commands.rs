@@ -235,8 +235,8 @@ fn fix_log(cx: &Context) -> Result<(), Failure> {
         Ok(())
     } else {
         Err(Failure::op(format!(
-            "aios: the log was changed or damaged; the journal has a copy (`journalctl -t \
-             aios-guard`):\n  {}",
+            "aios: the log was changed or damaged; the journal has a copy (`journalctl \
+             _UID=0 -t aios-guard`):\n  {}",
             problems.join("\n  ")
         )))
     }

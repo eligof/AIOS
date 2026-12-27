@@ -4,12 +4,13 @@ use crate::log::{Entry, Event, Log};
 use crate::repair::{carry_out, offer, possible, Offer};
 use crate::{started, Repair, Reply, Request};
 use aios_exec::{rfc3339_utc, Cmd, CommandRunner};
-use std::io::{BufRead, BufReader, Read};
+use std::io::Read;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Longest request, in bytes.
-const REQUEST_MAX: u64 = 4096;
+const REQUEST_MAX: usize = 4096;
 /// How long the password prompt waits, in seconds.
 const ANSWER: &str = "120";
 
@@ -36,16 +37,27 @@ pub struct Guard<'a> {
     pub runner: &'a dyn CommandRunner,
     pub log: &'a Path,
     pub now: fn() -> SystemTime,
-    /// How long a refusal takes.
+    /// How long a refusal takes, and how long a repair waits for another one to end.
     pub pause: Duration,
 }
 
-/// The one line a client sends.
-pub fn read_request(input: impl Read) -> Result<Request, String> {
-    let mut line = String::new();
-    let read = BufReader::new(input.take(REQUEST_MAX)).read_line(&mut line);
-    read.map_err(|e| format!("the request could not be read: {e}"))?;
-    serde_json::from_str(&line).map_err(|_| "there is no such repair".to_string())
+/// The one line a client sends, if it is here within `patience`.
+pub fn read_request(mut stream: &UnixStream, patience: Duration) -> Result<Request, String> {
+    let failed = |e: std::io::Error| format!("the request could not be read: {e}");
+    let end = Instant::now() + patience;
+    let (mut line, mut buffer) = (Vec::new(), [0; 512]);
+    while !line.contains(&b'\n') && line.len() < REQUEST_MAX {
+        // For the whole line: byte by byte, a client could keep the guard for long.
+        let left = end.saturating_duration_since(Instant::now());
+        let left = left.max(Duration::from_millis(1));
+        stream.set_read_timeout(Some(left)).map_err(failed)?;
+        match stream.read(&mut buffer).map_err(failed)? {
+            0 => break,
+            n => line.extend_from_slice(&buffer[..n]),
+        }
+    }
+    let line = line.split(|b| *b == b'\n').next().unwrap_or_default();
+    serde_json::from_slice(line).map_err(|_| "there is no such repair".to_string())
 }
 
 impl Guard<'_> {
@@ -61,7 +73,13 @@ impl Guard<'_> {
 
     fn repair(&self, peer: &Peer, repair: Repair) -> Reply {
         // Held to the end: one repair at a time.
-        let mut log = match Log::open(self.log) {
+        let end = Instant::now() + self.pause;
+        let mut opened = Log::open(self.log);
+        while matches!(opened, Ok(None)) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(50));
+            opened = Log::open(self.log);
+        }
+        let mut log = match opened {
             Ok(Some(log)) => log,
             Ok(None) => {
                 return Reply::Refused("another repair is waiting for its answer".to_string())
@@ -102,6 +120,8 @@ impl Guard<'_> {
             Err((what, why)) => {
                 // Refused either way, whether it could be written down or not.
                 let _ = write(Event::Refused, &what, &why);
+                // The pause is for whoever asked, not for the next one.
+                drop(log);
                 std::thread::sleep(self.pause);
                 return Reply::Refused(why);
             }
@@ -160,6 +180,7 @@ mod tests {
     use crate::Service;
     use aios_exec::{FakeRunner, Output};
     use std::fs;
+    use std::io::Write;
     use tempfile::TempDir;
 
     const CUPS: Repair = Repair::Restart(Service::Cups);
@@ -340,23 +361,47 @@ mod tests {
         assert!(size() > FULL);
     }
 
+    /// What the guard reads when a client sends `parts`, one every 20 ms, and stays.
+    fn read(parts: &[&[u8]]) -> Result<Request, String> {
+        let (guard, mut client) = UnixStream::pair().unwrap();
+        std::thread::scope(|scope| {
+            let reading = scope.spawn(move || read_request(&guard, Duration::from_millis(300)));
+            for part in parts {
+                std::thread::sleep(Duration::from_millis(20));
+                // The guard may have given up already.
+                let _ = client.write_all(part);
+            }
+            reading.join().unwrap()
+        })
+    }
+
     #[test]
     fn only_a_request_of_the_list_is_read() {
-        assert_eq!(read_request(&b"\"list\"\n"[..]), Ok(Request::List));
+        assert_eq!(read(&[b"\"li", b"st\"\n"]), Ok(Request::List));
         assert_eq!(
-            read_request(&b"{\"do\":\"network\"}\nmore"[..]),
+            read(&[b"{\"do\":\"network\"}\nmore"]),
             Ok(Request::Do(Repair::Network))
         );
-        let long = format!("{}\"list\"", " ".repeat(5000));
+        let long = format!("{}\"list\"\n", " ".repeat(5000));
         for bad in [
             "",
             "\n",
-            "reboot",
-            "{\"do\":{\"restart\":\"nftables\"}}",
-            "{\"do\":{\"usb\":\"1; reboot\"}}",
+            "reboot\n",
+            "{\"do\":{\"restart\":\"nftables\"}}\n",
+            "{\"do\":{\"usb\":\"1; reboot\"}}\n",
             &long,
         ] {
-            assert!(read_request(bad.as_bytes()).is_err(), "{bad}");
+            assert!(read(&[bad.as_bytes()]).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_request_that_trickles_in_is_given_up() {
+        let start = Instant::now();
+        assert!(read(&[&b" "[..]; 40]).is_err());
+        assert!(start.elapsed() < Duration::from_secs(5));
+        // 40 parts take 800 ms: with a limit for each part alone they would all be read.
+        let slow: Vec<&[u8]> = [&[&b" "[..]; 39][..], &[b"\"list\"\n"]].concat();
+        assert!(read(&slow).is_err());
     }
 }

@@ -138,7 +138,12 @@ pub fn possible(runner: &dyn CommandRunner) -> (Vec<Offer>, Vec<String>) {
         }
     }
     match devices(runner) {
-        Ok(devices) => offers.extend(devices.iter().filter(|d| d.blocked).map(Device::offer)),
+        Ok((devices, odd)) => {
+            offers.extend(devices.iter().filter(|d| d.blocked).map(Device::offer));
+            if odd > 0 {
+                problems.push(ODD.to_string());
+            }
+        }
         Err(why) => problems.push(why),
     }
     (offers, problems)
@@ -177,10 +182,11 @@ pub fn offer(runner: &dyn CommandRunner, repair: Repair) -> Result<Offer, No> {
             )),
         },
         Repair::Usb(number) => {
-            let devices = devices(runner).map_err(No::Unknown)?;
+            let (devices, odd) = devices(runner).map_err(No::Unknown)?;
             match devices.iter().find(|d| d.number == number) {
                 Some(device) if device.blocked => Ok(device.offer()),
                 Some(_) => Err(No::Needless(format!("USB device {number} is not blocked"))),
+                None if odd > 0 => Err(No::Unknown(ODD.to_string())),
                 None => Err(No::Needless(format!("there is no USB device {number}"))),
             }
         }
@@ -207,7 +213,7 @@ pub fn carry_out(runner: &dyn CommandRunner, repair: Repair) -> Result<String, S
         Repair::Network => restart(NETWORK),
         Repair::Usb(number) => {
             run(runner, &["usbguard", "allow-device", &number.to_string()])?;
-            match devices(runner)?.iter().find(|d| d.number == number) {
+            match devices(runner)?.0.iter().find(|d| d.number == number) {
                 Some(device) if !device.blocked => {
                     Ok(format!("USB device {number} works until it is unplugged"))
                 }
@@ -261,12 +267,16 @@ struct Device {
     interfaces: Vec<String>,
 }
 
-fn devices(runner: &dyn CommandRunner) -> Result<Vec<Device>, String> {
+const ODD: &str = "a USB device whose description is not understood";
+
+/// The devices, and how many more there are whose description is not understood: such a one
+/// is never allowed, and does not stand in the way of the others.
+fn devices(runner: &dyn CommandRunner) -> Result<(Vec<Device>, usize), String> {
     let text = run(runner, &["usbguard", "list-devices"])?;
-    let lines = text.lines().filter(|l| !l.trim().is_empty());
-    lines
-        .map(|l| device(l).ok_or_else(|| "usbguard: a device is not understood".to_string()))
-        .collect()
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let devices: Vec<Device> = lines.iter().filter_map(|l| device(l)).collect();
+    let odd = lines.len() - devices.len();
+    Ok((devices, odd))
 }
 
 #[derive(Debug, PartialEq)]
@@ -400,13 +410,13 @@ impl Device {
             .map(|(_, warning)| warning)
             .collect();
         let name = match self.name.as_str() {
-            "" => "It gives no name.".to_string(),
-            name => format!("It calls itself \"{name}\"."),
+            "" => "without a name".to_string(),
+            name => format!("called \"{name}\""),
         };
         Offer {
             repair: Repair::Usb(self.number),
             what: format!(
-                "Allow USB device {} ({}; {}) until it is unplugged. {name}",
+                "Allow USB device {} until it is unplugged. It says it is {} ({}), {name}.",
                 self.number,
                 self.id,
                 self.kinds()
@@ -528,8 +538,16 @@ mod tests {
         let (offers, problems) = possible(&fake);
         assert!(offers.is_empty());
         assert_eq!(problems.len(), Service::ALL.len() + 2, "{problems:?}");
-        let garbage = machine("cups", "active", ABSENT, "13: block what\n");
-        assert_eq!(possible(&garbage).1.len(), 1);
+        // An odd device is named as a problem and does not hide the others.
+        let odd = format!("12: block what\n{KEYBOARD}\n");
+        let odd = machine("cups", "active", ABSENT, &odd);
+        let (offers, problems) = possible(&odd);
+        assert_eq!((offers.len(), problems), (1, vec![ODD.to_string()]));
+        assert!(offer(&odd, Repair::Usb(13)).is_ok());
+        assert_eq!(
+            offer(&odd, Repair::Usb(12)),
+            Err(No::Unknown(ODD.to_string()))
+        );
     }
 
     #[test]
@@ -539,8 +557,8 @@ mod tests {
         assert_eq!(offers.len(), 1);
         assert_eq!(
             offers[0].what,
-            "Allow USB device 13 (046d:c31c; keyboard, mouse or other input) until it is \
-             unplugged. It calls itself \"USB Keyboard\"."
+            "Allow USB device 13 until it is unplugged. It says it is 046d:c31c (keyboard, mouse \
+             or other input), called \"USB Keyboard\"."
         );
         assert!(offers[0].prompt().contains("It can type commands"));
         assert!(matches!(offer(&fake, Repair::Usb(7)), Err(No::Needless(_))));

@@ -11,7 +11,8 @@ StandardInput=socket
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=aios-guard
-RuntimeMaxSec=5min
+# Two minutes for the password, and at most one for each command.
+RuntimeMaxSec=10min
 LogsDirectory=aios-guard
 LogsDirectoryMode=0700
 UMask=0077

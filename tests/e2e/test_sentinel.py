@@ -833,8 +833,19 @@ def test_216_what_aios_ask_runs_works_and_raises_nothing(g: Gauntlet) -> None:
 def test_217_a_repair_needs_the_password_and_does_what_the_prompt_said(g: Gauntlet) -> None:
     """`aios fix` (spec 2026-12-27 §7): nothing without the right password; with it, what the
     prompt said; every step in a log that shows a change; no alert of severity medium or above."""
-    row = g.begin("217")
     shell = g.shell
+    # A service that fails, before the row's cursor: at a daemon-reload systemd probes the
+    # daemon's pid with signal 0, which the self-guard refuses and reports.
+    unit = "systemd-timesyncd"
+    dropin = f"/run/systemd/system/{unit}.service.d"
+    broken = "[Service]\\nExecStartPre=/usr/bin/false\\nRestart=no\\n"
+    try:
+        shell.check(f"mkdir -p {dropin} && printf '{broken}' > {dropin}/90-gauntlet.conf")
+        shell.check(f"systemctl daemon-reload; ! systemctl restart {unit}")
+    finally:
+        shell.check(f"rm -rf {dropin} && systemctl daemon-reload")
+    time.sleep(3)
+    row = g.begin("217")
 
     def nm() -> str:
         return shell.check("systemctl show -P MainPID NetworkManager")
@@ -856,19 +867,11 @@ def test_217_a_repair_needs_the_password_and_does_what_the_prompt_said(g: Gauntl
     assert res.rc == 0 and "NetworkManager runs again" in res.output, res.output
     assert nm() != before
 
-    # A service that failed. Root is not asked again.
-    unit = "systemd-timesyncd"
-    dropin = f"/run/systemd/system/{unit}.service.d"
-    broken = "[Service]\\nExecStartPre=/usr/bin/false\\nRestart=no\\n"
-    assert "has not failed" in shell.run(f"aios fix restart {unit}").output
-    try:
-        shell.check(f"mkdir -p {dropin} && printf '{broken}' > {dropin}/90-gauntlet.conf")
-        shell.check(f"systemctl daemon-reload; ! systemctl restart {unit}")
-    finally:
-        shell.check(f"rm -rf {dropin} && systemctl daemon-reload")
+    # The service that failed. Root is not asked again.
     assert f"aios fix restart {unit}" in g.user_check(["/usr/bin/aios", "fix"])
     assert "runs again" in shell.check(f"aios fix restart {unit}")
     assert shell.check(f"systemctl is-active {unit}") == "active"
+    assert "has not failed" in shell.run(f"aios fix restart {unit}").output
 
     # A keyboard that is plugged in is blocked until somebody allows it.
     qmp = g.machine.vm.qmp()
@@ -887,7 +890,7 @@ def test_217_a_repair_needs_the_password_and_does_what_the_prompt_said(g: Gauntl
         blocked = f"usbguard list-devices | grep '^{number}: '"
         assert ": block id" in shell.check(blocked)
         res = fix(f"usb {number}", PASSWORD)
-        assert f"Allow USB device {number} (" in res.output, res.output
+        assert f"Allow USB device {number} until it is unplugged." in res.output, res.output
         assert res.rc == 0 and "works until it is unplugged" in res.output, res.output
         assert ": allow id" in shell.check(blocked)
         # Not for good: no rule was added.

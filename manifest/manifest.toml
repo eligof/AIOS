@@ -32,6 +32,8 @@ install = [
 enable = [
   "NetworkManager", "systemd-resolved", "systemd-timesyncd", "nftables",
   "usbguard", "fwupd-refresh.timer", "apparmor",
+  # `aios fix`: repairs that need an administrator's password.
+  "aios-guard.socket",
 ]
 disable = []
 # A soft reboot keeps the kernel and Sentinel's pins but starts the next

@@ -208,6 +208,7 @@ def test_the_gauntlets_vm_has_a_keyboard_and_a_qmp_socket_on_every_boot(tmp_path
     install, later = qemu_argv(cfg, install=True), qemu_argv(cfg, install=False)
     for argv in (install, later):
         assert option(argv, "-device").count("virtio-keyboard-pci") == 1
+        assert option(argv, "-device").count("qemu-xhci,id=xhci") == 1
         assert option(argv, "-qmp") == [f"unix:{tmp_path}/gauntlet/qmp.sock,server=on,wait=off"]
         assert option(argv, "-monitor") == ["none"]
     assert len(install) - len(later) == 1 + 4 + 2

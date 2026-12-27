@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+        "https://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- Who may approve a repair (spec 2026-12-27 §4): an administrator, with the password, every
+     time. auth_admin_keep would let one yes count for the next five minutes. The guard puts the
+     exact repair in place of the message. -->
+<policyconfig>
+  <vendor>AIOS</vendor>
+
+  <action id="org.aios.fix.restart-service">
+    <description>Restart a service that failed</description>
+    <message>Authentication is required to restart a service.</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.aios.fix.reconnect-network">
+    <description>Reconnect the network</description>
+    <message>Authentication is required to reconnect the network.</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.aios.fix.allow-usb">
+    <description>Allow a USB device until it is unplugged</description>
+    <message>Authentication is required to allow a USB device.</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

@@ -31,7 +31,7 @@ first (see [Building and testing the ISO](#building-and-testing-the-iso)).
 | Base system: installer, manifest, generations, verified boot | works, tested every night |
 | Sentinel: detection, blocking, alerts in plain words | works, tested every night |
 | Cockpit: the desktop | not built yet |
-| Agent runtime: the AI part the name promises | started: `aios ask` answers questions about the computer |
+| Agent runtime: the AI part the name promises | started: `aios ask` answers questions about the computer, `aios fix` repairs it with your yes |
 | Ops engine: isolated security-testing sandboxes | not built yet |
 
 The plan as a whole is in the [vision](docs/superpowers/specs/2026-11-03-aios-vision.md). Each
@@ -68,6 +68,20 @@ sees the results ([design](docs/superpowers/specs/2026-12-26-aios-ask-design.md)
 2. `run0 aios ask --get-model` downloads the model once (2.7 GB). It takes about 4.4 GB of memory
    while in use and stops after 5 idle minutes.
 3. `run0 aios apply`, then restart.
+
+## Repairing it
+
+`aios fix` lists the repairs that are possible right now, for example `aios fix restart cups` when
+the printing service failed, `aios fix network`, or `aios fix usb 13` for a blocked USB device. The
+password prompt says exactly what will happen, and it asks every time.
+
+A small guard program does the repair. It knows only these three kinds, and none of them touches
+Sentinel, the firewall, your files or your settings. `run0 aios fix --log` shows what was done and
+whether somebody changed the log afterwards
+([design](docs/superpowers/specs/2026-12-27-aios-fix-design.md)).
+
+On a system installed before this, add `"aios-guard.socket"` to `enable` under `[services]` in the
+manifest, then `run0 aios apply` and restart.
 
 ## Development
 

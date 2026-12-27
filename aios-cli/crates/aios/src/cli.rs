@@ -85,6 +85,16 @@ pub enum Command {
         #[arg(long, conflicts_with = "question")]
         get_model: bool,
     },
+    /// Repair something, with an administrator's password for each repair. Without a repair:
+    /// what is possible now
+    Fix {
+        /// `restart SERVICE`, `network` or `usb NUMBER`
+        #[arg(value_name = "REPAIR")]
+        repair: Vec<String>,
+        /// Show the log of repairs and check that nobody changed it (root)
+        #[arg(long, conflicts_with = "repair")]
+        log: bool,
+    },
     /// Installer only: build gen-1 in a mounted btrfs top level
     Bootstrap {
         /// Mount point of the new filesystem's top level (subvolid=5)
@@ -209,6 +219,8 @@ mod tests {
             // Its binds are for the host's namespace (base ISO spec §4.4).
             &["home", "bind"],
             &["ask", "storage"],
+            &["fix", "network"],
+            &["fix", "--log"],
         ] {
             assert!(!needs_private_mounts(args), "{args:?}");
         }

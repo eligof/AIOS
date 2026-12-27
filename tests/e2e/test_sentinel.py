@@ -830,6 +830,88 @@ def test_216_what_aios_ask_runs_works_and_raises_nothing(g: Gauntlet) -> None:
     assert not loud, summarize(loud)
 
 
+def test_217_a_repair_needs_the_password_and_does_what_the_prompt_said(g: Gauntlet) -> None:
+    """`aios fix` (spec 2026-12-27 §7): nothing without the right password; with it, what the
+    prompt said; every step in a log that shows a change; no alert of severity medium or above."""
+    row = g.begin("217")
+    shell = g.shell
+
+    def nm() -> str:
+        return shell.check("systemctl show -P MainPID NetworkManager")
+
+    def fix(repair: str, password: str) -> Result:
+        # A login of the user's own with a terminal, where polkit's text prompt can ask.
+        cmd = f"run0 --user={USER} --background= /usr/bin/aios fix {repair}"
+        return shell.run_answering(cmd, [(r"Password: ", password)], 180)
+
+    # Without a terminal or a desktop there is nobody to ask.
+    before = nm()
+    res = g.user(["/usr/bin/aios", "fix", "network"], 60)
+    assert res.rc == 1 and "nothing was done" in res.output, res.output
+    res = fix("network", "not the password")
+    assert res.rc == 1 and "nothing was done" in res.output, res.output
+    assert nm() == before
+    res = fix("network", PASSWORD)
+    assert "Reconnect the network: restart NetworkManager." in res.output, res.output
+    assert res.rc == 0 and "NetworkManager runs again" in res.output, res.output
+    assert nm() != before
+
+    # A service that failed. Root is not asked again.
+    unit = "systemd-timesyncd"
+    dropin = f"/run/systemd/system/{unit}.service.d"
+    broken = "[Service]\\nExecStartPre=/usr/bin/false\\nRestart=no\\n"
+    assert "has not failed" in shell.run(f"aios fix restart {unit}").output
+    try:
+        shell.check(f"mkdir -p {dropin} && printf '{broken}' > {dropin}/90-gauntlet.conf")
+        shell.check(f"systemctl daemon-reload; ! systemctl restart {unit}")
+    finally:
+        shell.check(f"rm -rf {dropin} && systemctl daemon-reload")
+    assert f"aios fix restart {unit}" in g.user_check(["/usr/bin/aios", "fix"])
+    assert "runs again" in shell.check(f"aios fix restart {unit}")
+    assert shell.check(f"systemctl is-active {unit}") == "active"
+
+    # A keyboard that is plugged in is blocked until somebody allows it.
+    qmp = g.machine.vm.qmp()
+    try:
+        qmp.execute("device_add", {"driver": "usb-kbd", "bus": "xhci.0", "id": "kbd217"})
+        listed = ""
+
+        def offered() -> bool:
+            nonlocal listed
+            listed = g.user_check(["/usr/bin/aios", "fix"])
+            return "aios fix usb " in listed
+
+        wait_until(offered, 30, "the keyboard is not offered")
+        assert "It can type commands" in listed and "Could not check" not in listed, listed
+        number = re.search(r"aios fix usb (\d+)", listed)[1]
+        blocked = f"usbguard list-devices | grep '^{number}: '"
+        assert ": block id" in shell.check(blocked)
+        res = fix(f"usb {number}", PASSWORD)
+        assert f"Allow USB device {number} (" in res.output, res.output
+        assert res.rc == 0 and "works until it is unplugged" in res.output, res.output
+        assert ": allow id" in shell.check(blocked)
+        # Not for good: no rule was added.
+        assert "QEMU USB Keyboard" not in shell.check("usbguard list-rules")
+    finally:
+        qmp.execute("device_del", {"id": "kbd217"})
+        qmp.close()
+
+    log = "/var/log/aios-guard/repairs.log"
+    assert shell.check(f"stat -c '%a %U' {log}") == "600 root"
+    assert g.user(["/usr/bin/cat", log]).rc != 0
+    shown = shell.check("aios fix --log")
+    assert shown.count("  approved") == 3 and shown.count("  done") == 3, shown
+    assert shown.count("  refused") == 3 and "none changed" in shown, shown
+    shell.check(f"cp -a {log} {log}.true && sed -i '2s/Reconnect/reconnect/' {log}")
+    changed = shell.run("aios fix --log")
+    shell.check(f"mv {log}.true {log}")
+    assert changed.rc == 1 and "line 2 (" in changed.output, changed.output
+
+    time.sleep(3)
+    loud = [a for a in g.alerts_after(row.cursor) if a["severity"] in ("medium", "high", "critical")]
+    assert not loud, summarize(loud)
+
+
 # --- 3. S5a re-checks on the installed system ----------------------------------------------
 
 

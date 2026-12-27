@@ -208,6 +208,8 @@ impl Machine {
             ("AIOS_TPM", "tpmrm0"),
             ("AIOS_MANIFEST_TREE", "manifest-tree"),
             ("AIOS_MODEL_SOCKET", "model.sock"),
+            ("AIOS_GUARD_SOCKET", "guard.sock"),
+            ("AIOS_GUARD_LOG", "repairs.log"),
         ] {
             cmd.env(var, self.path(rel));
         }
@@ -405,6 +407,8 @@ fn help_lists_every_command() {
         "tpm",
         "keys",
         "home",
+        "ask",
+        "fix",
         "bootstrap",
     ] {
         assert!(
@@ -1141,4 +1145,101 @@ fn ask_without_the_model_says_how_to_turn_it_on() {
     assert!(String::from_utf8(out.stdout)
         .unwrap()
         .starts_with("Looked at: software\n"));
+}
+
+/// `aios fix` (spec 2026-12-27) with a guard that gives this one reply.
+fn fix(m: &Machine, args: &[&str], reply: &'static str) -> (Output, String) {
+    use std::io::BufRead;
+    let listener = std::os::unix::net::UnixListener::bind(m.path("guard.sock")).unwrap();
+    let guard = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(&stream)
+            .read_line(&mut line)
+            .unwrap();
+        stream.write_all(reply.as_bytes()).unwrap();
+        line
+    });
+    let out = m.aios(args);
+    fs::remove_file(m.path("guard.sock")).unwrap();
+    (out, guard.join().unwrap())
+}
+
+#[test]
+fn fix_lists_what_is_possible_and_carries_a_repair_to_the_guard() {
+    let m = Machine::new();
+    let possible = r#"{"possible":{"offers":[{"repair":{"usb":13},"what":"Allow it.\u001b[2J","warning":"It types."}],"problems":["cups"]}}"#;
+    let (out, asked) = fix(&m, &["fix"], possible);
+    assert_eq!(asked, "\"list\"\n");
+    let shown = text(&out.stdout);
+    assert!(
+        shown.starts_with(
+            "Possible now:\n  aios fix usb 13\n      Allow it.\\u{1b}[2J\n      \
+             Careful: It types.\nCould not check: cups\n"
+        ),
+        "{shown}"
+    );
+    let (out, asked) = fix(
+        &m,
+        &["fix", "restart", "cups"],
+        r#"{"done":"cups runs again"}"#,
+    );
+    assert_eq!(asked, "{\"do\":{\"restart\":\"cups\"}}\n");
+    assert_eq!(
+        (out.status.code(), text(&out.stdout)),
+        (Some(0), "cups runs again\n".into())
+    );
+    for (reply, said) in [
+        (r#"{"refused":"no"}"#, "aios: nothing was done: no\n"),
+        (r#"{"failed":"no"}"#, "aios: it failed: no\n"),
+    ] {
+        let (out, _) = fix(&m, &["fix", "network"], reply);
+        assert_eq!(
+            (out.status.code(), text(&out.stderr)),
+            (Some(1), said.into())
+        );
+    }
+    assert!(
+        !m.path("fake.json.calls").exists(),
+        "aios itself runs nothing"
+    );
+}
+
+#[test]
+fn fix_without_a_guard_or_a_known_repair_says_so() {
+    let m = Machine::new();
+    let said = |args: &[&str]| {
+        let out = m.aios(args);
+        assert_eq!(out.status.code(), Some(1));
+        text(&out.stderr)
+    };
+    assert!(said(&["fix"]).contains("aios-guard.socket"));
+    assert!(said(&["fix", "restart", "aios-sentinel"]).contains("no such repair"));
+}
+
+#[test]
+fn fix_log_finds_a_changed_entry() {
+    use aios_fix::log::{Entry, Event, Log};
+    let m = Machine::new();
+    let out = m.aios(&["fix", "--log"]);
+    assert_eq!(text(&out.stdout), "no repair was asked for yet\n");
+    let path = m.path("repairs.log");
+    let entry = Entry {
+        at: "2026-12-27T10:00:00Z".into(),
+        uid: 1000,
+        event: Event::Done,
+        what: "Restart it.".into(),
+        detail: "it runs".into(),
+    };
+    Log::open(&path).unwrap().unwrap().append(&entry).unwrap();
+    let out = m.aios(&["fix", "--log"]);
+    assert_eq!(
+        text(&out.stdout),
+        "2026-12-27T10:00:00Z  done      user 1000  Restart it. [it runs]\n1 entries, none changed\n"
+    );
+    let changed = fs::read_to_string(&path).unwrap().replace("1000", "1001");
+    fs::write(&path, changed).unwrap();
+    let out = m.aios(&["fix", "--log"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("line 1 (2026-12-27T10:00:00Z) was changed"));
 }

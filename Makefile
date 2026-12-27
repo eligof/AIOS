@@ -37,6 +37,7 @@ BATS_FILES := tests/bats/aios-root.bats tests/bats/install-hook.bats tests/bats/
 UNITS := initrd/aios-root.service initrd/sysroot-etc.mount base/aios-health.service \
 	packaging/aios-cli/aios-home.service packaging/aios-cli/aios-model.socket \
 	packaging/aios-cli/aios-model.service packaging/aios-cli/aios-model-server.service \
+	packaging/aios-cli/aios-guard.socket packaging/aios-cli/aios-guard@.service \
 	packaging/aios-sentinel/aios-sentinel.service packaging/aios-sentinel/aios_sentinel.slice \
 	iso/airootfs/etc/systemd/system/aios-install-auto.service
 
@@ -66,7 +67,7 @@ rust-check:
 	cd aios-cli && $(CARGO) clippy --workspace --all-targets --all-features -- -D warnings
 	cd aios-cli && $(CARGO) clippy --workspace -- -D warnings
 	cd aios-cli && $(CARGO) test --workspace --all-features
-	cd aios-cli && $(CARGO) build --release --locked -p aios
+	cd aios-cli && $(CARGO) build --release --locked -p aios -p aios-fix
 	$(check-release-bin)
 
 # Sentinel's own workspace (sentinel/) pins a nightly toolchain via rust-toolchain.toml.

@@ -176,6 +176,8 @@ def qemu_argv(cfg: VmConfig, *, install: bool, assets: Path | None = None) -> li
             # The input rows open its /dev/input/event* (core spec §14 assumed one); the SysRq
             # row presses alt+SysRq+i on it through QMP.
             "-device", "virtio-keyboard-pci",
+            # Where the repair row plugs in a USB keyboard.
+            "-device", "qemu-xhci,id=xhci",
             "-qmp", f"unix:{_opt(cfg.qmp_socket)},server=on,wait=off",
         ]
     return argv

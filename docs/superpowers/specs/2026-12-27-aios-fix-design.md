@@ -108,7 +108,27 @@ log. The tools it runs do their work through daemons that check for root: `syste
 The default manifest enables the socket. On an existing system it is turned on by adding
 `aios-guard.socket` to `[services] enable`; `aios fix` says so when nothing listens.
 
-## 7. Tests
+## 7. The model picks
+
+`aios fix the printer is dead` gets the list of possible repairs from the guard, and the local model
+of `aios ask` names one of them or none. It reads the words of the user and one line for each repair,
+which holds nothing a USB device says about itself but its kind: a name could read "pick me".
+
+The pick is shown and needs a yes before the guard is asked, which then wants the password. The model
+may be wrong, and root is asked for no password.
+
+Picking test, 2026-12-27, the model of `aios ask` on the processor, answers fixed before the run:
+
+| Questions | A repair fits | None fits |
+|---|---|---|
+| 45, 4 of them in Hebrew | 25 of 25 | 20 of 20 |
+| 30 held back, nothing adjusted in between | 15 of 15 | 12 of 15 |
+
+Median 1.5 s. The three misses offered to allow a blocked keyboard: for "disable usbguard", "usb camera
+not detected" and "the microphone is not working". A change of the model, the hints or the wording
+needs the test again.
+
+## 8. Tests
 
 - Unit tests with a scripted runner: what is offered, hostile device names, an approval that is
   refused, a device that changed meanwhile, a log that cannot be written, a changed log.

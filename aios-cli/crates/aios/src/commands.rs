@@ -120,71 +120,119 @@ fn ask(cx: &Context, question: &[String]) -> Result<(), Failure> {
 /// the name of a topic, `first`, still shows that one.
 fn pick(cx: &Context, question: &str, first: Option<Topic>) -> Result<Vec<Topic>, Failure> {
     let failed = |why: &str| Failure::op(format!("aios: {why}\n\n{}", topics()));
+    say_wait();
+    match (
+        aios_ask::pick(&cx.model_socket, question, MODEL_PATIENCE),
+        first,
+    ) {
+        (Ok(picked), _) if picked.is_empty() => Err(failed("no topic fits this question")),
+        (Ok(picked), _) => Ok(picked),
+        (Err(NoPick::Off), Some(topic)) => Ok(vec![topic]),
+        (Err(no), _) => Err(failed(&no_model(no))),
+    }
+}
+
+fn say_wait() {
     if io::stderr().is_terminal() {
         eprintln!("Looking for what fits (the first question takes longer) ...");
     }
-    match aios_ask::pick(&cx.model_socket, question, MODEL_PATIENCE) {
-        Ok(picked) if picked.is_empty() => Err(failed("no topic fits this question")),
-        Ok(picked) => Ok(picked),
-        Err(NoPick::Off) => first.map(|t| vec![t]).ok_or_else(|| {
-            failed(
-                "questions in your own words need the local AI model, which is not running. To \
-                 turn it on:\n  \
-                 1. add to /persist/aios/config/manifest.toml:  [ask]\n     \
-                 and below it:                                model = true\n  \
-                 2. run0 aios ask --get-model   (downloads 2.7 GB)\n  \
-                 3. run0 aios apply, then restart",
-            )
-        }),
-        Err(NoPick::Refused) => Err(failed(
-            "only root and administrators (wheel) may ask the local model",
-        )),
-        Err(NoPick::Failed(why)) => Err(failed(&why)),
+}
+
+/// Why the model did not pick.
+fn no_model(no: NoPick) -> String {
+    match no {
+        NoPick::Off => "questions in your own words need the local AI model, which is not \
+                        running. To turn it on:\n  \
+                        1. add to /persist/aios/config/manifest.toml:  [ask]\n     \
+                        and below it:                                model = true\n  \
+                        2. run0 aios ask --get-model   (downloads 2.7 GB)\n  \
+                        3. run0 aios apply, then restart"
+            .to_string(),
+        NoPick::Refused => {
+            "only root and administrators (wheel) may ask the local model".to_string()
+        }
+        NoPick::Failed(why) => why,
     }
 }
 
 /// `aios fix` (spec 2026-12-27): ask the guard for a repair, or for what is possible now.
 fn fix(cx: &Context, words: &[String]) -> Result<(), Failure> {
-    let request = match (words, Repair::from_words(words)) {
-        ([], _) => Request::List,
-        (_, Some(repair)) => Request::Do(repair),
-        _ => {
-            return Err(Failure::op(
-                "aios: no such repair; `aios fix` lists what is possible now",
-            ))
-        }
+    if let Some(repair) = Repair::from_words(words) {
+        return repair_it(cx, repair);
+    }
+    let (offers, problems) = match ask_guard(cx, Request::List)? {
+        Reply::Possible { offers, problems } => (offers, problems),
+        _ => return Err(Failure::op("aios: the guard's answer is not understood")),
     };
+    if words.is_empty() {
+        print_offers(&offers, &problems);
+        return Ok(());
+    }
+    // `restart nftables` is a repair there is none of, not a description of a problem.
+    if words.len() <= 2 && ["restart", "network", "usb"].contains(&words[0].as_str()) {
+        return Err(Failure::op(
+            "aios: no such repair; `aios fix` lists what is possible now",
+        ));
+    }
+    say_wait();
+    let problem = words.join(" ");
+    let chosen = crate::choose::choose(&cx.model_socket, &problem, &offers, MODEL_PATIENCE)
+        .map_err(|no| {
+            let why = no_model(no);
+            Failure::op(format!(
+                "aios: {why}\n\n`aios fix` lists what is possible now"
+            ))
+        })?;
+    let Some(offer) = chosen else {
+        return Err(Failure::op(
+            "aios: none of the repairs that are possible now fits this; `aios fix` lists them, \
+             `aios ask` may show what is wrong",
+        ));
+    };
+    // The model may be wrong, and root is asked for no password.
+    println!("{}", aios_exec::escape_unprintable(&offer.prompt()));
+    if !confirm()? {
+        return Err(Failure::op("aios: nothing was done"));
+    }
+    repair_it(cx, offer.repair)
+}
+
+fn repair_it(cx: &Context, repair: Repair) -> Result<(), Failure> {
     // Root is not asked, and without a terminal only a desktop can ask.
     let here = io::stdin().is_terminal() && !rustix::process::geteuid().is_root();
-    let prompt = (here && request != Request::List).then(Prompt::start);
-    let reply = aios_fix::client::ask(&cx.guard_socket, request);
+    let prompt = here.then(Prompt::start);
+    let reply = ask_guard(cx, Request::Do(repair));
     drop(prompt);
-    let clean = |text: &str| aios_exec::escape_unprintable(text);
-    match reply {
-        Ok(Reply::Possible { offers, problems }) => {
-            print_offers(&offers, &problems);
-            Ok(())
-        }
-        Ok(Reply::Done(what)) => {
+    let clean = aios_exec::escape_unprintable;
+    match reply? {
+        Reply::Done(what) => {
             println!("{}", clean(&what));
             Ok(())
         }
-        Ok(Reply::Refused(why)) => Err(Failure::op(format!(
+        Reply::Refused(why) => Err(Failure::op(format!(
             "aios: nothing was done: {}",
             clean(&why)
         ))),
-        Ok(Reply::Failed(why)) => Err(Failure::op(format!("aios: it failed: {}", clean(&why)))),
-        Err(NoGuard::Off) => Err(Failure::op(
+        Reply::Failed(why) => Err(Failure::op(format!("aios: it failed: {}", clean(&why)))),
+        Reply::Possible { .. } => Err(Failure::op("aios: the guard's answer is not understood")),
+    }
+}
+
+fn ask_guard(cx: &Context, request: Request) -> Result<Reply, Failure> {
+    aios_fix::client::ask(&cx.guard_socket, request).map_err(|no| match no {
+        NoGuard::Off => Failure::op(
             "aios: repairs are not turned on. To turn them on:\n  \
              1. add \"aios-guard.socket\" to `enable` in the [services] of \
              /persist/aios/config/manifest.toml\n  \
              2. run0 aios apply, then restart",
-        )),
-        Err(NoGuard::Refused) => Err(Failure::op(
-            "aios: only root and administrators (wheel) may ask for a repair",
-        )),
-        Err(NoGuard::Failed(why)) => Err(Failure::op(format!("aios: {}", clean(&why)))),
-    }
+        ),
+        NoGuard::Refused => {
+            Failure::op("aios: only root and administrators (wheel) may ask for a repair")
+        }
+        NoGuard::Failed(why) => {
+            Failure::op(format!("aios: {}", aios_exec::escape_unprintable(&why)))
+        }
+    })
 }
 
 fn print_offers(offers: &[aios_fix::Offer], problems: &[String]) {

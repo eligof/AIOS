@@ -680,6 +680,12 @@ def test_06b_a_question_goes_to_a_model_that_is_locked_in(machine: Machine) -> N
     assert "Looked at: " in asked.output or "no topic fits" in asked.output, (
         f"{asked.output}\n{status}"
     )
+    # `aios fix` in own words: whatever a toy picks, a no does nothing (spec 2026-12-27 §7).
+    network = shell.check("systemctl show -P MainPID NetworkManager")
+    picked = shell.run("echo n | aios fix what about zqxmarker", 180)
+    assert picked.rc == 1, picked.output
+    assert "Proceed? [y/N]" in picked.output or "possible now fits this" in picked.output, picked.output
+    assert shell.check("systemctl show -P MainPID NetworkManager") == network
     pid = shell.check("systemctl show -P MainPID aios-model-server")
     assert pid != "0", status
     assert shell.check(f"stat -c %U /proc/{pid}") != "root"

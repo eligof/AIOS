@@ -12,6 +12,6 @@ mod topic;
 
 pub use download::{get_model, MODEL};
 pub use lookup::{look, Machine};
-pub use model::{pick, NoPick};
+pub use model::{choose, not_understood, pick, NoPick};
 pub use report::{Found, Report, Section};
 pub use topic::Topic;

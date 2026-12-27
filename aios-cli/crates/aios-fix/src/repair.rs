@@ -40,6 +40,25 @@ impl Service {
         Service::SystemdTimesyncd,
     ];
 
+    /// When a restart helps, for the model. A change needs the picking test (spec §7).
+    fn hint(self) -> &'static str {
+        match self {
+            Service::Bluetooth => {
+                "Bluetooth has failed; restart it. Wireless headphones, speakers, mice, controllers"
+            }
+            Service::Cups => "The printing service has failed; restart it. Printers",
+            Service::Fwupd => {
+                "The firmware update service has failed; restart it. BIOS and device firmware updates"
+            }
+            Service::SystemdResolved => {
+                "The DNS service has failed; restart it. Without it websites are not found by name"
+            }
+            Service::SystemdTimesyncd => {
+                "The clock service has failed; restart it. Wrong time or date"
+            }
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Service::Bluetooth => "bluetooth",
@@ -93,6 +112,9 @@ pub struct Offer {
     /// What will happen, for the person who approves it.
     pub what: String,
     pub warning: Option<String>,
+    /// When it helps, for the model that picks one. Nothing a device says about itself but its
+    /// kind: a name could read "pick me".
+    pub hint: String,
     /// What it is about, as it was when offered.
     #[serde(skip)]
     pub seen: String,
@@ -151,10 +173,11 @@ pub fn possible(runner: &dyn CommandRunner) -> (Vec<Offer>, Vec<String>) {
 
 /// `repair`, if it is possible now.
 pub fn offer(runner: &dyn CommandRunner, repair: Repair) -> Result<Offer, No> {
-    let offer = |what: String, seen: String| Offer {
+    let offer = |what: String, hint: &str, seen: String| Offer {
         repair,
         what,
         warning: None,
+        hint: hint.to_string(),
         seen,
     };
     match repair {
@@ -163,6 +186,7 @@ pub fn offer(runner: &dyn CommandRunner, repair: Repair) -> Result<Offer, No> {
             match state(runner, name).map_err(No::Unknown)?.as_deref() {
                 Some("failed") => Ok(offer(
                     format!("Restart the service {name}, which failed."),
+                    service.hint(),
                     "failed".into(),
                 )),
                 Some(state) => Err(No::Needless(format!(
@@ -178,6 +202,7 @@ pub fn offer(runner: &dyn CommandRunner, repair: Repair) -> Result<Offer, No> {
                     "Reconnect the network: restart {NETWORK}. Connections may break for some \
                      seconds."
                 ),
+                "Reconnect the network. Wifi or cable has no connection, drops, is slow or stuck",
                 String::new(),
             )),
         },
@@ -422,6 +447,7 @@ impl Device {
                 self.kinds()
             ),
             warning: (!warnings.is_empty()).then(|| warnings.join(" ")),
+            hint: format!("Allow a USB device that is blocked: {}", self.kinds()),
             seen: self.line.clone(),
         }
     }
@@ -561,6 +587,10 @@ mod tests {
              or other input), called \"USB Keyboard\"."
         );
         assert!(offers[0].prompt().contains("It can type commands"));
+        assert_eq!(
+            offers[0].hint,
+            "Allow a USB device that is blocked: keyboard, mouse or other input"
+        );
         assert!(matches!(offer(&fake, Repair::Usb(7)), Err(No::Needless(_))));
         assert!(matches!(offer(&fake, Repair::Usb(8)), Err(No::Needless(_))));
     }

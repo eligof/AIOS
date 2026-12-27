@@ -831,7 +831,7 @@ def test_216_what_aios_ask_runs_works_and_raises_nothing(g: Gauntlet) -> None:
 
 
 def test_217_a_repair_needs_the_password_and_does_what_the_prompt_said(g: Gauntlet) -> None:
-    """`aios fix` (spec 2026-12-27 §7): nothing without the right password; with it, what the
+    """`aios fix` (spec 2026-12-27 §8): nothing without the right password; with it, what the
     prompt said; every step in a log that shows a change; no alert of severity medium or above."""
     shell = g.shell
     row = g.begin("217")

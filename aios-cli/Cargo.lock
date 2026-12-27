@@ -24,6 +24,7 @@ dependencies = [
  "clap",
  "rpassword",
  "rustix",
+ "serde_json",
  "tempfile",
 ]
 

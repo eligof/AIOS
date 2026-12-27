@@ -88,7 +88,8 @@ pub enum Command {
     /// Repair something, with an administrator's password for each repair. Without a repair:
     /// what is possible now
     Fix {
-        /// `restart SERVICE`, `network` or `usb NUMBER`
+        /// `restart SERVICE`, `network`, `usb NUMBER`, or what is wrong in your own words, which
+        /// needs the local model (`[ask] model = true` in the manifest)
         #[arg(value_name = "REPAIR")]
         repair: Vec<String>,
         /// Show the log of repairs and check that nobody changed it (root)

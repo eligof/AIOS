@@ -75,6 +75,9 @@ sees the results ([design](docs/superpowers/specs/2026-12-26-aios-ask-design.md)
 the printing service failed, `aios fix network`, or `aios fix usb 13` for a blocked USB device. The
 password prompt says exactly what will happen, and it asks every time.
 
+With the local AI model turned on, `aios fix the printer is dead` works too: it picks one of the
+repairs that are possible, shows it, and does nothing until you say yes.
+
 A small guard program does the repair. It knows only these three kinds, and none of them touches
 Sentinel, the firewall, your files or your settings. `run0 aios fix --log` shows what was done and
 whether somebody changed the log afterwards

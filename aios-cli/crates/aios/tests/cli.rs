@@ -1081,8 +1081,12 @@ fn ask_fails_when_nothing_could_be_checked() {
     assert!(!shown.contains(": none"), "{shown}");
 }
 
-/// Answer one question at the model's socket with this choice.
+/// Answer one question at the model's socket with this choice of topics.
 fn model(m: &Machine, choice: &'static str) -> std::thread::JoinHandle<String> {
+    model_says(m, format!(r#"{{\"lookups\":{choice}}}"#).leak())
+}
+
+fn model_says(m: &Machine, content: &'static str) -> std::thread::JoinHandle<String> {
     use std::io::Read;
     let listener = std::os::unix::net::UnixListener::bind(m.path("model.sock")).unwrap();
     std::thread::spawn(move || {
@@ -1094,8 +1098,7 @@ fn model(m: &Machine, choice: &'static str) -> std::thread::JoinHandle<String> {
         while let Ok(n @ 1..) = s.read(&mut buffer) {
             asked.extend_from_slice(&buffer[..n]);
         }
-        let body =
-            format!(r#"{{"choices":[{{"message":{{"content":"{{\"lookups\":{choice}}}"}}}}]}}"#);
+        let body = format!(r#"{{"choices":[{{"message":{{"content":"{content}"}}}}]}}"#);
         s.write_all(format!("HTTP/1.1 200 OK\r\n\r\n{body}").as_bytes())
             .unwrap();
         String::from_utf8(asked).unwrap()
@@ -1168,7 +1171,7 @@ fn fix(m: &Machine, args: &[&str], reply: &'static str) -> (Output, String) {
 #[test]
 fn fix_lists_what_is_possible_and_carries_a_repair_to_the_guard() {
     let m = Machine::new();
-    let possible = r#"{"possible":{"offers":[{"repair":{"usb":13},"what":"Allow it.\u001b[2J","warning":"It types."}],"problems":["cups"]}}"#;
+    let possible = r#"{"possible":{"offers":[{"repair":{"usb":13},"what":"Allow it.\u001b[2J","warning":"It types.","hint":"h"}],"problems":["cups"]}}"#;
     let (out, asked) = fix(&m, &["fix"], possible);
     assert_eq!(asked, "\"list\"\n");
     let shown = text(&out.stdout);
@@ -1214,7 +1217,68 @@ fn fix_without_a_guard_or_a_known_repair_says_so() {
         text(&out.stderr)
     };
     assert!(said(&["fix"]).contains("aios-guard.socket"));
-    assert!(said(&["fix", "restart", "aios-sentinel"]).contains("no such repair"));
+    let nothing = r#"{"possible":{"offers":[],"problems":[]}}"#;
+    let (out, asked) = fix(&m, &["fix", "restart", "aios-sentinel"], nothing);
+    assert_eq!(asked, "\"list\"\n");
+    assert!(text(&out.stderr).contains("no such repair"));
+}
+
+/// Spec 2026-12-27 §7: the model picks from what the guard offers; the user says yes or no.
+#[test]
+fn fix_in_own_words_shows_the_pick_and_asks_first() {
+    use std::io::{BufRead, BufReader};
+    const OFFERS: &str = r#"{"possible":{"offers":[{"repair":{"restart":"cups"},"what":"Restart cups.","warning":null,"hint":"Printers"},{"repair":"network","what":"Reconnect.","warning":null,"hint":"Wifi"}],"problems":[]}}"#;
+    // What the model says, what the user says, what the guard is asked for, the output.
+    for (choice, answer, asked, code, said) in [
+        (
+            "restart cups",
+            "y\n",
+            2,
+            0,
+            "Restart cups.\nProceed? [y/N] cups runs again\n",
+        ),
+        (
+            "restart cups",
+            "n\n",
+            1,
+            1,
+            "Restart cups.\nProceed? [y/N] ",
+        ),
+        ("restart cups", "", 1, 1, "Restart cups.\nProceed? [y/N] "),
+        ("none", "y\n", 1, 1, ""),
+        ("restart sshd", "y\n", 1, 1, ""),
+    ] {
+        let m = Machine::new();
+        let listener = std::os::unix::net::UnixListener::bind(m.path("guard.sock")).unwrap();
+        let guard = std::thread::spawn(move || {
+            let mut lines = Vec::new();
+            for reply in [OFFERS, r#"{"done":"cups runs again"}"#]
+                .into_iter()
+                .take(asked)
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                stream.write_all(reply.as_bytes()).unwrap();
+                lines.push(line);
+            }
+            lines
+        });
+        let content: &'static str = format!(r#"{{\"repair\":\"{choice}\"}}"#).leak();
+        let server = model_says(&m, content);
+        let (out, _) = m.aios_with_stdin(&["fix", "the", "printer", "is", "dead"], answer);
+        let lines = guard.join().unwrap();
+        assert_eq!(lines[0], "\"list\"\n");
+        if asked == 2 {
+            assert_eq!(lines[1], "{\"do\":{\"restart\":\"cups\"}}\n");
+        }
+        let question = server.join().unwrap();
+        assert!(question.contains("the printer is dead") && question.contains("cups: Printers"));
+        assert_eq!(
+            (out.status.code(), text(&out.stdout)),
+            (Some(code), said.into())
+        );
+    }
 }
 
 #[test]

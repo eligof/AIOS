@@ -27,18 +27,60 @@ pub enum NoPick {
 /// The topics that fit `question`, the best one first; none if none fits. Waits up to
 /// `patience` for a model that is still being loaded.
 pub fn pick(socket: &Path, question: &str, patience: Duration) -> Result<Vec<Topic>, NoPick> {
+    let list = Topic::ALL.map(|t| format!("\n{}: {}", t.name(), t.hint()));
+    let system = format!(
+        "Pick which lookups on the user's computer show what the question is about: the best one \
+         first, at most {MOST}, only ones that really help. An empty list if none fits. You only \
+         pick; you do not answer.\n{}",
+        list.concat()
+    );
+    let schema = json!({
+        "type": "object",
+        "properties": { "lookups": {
+            "type": "array",
+            "maxItems": MOST,
+            "items": { "type": "string", "enum": Topic::ALL.map(Topic::name) },
+        } },
+        "required": ["lookups"],
+    });
+    let choice = choose(socket, &system, question, &schema, patience)?;
+    topics(&choice).map_err(NoPick::Failed)
+}
+
+/// What the model makes of `question` after reading `system`: JSON of the form `schema`. The
+/// server holds the model to it, but whoever uses the choice must not rely on that.
+pub fn choose(
+    socket: &Path,
+    system: &str,
+    question: &str,
+    schema: &Value,
+    patience: Duration,
+) -> Result<Value, NoPick> {
     if question.chars().count() > QUESTION_MAX {
         let why = format!("a question can have {QUESTION_MAX} characters at most");
         return Err(NoPick::Failed(why));
     }
-    let body = request(question).to_string();
+    let body = json!({
+        "messages": [
+            { "role": "system", "content": system },
+            { "role": "user", "content": question },
+        ],
+        "temperature": 0,
+        "max_tokens": 200,
+        "chat_template_kwargs": { "enable_thinking": false },
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": { "name": "pick", "schema": schema },
+        },
+    })
+    .to_string();
     let end = Instant::now() + patience;
     loop {
         let left = end.saturating_duration_since(Instant::now());
         // While the server starts, the connection is closed without a word, and while it
         // loads the model, it says 503.
         match post(socket, &body, left.max(Duration::from_millis(1)))? {
-            Some((200, reply)) => return topics(&reply).map_err(NoPick::Failed),
+            Some((200, reply)) => return content(&reply).ok_or_else(not_understood),
             Some((status, _)) if status != 503 => {
                 return Err(NoPick::Failed(format!(
                     "the model server answered {status}"
@@ -54,32 +96,16 @@ pub fn pick(socket: &Path, question: &str, patience: Duration) -> Result<Vec<Top
     }
 }
 
-fn request(question: &str) -> Value {
-    let topics = Topic::ALL.map(|t| format!("\n{}: {}", t.name(), t.hint()));
-    let system = format!(
-        "Pick which lookups on the user's computer show what the question is about: the best one \
-         first, at most {MOST}, only ones that really help. An empty list if none fits. You only \
-         pick; you do not answer.\n{}",
-        topics.concat()
-    );
-    json!({
-        "messages": [
-            { "role": "system", "content": system },
-            { "role": "user", "content": question },
-        ],
-        "temperature": 0,
-        "max_tokens": 200,
-        "chat_template_kwargs": { "enable_thinking": false },
-        "response_format": { "type": "json_schema", "json_schema": { "name": "pick", "schema": {
-            "type": "object",
-            "properties": { "lookups": {
-                "type": "array",
-                "maxItems": MOST,
-                "items": { "type": "string", "enum": Topic::ALL.map(Topic::name) },
-            } },
-            "required": ["lookups"],
-        } } },
-    })
+const NOT_UNDERSTOOD: &str = "the model's choice is not understood";
+
+pub fn not_understood() -> NoPick {
+    NoPick::Failed(NOT_UNDERSTOOD.into())
+}
+
+/// The model's own words in the server's reply, which are JSON too.
+fn content(reply: &[u8]) -> Option<Value> {
+    let reply: Value = serde_json::from_slice(reply).ok()?;
+    serde_json::from_str(reply["choices"][0]["message"]["content"].as_str()?).ok()
 }
 
 /// One HTTP request: the status and the body. `None` when the server closed the connection
@@ -124,14 +150,9 @@ fn post(socket: &Path, body: &str, timeout: Duration) -> Result<Option<(u16, Vec
     Ok(Some((status, reply.split_off(split + 4))))
 }
 
-/// The topics a reply names. The server holds the model to the list; this does not rely on it.
-fn topics(reply: &[u8]) -> Result<Vec<Topic>, String> {
-    let bad = || "the model's choice is not understood".to_string();
-    let reply: Value = serde_json::from_slice(reply).map_err(|_| bad())?;
-    let content = reply["choices"][0]["message"]["content"]
-        .as_str()
-        .ok_or_else(bad)?;
-    let choice: Value = serde_json::from_str(content).map_err(|_| bad())?;
+/// The topics a choice names.
+fn topics(choice: &Value) -> Result<Vec<Topic>, String> {
+    let bad = || NOT_UNDERSTOOD.to_string();
     let mut topics = Vec::new();
     for name in choice["lookups"].as_array().ok_or_else(bad)? {
         let topic = name.as_str().and_then(Topic::from_name).ok_or_else(bad)?;

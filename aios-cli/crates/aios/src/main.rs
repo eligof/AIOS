@@ -2,6 +2,7 @@
 //!
 //! Exit codes: 0 success, 1 operational error (including usage errors), 2 invalid manifest.
 
+mod choose;
 mod cli;
 mod commands;
 mod context;

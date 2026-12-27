@@ -39,6 +39,7 @@ pub fn look(m: &Machine, topic: Topic, question: &[String]) -> Report {
     let more = match topic {
         Topic::Storage => "looks at every home, the logs and /persist",
         Topic::Listening | Topic::Connections => "names the programs of other users too",
+        Topic::Activity => "checks the names of other users' programs too",
         _ => "",
     };
     if m.uid != 0 && !more.is_empty() {
@@ -124,6 +125,31 @@ fn journal(m: &Machine, args: &[&str]) -> Found {
     found
 }
 
+/// The entries that match `args` and one of `fields`: those only the system can have written,
+/// and the others. A sender chooses its name, facility and priority itself, but not the fields
+/// that start with `_`. So a flood of made-up entries cannot push out the system's own, and what
+/// a program of a user says (a screen lock reports a wrong password that way) is still shown.
+fn journal_by_writer(m: &Machine, args: &[&str], fields: &[&str]) -> (Found, Found) {
+    let mut only_system = args.to_vec();
+    for (i, writer) in ["_UID=0", "_SYSTEMD_SLICE=system.slice", "_TRANSPORT=kernel"]
+        .iter()
+        .enumerate()
+    {
+        if i > 0 {
+            only_system.push("+");
+        }
+        only_system.extend(fields);
+        only_system.push(writer);
+    }
+    let system = journal(m, &only_system);
+    let mut others = journal(m, &[args, fields].concat());
+    others.lines.retain(|l| !system.lines.contains(l));
+    (system, others)
+}
+
+/// Said where [`journal_by_writer`]'s second part is shown.
+const OTHERS: &str = "Any program can write what `other programs` say, true or not.";
+
 fn storage(m: &Machine) -> Answer {
     let mut space = run(
         m,
@@ -154,27 +180,65 @@ fn storage(m: &Machine) -> Answer {
         new
     });
     let home = m.home.display().to_string();
-    let places = match m.uid {
-        0 => vec!["/home", "/persist", "/var/log"],
-        _ => vec![home.as_str()],
+    let mut big = Found::default();
+    let homes = match m.uid {
+        0 => homes(m.root).unwrap_or_else(|e| {
+            big.problem = Some(e);
+            vec![]
+        }),
+        _ => vec![home.clone()],
     };
-    let mut du = vec![
-        "du",
-        "--all",
-        "--one-file-system",
-        "--block-size=1K",
-        "--null",
-        "--threshold=100M",
-        "--",
-    ];
-    du.extend(&places);
-    let mut big = run(m, &du);
-    big.lines = biggest(&big.lines.join("\n"), &places);
+    let others: &[&str] = if m.uid == 0 {
+        &["/persist", "/var/log"]
+    } else {
+        &[]
+    };
+    // One at a time, so a home that takes too long costs only itself.
+    let mut rows = String::new();
+    for place in homes
+        .iter()
+        .map(String::as_str)
+        .chain(others.iter().copied())
+    {
+        let du = [
+            "du",
+            "--all",
+            "--one-file-system",
+            "--block-size=1K",
+            "--null",
+            "--threshold=100M",
+            "--",
+            place,
+        ];
+        let found = run(m, &du);
+        rows += &found.lines.join("\n");
+        rows.push('\0');
+        let problem = found.problem.map(|p| format!("{place}: {p}"));
+        big.problem = big.problem.or(problem);
+    }
+    // Your own home is no news; whose home is big is.
+    let known = if m.uid == 0 { others } else { &[home.as_str()] };
+    big.lines = biggest(&rows, known);
     let sections = vec![
         section("Space", 12, space),
         section("Biggest folders and files, from 100 MiB", 20, big),
     ];
     (sections, vec![])
+}
+
+/// The directories in `/home`.
+fn homes(root: &Path) -> Result<Vec<String>, String> {
+    let all = root.join("home");
+    let fail = |e: std::io::Error| format!("{}: {e}", all.display());
+    let mut homes = Vec::new();
+    for entry in std::fs::read_dir(&all).map_err(fail)? {
+        let entry = entry.map_err(fail)?;
+        if entry.file_type().map_err(fail)?.is_dir() {
+            homes.push(entry.path().to_string_lossy().into_owned());
+        }
+    }
+    homes.sort();
+    Ok(homes)
 }
 
 /// `du`'s `SIZE\tPATH\0` rows, biggest first, without `places` themselves and without a folder
@@ -221,8 +285,11 @@ fn activity(m: &Machine) -> Answer {
         ),
         section("Temperature", 10, hardware::temperature(m.root)),
     ];
-    let note = "Memory that processes of a program share is counted for each of them.";
-    (sections, notes(&[note]))
+    let lines = [
+        "Memory that processes of a program share is counted for each of them.",
+        "A program chooses its name itself. `its own word`: the file it runs could not be checked.",
+    ];
+    (sections, notes(&lines))
 }
 
 /// Services people ask about.
@@ -321,12 +388,10 @@ fn service(m: &Machine) -> Answer {
 fn log(m: &Machine) -> Answer {
     let disk = "i/o error|medium error|nvme.*(error|timeout|reset)|ata[0-9.]+: .*(error|failed)\
                 |btrfs.*(error|corrupt)";
+    let (system, others) = journal_by_writer(m, &["--boot", "--priority=err", "--lines=30"], &[]);
     let sections = vec![
-        section(
-            "Errors since the start, the last 30",
-            30,
-            journal(m, &["--boot", "--priority=err", "--lines=30"]),
-        ),
+        section("Errors since the start, the system's last 30", 30, system),
+        section("Errors since the start, other programs", 30, others),
         section(
             "Disk errors since the start, the last 20",
             20,
@@ -340,7 +405,7 @@ fn log(m: &Machine) -> Answer {
     ];
     let note = "Many errors here are harmless. After a crash the log before this start ends \
                 without a shutdown.";
-    (sections, notes(&[note]))
+    (sections, notes(&[note, OTHERS]))
 }
 
 fn security(m: &Machine) -> Answer {
@@ -367,15 +432,17 @@ fn logins(m: &Machine) -> Answer {
     // Both facilities of login programs; a filter on program names would miss some.
     let of = |pattern: &str| {
         let pattern = format!("--grep={pattern}");
-        let args = [
-            "--since=-7d",
-            "--lines=30",
-            &pattern,
-            "SYSLOG_FACILITY=4",
-            "SYSLOG_FACILITY=10",
-        ];
-        journal(m, &args)
+        journal_by_writer(
+            m,
+            &["--since=-7d", "--lines=30", &pattern],
+            &["SYSLOG_FACILITY=4", "SYSLOG_FACILITY=10"],
+        )
     };
+    let (refused, others_refused) = of(
+        "failed password|authentication failure|invalid user|failed login\
+         |password check failed|access denied|maximum authentication attempts",
+    );
+    let (logins, others_logins) = of("new session|accepted (password|publickey|keyboard)");
     let sections = vec![
         section(
             "Logged in now",
@@ -386,21 +453,29 @@ fn logins(m: &Machine) -> Answer {
             ),
         ),
         section(
-            "Refused in the last 7 days, the last 30",
+            "Refused in the last 7 days, the system's last 30",
             30,
-            of(
-                "failed password|authentication failure|invalid user|failed login\
-                |password check failed|access denied|maximum authentication attempts",
-            ),
+            refused,
         ),
         section(
-            "Logins of the last 7 days, the last 30",
+            "Refused in the last 7 days, say other programs",
             30,
-            of("new session|accepted (password|publickey|keyboard)"),
+            others_refused,
+        ),
+        section(
+            "Logins of the last 7 days, the system's last 30",
+            30,
+            logins,
+        ),
+        section(
+            "Logins of the last 7 days, say other programs",
+            30,
+            others_logins,
         ),
     ];
-    let note = "A refused password is often your own typing mistake: look at the time.";
-    (sections, notes(&[note]))
+    let note = "A refused password is often your own typing mistake: look at the time. \
+                A screen lock is one of the other programs.";
+    (sections, notes(&[note, OTHERS]))
 }
 
 /// Said of every list of sockets.
@@ -675,6 +750,77 @@ mod tests {
                 .problem
                 .is_some());
         }
+    }
+
+    #[test]
+    fn made_up_entries_neither_hide_nor_pass_for_the_systems() {
+        let mut fake = FakeRunner::new();
+        let t = [
+            "timeout",
+            "20",
+            "journalctl",
+            "--no-pager",
+            "--output=short-iso",
+        ];
+        let system = [
+            &t[..],
+            &["--boot", "--priority=err", "--lines=30", "_UID=0"],
+        ]
+        .concat();
+        let all = [&t[..], &["--boot", "--priority=err", "--lines=30"]].concat();
+        fake.respond(&all, Output::ok("1 kernel: real\n2 kernel: made up\n"));
+        fake.respond(&system, Output::ok("0 sshd: old\n1 kernel: real\n"));
+        let report = ask(&fake, Topic::Log, "");
+        let shown = |heading| found(&report, heading).lines.clone();
+        assert_eq!(
+            shown("Errors since the start, the system"),
+            ["0 sshd: old", "1 kernel: real"]
+        );
+        assert_eq!(
+            shown("Errors since the start, other"),
+            ["2 kernel: made up"]
+        );
+        // `+` starts anew, so each part repeats the facilities.
+        let calls = {
+            ask(&fake, Topic::Logins, "");
+            fake.calls()
+        };
+        let both = "SYSLOG_FACILITY=4 SYSLOG_FACILITY=10";
+        let wanted = format!(
+            "{both} _UID=0 + {both} _SYSTEMD_SLICE=system.slice + {both} _TRANSPORT=kernel"
+        );
+        assert_eq!(calls.iter().filter(|c| c.ends_with(&wanted)).count(), 2);
+    }
+
+    #[test]
+    fn a_home_that_takes_too_long_costs_only_itself() {
+        let root = TempDir::new().unwrap();
+        let home = |user: &str| root.path().join("home").join(user).display().to_string();
+        for user in ["a", "b"] {
+            std::fs::create_dir_all(home(user)).unwrap();
+        }
+        let (a, b) = (home("a"), home("b"));
+        let du = |place| {
+            let mut argv = vec!["timeout", "20", "du", "--all", "--one-file-system"];
+            argv.extend(["--block-size=1K", "--null", "--threshold=100M", "--", place]);
+            argv
+        };
+        let mut fake = FakeRunner::new();
+        fake.respond(&du(&a), Output::failed(124, ""));
+        let big = format!("204800\t{}\0", home("b"));
+        fake.respond(&du(&b), Output::ok(big));
+        let m = Machine {
+            runner: &fake,
+            root: root.path(),
+            home: "/root".into(),
+            uid: 0,
+            pause: Duration::ZERO,
+        };
+        let report = look(&m, Topic::Storage, &[]);
+        let big = found(&report, "Biggest");
+        assert_eq!(big.lines, [format!("  200 MiB  {}", home("b"))]);
+        let problem = big.problem.clone().unwrap();
+        assert_eq!(problem, format!("{}: du took longer than 20 s", home("a")));
     }
 
     #[test]

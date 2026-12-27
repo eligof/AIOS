@@ -834,8 +834,9 @@ def test_217_a_repair_needs_the_password_and_does_what_the_prompt_said(g: Gauntl
     """`aios fix` (spec 2026-12-27 §7): nothing without the right password; with it, what the
     prompt said; every step in a log that shows a change; no alert of severity medium or above."""
     shell = g.shell
-    # A service that fails, before the row's cursor: at a daemon-reload systemd probes the
-    # daemon's pid with signal 0, which the self-guard refuses and reports.
+    row = g.begin("217")
+    # A service that fails. The daemon-reloads must raise nothing either: at each, systemd
+    # asks with signal 0 whether the daemon is there.
     unit = "systemd-timesyncd"
     dropin = f"/run/systemd/system/{unit}.service.d"
     broken = "[Service]\\nExecStartPre=/usr/bin/false\\nRestart=no\\n"
@@ -844,8 +845,6 @@ def test_217_a_repair_needs_the_password_and_does_what_the_prompt_said(g: Gauntl
         shell.check(f"systemctl daemon-reload; ! systemctl restart {unit}")
     finally:
         shell.check(f"rm -rf {dropin} && systemctl daemon-reload")
-    time.sleep(3)
-    row = g.begin("217")
 
     def nm() -> str:
         return shell.check("systemctl show -P MainPID NetworkManager")

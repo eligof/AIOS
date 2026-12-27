@@ -1042,6 +1042,11 @@ unsafe fn try_signal(ctx: &LsmContext) -> Result<i32, i32> {
         }
         return Ok(0);
     }
+    // Signal 0 delivers nothing: it asks whether the process is there, as systemd does at
+    // every daemon-reload. A critical alert for that would teach people to ignore them.
+    if sig == 0 {
+        return Ok(0);
+    }
     let target_tgid = shim::task_tgid(target as *const c_void).unwrap_or(0);
     // PID 1 too, unless it is systemd-shutdown (S5 §1.2): the manager
     // signals for `systemctl kill`; the unit's slice keeps it from stopping

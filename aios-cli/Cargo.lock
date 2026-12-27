@@ -17,6 +17,7 @@ version = "0.1.0"
 dependencies = [
  "aios-ask",
  "aios-exec",
+ "aios-fix",
  "aios-gen",
  "aios-manifest",
  "aios-plan",
@@ -53,6 +54,17 @@ dependencies = [
  "sha2",
  "tempfile",
  "walkdir",
+]
+
+[[package]]
+name = "aios-fix"
+version = "0.1.0"
+dependencies = [
+ "aios-exec",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

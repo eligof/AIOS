@@ -59,6 +59,9 @@ pub struct Context {
     ask_root: PathBuf,
     /// The local model's socket.
     pub model_socket: PathBuf,
+    /// Where the guard of `aios fix` listens, and its log.
+    pub guard_socket: PathBuf,
+    pub guard_log: PathBuf,
 }
 
 impl Context {
@@ -76,6 +79,8 @@ impl Context {
             ),
             ask_root: hook_path("AIOS_ASK_ROOT", "/"),
             model_socket: hook_path("AIOS_MODEL_SOCKET", "/run/aios-model.sock"),
+            guard_socket: hook_path("AIOS_GUARD_SOCKET", aios_fix::SOCKET),
+            guard_log: hook_path("AIOS_GUARD_LOG", aios_fix::LOG),
         })
     }
 
@@ -111,7 +116,7 @@ impl Context {
         }
     }
 
-    /// Every command but a question mounts, writes secrets or changes boot state, so all need root.
+    /// Every command but a question and a request to the guard mounts, writes secrets or changes boot state, so all need root.
     pub fn require_root(&self) -> Result<(), Failure> {
         if self.fake || rustix::process::geteuid().is_root() {
             Ok(())

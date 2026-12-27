@@ -84,7 +84,8 @@ on       = "open"
 severity = "high"
 action   = "alert"
 match    = { device = "input" }
-except   = { exe = ["/usr/lib/systemd/systemd-logind"] }
+# systemd-udevd, a link to udevadm, sets up every keyboard that is plugged in.
+except   = { exe = ["/usr/lib/systemd/systemd-logind", "/usr/bin/udevadm"] }
 
 [[rule]]
 id       = "uinput-open"

@@ -48,7 +48,7 @@ build() {
   export CFLAGS="${CFLAGS//-march=native/-march=x86-64}"
   export CXXFLAGS="${CXXFLAGS//-march=native/-march=x86-64}"
   export CARGO_TARGET_DIR="$srcdir/target"
-  cargo build --release --frozen -p aios
+  cargo build --release --frozen -p aios -p aios-fix
 }
 
 package() {
@@ -60,6 +60,13 @@ package() {
   for unit in aios-model.socket aios-model.service aios-model-server.service; do
     install -Dm644 "$_root/packaging/aios-cli/$unit" "$pkgdir/usr/lib/systemd/system/$unit"
   done
+  # Repairs that need a yes: the guard of `aios fix` (spec 2026-12-27).
+  install -Dm755 "$srcdir/target/release/aios-guard" "$pkgdir/usr/lib/aios/aios-guard"
+  for unit in aios-guard.socket aios-guard@.service; do
+    install -Dm644 "$_root/packaging/aios-cli/$unit" "$pkgdir/usr/lib/systemd/system/$unit"
+  done
+  install -Dm644 "$_root/packaging/aios-cli/org.aios.fix.policy" \
+    "$pkgdir/usr/share/polkit-1/actions/org.aios.fix.policy"
   # A user with a managed home path left unbound can't log in (code scanning alert #95):
   # system-login's pam_access reads the list aios home bind writes in /run.
   install -Dm644 "$_root/packaging/aios-cli/aios-home-access.tmpfiles" \

@@ -4,6 +4,8 @@ use crate::failure::Failure;
 use crate::passphrase;
 use aios_ask::{NoPick, Topic};
 use aios_exec::{apply, keystore, ops, run_ok, ApplyCtx, Cmd, Mode};
+use aios_fix::client::{NoGuard, Prompt};
+use aios_fix::{Repair, Reply, Request};
 use aios_gen::GenId;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -18,6 +20,9 @@ pub fn run(command: Command) -> Result<(), Failure> {
     {
         return ask(&cx, question);
     }
+    if let Command::Fix { repair, log: false } = &command {
+        return fix(&cx, repair);
+    }
     cx.require_root()?;
     if command.needs_private_mounts() {
         cx.private_mounts()?;
@@ -25,6 +30,8 @@ pub fn run(command: Command) -> Result<(), Failure> {
     match command {
         // A question was answered above: it needs no root.
         Command::Ask { .. } => get_model(&cx),
+        // A repair was asked for above: the guard is root, not this.
+        Command::Fix { .. } => fix_log(&cx),
         Command::Plan => plan(&cx),
         Command::Apply { yes, upgrade } => apply_cmd(&cx, yes, upgrade),
         Command::Status => status(&cx),
@@ -133,6 +140,105 @@ fn pick(cx: &Context, question: &str, first: Option<Topic>) -> Result<Vec<Topic>
             "only root and administrators (wheel) may ask the local model",
         )),
         Err(NoPick::Failed(why)) => Err(failed(&why)),
+    }
+}
+
+/// `aios fix` (spec 2026-12-27): ask the guard for a repair, or for what is possible now.
+fn fix(cx: &Context, words: &[String]) -> Result<(), Failure> {
+    let request = match (words, Repair::from_words(words)) {
+        ([], _) => Request::List,
+        (_, Some(repair)) => Request::Do(repair),
+        _ => {
+            return Err(Failure::op(
+                "aios: no such repair; `aios fix` lists what is possible now",
+            ))
+        }
+    };
+    // Root is not asked, and without a terminal only a desktop can ask.
+    let here = io::stdin().is_terminal() && !rustix::process::geteuid().is_root();
+    let prompt = (here && request != Request::List).then(Prompt::start);
+    let reply = aios_fix::client::ask(&cx.guard_socket, request);
+    drop(prompt);
+    let clean = |text: &str| aios_exec::escape_unprintable(text);
+    match reply {
+        Ok(Reply::Possible { offers, problems }) => {
+            print_offers(&offers, &problems);
+            Ok(())
+        }
+        Ok(Reply::Done(what)) => {
+            println!("{}", clean(&what));
+            Ok(())
+        }
+        Ok(Reply::Refused(why)) => Err(Failure::op(format!(
+            "aios: nothing was done: {}",
+            clean(&why)
+        ))),
+        Ok(Reply::Failed(why)) => Err(Failure::op(format!("aios: it failed: {}", clean(&why)))),
+        Err(NoGuard::Off) => Err(Failure::op(
+            "aios: repairs are not turned on. To turn them on:\n  \
+             1. add \"aios-guard.socket\" to `enable` in the [services] of \
+             /persist/aios/config/manifest.toml\n  \
+             2. run0 aios apply, then restart",
+        )),
+        Err(NoGuard::Refused) => Err(Failure::op(
+            "aios: only root and administrators (wheel) may ask for a repair",
+        )),
+        Err(NoGuard::Failed(why)) => Err(Failure::op(format!("aios: {}", clean(&why)))),
+    }
+}
+
+fn print_offers(offers: &[aios_fix::Offer], problems: &[String]) {
+    let clean = |text: &str| aios_exec::escape_unprintable(text);
+    println!(
+        "Possible now:{}",
+        if offers.is_empty() { " nothing" } else { "" }
+    );
+    for offer in offers {
+        println!("  aios fix {}", offer.repair.words());
+        println!("      {}", clean(&offer.what));
+        if let Some(warning) = &offer.warning {
+            println!("      Careful: {}", clean(warning));
+        }
+    }
+    for problem in problems {
+        println!("Could not check: {}", clean(problem));
+    }
+    println!(
+        "\nEach asks for an administrator's password. `run0 aios fix --log` shows what was done."
+    );
+}
+
+/// `aios fix --log` (spec 2026-12-27 §5).
+fn fix_log(cx: &Context) -> Result<(), Failure> {
+    let path = &cx.guard_log;
+    let text = match std::fs::read(path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            println!("no repair was asked for yet");
+            return Ok(());
+        }
+        Err(e) => return Err(Failure::op(format!("aios: {}: {e}", path.display()))),
+    };
+    let (entries, problems) = aios_fix::log::check(&text);
+    for e in &entries {
+        let event = format!("{:?}", e.event).to_lowercase();
+        let line = format!("{}  {event:<8}  user {}  {}", e.at, e.uid, e.what);
+        let detail = if e.detail.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", e.detail)
+        };
+        println!("{}", aios_exec::escape_unprintable(&(line + &detail)));
+    }
+    if problems.is_empty() {
+        println!("{} entries, none changed", entries.len());
+        Ok(())
+    } else {
+        Err(Failure::op(format!(
+            "aios: the log was changed or damaged; the journal has a copy (`journalctl \
+             _UID=0 -t aios-guard`):\n  {}",
+            problems.join("\n  ")
+        )))
     }
 }
 

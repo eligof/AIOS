@@ -1,0 +1,20 @@
+# Repairs that need an administrator's yes, for `aios fix` (spec 2026-12-27 §6). Who may ask
+# is decided here, who may approve by polkit (org.aios.fix.policy).
+
+[Unit]
+Description=AIOS: requests for repairs
+
+[Socket]
+ListenStream=/run/aios-guard.sock
+SocketMode=0660
+SocketGroup=wheel
+# One process for each request.
+Accept=yes
+MaxConnections=8
+# Slows down a flood of requests; the default limit would turn the socket off instead.
+PollLimitIntervalSec=10s
+PollLimitBurst=20
+TriggerLimitIntervalSec=0
+
+[Install]
+WantedBy=sockets.target

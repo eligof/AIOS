@@ -122,7 +122,8 @@ attach-mode ptrace of PID 1 is refused. Kill switches (`/proc/sysrq-trigger`,
 `hard_offline_page`, `soft_offline_page`) and the kill routes past task_kill
 (`F_SETOWN`/`F_SETSIG`, `RLIMIT_CPU`, a perf event with `sigtrap`,
 `oom_score_adj`/`oom_adj`) are refused. Read-mode ptrace checks of the daemon (procfs,
-journald, `ps`) pass unreported; attach mode is refused.
+journald, `ps`) pass unreported; attach mode is refused. Signal 0, which only asks
+whether the process is there, passes unreported too: systemd sends it at every daemon-reload.
 
 ### 1.3 `bpf_loaders`
 

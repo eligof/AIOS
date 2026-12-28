@@ -58,6 +58,12 @@ for a in json.load(sys.stdin):
     if a["id"] == sys.argv[1]:
         print(a["severity"], a["outcome"])' "$1"
 }
+# escaped ID: a `freeze-escaped` tells of this very quarantine.
+escaped() {
+    asked | python3 -c 'import json, sys
+sys.exit(not any(a["rule"] == "freeze-escaped" and a["event"]["quarantine"] == sys.argv[1]
+                 for a in json.load(sys.stdin)))' "$1"
+}
 late=0
 # lost: chain, but the ring overflows before the daemon goes on, and the chain
 # is far past the gap.
@@ -112,7 +118,13 @@ held() {
                 fail "$1: said \"$said\", and the chain runs on: $now forks" $D/err
             }
         done
-        asked | grep -q '"freeze-escaped"' ||
+        i=0
+        until escaped "$qid"; do
+            i=$((i + 1))
+            [ "$i" -le 20 ] || break
+            sleep 0.5
+        done
+        [ "$i" -le 20 ] ||
             [ "$said" = "critical failed" ] ||
             fail "$1: said \"$said\", the chain ran on for a while, and no alert says so" $D/err
         late=$((late + 1))

@@ -75,6 +75,8 @@ pub struct Daemon {
     /// The quarantines looked after for a while: does all of the tree stand
     /// still?
     fresh: Vec<Fresh>,
+    /// The last number given to a tree ([`Table::mark`]).
+    last_tree: u64,
     /// The stamp of the last record handled: how far the table is.
     handled_ns: u64,
     /// The last COMMITS drop count seen (S5 §3.2).
@@ -257,6 +259,7 @@ impl Daemon {
             last_drops: 0,
             dropped_ns: None,
             fresh: Vec::new(),
+            last_tree: 0,
             handled_ns: 0,
             last_commit_drops: 0,
             recent: std::collections::VecDeque::new(),
@@ -692,105 +695,125 @@ impl Daemon {
     /// deadline when it holds a service's process, and record it.
     fn add_quarantine(&mut self, mut q: action::Quarantine, k: &dyn Kernel) {
         q.frozen_at_ns = k.boottime_ns();
-        if !q.killed && q.holds_a_service() {
-            q.deadline_ns = Some(
-                q.frozen_at_ns
-                    .saturating_add(self.service_freeze_timeout_ns()),
-            );
-        }
+        let at = q.frozen_at_ns;
+        self.give_deadline(&mut q, at);
         self.record_quarantine(&q);
         let now = k.monotonic_ns();
+        self.last_tree += 1;
+        self.table.mark(q.root_pid, self.last_tree);
         self.fresh.push(Fresh {
             id: q.alert_id.clone(),
-            root: self.table.get_any(q.root_pid).map(|p| p.serial),
+            tree: self.last_tree,
             frozen_ns: now,
+            tried_ns: now,
             next_ns: now,
+            tries: 0,
+            open: q.leaky,
             told: q.leaky,
             on: q.on.take(),
         });
         self.quarantines.insert(q);
     }
 
+    /// Whether there is a quarantine to look after.
+    pub fn has_fresh_quarantines(&self) -> bool {
+        !self.fresh.is_empty()
+    }
+
     /// Look whether something of a tree frozen or killed in the last
     /// [`LOOK_AFTER_NS`] runs on, and take it. A quarantine that does not hold
-    /// must not be called one: each such find is an alert, critical when it
-    /// cannot be taken either. `ahead` gives the forks still queued.
+    /// must not be called one: such a find is an alert, critical after
+    /// [`TELL_AFTER`] tries in vain, high once a later look, too, finds that
+    /// nothing runs any more. For the thread that reads the rings: `ahead`
+    /// gives the forks still queued, and `quiet` says that nothing else is.
+    ///
+    /// At most one try a call. It may hold a user's programs, and keep
+    /// everything else waiting, for seconds; they run thrice as long after it.
     pub fn look_after_quarantines(
         &mut self,
         k: &mut dyn Kernel,
         ahead: &mut dyn FnMut() -> Vec<action::Fork>,
+        quiet: bool,
     ) {
         if self.fresh.is_empty() {
             return;
         }
         let now = k.monotonic_ns();
         let to_boot = k.boottime_ns().saturating_sub(now);
-        let born_by_ns = self.handled_ns.saturating_add(to_boot);
+        let mut tried = false;
         for mut f in std::mem::take(&mut self.fresh) {
-            if now < f.next_ns {
+            // Once the table is past the last try, it knows what that missed.
+            let due = now >= f.next_ns && (quiet || self.handled_ns > f.tried_ns);
+            if tried || !due {
                 self.fresh.push(f);
                 continue;
             }
-            f.next_ns = now.saturating_add(LOOK_AGAIN_NS);
-            let Some((root, leaky)) = self.quarantines.get(&f.id).map(|q| (q.root_pid, q.leaky))
-            else {
+            let (Some(q), Some(on)) = (self.quarantines.get(&f.id), f.on) else {
                 continue; // Released.
             };
-            let same = self
-                .table
-                .get_any(root)
-                .is_some_and(|p| Some(p.serial) == f.root);
-            // Nothing of the tree is left.
-            if !(same || leaky) || now.saturating_sub(f.frozen_ns) > LOOK_AFTER_NS {
+            let src = &*self.procs;
+            let loose = action::at_large(k, &self.table, src, q, f.tree, on, f.frozen_ns);
+            let over = now.saturating_sub(f.frozen_ns) > LOOK_AFTER_NS;
+            if loose.is_empty() && !q.leaky {
+                if f.open {
+                    self.raise_escape(&q.clone(), &loose, None, k.wall_ms());
+                    f.open = false;
+                    f.told = false;
+                    f.tries = 0;
+                }
+                if !over {
+                    f.next_ns = now.saturating_add(LOOK_AGAIN_NS);
+                    self.fresh.push(f);
+                }
+                continue;
+            }
+            if over {
+                if !f.told {
+                    self.raise_escape(&q.clone(), &loose, Some(LEAKY), k.wall_ms());
+                }
                 continue;
             }
             let Some(mut q) = self.quarantines.take(&f.id) else {
                 continue;
             };
-            let src = &*self.procs;
-            let loose = if same {
-                action::at_large(k, &self.table, src, &q, born_by_ns)
-            } else {
-                Vec::new()
+            tried = true;
+            let on = action::Trigger {
+                born_by_ns: self.handled_ns.saturating_add(to_boot),
+                drops: self.drops_by(on.event_ns.saturating_sub(on.to_boot)),
+                ..on
             };
-            if !loose.is_empty() || q.leaky {
-                let event_ns = f.on.map_or(born_by_ns, |on| on.event_ns);
-                let on = action::Trigger {
-                    // Its number may be another's by now.
-                    pid: if same { q.root_pid } else { 0 },
-                    born_by_ns,
-                    cgroup_id: f.on.map_or(0, |on| on.cgroup_id),
-                    drops: self.drops_by(event_ns.saturating_sub(to_boot)),
-                    event_ns,
-                };
-                let mut ahead_boot = || on_boottime(ahead(), to_boot);
-                let taken = action::retake(
-                    k,
-                    &self.table,
-                    src,
-                    &mut q,
-                    loose.clone(),
-                    on,
-                    &mut ahead_boot,
-                );
-                let failed = match taken {
-                    Err(e) => Some(e.to_string()),
-                    Ok(()) if q.leaky => Some(LEAKY.to_string()),
-                    Ok(()) => None,
-                };
-                self.record_quarantine(&q);
-                // One that cannot be taken is told of once, and tried again.
-                if failed.is_none() || !f.told {
-                    self.raise_escape(&q, &loose, failed.as_deref(), k.wall_ms());
-                }
-                f.told |= failed.is_some();
-                // From when it is done: a try may hold the user's programs for
-                // seconds, and they are to run in between.
-                let pause = LOOK_AGAIN_NS * if failed.is_some() { 10 } else { 1 };
-                f.next_ns = k.monotonic_ns().saturating_add(pause);
+            let mut ahead_boot = || on_boottime(ahead(), to_boot);
+            let taken = action::retake(
+                k,
+                &self.table,
+                src,
+                &mut q,
+                loose.clone(),
+                on,
+                &mut ahead_boot,
+            );
+            f.open = true;
+            f.tries += 1;
+            if !f.told && (taken.is_err() || f.tries >= TELL_AFTER) {
+                let why = taken.map_or_else(|e| e.to_string(), |()| LEAKY.to_string());
+                self.raise_escape(&q, &loose, Some(&why), k.wall_ms());
+                f.told = true;
             }
+            f.tried_ns = k.monotonic_ns();
+            let pause = LOOK_AGAIN_NS << f.tries.min(4);
+            let took = f.tried_ns.saturating_sub(now);
+            f.next_ns = f.tried_ns.saturating_add(pause.max(took.saturating_mul(3)));
+            self.give_deadline(&mut q, k.boottime_ns());
+            self.record_quarantine(&q);
             self.quarantines.insert(q);
             self.fresh.push(f);
+        }
+    }
+
+    /// A deadline for `q` if it holds a service's process and has none.
+    fn give_deadline(&self, q: &mut action::Quarantine, now_ns: u64) {
+        if !q.killed && q.deadline_ns.is_none() && q.holds_a_service() {
+            q.deadline_ns = Some(now_ns.saturating_add(self.service_freeze_timeout_ns()));
         }
     }
 
@@ -804,12 +827,13 @@ impl Daemon {
     fn raise_escape(
         &mut self,
         q: &action::Quarantine,
-        loose: &[u32],
+        loose: &[(u32, u64)],
         failed: Option<&str>,
         wall_ms: u64,
     ) {
         let (severity, outcome, how) = match failed {
-            None => ("high", "frozen", "it was frozen now".to_string()),
+            None if q.pids.is_empty() => ("high", "frozen", "nothing of it runs now".to_string()),
+            None => ("high", "frozen", "it is held now".to_string()),
             Some(e) => (
                 "critical",
                 "failed",
@@ -820,14 +844,19 @@ impl Daemon {
         a.ts = format_ts(wall_ms);
         a.action = "freeze".to_string();
         a.message = format!(
-            "part of what quarantine {} should hold ran on outside it: {how}",
-            q.alert_id
+            "part of what quarantine {} should hold ran on outside it: {how}{}",
+            q.alert_id,
+            match unsure(q) {
+                None => String::new(),
+                Some(text) => format!(". {text}"),
+            }
         );
         a.event = serde_json::json!({
             "on": "quarantine",
             "quarantine": q.alert_id,
             "cgroup": q.cgroup,
-            "pids": loose.iter().take(64).collect::<Vec<_>>(),
+            "pids": loose.iter().take(64).map(|(pid, _)| *pid).collect::<Vec<u32>>(),
+            "unsure": q.unsure,
         });
         self.raise(a);
     }
@@ -1474,7 +1503,8 @@ impl Daemon {
             if now > self.last_drops {
                 let lost = now - self.last_drops;
                 self.last_drops = now;
-                self.dropped_ns = Some(now_ns);
+                // After the look at the count, which one more may have got into.
+                self.dropped_ns = Some(k.monotonic_ns());
                 self.context.lost(now_ns);
                 self.raise_overflow("events", "events", lost, now, k.wall_ms());
             }
@@ -1863,10 +1893,7 @@ impl Daemon {
             }
         };
         self.handled_ns = self.handled_ns.max(ts_ns);
-        // Once the table is past the freeze, it knows of whatever that missed.
-        if self.fresh.iter().any(|f| self.handled_ns > f.frozen_ns) {
-            self.look_after_quarantines(k, ahead);
-        }
+        self.look_after_quarantines(k, ahead, false);
     }
 
     /// Take `r`'s process tree, under the brake, naming the quarantine after
@@ -1905,6 +1932,8 @@ impl Daemon {
             cgroup_id: r.cgroup_id,
             drops: self.drops_by(r.ts_ns),
             event_ns: r.ts_ns.saturating_add(to_boot),
+            to_boot,
+            uid: Some(r.uid),
         };
         let mut ahead_boot = || on_boottime(ahead(), to_boot);
         match action::freeze_with(k, &self.table, src, id, on, kill, &mut ahead_boot) {
@@ -1916,14 +1945,22 @@ impl Daemon {
                 } else {
                     Outcome::Frozen
                 };
-                let message = match q.unsure {
-                    0 => String::new(),
-                    n => format!(
-                        "{n} of the frozen processes started meanwhile, and no record says by \
-                         whom: they may have nothing to do with this{}",
-                        if kill { ", so nothing was killed" } else { "" }
-                    ),
-                };
+                let mut said: Vec<String> = unsure(&q).into_iter().collect();
+                if kill && !q.killed {
+                    said.push("so nothing was killed".to_string());
+                }
+                // What it started before the loss may be out of reach.
+                let forked = self.table.traced(r.pid).unwrap_or(0);
+                if self
+                    .dropped_ns
+                    .is_some_and(|at| forked < at && at < r.ts_ns)
+                {
+                    said.push(
+                        "records were lost while it ran: what it started before that may run on"
+                            .to_string(),
+                    );
+                }
+                let message = said.join("; ");
                 (outcome, message, Some(q))
             }
             Err(e) => (Outcome::Failed, e.to_string(), None),
@@ -2024,25 +2061,44 @@ impl Daemon {
 }
 
 /// A quarantine taken a short while ago ([`Daemon::look_after_quarantines`]).
+/// Its times are on `CLOCK_MONOTONIC`, as the records' stamps.
 struct Fresh {
     id: String,
-    /// The serial of the tree's root: its pid may go to another process.
-    root: Option<u64>,
-    /// `CLOCK_MONOTONIC` ns, as the records' stamps.
+    /// The mark of its tree in the table.
+    tree: u64,
     frozen_ns: u64,
+    /// When the last try was done, the freeze itself or a later one.
+    tried_ns: u64,
     /// When to look next.
     next_ns: u64,
-    /// That it does not hold was told.
+    /// The tries since it last held.
+    tries: u32,
+    /// Something ran on, and no look has found yet that nothing does.
+    open: bool,
+    /// That was told by a critical alert.
     told: bool,
     on: Option<action::Trigger>,
 }
 
 /// How long a quarantine is looked after.
 const LOOK_AFTER_NS: u64 = 60_000_000_000;
-/// How long until the next look; ten times that after one that failed.
+/// How long until the next look; more after a try.
 const LOOK_AGAIN_NS: u64 = 100_000_000;
+/// How many tries in vain are a critical alert.
+const TELL_AFTER: u32 = 3;
 /// Why a quarantine may not hold all of its tree.
 const LEAKY: &str = "the computer was too slow to hold the program still: part of it may run on";
+
+/// What there is to say of the processes in `q` that no record explains.
+fn unsure(q: &action::Quarantine) -> Option<String> {
+    (q.unsure > 0).then(|| {
+        format!(
+            "{} of the frozen processes started meanwhile, and no record says by whom: they may \
+             have nothing to do with this",
+            q.unsure
+        )
+    })
+}
 
 /// `forks` with their stamps on `CLOCK_BOOTTIME`, `to_boot` ahead of theirs.
 fn on_boottime(forks: Vec<action::Fork>, to_boot: u64) -> Vec<action::Fork> {
@@ -2741,7 +2797,7 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
             d.on_commit(&commit_event(200), k.as_mut());
             let q = d.quarantines.list()[0].clone();
             assert_eq!(q.pids, vec![200]);
-            d.look_after_quarantines(k.as_mut(), &mut Vec::new);
+            d.look_after_quarantines(k.as_mut(), &mut Vec::new, true);
             let escapes = |d: &Daemon| -> Vec<Alert> {
                 let mut all = d.read_view().alerts;
                 all.retain(|a| a.rule == "freeze-escaped");
@@ -2756,7 +2812,7 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
             }
             for _ in 0..3 {
                 k.advance_ms(2_000);
-                d.look_after_quarantines(k.as_mut(), &mut Vec::new);
+                d.look_after_quarantines(k.as_mut(), &mut Vec::new, true);
             }
             let told = escapes(&d);
             assert_eq!(told.len(), 1, "{told:?}");
@@ -2766,6 +2822,28 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
             assert_eq!(told[0].severity, if fails { "critical" } else { "high" });
             assert_eq!(told[0].outcome, if fails { "failed" } else { "frozen" });
         }
+    }
+
+    /// The table forgets the start of a long chain, and its end is found all
+    /// the same; not before the table is past the freeze, while records are
+    /// still queued.
+    #[test]
+    fn a_long_chain_that_runs_on_after_a_freeze_is_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        k.advance_ms(1_000);
+        d.on_commit(&commit_event(200), k.as_mut());
+        for pid in 200..400 {
+            d.table.on_fork_at(pid, pid + 1, 900_000_000);
+            d.table.on_exit_at(pid, 900_000_001);
+        }
+        assert!(d.table.get_any(200).is_none());
+        k.pid_cgroups.insert(400, k.pid_cgroups[&200].clone());
+        k.advance_ms(1_000);
+        d.look_after_quarantines(k.as_mut(), &mut Vec::new, false);
+        assert!(!d.quarantines.list()[0].pids.contains(&400));
+        d.look_after_quarantines(k.as_mut(), &mut Vec::new, true);
+        assert!(d.quarantines.list()[0].pids.contains(&400));
     }
 
     /// What may run on is never called frozen.
@@ -2781,6 +2859,17 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
         assert_eq!((&*a.severity, &*a.outcome), ("critical", "failed"));
         let q = d.quarantines.list()[0].clone();
         assert_eq!(q.alert_id, a.id, "what it caught stays caught");
+
+        // A try later holds it, and a look after that finds nothing running.
+        k.lets_go.set(0);
+        for said in [0, 1] {
+            k.advance_ms(3_000);
+            d.look_after_quarantines(k.as_mut(), &mut Vec::new, true);
+            let mut told = d.read_view().alerts;
+            told.retain(|a| a.rule == "freeze-escaped");
+            assert_eq!(told.len(), said, "{told:?}");
+            assert!(told.iter().all(|a| a.outcome == "frozen"));
+        }
     }
 
     #[test]

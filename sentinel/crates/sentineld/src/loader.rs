@@ -3561,6 +3561,14 @@ impl Kernel for RealKernel {
         note_held(q, HELD, held).map_err(|e| KernelError(format!("cgroup_note_held {q}: {e}")))
     }
 
+    fn hold_anew(&mut self) {
+        HOLD.is(&[]);
+    }
+
+    fn gets_on(&self) {
+        HOLD.gets_on();
+    }
+
     fn still_held(&self) -> bool {
         // Under the lock: the thread takes what is held and says so in one.
         let _at = HOLD.since.lock();

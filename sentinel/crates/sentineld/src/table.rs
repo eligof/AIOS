@@ -40,6 +40,17 @@ struct Tomb {
     depth: u32,
 }
 
+/// How the table knows a process.
+#[derive(Debug, Clone, Copy, Default)]
+struct Origin {
+    /// The tree it belongs to ([`Table::mark`]); 0 for none.
+    tree: u64,
+    /// The stamp of its fork; 0 for one that was there at the start.
+    forked_ns: u64,
+    /// Fork records lead to it from a process that was there at the start.
+    traced: bool,
+}
+
 /// The live process table.
 ///
 /// `procs` holds live processes and *tombstones*: pids that have exited but
@@ -90,6 +101,8 @@ pub struct Table {
     committed_at: HashMap<u32, u64>,
     /// The last [`Proc::serial`] given.
     last_serial: u64,
+    /// Nothing for a process whose fork record was lost.
+    origins: HashMap<u32, Origin>,
 }
 
 impl Table {
@@ -105,6 +118,11 @@ impl Table {
             }
             p.argv = src.argv(p.pid);
             p.system = src.runs_usr(p.pid);
+            let traced = Origin {
+                traced: true,
+                ..Origin::default()
+            };
+            self.origins.insert(p.pid, traced);
             self.insert(p);
         }
     }
@@ -197,6 +215,12 @@ impl Table {
         if child == parent {
             return;
         }
+        let of = self.origins.get(&parent).copied().unwrap_or_default();
+        let origin = Origin {
+            forked_ns: ts_ns,
+            ..of
+        };
+        self.origins.insert(child, origin);
         if self.procs.contains_key(&child)
             && self.committed_at.get(&child).is_some_and(|c| *c > ts_ns)
         {
@@ -255,6 +279,9 @@ impl Table {
             (None, Some(old)) if !self.exited.contains_key(&pid) => old.serial,
             (None, _) => 0,
         };
+        if serial == 0 {
+            self.origins.remove(&pid);
+        }
         let fresh = if exited { None } else { src.read(pid) };
         let recorded = self
             .procs
@@ -398,6 +425,7 @@ impl Table {
             self.buried.remove(&t.seq);
         }
         self.committed_at.remove(&pid);
+        self.origins.remove(&pid);
         self.children.remove(&pid);
         self.unlink(pid, p.ppid);
     }
@@ -499,6 +527,40 @@ impl Table {
             }
             p.system = src.runs_usr(*pid);
         }
+    }
+
+    /// Mark `pid` and every live descendant of it as of `tree`, a number of the
+    /// caller's. Whatever they fork from now on is, too, however long the chain
+    /// gets: the table forgets the start of a long one.
+    pub fn mark(&mut self, pid: u32, tree: u64) {
+        let mut all = self.descendants(pid);
+        all.push(pid);
+        for pid in all {
+            if self.procs.contains_key(&pid) {
+                self.origins.entry(pid).or_default().tree = tree;
+            }
+        }
+    }
+
+    /// The live processes of `tree`, each with the stamp of its fork, 0 for
+    /// none known.
+    pub fn marked(&self, tree: u64) -> Vec<(u32, u64)> {
+        let mut all: Vec<(u32, u64)> = self
+            .origins
+            .iter()
+            .filter(|(pid, o)| o.tree == tree && self.get(**pid).is_some())
+            .map(|(pid, o)| (*pid, o.forked_ns))
+            .collect();
+        all.sort_unstable();
+        all
+    }
+
+    /// The stamp of the fork of the live process `pid`, 0 for one that was
+    /// there at the start; `None` when no record leads to it.
+    pub fn traced(&self, pid: u32) -> Option<u64> {
+        self.get(pid)?;
+        let origin = self.origins.get(&pid)?;
+        origin.traced.then_some(origin.forked_ns)
     }
 
     /// `pid` and every live descendant of it (spec §6: what a freeze takes).
@@ -667,6 +729,38 @@ mod tests {
         let (t, _) = seeded();
         assert_eq!(t.len(), 3);
         assert_eq!(t.get(200).unwrap().exe, "/usr/bin/bash");
+    }
+
+    /// The mark of a tree goes on to every child, past the point where the
+    /// table forgets the start of the chain. A process whose fork was lost has
+    /// none, nor counts as traced, whatever `/proc` says of its parent.
+    #[test]
+    fn a_mark_outlives_the_start_of_a_long_chain() {
+        let mut src = FakeProc::default();
+        src.add(p(1, 0, "init"));
+        src.add(p(200, 1, "sh"));
+        let mut t = Table::default();
+        t.seed(&src);
+        t.mark(200, 7);
+        for pid in 200..500 {
+            t.on_fork_at(pid, pid + 1, 1_000 + u64::from(pid));
+            t.on_exit_at(pid, 1_001 + u64::from(pid));
+        }
+        assert!(t.get_any(200).is_none(), "the start is forgotten");
+        assert_eq!(t.marked(7), vec![(500, 1_499)]);
+        assert_eq!(t.traced(500), Some(1_499));
+        assert_eq!(t.traced(1), Some(0));
+
+        src.add(p(900, 1, "lost"));
+        t.on_commit(900, 1, &src, None, "", 5_000);
+        assert_eq!(t.traced(900), None);
+        t.on_fork_at(900, 901, 6_000);
+        assert_eq!(t.traced(901), None);
+
+        // The number of one of the tree goes to another process.
+        t.on_exit_at(500, 7_000);
+        t.on_fork_at(1, 500, 8_000);
+        assert!(t.marked(7).is_empty());
     }
 
     /// Review B: a pid is given again, a serial is not.

@@ -358,6 +358,17 @@ pub fn drain(
             progress.fetch_add(1, Ordering::Relaxed);
             more = n > 0;
         }
+        // The rings are empty: what the table does not know now, no record
+        // tells. A freeze may have missed something that makes no events.
+        {
+            let (Ok(mut d), Ok(mut k)) = (daemon.lock(), kernel.lock()) else {
+                threads::fatal(POISONED);
+            };
+            if d.has_fresh_quarantines() {
+                let mut ahead = || feed.borrow_mut().forks_ahead(heartbeat::monotonic_ns());
+                d.look_after_quarantines(k.as_mut(), &mut ahead, true);
+            }
+        }
         quiet_rounds += 1;
         // Roughly every 4 s of polling.
         if quiet_rounds >= 16 {

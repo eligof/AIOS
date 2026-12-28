@@ -142,6 +142,11 @@ pub trait Kernel: Send {
     /// instance that dies then leaves it frozen, and the next one lets go of
     /// it (`loader::let_go_of_held`).
     fn cgroup_note_held(&mut self, q: &str, held: &[String]) -> Result<(), KernelError>;
+    /// A freeze starts to hold anew: what became of the hold before does not
+    /// count.
+    fn hold_anew(&mut self) {}
+    /// The freeze gets on, whatever it asks `/proc`.
+    fn gets_on(&self) {}
     /// Whether all noted by [`Kernel::cgroup_note_held`] was held all the
     /// time since: nobody let go of it because the freeze hung.
     fn still_held(&self) -> bool {

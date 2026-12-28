@@ -611,8 +611,10 @@ def test_03b_a_full_disk_does_not_stop_the_boot(machine: Machine) -> None:
     assert "runs from memory" in healthy and "is healthy" in healthy, healthy
     assert_sentinel_running(shell)
     assert "Delete files, then restart" in shell.check("cat /run/motd.d/50-aios-memory")
-    failed = shell.run("systemctl --failed --no-legend").output
-    assert failed == "", failed
+    # It saves a seed for the next boot, and there is no room for one.
+    failed = shell.run("systemctl --failed --no-legend --plain").output
+    units = {line.split()[0] for line in failed.splitlines()}
+    assert units <= {"systemd-random-seed.service"}, failed
     machine.as_user(f"rm {home}/full.*")
 
     shell = machine.reboot()

@@ -275,6 +275,16 @@ pub struct Store {
 }
 
 impl Store {
+    /// Does the store's path still lead to it ([`Dir::in_place`])?
+    pub fn in_place(&self) -> bool {
+        self.dir.in_place()
+    }
+
+    /// Where it was opened.
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
     /// Open (creating the directory if needed, owner-only) and recover the
     /// chain head.
     pub fn open(dir: &Path) -> Result<Store, StoreError> {

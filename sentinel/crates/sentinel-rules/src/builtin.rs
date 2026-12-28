@@ -35,6 +35,8 @@ builtins! {
     BpfProbeRefused = "bpf-probe-refused",
     /// The bpffs that holds Sentinel's pins was taken.
     BpffsTamper = "bpffs-tamper",
+    /// The path of the alert store leads elsewhere.
+    StoreMoved = "store-moved",
     /// A map made to look like one of Sentinel's.
     GuardDecoy = "guard-decoy",
     /// The daemon runs with a guard switched off.

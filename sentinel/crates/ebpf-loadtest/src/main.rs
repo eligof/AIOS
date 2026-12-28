@@ -526,13 +526,28 @@ fn usr_mnt_id() -> Result<u32> {
 
 /// Attach one LSM program (`name`) to its kernel hook (`hook`). Later observers add a line in `load`.
 fn attach_lsm(bpf: &mut aya::Ebpf, btf: &aya::Btf, name: &str, hook: &str) -> Result<()> {
-    let prog: &mut aya::programs::Lsm = bpf
-        .program_mut(name)
-        .ok_or_else(|| anyhow::anyhow!("program {name} missing"))?
-        .try_into()?;
-    prog.load(hook, btf)?;
-    prog.attach()?;
-    Ok(())
+    // Some hooks have other parameters before Linux 7.4: `sentineld`'s
+    // `OLD_PROGRAMS`, of which the kernel takes one.
+    let old = format!("{name}_old");
+    let names = [name, &old];
+    let mut refused = None;
+    for name in names {
+        let Some(prog) = bpf.program_mut(name) else {
+            break;
+        };
+        let prog: &mut aya::programs::Lsm = prog.try_into()?;
+        match prog.load(hook, btf) {
+            Ok(()) => {
+                prog.attach()?;
+                return Ok(());
+            }
+            Err(e) => refused = refused.or(Some(e)),
+        }
+    }
+    match refused {
+        Some(e) => Err(e.into()),
+        None => anyhow::bail!("program {name} missing"),
+    }
 }
 
 /// Attach one BTF tracepoint program (`name`) to tracepoint `tp`.
@@ -831,18 +846,19 @@ fn load(enforce: bool, selfguard: bool, guard_dir: Option<std::path::PathBuf>) -
         ("guard_sched", "task_setscheduler"),
         ("guard_nice", "task_setnice"),
         ("guard_ioprio", "task_setioprio"),
-        ("guard_unlink", "path_unlink"),
-        ("guard_rmdir", "path_rmdir"),
-        ("guard_rename", "path_rename"),
+        ("guard_unlink", "inode_unlink"),
+        ("guard_rmdir", "inode_rmdir"),
+        ("guard_rename", "inode_rename"),
         ("guard_truncate", "path_truncate"),
         ("guard_setattr", "inode_setattr"),
         ("guard_fileattr", "inode_file_setattr"),
         ("guard_setxattr", "inode_setxattr"),
         ("guard_removexattr", "inode_removexattr"),
-        ("guard_link", "path_link"),
-        ("guard_mkdir", "path_mkdir"),
-        ("guard_mknod", "path_mknod"),
-        ("guard_symlink", "path_symlink"),
+        ("guard_link", "inode_link"),
+        ("guard_mkdir", "inode_mkdir"),
+        ("guard_create", "inode_create"),
+        ("guard_mknod", "inode_mknod"),
+        ("guard_symlink", "inode_symlink"),
     ] {
         attach_lsm(&mut bpf, &btf, prog, hook)?;
     }

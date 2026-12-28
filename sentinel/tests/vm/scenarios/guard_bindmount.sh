@@ -118,17 +118,19 @@ $CLI alerts --json >$D/alerts.json 2>&1 || { echo "ASSERT FAIL: alerts failed"; 
 assert_contains $D/alerts.json '"guard": "mount"'
 python3 - $D/alerts.json <<'PY'
 import json, sys
-seen, critical = {}, 0
+seen, critical, moved = {}, 0, 0
 for a in json.load(open(sys.argv[1])):
     if a.get("severity") == "critical":
         critical += 1
+    moved += a.get("rule") == "store-moved"
     if a.get("rule") == "self-guard":
         k = ((a.get("event") or {}).get("guard"), a.get("outcome"))
         seen[k] = seen.get(k, 0) + 1
 print("self-guard alerts:", seen, "critical:", critical)
 want = {("file", "denied"): 4, ("mount", "denied"): 3, ("mount", "alerted"): 1}
-if seen != want or critical != 8:
-    print("ASSERT FAIL: want", want, "and 8 critical")
+# And store-moved, as the tmpfs over the ancestor covers the store's path.
+if seen != want or critical != 9 or moved != 1:
+    print("ASSERT FAIL: want", want, "one store-moved and 9 critical")
     sys.exit(1)
 PY
 umount $D/view

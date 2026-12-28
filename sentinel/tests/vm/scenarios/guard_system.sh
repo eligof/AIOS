@@ -258,14 +258,48 @@ echo "allowed: other files in the directory"
 
 # The kernel's kill switches: not even opened for writing.
 n_ks=0
-for f in /proc/sysrq-trigger /sys/devices/system/memory/hard_offline_page /sys/devices/system/memory/soft_offline_page; do
+for f in /proc/sysrq-trigger /proc/sys/kernel/ftrace_enabled /sys/devices/system/memory/hard_offline_page /sys/devices/system/memory/soft_offline_page; do
     [ -e "$f" ] || { echo "skipped: no $f"; continue; }
     out=$(wopen "$f")
     [ "$out" = "errno=1" ] || { echo "ASSERT FAIL: write-open of $f: $out"; exit 1; }
     echo "refused: write-open of $f"
     n_ks=$((n_ks + 1))
 done
-[ "$n_ks" -ge 2 ] || { echo "ASSERT FAIL: want sysrq-trigger and an offliner, got $n_ks"; exit 1; }
+[ "$n_ks" -ge 3 ] || { echo "ASSERT FAIL: want sysrq-trigger, ftrace_enabled and an offliner, got $n_ks"; exit 1; }
+# Every mount of procfs is a file system of its own, and sysfs has one for each network
+# namespace: the same switches again, on another device.
+mkdir -p $D/proc2 $D/sys2
+mount -t proc proc $D/proc2
+[ "$(stat -c %d $D/proc2/sysrq-trigger)" != "$(stat -c %d /proc/sysrq-trigger)" ] ||
+    { echo "ASSERT FAIL: the second procfs is no other file system"; exit 1; }
+for f in $D/proc2/sysrq-trigger $D/proc2/sys/kernel/ftrace_enabled; do
+    out=$(wopen "$f")
+    [ "$out" = "errno=1" ] || { echo "ASSERT FAIL: write-open of $f: $out"; exit 1; }
+    echo "refused: write-open of $f"
+    n_ks=$((n_ks + 1))
+done
+cat >$D/wopen.py <<'PY'
+import os, sys
+for path in sys.argv[1:]:
+    try:
+        os.close(os.open(path, os.O_WRONLY))
+        print("ok", end=" ")
+    except OSError as e:
+        print("errno=%d" % e.errno, end=" ")
+PY
+M=$D/sys2/devices/system/memory
+out=$(unshare -n -m sh -c "mount -t sysfs sysfs $D/sys2 &&
+    [ \"\$(stat -c %d $D/sys2)\" != \"\$(stat -c %d /sys)\" ] &&
+    python3 $D/wopen.py $M/hard_offline_page $M/soft_offline_page")
+[ "$out" = "errno=1 errno=1 " ] || { echo "ASSERT FAIL: the offliners in a second sysfs: $out"; exit 1; }
+echo "refused: write-open of the offliners in a second sysfs"
+n_ks=$((n_ks + 2))
+# Their neighbours, and a plain file of that name elsewhere, are nobody's business.
+: >$D/sysrq-trigger
+out=$(python3 $D/wopen.py $D/proc2/sys/kernel/printk $D/sysrq-trigger)
+[ "$out" = "ok ok " ] || { echo "ASSERT FAIL: another sysctl, a plain file called sysrq-trigger: $out"; exit 1; }
+echo "allowed: another sysctl in the second procfs, a plain file called sysrq-trigger"
+umount $D/proc2
 
 test -d "/proc/$DAEMON" || { echo "ASSERT FAIL: the daemon died"; cat $D/err; exit 1; }
 [ "$(cat $D/state)" = "ok" ] || { echo "ASSERT FAIL: state is $(cat $D/state)"; exit 1; }
@@ -280,7 +314,9 @@ for a in json.load(open(sys.argv[1])):
         g = (a.get("event") or {}).get("guard")
         seen[g] = seen.get(g, 0) + 1
 print("critical self-guard refusals:", seen)
-want = {"ptrace": 2, "loader": 50, "pivot-root": 1, "kill-switch": int(sys.argv[2]), "umount": int(sys.argv[3])}
+# Not among them: removing etc and run, which are mount points here. The kernel says "busy"
+# before it asks the guard.
+want = {"ptrace": 2, "loader": 48, "pivot-root": 1, "kill-switch": int(sys.argv[2]), "umount": int(sys.argv[3])}
 short = {g: n for g, n in want.items() if seen.get(g, 0) < n}
 if short:
     print("ASSERT FAIL: too few refusals for", short)

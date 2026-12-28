@@ -119,6 +119,7 @@ unsafe extern "C" {
     fn shim_task_sees_system_root(task: *const c_void, root_mnt_id: u64) -> i32;
     fn shim_current_exe_file_id(out: *mut FileId) -> i32;
     fn shim_proc_task_knob(file: *const c_void, tgid: *mut u32) -> i32;
+    fn shim_kill_switch(file: *const c_void) -> i32;
     fn shim_perf_target_tgid(event: *const c_void, tgid: *mut u32) -> i32;
     fn shim_dentry_file_id(dentry: *const c_void, out: *mut FileId) -> i32;
     fn shim_dentry_name_class(dentry: *const c_void) -> i32;
@@ -131,6 +132,7 @@ unsafe extern "C" {
     fn shim_sb_magic(sb: *const c_void, magic: *mut u64) -> i32;
     fn shim_path_marks(path: *const c_void) -> i32;
     fn shim_path_own_marks(path: *const c_void) -> i32;
+    fn shim_dentry_own_marks(dentry: *const c_void) -> i32;
     fn shim_mount_root_id(vfsmnt: *const c_void, out: *mut FileId) -> i32;
     fn shim_exec_mm(task: *const c_void, out: *mut ExecMm) -> i32;
     fn shim_stdio_inet(task: *const c_void, mask: *mut u32) -> i32;
@@ -577,6 +579,12 @@ pub unsafe fn proc_task_knob(file: *const c_void) -> Option<(ProcKnob, Option<u3
     Some((class, (r > 0).then_some(v)))
 }
 
+/// Is a `struct file*` one of the kernel's kill switches, in whichever mount of procfs or
+/// sysfs (S5 §1.2)?
+pub unsafe fn kill_switch(file: *const c_void) -> bool {
+    shim_kill_switch(file) == 1
+}
+
 /// A perf event's target task's tgid: `Some(None)` for an event with none,
 /// `None` when unreadable.
 pub unsafe fn perf_target_tgid(event: *const c_void) -> Option<Option<u32>> {
@@ -672,6 +680,11 @@ pub unsafe fn path_own_marks(path: *const c_void) -> Option<u32> {
         m if m >= 0 => Some(m as u32),
         _ => None,
     }
+}
+
+/// The marks on a `struct dentry*`'s own inode only; 0 when it has none or it cannot be read.
+pub unsafe fn dentry_own_marks(dentry: *const c_void) -> u32 {
+    shim_dentry_own_marks(dentry).max(0) as u32
 }
 
 /// The argument and environment bounds of `task`'s mm (S5 §3.2).

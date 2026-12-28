@@ -81,6 +81,10 @@ REMOVE_FAIL_HEALTH = (
     f"extra_cmdline = [\"console=ttyS0,115200\"]/' {MANIFEST}"
 )
 
+# Everything that outlives a reboot and a user can enter: the three subvolumes, and one of the
+# directories bound from /persist.
+SUID_PLACES = (f"/home/{USER}", "/persist", "/var/log", "/var/lib/flatpak")
+
 # How aios-install says it failed: die's error line, or the exit trap's line for a command
 # that failed under set -e (installer/lib/common.sh, cleanup.sh). The whole line.
 INSTALL_FAILURE = r"aios-install: (?:error: |step \d+ \([^)\n]*\) failed)[^\n]*\n"
@@ -504,10 +508,35 @@ def test_03_runtime_state_is_ephemeral_and_declared_state_persists(machine: Mach
     )
     shell.check(f"{SET_IMMUTABLE} /home/{USER}/.local")
     assert shell.run(f"mkdir /home/{USER}/.local/aios-e2e").rc != 0, "immutable"
-
+    # What root for a while could leave to be root again after the reboot: setuid programs in
+    # everything that persists, and a credential on the ESP, which systemd-stub hands to the
+    # signed boot (spec §3 step 9, §5.3).
+    for place in SUID_PLACES:
+        shell.check(f"install -o root -m 4755 /usr/bin/id {place}/aios-e2e-suid")
+    shell.check(
+        "mkdir -p /efi/loader/credentials && echo 'f /run/aios-e2e-credential' |"
+        " systemd-creds encrypt --with-key=host --name=tmpfiles.extra -"
+        " /efi/loader/credentials/tmpfiles.extra.cred"
+    )
     shell = machine.reboot()
 
     assert machine.gen() == 1
+    uid = shell.check(f"id -u {USER}")
+    for place in SUID_PLACES:
+        print("ATTACK setuid in", place, "gives uid", machine.as_user(f"{place}/aios-e2e-suid -u"), "to uid", uid)
+    print("ATTACK credential: taken =", shell.run("test -e /run/aios-e2e-credential").rc == 0)
+    # What any program of a user can leave: a read-only subvolume with another one in it,
+    # which the initrd's recursive delete of the old root cannot remove. It once stopped the
+    # boot of every generation (spec §3 step 6).
+    machine.as_user(
+        "cd /var/tmp && btrfs subvolume create locked && btrfs subvolume create locked/inner"
+        " && btrfs property set -ts locked ro true"
+    )
+
+    print("ATTACK locked subvolume: rebooting")
+    machine.reboot()
+    print("ATTACK locked subvolume: the system booted")
+    raise AssertionError("done")
     # S5 §3.4: /var/tmp is a subvolume of its own, nested in the fresh root.
     assert shell.check("stat -c %i /var/tmp") == "256"
     assert shell.check("stat -c %d /var/tmp") != shell.check("stat -c %d /")

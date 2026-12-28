@@ -903,7 +903,11 @@ def test_217_a_repair_needs_the_password_and_does_what_the_prompt_said(g: Gauntl
     assert g.user(["/usr/bin/cat", log]).rc != 0
     shown = shell.check("aios fix --log")
     assert shown.count("  approved") == 3 and shown.count("  done") == 3, shown
-    assert shown.count("  refused") == 3 and "none changed" in shown, shown
+    # The wrong password. What nobody could be asked about, or is not possible, is only in the
+    # journal, so that asking again and again does not fill the log.
+    assert shown.count("  refused") == 1 and "none changed" in shown, shown
+    journal = shell.check("journalctl -b -o cat _UID=0 -t aios-guard")
+    assert "nobody could be asked" in journal and "has not failed" in journal, journal
     shell.check(f"cp -a {log} {log}.true && sed -i '2s/Reconnect/reconnect/' {log}")
     changed = shell.run("aios fix --log")
     shell.check(f"mv {log}.true {log}")

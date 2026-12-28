@@ -524,10 +524,11 @@ def test_03_runtime_state_is_ephemeral_and_declared_state_persists(machine: Mach
     # And a partition of the "Linux /srv" type in the gap before the ESP, which systemd would
     # find and mount by itself, with a setuid program in it.
     disk = "/dev/" + shell.check("lsblk -nso NAME,TYPE -l /dev/mapper/aios | awk '$2 == \"disk\" { print $1; exit }'")
+    # The installer made two partitions, so this is the third.
     shell.check(
-        f"echo 'start=34, size=2014, type={GPT_SRV}' | sfdisk --append --no-reread --force {disk} && partx -u {disk};"
-        f" part=$(lsblk -nlo PATH,PARTTYPE {disk} | awk '$2 == \"{GPT_SRV}\" {{ print $1 }}')"
-        " && mkfs.ext4 -q $part && mkdir -p /run/e2e-srv && mount $part /run/e2e-srv"
+        f"echo 'start=34, size=2014, type={GPT_SRV}' | sfdisk -q --append --no-reread --force {disk}"
+        f" && partx -u {disk} && udevadm settle && mkfs.ext4 -q {disk}3"
+        f" && mkdir -p /run/e2e-srv && mount {disk}3 /run/e2e-srv"
         " && install -o root -m 4755 /usr/bin/true /run/e2e-srv/planted && umount /run/e2e-srv"
     )
     # What any program of a user can leave: a subvolume in the home whose path is too long

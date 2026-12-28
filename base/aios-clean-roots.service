@@ -1,0 +1,34 @@
+# Deletes the old roots the initrd had to set aside (aios-root.sh, base spec §3 step 6).
+# Most boots have none, and this does nothing. aios-base ships it enabled, in
+# multi-user.target.wants. Type=exec: the boot does not wait for it.
+
+[Unit]
+Description=AIOS: delete old roots that could not be deleted during the boot
+ConditionPathExists=/run/aios/stale-roots
+After=local-fs.target
+
+[Service]
+Type=exec
+ExecStart=/usr/lib/aios/aios-clean-roots.sh
+Nice=19
+IOSchedulingClass=idle
+# The whole file system is mounted for this service alone.
+PrivateMounts=yes
+ProtectSystem=strict
+ReadWritePaths=/run/aios
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=none
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+NoNewPrivileges=yes
+# mount, and the subvolumes of any owner.
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_OVERRIDE CAP_FOWNER

@@ -553,11 +553,8 @@ pub fn git<'a>(config: &'a Path, args: &[&'a str]) -> Vec<&'a str> {
 /// (apply mode).
 pub const CLEANUP_MOUNTED: &str = "
 umount -R {cand}
-btrfs subvolume show {top}/@usr-cand
 btrfs subvolume delete --recursive {top}/@usr-cand
-btrfs subvolume show {top}/@etc-cand
 btrfs subvolume delete --recursive {top}/@etc-cand
-btrfs subvolume show {top}/@root-cand
 btrfs subvolume delete --recursive {top}/@root-cand
 umount {top}
 ";
@@ -565,13 +562,9 @@ umount {top}
 /// The cleanup after a failure once the image step created gen-8's image (apply mode).
 pub const CLEANUP_IMAGE: &str = "
 umount -R {cand}
-btrfs subvolume show {top}/@usr-cand
 btrfs subvolume delete --recursive {top}/@usr-cand
-btrfs subvolume show {top}/@etc-cand
 btrfs subvolume delete --recursive {top}/@etc-cand
-btrfs subvolume show {top}/@root-cand
 btrfs subvolume delete --recursive {top}/@root-cand
-btrfs subvolume show {top}/@gens/.0008.tmp
 btrfs subvolume delete --recursive {top}/@gens/.0008.tmp
 umount {top}
 ";

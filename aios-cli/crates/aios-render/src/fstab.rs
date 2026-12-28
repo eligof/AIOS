@@ -16,6 +16,11 @@ pub fn fstab_escape(p: &str) -> String {
     out
 }
 
+/// What outlives a reboot does not carry root with it: a setuid-root program, a file with
+/// capabilities or a device node that root left there once would otherwise make any user root
+/// again, in every later generation.
+const PERSISTENT: &str = "nosuid,nodev";
+
 /// `/etc/fstab` for a generation (spec §3 step 9).
 pub fn fstab(m: &Manifest, ctx: &RenderCtx) -> String {
     let mut lines = vec![format!(
@@ -28,7 +33,7 @@ pub fn fstab(m: &Manifest, ctx: &RenderCtx) -> String {
         ("/var/log", "@log"),
     ] {
         lines.push(format!(
-            "/dev/mapper/aios {mount_point} btrfs subvol={subvol},compress=zstd,noatime 0 0"
+            "/dev/mapper/aios {mount_point} btrfs subvol={subvol},compress=zstd,noatime,{PERSISTENT} 0 0"
         ));
     }
     lines.push(format!(
@@ -38,7 +43,7 @@ pub fn fstab(m: &Manifest, ctx: &RenderCtx) -> String {
     for dir in &m.persist.directories {
         let dir = fstab_escape(dir);
         lines.push(format!(
-            "/persist{dir} {dir} none bind,x-systemd.requires-mounts-for=/persist 0 0"
+            "/persist{dir} {dir} none bind,{PERSISTENT},x-systemd.requires-mounts-for=/persist 0 0"
         ));
     }
     // No home lines: `aios home bind` makes the managed home paths' binds (§4.4, code

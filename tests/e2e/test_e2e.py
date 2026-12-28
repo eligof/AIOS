@@ -586,51 +586,6 @@ def test_03_runtime_state_is_ephemeral_and_declared_state_persists(machine: Mach
     assert "block id dead:beef" in shell.check("usbguard list-rules")
 
 
-def test_03b_a_full_disk_does_not_stop_the_boot(machine: Machine) -> None:
-    """A user fills the disk to the last block and restarts. The initrd cannot rebuild the
-    root there, so that boot runs from memory, whole and healthy; with the files gone the
-    next one is on the disk again (spec §3 step 6)."""
-    home = f"/home/{USER}"
-    machine.as_user(
-        f"cd {home} && n=0; for size in 4G 1G 256M 64M 16M 4M 1M 256K 64K 4K; do"
-        " while fallocate -l $size full.$n 2>/dev/null; do n=$((n+1)); done; rm -f full.$n; done"
-    )
-    before = machine.as_user(f"df -h {home}; head -c 100000 /dev/urandom >{home}/full.more || echo full")
-    assert "full" in before.splitlines()[-1], before
-
-    shell = machine.reboot()
-
-    log = shell.check("journalctl -b -o cat -u aios-root")
-    assert "this boot runs from memory" in log, log
-    for path in ("/", "/etc", "/var/tmp"):
-        assert shell.check(f"findmnt -no FSTYPE {path}") == "tmpfs", path
-    assert machine.gen() == 1
-    assert_verified_usr(shell)
-    # The unit runs only while the boot entry is still on trial; the check itself, here.
-    healthy = shell.check("/usr/lib/aios/aios-health.sh 2>&1")
-    assert "runs from memory" in healthy and "is healthy" in healthy, healthy
-    assert_sentinel_running(shell)
-    assert "Delete files, then restart" in shell.check("cat /run/motd.d/50-aios-memory")
-    # A service that only saves something (a random seed, the journal's catalog) may fail for
-    # want of room. What protects the computer, and the network, must run.
-    for unit in (
-        "aios-sentinel.service", "aios-home.service", "aios-guard.socket", "apparmor.service",
-        "usbguard.service", "NetworkManager.service", "systemd-resolved.service",
-    ):
-        state = shell.run(f"systemctl show -P ActiveState {unit}").output
-        assert state == "active", f"{unit} is {state}:\n" + shell.run(f"journalctl -b -u {unit} | tail -20").output
-    # nftables.service ends when the rules are loaded.
-    rules = shell.check("nft list ruleset")
-    assert re.search(r"hook input .*policy drop", rules), rules
-    machine.as_user(f"rm {home}/full.*")
-
-    shell = machine.reboot()
-
-    assert shell.check("findmnt -no FSTYPE /") == "btrfs"
-    assert "subvol=/@etc-live" in shell.check("findmnt -no OPTIONS /etc")
-    assert shell.run("test -e /run/aios/root-in-memory").rc == 1
-
-
 def test_04_a_planted_symlink_does_not_redirect_the_home_bind(machine: Machine) -> None:
     """(g) code scanning alert #56: `aios home bind` followed no symlink. It renamed the
     planted one aside, kept as evidence and reported in the journal, made the file again and
@@ -706,6 +661,52 @@ def test_04c_a_user_with_a_home_path_left_unbound_cannot_log_in(machine: Machine
     shell.check("aios home bind")
     assert shell.check(f"grep -v '^#' {ACCESS} || true") == ""
     shell.check(f"systemctl start user@{uid}.service")
+
+
+def test_04d_a_full_disk_does_not_stop_the_boot(machine: Machine) -> None:
+    """A user fills the disk to the last block and restarts. The initrd cannot rebuild the
+    root there, so that boot runs from memory, whole and healthy; with the files gone the
+    next one is on the disk again (spec §3 step 6). After test_04 to test_04c, which read the
+    log of the boot that test_03 ended with."""
+    home = f"/home/{USER}"
+    machine.as_user(
+        f"cd {home} && n=0; for size in 4G 1G 256M 64M 16M 4M 1M 256K 64K 4K; do"
+        " while fallocate -l $size full.$n 2>/dev/null; do n=$((n+1)); done; rm -f full.$n; done"
+    )
+    before = machine.as_user(f"df -h {home}; head -c 100000 /dev/urandom >{home}/full.more || echo full")
+    assert "full" in before.splitlines()[-1], before
+
+    shell = machine.reboot()
+
+    log = shell.check("journalctl -b -o cat -u aios-root")
+    assert "this boot runs from memory" in log, log
+    for path in ("/", "/etc", "/var/tmp"):
+        assert shell.check(f"findmnt -no FSTYPE {path}") == "tmpfs", path
+    assert machine.gen() == 1
+    assert_verified_usr(shell)
+    # The unit runs only while the boot entry is still on trial; the check itself, here.
+    healthy = shell.check("/usr/lib/aios/aios-health.sh 2>&1")
+    assert "runs from memory" in healthy and "is healthy" in healthy, healthy
+    assert_sentinel_running(shell)
+    assert "Delete files, then restart" in shell.check("cat /run/motd.d/50-aios-memory")
+    # A service that only saves something (a random seed, the journal's catalog) may fail for
+    # want of room. What protects the computer, and the network, must run.
+    for unit in (
+        "aios-sentinel.service", "aios-home.service", "aios-guard.socket", "apparmor.service",
+        "usbguard.service", "NetworkManager.service", "systemd-resolved.service",
+    ):
+        state = shell.run(f"systemctl show -P ActiveState {unit}").output
+        assert state == "active", f"{unit} is {state}:\n" + shell.run(f"journalctl -b -u {unit} | tail -20").output
+    # nftables.service ends when the rules are loaded.
+    rules = shell.check("nft list ruleset")
+    assert re.search(r"hook input .*policy drop", rules), rules
+    machine.as_user(f"rm {home}/full.*")
+
+    shell = machine.reboot()
+
+    assert shell.check("findmnt -no FSTYPE /") == "btrfs"
+    assert "subvol=/@etc-live" in shell.check("findmnt -no OPTIONS /etc")
+    assert shell.run("test -e /run/aios/root-in-memory").rc == 1
 
 
 def test_05_sentinel_alerts_on_persistence_and_guards_the_plan(machine: Machine) -> None:

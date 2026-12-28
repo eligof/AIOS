@@ -615,10 +615,13 @@ def test_03b_a_full_disk_does_not_stop_the_boot(machine: Machine) -> None:
     # want of room. What protects the computer, and the network, must run.
     for unit in (
         "aios-sentinel.service", "aios-home.service", "aios-guard.socket", "apparmor.service",
-        "usbguard.service", "nftables.service", "NetworkManager.service", "systemd-resolved.service",
+        "usbguard.service", "NetworkManager.service", "systemd-resolved.service",
     ):
         state = shell.run(f"systemctl show -P ActiveState {unit}").output
         assert state == "active", f"{unit} is {state}:\n" + shell.run(f"journalctl -b -u {unit} | tail -20").output
+    # nftables.service ends when the rules are loaded.
+    rules = shell.check("nft list ruleset")
+    assert re.search(r"hook input .*policy drop", rules), rules
     machine.as_user(f"rm {home}/full.*")
 
     shell = machine.reboot()

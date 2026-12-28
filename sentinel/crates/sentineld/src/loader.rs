@@ -105,9 +105,14 @@ pub const LSM_PROGRAMS: [(&str, &str); 42] = [
 /// verifier refuses a program that reads what is no parameter, and one that
 /// returns another parameter for the return value so far, as these do on the
 /// wrong kernel. It is attached under the name of the first.
-pub const OLD_PROGRAMS: [(&str, &str); 1] = [
-    // inode_permission got the idmap of the mount in 7.4.
+pub const OLD_PROGRAMS: [(&str, &str); 6] = [
+    // These hooks got the idmap of the mount in 7.4.
     ("guard_cgroup_move", "guard_cgroup_move_old"),
+    ("guard_link", "guard_link_old"),
+    ("guard_mkdir", "guard_mkdir_old"),
+    ("guard_create", "guard_create_old"),
+    ("guard_mknod", "guard_mknod_old"),
+    ("guard_symlink", "guard_symlink_old"),
 ];
 
 /// The non-LSM programs: three BTF tracepoints, the fentry/fexit programs of

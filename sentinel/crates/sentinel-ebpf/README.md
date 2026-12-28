@@ -104,11 +104,11 @@ S5 §3 changed the layout:
 | 24 | `guard_fileattr` | `inode_file_setattr` | 2 | file guard (`chattr` flags) |
 | 25 | `guard_setxattr` | `inode_setxattr` | 6 | file guard |
 | 26 | `guard_removexattr` | `inode_removexattr` | 3 | file guard |
-| 27 | `guard_link` | `inode_link` | 3 | file guard on source and destination; loader names |
-| 28 | `guard_mkdir` | `inode_mkdir` | 3 | file guard; loader names; a child cgroup of the daemon's |
-| 29 | `guard_create` | `inode_create` | 3 | file guard (`open(O_CREAT)`); loader names |
-| 30 | `guard_mknod` | `inode_mknod` | 4 | file guard; loader names |
-| 31 | `guard_symlink` | `inode_symlink` | 3 | file guard; loader names |
+| 27 | `guard_link` | `inode_link` | 4 (before 7.4 `guard_link_old`, 3) | file guard on source and destination; loader names |
+| 28 | `guard_mkdir` | `inode_mkdir` | 4 (before 7.4 `guard_mkdir_old`, 3) | file guard; loader names; a child cgroup of the daemon's |
+| 29 | `guard_create` | `inode_create` | 4 (before 7.4 `guard_create_old`, 3) | file guard (`open(O_CREAT)`); loader names |
+| 30 | `guard_mknod` | `inode_mknod` | 5 (before 7.4 `guard_mknod_old`, 4) | file guard; loader names |
+| 31 | `guard_symlink` | `inode_symlink` | 4 (before 7.4 `guard_symlink_old`, 3) | file guard; loader names |
 | 32 | `guard_bpf_map` | `bpf_map` | 2 | backstop: any new fd to a guarded map |
 | 33 | `guard_bpf_prog` | `bpf_prog` | 1 | backstop: any new fd to a guarded program; a program that writes its context (`kprobe_write_ctx`) |
 | 34 | `guard_umount` | `sb_umount` | 2 | unmounting a mount the pins hang on or an own mount of `/usr`, `/etc`, `/run`, or a peer's copy of one: only PID 1 as systemd-shutdown (not the daemon either); a subtree too large to walk |

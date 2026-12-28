@@ -1023,105 +1023,125 @@ pub fn guard_removexattr(ctx: LsmContext) -> i32 {
     }
 }
 
-/// inode_link(old_dentry, struct inode *dir, new_dentry, ret@3):
-/// the source as well as the destination, so no new name for a guarded
-/// file appears anywhere, and none appears in a guarded directory.
+// Since Linux 7.4 the hooks that make a name are given the idmap of the mount
+// first, as inode_permission is. Each has two programs, of which the kernel
+// takes one: the other reads its `ret` where there is no such argument, or
+// another one, which it must not return (`OLD_PROGRAMS` in the loader).
+
+/// The refusal so far, or what `judge` says.
+#[inline(always)]
+unsafe fn after(ret: i64, judge: impl FnOnce() -> i32) -> i32 {
+    if ret != 0 {
+        ret as i32
+    } else {
+        judge()
+    }
+}
+
+/// A new name `dentry`: none that PID 1 reads or goes through, and none in a
+/// guarded directory.
+#[inline(always)]
+unsafe fn judge_new_name(dentry: *const c_void) -> i32 {
+    if let Some(r) = refuse_loader_name(dentry) {
+        return r;
+    }
+    if !selfguard_on() {
+        return 0;
+    }
+    file_guard(shim::dentry_marks(dentry))
+}
+
+/// The source as well as the destination, so no new name for a guarded file
+/// appears anywhere, and none appears in a guarded directory.
+#[inline(always)]
+unsafe fn judge_link(old: *const c_void, new: *const c_void) -> i32 {
+    if let Some(r) = refuse_loader_name(new) {
+        return r;
+    }
+    if !selfguard_on() {
+        return 0;
+    }
+    file_guard(shim::dentry_marks(old) | shim::dentry_marks(new))
+}
+
+/// Also a child cgroup under the daemon's (S5 §1.5), for everyone but the
+/// daemon and PID 1: clone3(`CLONE_INTO_CGROUP`) into one would spawn
+/// processes charged to the daemon's limits through no file the guard marked.
+#[inline(always)]
+unsafe fn judge_mkdir(dentry: *const c_void) -> i32 {
+    if let Some(r) = refuse_loader_name(dentry) {
+        return r;
+    }
+    if !selfguard_on() {
+        return 0;
+    }
+    let m = shim::dentry_marks(dentry);
+    if !exempt() && cgroup_write_refused(m) {
+        return refuse(GuardReason::Cgroup);
+    }
+    file_guard(m)
+}
+
+/// inode_link(idmap, old_dentry, struct inode *dir, new_dentry, ret@4).
 #[lsm(hook = "inode_link")]
 pub fn guard_link(ctx: LsmContext) -> i32 {
-    unsafe {
-        let ret: i64 = ctx.arg(3);
-        if ret != 0 {
-            return ret as i32;
-        }
-        if let Some(r) = refuse_loader_name(ctx.arg(2)) {
-            return r;
-        }
-        if !selfguard_on() {
-            return 0;
-        }
-        file_guard(shim::dentry_marks(ctx.arg(0)) | shim::dentry_marks(ctx.arg(2)))
-    }
+    unsafe { after(ctx.arg(4), || judge_link(ctx.arg(1), ctx.arg(3))) }
 }
 
-/// inode_mkdir(dir, dentry, mode, ret@3). Also a child cgroup under the
-/// daemon's (S5 §1.5), for everyone but the daemon and PID 1:
-/// clone3(`CLONE_INTO_CGROUP`) into one would spawn processes charged to
-/// the daemon's limits through no file the guard marked.
+/// inode_link(old_dentry, dir, new_dentry, ret@3), before 7.4.
+#[lsm(hook = "inode_link")]
+pub fn guard_link_old(ctx: LsmContext) -> i32 {
+    unsafe { after(ctx.arg(3), || judge_link(ctx.arg(0), ctx.arg(2))) }
+}
+
+/// inode_mkdir(idmap, dir, dentry, mode, ret@4).
 #[lsm(hook = "inode_mkdir")]
 pub fn guard_mkdir(ctx: LsmContext) -> i32 {
-    unsafe {
-        let ret: i64 = ctx.arg(3);
-        if ret != 0 {
-            return ret as i32;
-        }
-        if let Some(r) = refuse_loader_name(ctx.arg(1)) {
-            return r;
-        }
-        if !selfguard_on() {
-            return 0;
-        }
-        let m = shim::dentry_marks(ctx.arg(1));
-        if !exempt() && cgroup_write_refused(m) {
-            return refuse(GuardReason::Cgroup);
-        }
-        file_guard(m)
-    }
+    unsafe { after(ctx.arg(4), || judge_mkdir(ctx.arg(2))) }
 }
 
-/// inode_create(dir, dentry, mode, ret@3): a new regular file, as
+/// inode_mkdir(dir, dentry, mode, ret@3), before 7.4.
+#[lsm(hook = "inode_mkdir")]
+pub fn guard_mkdir_old(ctx: LsmContext) -> i32 {
+    unsafe { after(ctx.arg(3), || judge_mkdir(ctx.arg(1))) }
+}
+
+/// inode_create(idmap, dir, dentry, mode, ret@4): a new regular file, as
 /// `open(O_CREAT)` makes it.
 #[lsm(hook = "inode_create")]
 pub fn guard_create(ctx: LsmContext) -> i32 {
-    unsafe {
-        let ret: i64 = ctx.arg(3);
-        if ret != 0 {
-            return ret as i32;
-        }
-        if let Some(r) = refuse_loader_name(ctx.arg(1)) {
-            return r;
-        }
-        if !selfguard_on() {
-            return 0;
-        }
-        file_guard(shim::dentry_marks(ctx.arg(1)))
-    }
+    unsafe { after(ctx.arg(4), || judge_new_name(ctx.arg(2))) }
 }
 
-/// inode_mknod(dir, dentry, mode, dev, ret@4): a device node, a FIFO or a
-/// socket.
+/// inode_create(dir, dentry, mode, ret@3), before 7.4.
+#[lsm(hook = "inode_create")]
+pub fn guard_create_old(ctx: LsmContext) -> i32 {
+    unsafe { after(ctx.arg(3), || judge_new_name(ctx.arg(1))) }
+}
+
+/// inode_mknod(idmap, dir, dentry, mode, dev, ret@5): a device node, a FIFO
+/// or a socket.
 #[lsm(hook = "inode_mknod")]
 pub fn guard_mknod(ctx: LsmContext) -> i32 {
-    unsafe {
-        let ret: i64 = ctx.arg(4);
-        if ret != 0 {
-            return ret as i32;
-        }
-        if let Some(r) = refuse_loader_name(ctx.arg(1)) {
-            return r;
-        }
-        if !selfguard_on() {
-            return 0;
-        }
-        file_guard(shim::dentry_marks(ctx.arg(1)))
-    }
+    unsafe { after(ctx.arg(5), || judge_new_name(ctx.arg(2))) }
 }
 
-/// inode_symlink(dir, dentry, old_name, ret@3).
+/// inode_mknod(dir, dentry, mode, dev, ret@4), before 7.4.
+#[lsm(hook = "inode_mknod")]
+pub fn guard_mknod_old(ctx: LsmContext) -> i32 {
+    unsafe { after(ctx.arg(4), || judge_new_name(ctx.arg(1))) }
+}
+
+/// inode_symlink(idmap, dir, dentry, old_name, ret@4).
 #[lsm(hook = "inode_symlink")]
 pub fn guard_symlink(ctx: LsmContext) -> i32 {
-    unsafe {
-        let ret: i64 = ctx.arg(3);
-        if ret != 0 {
-            return ret as i32;
-        }
-        if let Some(r) = refuse_loader_name(ctx.arg(1)) {
-            return r;
-        }
-        if !selfguard_on() {
-            return 0;
-        }
-        file_guard(shim::dentry_marks(ctx.arg(1)))
-    }
+    unsafe { after(ctx.arg(4), || judge_new_name(ctx.arg(2))) }
+}
+
+/// inode_symlink(dir, dentry, old_name, ret@3), before 7.4.
+#[lsm(hook = "inode_symlink")]
+pub fn guard_symlink_old(ctx: LsmContext) -> i32 {
+    unsafe { after(ctx.arg(3), || judge_new_name(ctx.arg(1))) }
 }
 
 /// The file guard's mount rule (S5 §1.4), for a mount placed on `path`

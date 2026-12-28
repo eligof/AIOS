@@ -526,13 +526,28 @@ fn usr_mnt_id() -> Result<u32> {
 
 /// Attach one LSM program (`name`) to its kernel hook (`hook`). Later observers add a line in `load`.
 fn attach_lsm(bpf: &mut aya::Ebpf, btf: &aya::Btf, name: &str, hook: &str) -> Result<()> {
-    let prog: &mut aya::programs::Lsm = bpf
-        .program_mut(name)
-        .ok_or_else(|| anyhow::anyhow!("program {name} missing"))?
-        .try_into()?;
-    prog.load(hook, btf)?;
-    prog.attach()?;
-    Ok(())
+    // Some hooks have other parameters before Linux 7.4: `sentineld`'s
+    // `OLD_PROGRAMS`, of which the kernel takes one.
+    let old = format!("{name}_old");
+    let names = [name, &old];
+    let mut refused = None;
+    for name in names {
+        let Some(prog) = bpf.program_mut(name) else {
+            break;
+        };
+        let prog: &mut aya::programs::Lsm = prog.try_into()?;
+        match prog.load(hook, btf) {
+            Ok(()) => {
+                prog.attach()?;
+                return Ok(());
+            }
+            Err(e) => refused = refused.or(Some(e)),
+        }
+    }
+    match refused {
+        Some(e) => Err(e.into()),
+        None => anyhow::bail!("program {name} missing"),
+    }
 }
 
 /// Attach one BTF tracepoint program (`name`) to tracepoint `tp`.

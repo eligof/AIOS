@@ -84,6 +84,21 @@ impl Dir {
         &self.path
     }
 
+    /// Does the path the directory was opened at still lead to it? No, when a
+    /// file system above it was unmounted or mounted over, or a directory
+    /// above it was moved: all is well with what is held open, but whoever
+    /// opens the path next finds something else, or nothing.
+    pub fn in_place(&self) -> bool {
+        match (
+            crate::fileid::of_path(&self.path),
+            crate::fileid::of_fd(self.fd.as_fd()),
+        ) {
+            (Ok(there), Ok(held)) => there == held,
+            // Its own fd it can always ask; the path may be gone.
+            _ => false,
+        }
+    }
+
     /// `path/name`, for messages.
     pub fn display_of(&self, name: &str) -> String {
         self.path.join(name).display().to_string()

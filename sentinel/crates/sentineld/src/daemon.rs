@@ -78,6 +78,8 @@ pub struct Daemon {
     pub watch: std::sync::Arc<crate::watch::WatchHub>,
     /// Set when the store is failing, for `Status` (spec §12).
     pub store_failing: Option<String>,
+    /// The store's path leads elsewhere, and an alert said so.
+    store_moved: bool,
     /// The generation whose rules are loaded, for `Status` (spec §10.1).
     pub generation: String,
     /// The last `Status` built, so the varlink thread does not need a kernel.
@@ -250,6 +252,7 @@ impl Daemon {
             recent: std::collections::VecDeque::new(),
             watch: std::sync::Arc::new(crate::watch::WatchHub::new()),
             store_failing: None,
+            store_moved: false,
             generation: String::new(),
             status: None,
             last_wall_ms: 0,
@@ -1128,6 +1131,32 @@ impl Daemon {
         a.ts = format_ts(now_ms);
         a.message = what.to_string();
         a.event = serde_json::json!({ "on": "mount", "guard": "umount" });
+        self.raise(a);
+    }
+
+    /// Does the alert store's path still lead to it (S5 §1.4)? An unmount of
+    /// the file system it is on is not refused -- the shutdown makes one -- and
+    /// neither is a mount over a directory above it. The daemon goes on
+    /// writing to the store it holds open, and nothing would show that its
+    /// next start opens another one. A critical `store-moved`, once until the
+    /// path leads there again; nothing at the final shutdown.
+    pub fn look_at_store(&mut self, now_ms: u64, final_shutdown: impl Fn() -> bool) {
+        if self.store.in_place() {
+            self.store_moved = false;
+            return;
+        }
+        if self.store_moved || final_shutdown() {
+            return;
+        }
+        self.store_moved = true;
+        let path = self.store.path().display().to_string();
+        let mut a = self.blank_alert(Builtin::StoreMoved, "critical", "alerted");
+        a.ts = format_ts(now_ms);
+        a.message = format!(
+            "{path} no longer leads to the alert store: Sentinel still writes to it, but its next start will not find it"
+        );
+        a.event = serde_json::json!({ "on": "mount", "path": path });
+        eprintln!("sentineld: {}", a.message);
         self.raise(a);
     }
 
@@ -3210,6 +3239,49 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
             .collect();
         assert_eq!(t.len(), 1);
         assert_eq!(t[0].severity, "critical");
+    }
+
+    #[test]
+    fn a_store_whose_path_leads_elsewhere_is_told_once_until_it_is_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, _k) = daemon(dir.path());
+        let told = |d: &Daemon| {
+            d.read_view()
+                .alerts
+                .into_iter()
+                .filter(|a| a.rule == "store-moved")
+                .collect::<Vec<_>>()
+        };
+        let path = d.store.path().to_path_buf();
+        let away = path.with_extension("away");
+        d.look_at_store(1000, || false);
+        assert!(told(&d).is_empty(), "it is in place");
+
+        std::fs::rename(&path, &away).unwrap();
+        d.look_at_store(2000, || true);
+        assert!(
+            told(&d).is_empty(),
+            "the final shutdown unmounts it as well"
+        );
+        d.look_at_store(3000, || false);
+        d.look_at_store(4000, || false);
+        assert_eq!(told(&d).len(), 1);
+        assert_eq!(told(&d)[0].severity, "critical");
+        assert!(told(&d)[0]
+            .message
+            .contains("no longer leads to the alert store"));
+
+        // Another directory at the path is not the store.
+        std::fs::create_dir(&path).unwrap();
+        d.look_at_store(5000, || false);
+        assert_eq!(told(&d).len(), 1);
+
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&away, &path).unwrap();
+        d.look_at_store(6000, || false);
+        std::fs::rename(&path, &away).unwrap();
+        d.look_at_store(7000, || false);
+        assert_eq!(told(&d).len(), 2, "moved again");
     }
 
     #[test]

@@ -119,7 +119,9 @@ is unresolved and, as systemd-shutdown, signals, unmounts, mount moves, `pivot_r
 names `lib64`, `lib`, `bin`, `sbin`, `usr`, `etc`, `run`, mounts on or under `/usr` and
 the own mounts of `/usr`, `/etc`, `/run`, and `pivot_root(2)` in PID 1's namespace;
 attach-mode ptrace of PID 1 is refused. Kill switches (`/proc/sysrq-trigger`,
-`hard_offline_page`, `soft_offline_page`) and the kill routes past task_kill
+`hard_offline_page`, `soft_offline_page`), recognised by name in every mount of procfs and
+sysfs (each mount of procfs is a file system of its own, and sysfs has one for each network
+namespace, so an identity names only one copy), and the kill routes past task_kill
 (`F_SETOWN`/`F_SETSIG`, `RLIMIT_CPU`, a perf event with `sigtrap`,
 `oom_score_adj`/`oom_adj`) are refused. Read-mode ptrace checks of the daemon (procfs,
 journald, `ps`) pass unreported; attach mode is refused. Signal 0, which only asks
@@ -284,7 +286,7 @@ as binding amendments.
 - A mount over an ancestor of the alert store or the pin directory is reported, not
   refused, and outlives the daemon: a restart resolving the path then writes a fresh,
   empty chain on the mount (the pins are safe: a restart drives only the live kernel
-  side).
+  side). Renaming or exchanging such an ancestor is refused: nothing would show it.
 - Soft reboot is unverified with the guard on.
 
 **PID 1 and boot integrity.** Code running inside PID 1 has what PID 1 may do:
@@ -292,7 +294,9 @@ as binding amendments.
 included), the cgroup writes systemd's realize makes. PID 1's integrity is load-bearing;
 §1 keeps code out of its next start, not out of the boot chain.
 
-- Out of scope: the boot chain, unsigned modules, raw block-device writes, kernel bugs,
+- Out of scope: the boot chain, unsigned modules, raw block-device writes, deleting the
+  btrfs subvolume of `/var/log` (`BTRFS_IOC_SNAP_DESTROY` works on a mounted one and passes no
+  LSM hook that names it), kernel bugs,
   the physical SysRq keys once root raises `kernel.sysrq`, the debugfs hwpoison and EINJ
   injectors on a kernel without `lockdown=integrity`.
 - PID 1's mapped files are read at daemon start: a library PID 1 maps later (after a

@@ -165,6 +165,10 @@ pub unsafe fn loader_target(dentry: *const c_void) -> Option<bool> {
 /// reason to refuse it, if any. Unreadable identities are let through:
 /// this runs for every write-open on the system.
 pub unsafe fn sysfile_write_refusal(file: *const c_void, dentry: *const c_void) -> Option<GuardReason> {
+    // By name, in every mount there is; the identities below know the daemon's own only.
+    if shim::kill_switch(file) {
+        return Some(GuardReason::KillSwitch);
+    }
     if let Some(id) = shim::file_id(file) {
         let bits = sysfile_bits(&id);
         if bits & SYSFILE_KILL_SWITCH != 0 {
@@ -873,7 +877,10 @@ pub fn guard_rmdir(ctx: LsmContext) -> i32 {
 
 /// path_rename(old_dir, old_dentry, new_dir, new_dentry, flags, ret@5):
 /// either name -- so a guarded entry can be neither moved out nor replaced,
-/// and nothing is moved into a guarded directory.
+/// and nothing is moved into a guarded directory. Nor is a directory above
+/// a guarded one moved or replaced (`GM_ANCESTOR` on the name itself): the
+/// daemon would go on writing to the store it holds open, unseen, and its
+/// next start would take what stands at the path by then.
 #[lsm(hook = "path_rename")]
 pub fn guard_rename(ctx: LsmContext) -> i32 {
     unsafe {
@@ -900,6 +907,10 @@ pub fn guard_rename(ctx: LsmContext) -> i32 {
             {
                 return refuse(GuardReason::Loader);
             }
+        }
+        let own = shim::dentry_own_marks(old_d) | shim::dentry_own_marks(new_d);
+        if own & GM_ANCESTOR != 0 && !exempt() {
+            return refuse(GuardReason::File);
         }
         file_guard(shim::dentry_marks(old_d) | shim::dentry_marks(new_d))
     }

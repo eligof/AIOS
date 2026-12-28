@@ -679,6 +679,20 @@ int shim_path_marks(const void *path)
 	return walk_marks(d, 0);
 }
 
+static __always_inline int own_marks(const struct dentry *d)
+{
+	const struct inode *inode = 0;
+	struct sentinel_file_id id;
+	__u32 *m;
+
+	if (BPF_CORE_READ_INTO(&inode, d, d_inode) || !inode)
+		return -1;
+	if (file_id_of(inode, &id))
+		return -1;
+	m = bpf_map_lookup_elem((void *)&GUARD_IDS, &id);
+	return m ? (int)*m : 0;
+}
+
 /* The marks on a struct path*'s own inode only (a mount point's GM_GUARD,
  * which refuses the mount, or GM_ANCESTOR, which reports it); negative
  * when the inode or its identity cannot be read: the caller fails closed. */
@@ -686,18 +700,17 @@ int shim_path_own_marks(const void *path)
 {
 	const struct path *p = path;
 	const struct dentry *d = 0;
-	const struct inode *inode = 0;
-	struct sentinel_file_id id;
-	__u32 *m;
 
 	if (BPF_CORE_READ_INTO(&d, p, dentry) || !d)
 		return -1;
-	if (BPF_CORE_READ_INTO(&inode, d, d_inode) || !inode)
-		return -1;
-	if (file_id_of(inode, &id))
-		return -1;
-	m = bpf_map_lookup_elem((void *)&GUARD_IDS, &id);
-	return m ? (int)*m : 0;
+	return own_marks(d);
+}
+
+/* The same of a struct dentry*; negative also when it has no inode, as the new
+ * name of a rename that replaces nothing. */
+int shim_dentry_own_marks(const void *dentry)
+{
+	return own_marks(dentry);
 }
 
 /* For S5 §3 (exe_on, the lockdown /usr check) as much as for §1. */
@@ -1037,6 +1050,49 @@ int shim_proc_task_knob(const void *file, unsigned int *tgid)
 	if (pid_task_tgid(pid, tgid))
 		return -class;
 	return class;
+}
+
+/* Eight characters of a name, as a load of them gives on this little-endian target. */
+#define NAME8(a, b, c, d, e, f, g, h)                                                       \
+	((__u64)(a) | (__u64)(b) << 8 | (__u64)(c) << 16 | (__u64)(d) << 24 |                \
+	 (__u64)(e) << 32 | (__u64)(f) << 40 | (__u64)(g) << 48 | (__u64)(h) << 56)
+
+/* Is the file one of the kernel's kill switches (S5 §1.2)? By the kind of its
+ * filesystem and its name, never by its identity: each mount of procfs is a
+ * superblock of its own and sysfs has one for each network namespace, so a
+ * FileId names one copy out of as many as root cares to mount. The names occur
+ * nowhere else in the two. 1 for a switch, 0 for any other file and for what
+ * cannot be read. */
+int shim_kill_switch(const void *file)
+{
+	const struct file *f = file;
+	const struct inode *inode = 0;
+	const struct super_block *sb = 0;
+	const struct dentry *d = 0;
+	const unsigned char *name = 0;
+	unsigned long magic = 0;
+	__u64 n[3] = {};
+
+	if (BPF_CORE_READ_INTO(&inode, f, f_inode) || !inode)
+		return 0;
+	if (BPF_CORE_READ_INTO(&sb, inode, i_sb) || !sb)
+		return 0;
+	if (BPF_CORE_READ_INTO(&magic, sb, s_magic) ||
+	    (magic != SENTINEL_PROC_SUPER_MAGIC && magic != SENTINEL_SYSFS_MAGIC))
+		return 0;
+	if (BPF_CORE_READ_INTO(&d, f, f_path.dentry) || !d)
+		return 0;
+	if (BPF_CORE_READ_INTO(&name, d, d_name.name) || !name)
+		return 0;
+	if (bpf_probe_read_kernel_str(n, sizeof(n), name) < 0)
+		return 0;
+	if (magic == SENTINEL_PROC_SUPER_MAGIC)
+		return n[0] == NAME8('s', 'y', 's', 'r', 'q', '-', 't', 'r') &&
+		       n[1] == NAME8('i', 'g', 'g', 'e', 'r', 0, 0, 0);
+	return (n[0] == NAME8('h', 'a', 'r', 'd', '_', 'o', 'f', 'f') ||
+		n[0] == NAME8('s', 'o', 'f', 't', '_', 'o', 'f', 'f')) &&
+	       n[1] == NAME8('l', 'i', 'n', 'e', '_', 'p', 'a', 'g') &&
+	       n[2] == NAME8('e', 0, 0, 0, 0, 0, 0, 0);
 }
 
 /* A perf event's target task (event->hw.target): 1 with its tgid, 0 for an

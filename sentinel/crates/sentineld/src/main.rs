@@ -716,6 +716,8 @@ fn main() -> Result<()> {
                 // order.
                 if let Ok(mut d) = handover.lock(&daemon) {
                     if let Ok(mut k) = kernel.lock() {
+                        // One that runs on without a sign, too.
+                        d.look_after_quarantines(k.as_mut(), &mut Vec::new);
                         d.expire_quarantines(k.as_mut());
                     }
                 }

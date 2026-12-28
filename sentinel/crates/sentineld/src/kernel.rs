@@ -142,6 +142,11 @@ pub trait Kernel: Send {
     /// instance that dies then leaves it frozen, and the next one lets go of
     /// it (`loader::let_go_of_held`).
     fn cgroup_note_held(&mut self, q: &str, held: &[String]) -> Result<(), KernelError>;
+    /// Whether all noted by [`Kernel::cgroup_note_held`] was held all the
+    /// time since: nobody let go of it because the freeze hung.
+    fn still_held(&self) -> bool {
+        true
+    }
     /// The names of the direct child cgroups of `path`, sorted (S5 §2.3:
     /// the `q-*` quarantines a previous instance left). A missing `path`
     /// is an error the caller reads as "none".
@@ -193,6 +198,8 @@ pub struct FakeKernel {
     pub cgroups: HashMap<String, u64>,
     pub frozen: HashSet<String>,
     pub killed: HashSet<String>,
+    /// How many more times what is held is let go of in the middle.
+    pub lets_go: std::cell::Cell<usize>,
     /// The cgroups a user may do with as they like, and the innermost around
     /// them that is root's; none for one that is gone.
     pub users: HashMap<String, String>,
@@ -412,6 +419,11 @@ impl Kernel for FakeKernel {
     }
     fn cgroup_frozen(&self, path: &str) -> Result<bool, KernelError> {
         Ok(self.frozen.contains(path))
+    }
+    fn still_held(&self) -> bool {
+        let left = self.lets_go.get();
+        self.lets_go.set(left.saturating_sub(1));
+        left == 0
     }
     fn cgroup_settle(&self, _path: &str, _limit: std::time::Duration) -> bool {
         true

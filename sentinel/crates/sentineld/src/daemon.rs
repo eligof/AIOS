@@ -70,6 +70,13 @@ pub struct Daemon {
     pub detectors: Detectors,
     /// The last `DROPS` value seen, so only an increase alerts (spec §4).
     last_drops: u64,
+    /// When that count was last seen to have grown (`CLOCK_MONOTONIC` ns).
+    dropped_ns: Option<u64>,
+    /// The quarantines looked after for a while: does all of the tree stand
+    /// still?
+    fresh: Vec<Fresh>,
+    /// The stamp of the last record handled: how far the table is.
+    handled_ns: u64,
     /// The last COMMITS drop count seen (S5 §3.2).
     last_commit_drops: u64,
     /// Alerts kept in memory for `WatchAlerts` subscribers (Task 17).
@@ -248,6 +255,9 @@ impl Daemon {
             brake,
             detectors,
             last_drops: 0,
+            dropped_ns: None,
+            fresh: Vec::new(),
+            handled_ns: 0,
             last_commit_drops: 0,
             recent: std::collections::VecDeque::new(),
             watch: std::sync::Arc::new(crate::watch::WatchHub::new()),
@@ -689,7 +699,137 @@ impl Daemon {
             );
         }
         self.record_quarantine(&q);
+        let now = k.monotonic_ns();
+        self.fresh.push(Fresh {
+            id: q.alert_id.clone(),
+            root: self.table.get_any(q.root_pid).map(|p| p.serial),
+            frozen_ns: now,
+            next_ns: now,
+            told: q.leaky,
+            on: q.on.take(),
+        });
         self.quarantines.insert(q);
+    }
+
+    /// Look whether something of a tree frozen or killed in the last
+    /// [`LOOK_AFTER_NS`] runs on, and take it. A quarantine that does not hold
+    /// must not be called one: each such find is an alert, critical when it
+    /// cannot be taken either. `ahead` gives the forks still queued.
+    pub fn look_after_quarantines(
+        &mut self,
+        k: &mut dyn Kernel,
+        ahead: &mut dyn FnMut() -> Vec<action::Fork>,
+    ) {
+        if self.fresh.is_empty() {
+            return;
+        }
+        let now = k.monotonic_ns();
+        let to_boot = k.boottime_ns().saturating_sub(now);
+        let born_by_ns = self.handled_ns.saturating_add(to_boot);
+        for mut f in std::mem::take(&mut self.fresh) {
+            if now < f.next_ns {
+                self.fresh.push(f);
+                continue;
+            }
+            f.next_ns = now.saturating_add(LOOK_AGAIN_NS);
+            let Some((root, leaky)) = self.quarantines.get(&f.id).map(|q| (q.root_pid, q.leaky))
+            else {
+                continue; // Released.
+            };
+            let same = self
+                .table
+                .get_any(root)
+                .is_some_and(|p| Some(p.serial) == f.root);
+            // Nothing of the tree is left.
+            if !(same || leaky) || now.saturating_sub(f.frozen_ns) > LOOK_AFTER_NS {
+                continue;
+            }
+            let Some(mut q) = self.quarantines.take(&f.id) else {
+                continue;
+            };
+            let src = &*self.procs;
+            let loose = if same {
+                action::at_large(k, &self.table, src, &q, born_by_ns)
+            } else {
+                Vec::new()
+            };
+            if !loose.is_empty() || q.leaky {
+                let event_ns = f.on.map_or(born_by_ns, |on| on.event_ns);
+                let on = action::Trigger {
+                    // Its number may be another's by now.
+                    pid: if same { q.root_pid } else { 0 },
+                    born_by_ns,
+                    cgroup_id: f.on.map_or(0, |on| on.cgroup_id),
+                    drops: self.drops_by(event_ns.saturating_sub(to_boot)),
+                    event_ns,
+                };
+                let mut ahead_boot = || on_boottime(ahead(), to_boot);
+                let taken = action::retake(
+                    k,
+                    &self.table,
+                    src,
+                    &mut q,
+                    loose.clone(),
+                    on,
+                    &mut ahead_boot,
+                );
+                let failed = match taken {
+                    Err(e) => Some(e.to_string()),
+                    Ok(()) if q.leaky => Some(LEAKY.to_string()),
+                    Ok(()) => None,
+                };
+                self.record_quarantine(&q);
+                // One that cannot be taken is told of once, and tried again.
+                if failed.is_none() || !f.told {
+                    self.raise_escape(&q, &loose, failed.as_deref(), k.wall_ms());
+                }
+                f.told |= failed.is_some();
+                // From when it is done: a try may hold the user's programs for
+                // seconds, and they are to run in between.
+                let pause = LOOK_AGAIN_NS * if failed.is_some() { 10 } else { 1 };
+                f.next_ns = k.monotonic_ns().saturating_add(pause);
+            }
+            self.quarantines.insert(q);
+            self.fresh.push(f);
+        }
+    }
+
+    /// [`action::Trigger::drops`] for a record stamped `ts_ns`.
+    fn drops_by(&self, ts_ns: u64) -> Option<u64> {
+        self.dropped_ns
+            .is_none_or(|at| at < ts_ns)
+            .then_some(self.last_drops)
+    }
+
+    fn raise_escape(
+        &mut self,
+        q: &action::Quarantine,
+        loose: &[u32],
+        failed: Option<&str>,
+        wall_ms: u64,
+    ) {
+        let (severity, outcome, how) = match failed {
+            None => ("high", "frozen", "it was frozen now".to_string()),
+            Some(e) => (
+                "critical",
+                "failed",
+                format!("it may still run, Sentinel tries again: {e}"),
+            ),
+        };
+        let mut a = self.blank_alert(Builtin::FreezeEscaped, severity, outcome);
+        a.ts = format_ts(wall_ms);
+        a.action = "freeze".to_string();
+        a.message = format!(
+            "part of what quarantine {} should hold ran on outside it: {how}",
+            q.alert_id
+        );
+        a.event = serde_json::json!({
+            "on": "quarantine",
+            "quarantine": q.alert_id,
+            "cgroup": q.cgroup,
+            "pids": loose.iter().take(64).collect::<Vec<_>>(),
+        });
+        self.raise(a);
     }
 
     /// Kill every quarantine past its deadline, with an alert each (S5
@@ -830,6 +970,9 @@ impl Daemon {
                         killed: false,
                         frozen_at_ns: now,
                         deadline_ns: Some(now.saturating_add(timeout)),
+                        unsure: 0,
+                        leaky: false,
+                        on: None,
                     },
                     true,
                 ),
@@ -1331,6 +1474,7 @@ impl Daemon {
             if now > self.last_drops {
                 let lost = now - self.last_drops;
                 self.last_drops = now;
+                self.dropped_ns = Some(now_ns);
                 self.context.lost(now_ns);
                 self.raise_overflow("events", "events", lost, now, k.wall_ms());
             }
@@ -1708,9 +1852,20 @@ impl Daemon {
         k: &mut dyn Kernel,
         ahead: &mut dyn FnMut() -> Vec<action::Fork>,
     ) {
-        match r {
-            crate::Record::Event(ev) => self.on_event_with(ev, k, ahead),
-            crate::Record::Commit(c) => self.on_commit_with(c, k, ahead),
+        let ts_ns = match r {
+            crate::Record::Event(ev) => {
+                self.on_event_with(ev, k, ahead);
+                ev.hdr.ts_ns
+            }
+            crate::Record::Commit(c) => {
+                self.on_commit_with(c, k, ahead);
+                c.hdr.ts_ns
+            }
+        };
+        self.handled_ns = self.handled_ns.max(ts_ns);
+        // Once the table is past the freeze, it knows of whatever that missed.
+        if self.fresh.iter().any(|f| self.handled_ns > f.frozen_ns) {
+            self.look_after_quarantines(k, ahead);
         }
     }
 
@@ -1748,26 +1903,29 @@ impl Daemon {
             pid: r.pid,
             born_by_ns: r.ts_ns.saturating_add(to_boot),
             cgroup_id: r.cgroup_id,
+            drops: self.drops_by(r.ts_ns),
+            event_ns: r.ts_ns.saturating_add(to_boot),
         };
-        let mut ahead_boot = || -> Vec<action::Fork> {
-            ahead()
-                .into_iter()
-                .map(|f| action::Fork {
-                    ts_ns: f.ts_ns.saturating_add(to_boot),
-                    ..f
-                })
-                .collect()
-        };
+        let mut ahead_boot = || on_boottime(ahead(), to_boot);
         match action::freeze_with(k, &self.table, src, id, on, kill, &mut ahead_boot) {
-            Ok(q) => (
-                if kill {
+            // What may run on is not frozen, whatever the quarantine holds.
+            Ok(q) if q.leaky => (Outcome::Failed, LEAKY.to_string(), Some(q)),
+            Ok(q) => {
+                let outcome = if q.killed {
                     Outcome::Killed
                 } else {
                     Outcome::Frozen
-                },
-                String::new(),
-                Some(q),
-            ),
+                };
+                let message = match q.unsure {
+                    0 => String::new(),
+                    n => format!(
+                        "{n} of the frozen processes started meanwhile, and no record says by \
+                         whom: they may have nothing to do with this{}",
+                        if kill { ", so nothing was killed" } else { "" }
+                    ),
+                };
+                (outcome, message, Some(q))
+            }
             Err(e) => (Outcome::Failed, e.to_string(), None),
         }
     }
@@ -1844,7 +2002,12 @@ impl Daemon {
             }
         }
 
-        let mut a = self.blank_alert(hit.rule, &hit.severity, outcome.as_str());
+        // A failed action is critical, as in `alert_for`.
+        let severity = match outcome {
+            Outcome::Failed => "critical",
+            _ => &hit.severity,
+        };
+        let mut a = self.blank_alert(hit.rule, severity, outcome.as_str());
         a.ts = format_ts(now_ms);
         a.action = Self::action_name(hit.action).to_string();
         a.message = message;
@@ -1858,6 +2021,36 @@ impl Daemon {
             self.add_quarantine(q, k);
         }
     }
+}
+
+/// A quarantine taken a short while ago ([`Daemon::look_after_quarantines`]).
+struct Fresh {
+    id: String,
+    /// The serial of the tree's root: its pid may go to another process.
+    root: Option<u64>,
+    /// `CLOCK_MONOTONIC` ns, as the records' stamps.
+    frozen_ns: u64,
+    /// When to look next.
+    next_ns: u64,
+    /// That it does not hold was told.
+    told: bool,
+    on: Option<action::Trigger>,
+}
+
+/// How long a quarantine is looked after.
+const LOOK_AFTER_NS: u64 = 60_000_000_000;
+/// How long until the next look; ten times that after one that failed.
+const LOOK_AGAIN_NS: u64 = 100_000_000;
+/// Why a quarantine may not hold all of its tree.
+const LEAKY: &str = "the computer was too slow to hold the program still: part of it may run on";
+
+/// `forks` with their stamps on `CLOCK_BOOTTIME`, `to_boot` ahead of theirs.
+fn on_boottime(forks: Vec<action::Fork>, to_boot: u64) -> Vec<action::Fork> {
+    let on_boot = |f: action::Fork| action::Fork {
+        ts_ns: f.ts_ns.saturating_add(to_boot),
+        ..f
+    };
+    forks.into_iter().map(on_boot).collect()
 }
 
 /// How much of an alert is stored.
@@ -2536,6 +2729,59 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
     }
 
     const SERVICE: &str = "/sys/fs/cgroup/system.slice/foo.service";
+
+    /// Something of the tree that the freeze missed is taken once the table
+    /// tells of it, with an alert; critical, and once, while that fails.
+    #[test]
+    fn what_runs_on_after_a_freeze_is_taken_and_told_of() {
+        for fails in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (mut d, mut k) = daemon(tmp.path());
+            k.advance_ms(1_000);
+            d.on_commit(&commit_event(200), k.as_mut());
+            let q = d.quarantines.list()[0].clone();
+            assert_eq!(q.pids, vec![200]);
+            d.look_after_quarantines(k.as_mut(), &mut Vec::new);
+            let escapes = |d: &Daemon| -> Vec<Alert> {
+                let mut all = d.read_view().alerts;
+                all.retain(|a| a.rule == "freeze-escaped");
+                all
+            };
+            assert!(escapes(&d).is_empty(), "it holds");
+
+            // The record of a fork made before the freeze comes late.
+            d.table.on_fork_at(200, 201, 900_000_000);
+            if fails {
+                k.fail_on.insert(format!("cgroup_attach {} 201", q.cgroup));
+            }
+            for _ in 0..3 {
+                k.advance_ms(2_000);
+                d.look_after_quarantines(k.as_mut(), &mut Vec::new);
+            }
+            let told = escapes(&d);
+            assert_eq!(told.len(), 1, "{told:?}");
+            let now = d.quarantines.list()[0].clone();
+            assert!(now.pids.contains(&200), "what it held stays");
+            assert_eq!(now.pids.contains(&201), !fails);
+            assert_eq!(told[0].severity, if fails { "critical" } else { "high" });
+            assert_eq!(told[0].outcome, if fails { "failed" } else { "frozen" });
+        }
+    }
+
+    /// What may run on is never called frozen.
+    #[test]
+    fn a_freeze_that_could_not_hold_the_tree_is_a_critical_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        k.lets_go.set(usize::MAX);
+        d.on_commit(&commit_event(200), k.as_mut());
+        let mut all = d.read_view().alerts;
+        all.retain(|a| a.rule == "reverse-shell");
+        let a = all.remove(0);
+        assert_eq!((&*a.severity, &*a.outcome), ("critical", "failed"));
+        let q = d.quarantines.list()[0].clone();
+        assert_eq!(q.alert_id, a.id, "what it caught stays caught");
+    }
 
     #[test]
     fn a_frozen_service_gets_a_deadline_and_a_record() {
@@ -4417,6 +4663,9 @@ match = { dest = ["10.0.2.99/32"], port = [9] }
             killed: false,
             frozen_at_ns: 1,
             deadline_ns: None,
+            unsure: 0,
+            leaky: false,
+            on: None,
         };
         let listed = |d: &Daemon| {
             let source = d.read_source(crate::varlink::StoreRead::Nothing);

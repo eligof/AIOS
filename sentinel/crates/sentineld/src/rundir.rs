@@ -327,6 +327,9 @@ mod tests {
             killed: false,
             frozen_at_ns: 5,
             deadline_ns: Some(30_000_000_005),
+            unsure: 0,
+            leaky: false,
+            on: None,
         }
     }
 

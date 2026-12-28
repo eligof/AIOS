@@ -2,6 +2,7 @@
 //! pins everything under `/sys/fs/bpf/aios-sentinel/` (spec §8.1, §12).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
 use crate::kernel::{ActiveSet, Kernel, KernelError, Returned, NHOOKS};
 use crate::plan::{apply_tables, ExeOn, TableSink};
@@ -410,6 +411,10 @@ struct Hold {
     /// When the freeze last got on, and what it holds.
     since: std::sync::Mutex<Option<(std::time::Instant, Vec<String>)>>,
     changed: std::sync::Condvar,
+    /// The freeze lost its hold: it was let go of. Until the next one starts.
+    lost: std::sync::atomic::AtomicBool,
+    /// What was held is being let go of now.
+    letting_go: std::sync::atomic::AtomicBool,
 }
 
 impl Hold {
@@ -417,14 +422,26 @@ impl Hold {
         Hold {
             since: std::sync::Mutex::new(None),
             changed: std::sync::Condvar::new(),
+            lost: std::sync::atomic::AtomicBool::new(false),
+            letting_go: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
-    /// These are held; none, once a freeze has let go.
+    /// These are held; none, once a freeze has let go. While the thread lets
+    /// go of what was held before, this waits: it would thaw what is held anew.
     fn is(&self, held: &[String]) {
         let Ok(mut at) = self.since.lock() else {
             return;
         };
+        while self.letting_go.load(Ordering::Relaxed) {
+            let Ok(now) = self.changed.wait(at) else {
+                return;
+            };
+            at = now;
+        }
+        if held.is_empty() {
+            self.lost.store(false, Ordering::Relaxed);
+        }
         *at = (!held.is_empty()).then(|| (std::time::Instant::now(), held.to_vec()));
         self.changed.notify_all();
     }
@@ -451,6 +468,8 @@ impl Hold {
                 None => std::time::Duration::from_secs(3_600),
             };
             if left.is_zero() {
+                self.lost.store(true, Ordering::Relaxed);
+                self.letting_go.store(true, Ordering::Relaxed);
                 return at.take().map(|(_, held)| held).unwrap_or_default();
             }
             let Ok((now, _)) = self.changed.wait_timeout(at, left) else {
@@ -458,6 +477,13 @@ impl Hold {
             };
             at = now;
         }
+    }
+
+    /// All that [`Hold::too_long`] gave is let go of.
+    fn let_go(&self) {
+        let _at = self.since.lock();
+        self.letting_go.store(false, Ordering::Relaxed);
+        self.changed.notify_all();
     }
 }
 
@@ -471,6 +497,7 @@ pub fn watch_hold(longest: std::time::Duration) -> std::io::Result<()> {
                 Err(e) => eprintln!("sentineld: {cg:?} stays frozen, the freeze hangs: {e}"),
             }
         }
+        HOLD.let_go();
     })
     .map(|_| ())
 }
@@ -3534,6 +3561,12 @@ impl Kernel for RealKernel {
         note_held(q, HELD, held).map_err(|e| KernelError(format!("cgroup_note_held {q}: {e}")))
     }
 
+    fn still_held(&self) -> bool {
+        // Under the lock: the thread takes what is held and says so in one.
+        let _at = HOLD.since.lock();
+        !HOLD.lost.load(Ordering::Relaxed)
+    }
+
     fn cgroup_children(&self, path: &str) -> Result<Vec<String>, KernelError> {
         child_dirs(&names::path_of(path))
             .map_err(|e| KernelError(format!("cgroup_children {path}: {e}")))
@@ -4510,6 +4543,14 @@ mod tests {
         let (held, at) = watch.join().unwrap();
         assert_eq!(held, [a.clone(), b]);
         assert!(at.duration_since(last) >= ms(500), "since it hangs");
+        assert!(hold.lost.load(Ordering::Relaxed), "the freeze can tell");
+        // Nothing is held anew before all of that is let go of.
+        let next = std::thread::spawn(move || hold.is(&[]));
+        std::thread::sleep(ms(100));
+        assert!(!next.is_finished());
+        hold.let_go();
+        next.join().unwrap();
+        assert!(!hold.lost.load(Ordering::Relaxed));
         assert!(at.duration_since(last) < ms(5_000));
 
         // One that has let go hangs no more, however long that is ago, and the next one has all of

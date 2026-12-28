@@ -64,6 +64,8 @@ pub fn run(
         // S5 §3.1: what exe_on and /usr name may have moved; S5 §3.3:
         // which home binds are in place.
         d.filesystems_changed(k.as_mut());
+        // S5 §1.4: whether the alert store is still where its path says.
+        d.look_at_store(k.wall_ms(), || crate::loader::pid1_is_shutdown(shutdown));
         let found = match k.check_pins() {
             Ok(None) => continue,
             Ok(Some(what)) => what,

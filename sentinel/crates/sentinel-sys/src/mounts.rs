@@ -184,6 +184,12 @@ const OPEN_TREE_CLONE: libc::c_uint = 1;
 /// looked up in a detached, non-recursive clone of the parent, which has no
 /// mounts on it; the clone goes away with its fd.
 pub fn mountpoint_id(parent_point: &Path, parent: u64, rel: &Path) -> io::Result<FileId> {
+    crate::fileid::of_fd(mountpoint_fd(parent_point, parent, rel)?.as_fd())
+}
+
+/// An fd (O_PATH) to that inode, which no path leads to while something is
+/// mounted on it.
+pub fn mountpoint_fd(parent_point: &Path, parent: u64, rel: &Path) -> io::Result<OwnedFd> {
     if mount_id_of(parent_point)? != parent {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -206,7 +212,7 @@ pub fn mountpoint_id(parent_point: &Path, parent: u64, rel: &Path) -> io::Result
     // SAFETY: the kernel just returned this fd; nothing else owns it.
     let clone = unsafe { OwnedFd::from_raw_fd(fd as i32) };
     if rel.as_os_str().is_empty() {
-        return crate::fileid::of_fd(clone.as_fd());
+        return Ok(clone);
     }
     let r = cpath(rel)?;
     // SAFETY: openat reads a NUL-terminated relative path under a live fd.
@@ -221,8 +227,7 @@ pub fn mountpoint_id(parent_point: &Path, parent: u64, rel: &Path) -> io::Result
         return Err(io::Error::last_os_error());
     }
     // SAFETY: as above.
-    let at = unsafe { OwnedFd::from_raw_fd(at) };
-    crate::fileid::of_fd(at.as_fd())
+    Ok(unsafe { OwnedFd::from_raw_fd(at) })
 }
 
 fn ns_ino(pidfd: &OwnedFd, req: libc::c_ulong) -> io::Result<u64> {

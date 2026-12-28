@@ -370,6 +370,17 @@ fn builtin(b: Builtin) -> Guide {
                   trust it until you have set it up again.",
             commands: &["sentinel status", "sentinel verify"],
         },
+        Builtin::StoreMoved => Guide {
+            means: "The folder with Sentinel's alerts is no longer where it was: the disk it is \
+                    on was unmounted, or something was put in its place. Sentinel still writes \
+                    to it, but after a restart it would begin a new, empty list.",
+            check: "Did you, or an administration tool you started, just unmount /var/log or \
+                    mount something over it?",
+            harmless: &[],
+            act: "If not, someone with root rights is hiding alerts. Read them now, before you \
+                  restart, and treat this computer as taken over.",
+            commands: &["sentinel alerts --since 1h", "sentinel verify"],
+        },
         Builtin::GuardDecoy => Guide {
             means: "Someone with root rights made a copy of one of Sentinel's kernel tables, to \
                     confuse it. Sentinel ignored it.",

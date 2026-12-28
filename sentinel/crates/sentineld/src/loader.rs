@@ -55,7 +55,7 @@ pub const MAP_NAMES: [&str; 30] = [
 /// its own setup `bpf()` calls; the BPF-object and bpffs guards come just
 /// before it (S5 §1.2), and the check of what a `bpf_loaders` executable
 /// loads (S5 §1.3).
-pub const LSM_PROGRAMS: [(&str, &str); 41] = [
+pub const LSM_PROGRAMS: [(&str, &str); 42] = [
     ("exec_commit", "bprm_committed_creds"),
     ("task_alloc", "task_alloc"),
     ("exec", "bprm_check_security"),
@@ -75,18 +75,19 @@ pub const LSM_PROGRAMS: [(&str, &str); 41] = [
     ("guard_nice", "task_setnice"),
     ("guard_ioprio", "task_setioprio"),
     ("guard_perf", "perf_event_alloc"),
-    ("guard_unlink", "path_unlink"),
-    ("guard_rmdir", "path_rmdir"),
-    ("guard_rename", "path_rename"),
+    ("guard_unlink", "inode_unlink"),
+    ("guard_rmdir", "inode_rmdir"),
+    ("guard_rename", "inode_rename"),
     ("guard_truncate", "path_truncate"),
     ("guard_setattr", "inode_setattr"),
     ("guard_fileattr", "inode_file_setattr"),
     ("guard_setxattr", "inode_setxattr"),
     ("guard_removexattr", "inode_removexattr"),
-    ("guard_link", "path_link"),
-    ("guard_mkdir", "path_mkdir"),
-    ("guard_mknod", "path_mknod"),
-    ("guard_symlink", "path_symlink"),
+    ("guard_link", "inode_link"),
+    ("guard_mkdir", "inode_mkdir"),
+    ("guard_create", "inode_create"),
+    ("guard_mknod", "inode_mknod"),
+    ("guard_symlink", "inode_symlink"),
     ("guard_bpf_map", "bpf_map"),
     ("guard_bpf_prog", "bpf_prog"),
     ("guard_umount", "sb_umount"),
@@ -104,9 +105,14 @@ pub const LSM_PROGRAMS: [(&str, &str); 41] = [
 /// verifier refuses a program that reads what is no parameter, and one that
 /// returns another parameter for the return value so far, as these do on the
 /// wrong kernel. It is attached under the name of the first.
-pub const OLD_PROGRAMS: [(&str, &str); 1] = [
-    // inode_permission got the idmap of the mount in 7.4.
+pub const OLD_PROGRAMS: [(&str, &str); 6] = [
+    // These hooks got the idmap of the mount in 7.4.
     ("guard_cgroup_move", "guard_cgroup_move_old"),
+    ("guard_link", "guard_link_old"),
+    ("guard_mkdir", "guard_mkdir_old"),
+    ("guard_create", "guard_create_old"),
+    ("guard_mknod", "guard_mknod_old"),
+    ("guard_symlink", "guard_symlink_old"),
 ];
 
 /// The non-LSM programs: three BTF tracepoints, the fentry/fexit programs of
@@ -182,7 +188,7 @@ fn tracing_program(
 /// gives no `FdLink` for a `TracePointLink`, so there is nothing to pin. A
 /// restart that reuses the pins therefore re-attaches that one program —
 /// cheap, and the alternative is losing memfd events after every restart.
-pub const PINNED_LINKS: [&str; 52] = [
+pub const PINNED_LINKS: [&str; 53] = [
     "exec_commit",
     "task_alloc",
     "exec",
@@ -212,6 +218,7 @@ pub const PINNED_LINKS: [&str; 52] = [
     "guard_removexattr",
     "guard_link",
     "guard_mkdir",
+    "guard_create",
     "guard_mknod",
     "guard_symlink",
     "guard_bpf_map",
@@ -2254,6 +2261,33 @@ fn mark_guarded(
     for w in sentinel_sys::marks::apply(sink, &targets, held) {
         eprintln!("sentineld: warning: file guard: {w}");
     }
+    // A directory above that is a mount point has a second one under it, which
+    // its path does not show: renamed or removed from a private mount
+    // namespace, it takes the mount with it.
+    for dir in dirs {
+        let hidden = sentinel_sys::mounts::mount_id_of(dir)
+            .and_then(sentinel_sys::mounts::chain)
+            .map_err(|e| KernelError(format!("the mounts above it: {e}")))
+            .and_then(|chain| under_mounts(&chain));
+        let marked = hidden.and_then(|all| {
+            all.into_iter().try_for_each(|(at, fd)| {
+                sentinel_sys::marks::mark_held(
+                    sink,
+                    at,
+                    fd,
+                    sentinel_common::wire::GM_ANCESTOR,
+                    held,
+                )
+                .map_err(|e| KernelError(e.to_string()))
+            })
+        });
+        if let Err(e) = marked {
+            eprintln!(
+                "sentineld: warning: file guard: what {} hangs on can be moved away: {e}",
+                dir.display()
+            );
+        }
+    }
     for f in files {
         let shown = f.path.display().to_string();
         let r = sentinel_sys::marks::mark_held(
@@ -2741,6 +2775,19 @@ fn with_own(
 fn mountpoints_of(
     chain: &[sentinel_sys::mounts::MountFacts],
 ) -> Result<Vec<sentinel_common::wire::FileId>, KernelError> {
+    under_mounts(chain)?
+        .iter()
+        .map(|(at, fd)| {
+            sentinel_sys::fileid::of_fd(std::os::fd::AsFd::as_fd(fd))
+                .map_err(|e| KernelError(format!("the mountpoint of {}: {e}", at.display())))
+        })
+        .collect()
+}
+
+/// The directories themselves, each with its mount's path and an fd to it.
+fn under_mounts(
+    chain: &[sentinel_sys::mounts::MountFacts],
+) -> Result<Vec<(PathBuf, std::os::fd::OwnedFd)>, KernelError> {
     let info =
         names::read("/proc/self/mountinfo").map_err(|e| KernelError(format!("mountinfo: {e}")))?;
     let points = mount_points(&info);
@@ -2753,9 +2800,9 @@ fn mountpoints_of(
         let Some(rel) = relative_to(cp, pp) else {
             return ke(format!("mount point {cp} is not under {pp}"));
         };
-        let id = sentinel_sys::mounts::mountpoint_id(Path::new(pp), parent.id, Path::new(&rel))
+        let fd = sentinel_sys::mounts::mountpoint_fd(Path::new(pp), parent.id, Path::new(&rel))
             .map_err(|e| KernelError(format!("the mountpoint of {cp}: {e}")))?;
-        out.push(id);
+        out.push((PathBuf::from(cp), fd));
     }
     Ok(out)
 }
@@ -3731,15 +3778,16 @@ mod tests {
         assert_eq!(by_prog["connect"], "socket_connect");
         assert_eq!(by_prog["signal"], "task_kill");
         assert_eq!(by_prog["guard_truncate"], "path_truncate");
-        assert_eq!(by_prog["guard_unlink"], "path_unlink");
-        assert_eq!(by_prog["guard_rename"], "path_rename");
+        assert_eq!(by_prog["guard_unlink"], "inode_unlink");
+        assert_eq!(by_prog["guard_rename"], "inode_rename");
         assert_eq!(by_prog["bpf"], "bpf");
         assert_eq!(by_prog["guard_sigio"], "file_send_sigiotask");
         assert_eq!(by_prog["guard_rlimit"], "task_setrlimit");
         assert_eq!(by_prog["guard_pivotroot"], "sb_pivotroot");
         assert_eq!(by_prog["module_request"], "kernel_module_request");
         assert_eq!(by_prog["bind"], "socket_bind");
-        assert_eq!(LSM_PROGRAMS.len(), 41);
+        assert_eq!(by_prog["guard_create"], "inode_create");
+        assert_eq!(LSM_PROGRAMS.len(), 42);
         assert_eq!(by_prog["guard_perf"], "perf_event_alloc");
     }
 
@@ -3766,7 +3814,7 @@ mod tests {
         assert!(!MAP_NAMES.contains(&"MOUNTS"));
         assert!(MAP_NAMES.contains(&"ACTIVE_SET"));
         assert!(PINNED_LINKS.contains(&"guard_pivotroot"));
-        assert_eq!(PINNED_LINKS.len(), 52);
+        assert_eq!(PINNED_LINKS.len(), 53);
     }
 
     /// A kernel that opens files through another function has that one watched.

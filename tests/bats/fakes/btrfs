@@ -24,6 +24,11 @@ has_nested() {
     [ -n "$(find "$1" -mindepth 2 -name .subvol -print -quit)" ]
 }
 
+# aios-clean-roots.sh makes subvolumes writable from inside their parent; recorded only.
+if [ "$#" -eq 7 ] && [ "$1 $2 $3 $4 $6 $7" = "property set -f -ts ro false" ]; then
+    exit 0
+fi
+
 [ "${1:-}" = subvolume ] || { echo "fake btrfs: unsupported: $*" >&2; exit 2; }
 case "${2:-}" in
     show)

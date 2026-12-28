@@ -6,7 +6,7 @@
 # it as /usr). Then, after deleting stale live subvolumes and leftover apply candidates,
 # rebuilds @etc-live and @root-live from that verified image: the generation's /etc
 # (/usr/lib/aios/generation/etc) and the root skeleton (/usr/lib/aios/skeleton).
-# Needs sh, cat, mkdir, rmdir and chmod (busybox from the base hook), mount and umount,
+# Needs sh, cat, mkdir, rmdir, mv and chmod (busybox from the base hook), mount and umount,
 # btrfs, veritysetup, and coreutils cp at /usr/lib/aios/initrd/cp (busybox's cp applet
 # would drop xattrs).
 #
@@ -16,6 +16,7 @@
 #   AIOS_TOP           btrfs top-level mount       (default /run/aios/top)
 #   AIOS_USR_MNT       where the image is mounted  (default /run/aios/usr)
 #   AIOS_CP            coreutils cp                (default /usr/lib/aios/initrd/cp)
+#   AIOS_STALE_MARK    old roots were set aside    (default /run/aios/stale-roots)
 set -eu
 
 CMDLINE_FILE="${AIOS_CMDLINE_FILE:-/proc/cmdline}"
@@ -23,6 +24,7 @@ DEVICE="${AIOS_DEVICE:-/dev/mapper/aios}"
 TOP="${AIOS_TOP:-/run/aios/top}"
 USR_MNT="${AIOS_USR_MNT:-/run/aios/usr}"
 CP="${AIOS_CP:-/usr/lib/aios/initrd/cp}"
+STALE_MARK="${AIOS_STALE_MARK:-/run/aios/stale-roots}"
 # The verity device: mount.usr= on the UKI cmdline names it.
 USR_DEVICE=/dev/mapper/aios-usr
 
@@ -86,6 +88,12 @@ cmdline_value() {
 # so a nested subvolume named "x @home" cannot make this delete @home. Anything at NAME
 # that is not a subvolume stops the boot rather than being guessed at. That includes a
 # symlink, even a dangling one: btrfs resolves the path, so it would delete the target.
+#
+# A delete that fails does not stop the boot: any user could make it fail, for every
+# generation, by leaving a read-only subvolume with another one inside, or a path longer than
+# PATH_MAX, in /var/tmp. The old root is renamed out of the way, whatever is in it, and
+# aios-clean-roots.service deletes it later. The delete is tried first because on a full disk
+# btrfs still deletes when it no longer renames.
 # The body is a subshell so its variables stay local.
 delete_subvol() (
     target="$TOP/$1"
@@ -95,7 +103,15 @@ delete_subvol() (
     [ -e "$target" ] || exit 0
     btrfs subvolume show "$target" >/dev/null || die "$1 exists but is not a subvolume"
     log "deleting $1"
-    btrfs subvolume delete --recursive "$target" >/dev/null
+    if btrfs subvolume delete --recursive "$target" >/dev/null; then
+        exit 0
+    fi
+    n=1
+    while [ -e "$TOP/@stale-$n" ] || [ -L "$TOP/@stale-$n" ]; do
+        n=$((n + 1))
+    done
+    log "cannot delete $1, setting it aside as @stale-$n"
+    mv "$target" "$TOP/@stale-$n"
 )
 
 # check_image NAME: $TOP/NAME is there, as itself. A symlink (even a dangling one) at @gens,
@@ -165,6 +181,15 @@ done
 
 for stale in @root-live @etc-live @usr-cand @etc-cand @root-cand; do
     delete_subvol "$stale"
+done
+# From this boot or an earlier one: /run outlives switch-root, and the mark there starts
+# aios-clean-roots.service. Without it they only take up room.
+for old in "$TOP"/@stale-*; do
+    if [ -e "$old" ]; then
+        # In a subshell: a failed redirection of `:` would end the script.
+        (: >"$STALE_MARK") || log "warning: cannot mark the old roots for deletion"
+        break
+    fi
 done
 
 # Fresh subvolumes filled from the verified image; cp -a keeps owners, modes, times and

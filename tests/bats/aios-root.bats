@@ -24,6 +24,8 @@ setup() {
     export AIOS_CP="$FAKES/cp"
     export CALLS="$BATS_TEST_TMPDIR/calls"
     export FAILS="$BATS_TEST_TMPDIR/fails"
+    export AIOS_STALE_MARK="$BATS_TEST_TMPDIR/run/stale-roots"
+    mkdir "$BATS_TEST_TMPDIR/run"
     : >"$CALLS"
 
     mkdir -p "$AIOS_TOP"
@@ -195,6 +197,69 @@ umount -l $AIOS_TOP" ]
     [ -f "$AIOS_TOP/@root-live/.subvol" ]
     [ -d "$AIOS_TOP/@root-live/etc" ]
     [ ! -e "$AIOS_TOP/@root-live/var/tmp/x @home" ]
+}
+
+# A user may make subvolumes in /var/tmp, and a read-only one with another in it, or a path
+# past PATH_MAX, makes the recursive delete fail.
+@test "an old root that cannot be deleted is set aside, and the boot goes on" {
+    subvol @root-live
+    subvol @root-live/var/tmp/locked/inner
+    fail_call "btrfs subvolume delete --recursive $AIOS_TOP/@root-live"
+
+    run "$SCRIPT"
+
+    [ "$status" -eq 0 ]
+    [ -d "$AIOS_TOP/@stale-1/var/tmp/locked/inner" ]
+    [ -f "$AIOS_TOP/@root-live/.subvol" ]
+    [ -d "$AIOS_TOP/@root-live/etc" ]
+    [ ! -e "$AIOS_TOP/@root-live/var/tmp/locked" ]
+    [ -e "$AIOS_STALE_MARK" ]
+    [[ "$output" == *"aios: cannot delete @root-live, setting it aside as @stale-1"* ]]
+    [[ "$output" == *"aios: generation 0007 ready"* ]]
+}
+
+@test "an old root is set aside under a name nothing has, not even a dangling symlink" {
+    subvol @root-live
+    touch "$AIOS_TOP/@root-live/newest"
+    subvol @stale-1
+    touch "$AIOS_TOP/@stale-1/older"
+    ln -s /nonexistent "$AIOS_TOP/@stale-2"
+    fail_call "btrfs subvolume delete --recursive $AIOS_TOP/@root-live"
+
+    run "$SCRIPT"
+
+    [ "$status" -eq 0 ]
+    [ -e "$AIOS_TOP/@stale-1/older" ]
+    [ ! -e "$AIOS_TOP/@stale-1/@root-live" ]
+    [ -L "$AIOS_TOP/@stale-2" ]
+    [ -e "$AIOS_TOP/@stale-3/newest" ]
+}
+
+@test "an old root still there from an earlier boot is marked for deletion again" {
+    subvol @stale-4
+
+    run "$SCRIPT"
+
+    [ "$status" -eq 0 ]
+    [ -d "$AIOS_TOP/@stale-4" ]
+    [ -e "$AIOS_STALE_MARK" ]
+}
+
+@test "nothing set aside leaves no mark, and a mark that cannot be made stops nothing" {
+    subvol @root-live
+
+    run "$SCRIPT"
+
+    [ "$status" -eq 0 ]
+    [ ! -e "$AIOS_STALE_MARK" ]
+
+    subvol @stale-1
+    rmdir "$BATS_TEST_TMPDIR/run"
+
+    run "$SCRIPT"
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"aios: generation 0007 ready"* ]]
 }
 
 @test "a plain directory at @root-live fails without deleting anything" {

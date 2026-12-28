@@ -103,6 +103,7 @@ package_set_sha256 = "…"            # sha256 of sorted `pacman -Qq` output
      - A symlink there, even a dangling one, fails with "aios: <name> is a symlink, not a subvolume": btrfs resolves the path, so deleting through the link would delete its target.
      - Each must be a subvolume (`btrfs subvolume show`). Otherwise it fails with "aios: <name> exists but is not a subvolume".
      - Deletion is `btrfs subvolume delete --recursive`, which also removes nested subvolumes (systemd creates `/var/lib/machines` and `/var/lib/portables` as subvolumes). Subvolume names are never parsed.
+     - A delete that fails does not stop the boot. Any user can make it fail, for every generation, by leaving a read-only subvolume with another one inside it, or a path longer than `PATH_MAX`, in `/var/tmp`. The script renames the old root to the first free `@stale-N` and goes on. (It tries the delete first: on a full disk btrfs still deletes when it no longer renames.) If any `@stale-N` exists it creates `/run/aios/stale-roots`, which starts `aios-clean-roots.service` once the system is up: it makes every nested subvolume writable, deletes the old root, and what btrfs still refuses it removes file by file. Tried in a VM with read-only, received, too deep and oddly named subvolumes.
    - Creates `@etc-live` and `@root-live` as new subvolumes and fills them from the verified image with coreutils `cp -a -T` (installed in the initrd as `/usr/lib/aios/initrd/cp`, so busybox's applet, which drops xattrs, can't stand in): `/run/aios/usr/lib/aios/generation/etc` and `/run/aios/usr/lib/aios/skeleton`.
    - Makes `/var/tmp` a nested subvolume (best effort, S5 §3.4).
    - Unmounts `/run/aios/usr` (lazily if that fails), then the top level, always with `umount -l`: the loop devices keep files in `@gens` open. `/run` survives switch-root, so nothing may stay mounted there.
@@ -111,9 +112,9 @@ package_set_sha256 = "…"            # sha256 of sorted `pacman -Qq` output
 7. `sysroot.mount` mounts `@root-live`. The systemd fstab-generator mounts `/dev/mapper/aios-usr` (erofs, ro) at `/sysusr/usr` and `/sysroot/usr` from `mount.usr=`.
 8. `sysroot-etc.mount` (initrd unit, `After=sysroot.mount`) mounts `@etc-live` at `/sysroot/etc`. The mount is Required: the hook links it into `initrd-fs.target.requires/`, so a failed mount fails `initrd-fs.target` and the boot stops (as in step 6) rather than continuing with the root skeleton's empty `/etc`.
 9. switch-root. Real systemd mounts the rest from `/etc/fstab`, which `aios apply` generates:
-   - `/persist`, `/home`, `/var/log` as subvolumes.
+   - `/persist`, `/home`, `/var/log` as subvolumes, `nosuid,nodev`: a setuid-root program or a device node left there once would give root back after every reboot. The binds below have both options too. A container's own root file system is a mount of its own, so setuid programs in containers still work.
    - `/efi` with `noauto,x-systemd.automount,umask=0077`.
-   - A bind mount `/persist<path> → <path>` for every declared persistent directory (`bind,x-systemd.requires-mounts-for=/persist`).
+   - A bind mount `/persist<path> → <path>` for every declared persistent directory (`bind,nosuid,nodev,x-systemd.requires-mounts-for=/persist`).
    - Read-only bind mounts for managed home paths (§4.4).
 10. Declared persistent **files** become symlinks via `tmpfiles.d` (`L+ <path> - - - - /persist<path>`). Bind-mounting files is fragile. `tmpfiles.d/zz-aios-pkgdirs.conf` recreates the directories and symlinks that packages own outside `/usr` and `/etc` (§4.3 step 5).
 11. `aios-health.service` (`Type=oneshot`, `RequiredBy=boot-complete.target`, `Before=boot-complete.target`) runs `/usr/lib/aios/aios-health.sh`, which checks:
@@ -435,7 +436,9 @@ net.ipv4.tcp_syncookies = 1
 Unprivileged user namespaces stay enabled, because Flatpak, bubblewrap and rootless podman need them. This is a documented trade-off.
 
 ### 5.3 Kernel cmdline (`cmdline-hardening`)
-`init_on_alloc=1 init_on_free=1 slab_nomerge page_alloc.shuffle=1 randomize_kstack_offset=on vsyscall=none debugfs=off lsm=landlock,lockdown,yama,integrity,apparmor,bpf quiet`
+`init_on_alloc=1 init_on_free=1 slab_nomerge page_alloc.shuffle=1 randomize_kstack_offset=on vsyscall=none debugfs=off systemd.import_credentials=no lsm=landlock,lockdown,yama,integrity,apparmor,bpf quiet`
+
+`systemd.import_credentials=no`: systemd-stub hands every `loader/credentials/*.cred` on the ESP to the signed boot, and systemd always accepts one encrypted with the machine's own key. Root can make one at runtime, and `tmpfiles.extra` or `systemd.extra-unit.*` would then run as root at every later boot, although the UKI and the image are intact. AIOS uses no such credentials, so none is taken, from the firmware or the cmdline either. `extra_cmdline` cannot turn this back on (it is not on the allowed list).
 
 The renderer adds `lockdown=integrity` when `kernel.lockdown = "integrity"`, and nothing when it's `"none"`.
 

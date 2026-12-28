@@ -22,7 +22,8 @@ INSTALLER_LIBS := installer/lib/common.sh installer/lib/config.sh installer/lib/
 	installer/lib/boot.sh installer/lib/keyring.sh installer/lib/cleanup.sh
 # Scripts that source the installer libraries; shellcheck follows the sources (-x).
 INSTALLER_SCRIPTS := installer/aios-install installer/gen-keys.sh
-SH_SCRIPTS := initrd/aios-root.sh base/aios-health.sh base/aios-portal.sh
+SH_SCRIPTS := initrd/aios-root.sh base/aios-health.sh base/aios-portal.sh \
+	base/aios-clean-roots.sh
 BASH_SCRIPTS := initrd/install/aios tests/bats/fakes/btrfs tests/bats/fakes/record \
 	tests/bats/fakes/cp tests/bats/fakes/dmsetup tests/bats/fakes/findmnt \
 	tests/bats/fakes/installer iso/profiledef.sh iso/build-profile.sh \
@@ -33,8 +34,9 @@ BATS_FILES := tests/bats/aios-root.bats tests/bats/install-hook.bats tests/bats/
 	tests/bats/installer-target.bats tests/bats/installer-keys.bats \
 	tests/bats/installer-dryrun.bats tests/bats/iso-profile.bats tests/bats/makefile.bats \
 	tests/bats/pacstrap-layout.bats tests/bats/sentinel-pkgbuild.bats tests/bats/repo-signing.bats \
-	tests/bats/base-pkgbuild.bats tests/bats/aios-portal.bats
+	tests/bats/base-pkgbuild.bats tests/bats/aios-portal.bats tests/bats/aios-clean-roots.bats
 UNITS := initrd/aios-root.service initrd/sysroot-etc.mount base/aios-health.service \
+	base/aios-clean-roots.service \
 	packaging/aios-cli/aios-home.service packaging/aios-cli/aios-model.socket \
 	packaging/aios-cli/aios-model.service packaging/aios-cli/aios-model-server.service \
 	packaging/aios-cli/aios-guard.socket packaging/aios-cli/aios-guard@.service \

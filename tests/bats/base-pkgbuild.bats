@@ -72,3 +72,27 @@ setting() {
     [ "$(setting "$dot" Resolve MulticastDNS)" = no ]
     [ "$(stat -c %a "$BATS_TEST_TMPDIR/pkg/usr/bin/aios-portal")" = 755 ]
 }
+
+@test "the unit that deletes old roots is there and started at every boot" {
+    run_package
+
+    [ "$status" -eq 0 ]
+    lib=$BATS_TEST_TMPDIR/pkg/usr/lib
+    [ "$(stat -c %a "$lib/aios/aios-clean-roots.sh")" = 755 ]
+    grep -qx "ExecStart=/usr/lib/aios/aios-clean-roots.sh" \
+        "$lib/systemd/system/aios-clean-roots.service"
+    link=$lib/systemd/system/multi-user.target.wants/aios-clean-roots.service
+    [ "$(readlink "$link")" = ../aios-clean-roots.service ]
+    [ -f "$link" ]
+}
+
+# systemd-stub hands every ESP/loader/credentials/*.cred to the initrd, and PID 1 takes what
+# is encrypted with the machine's own key, which root can do at runtime: tmpfiles.extra or
+# systemd.extra-unit.* would run as root at every later boot, whatever the signed UKI holds.
+@test "the boot takes no credentials from the ESP, the firmware or the cmdline" {
+    run_package
+
+    [ "$status" -eq 0 ]
+    tr ' ' '\n' <"$BATS_TEST_TMPDIR/pkg/usr/lib/aios/cmdline-hardening" >"$BATS_TEST_TMPDIR/tokens"
+    [ "$(grep '^systemd.import_credentials' "$BATS_TEST_TMPDIR/tokens")" = systemd.import_credentials=no ]
+}

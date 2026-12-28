@@ -37,15 +37,16 @@ fn vacant(path: &Path) -> Result<(), ExecError> {
 /// parsed, as in `aios-root.sh`. Anything at `path` that is not a subvolume is an error:
 /// - a symlink, which btrfs-progs would resolve and so delete its target;
 /// - anything but a directory with the subvolume root inode
-///   ([`CommandRunner::is_subvolume_root`]);
-/// - anything `btrfs subvolume show` rejects.
+///   ([`CommandRunner::is_subvolume_root`]).
+///
+/// `btrfs subvolume show` is no such check: it looks up the path of every subvolume there is,
+/// and fails for all of them once a user has one in his home whose path is too long.
 pub fn delete_recursive(runner: &dyn CommandRunner, path: &Path) -> Result<(), ExecError> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(ExecError::io(path, e)),
     };
-    let not_a_subvolume = || ExecError(format!("{} exists but is not a subvolume", path.display()));
     if meta.file_type().is_symlink() {
         return Err(ExecError(format!(
             "{} is a symlink, not a subvolume",
@@ -53,11 +54,10 @@ pub fn delete_recursive(runner: &dyn CommandRunner, path: &Path) -> Result<(), E
         )));
     }
     if !runner.is_subvolume_root(&meta) {
-        return Err(not_a_subvolume());
-    }
-    let show = Cmd::new("btrfs").args(["subvolume", "show"]).arg_path(path);
-    if runner.run(&show)?.status != 0 {
-        return Err(not_a_subvolume());
+        return Err(ExecError(format!(
+            "{} exists but is not a subvolume",
+            path.display()
+        )));
     }
     let cmd = Cmd::new("btrfs").args(["subvolume", "delete", "--recursive"]);
     run(runner, cmd.arg_path(path))

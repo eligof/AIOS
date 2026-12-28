@@ -96,3 +96,16 @@ setting() {
     tr ' ' '\n' <"$BATS_TEST_TMPDIR/pkg/usr/lib/aios/cmdline-hardening" >"$BATS_TEST_TMPDIR/tokens"
     [ "$(grep '^systemd.import_credentials' "$BATS_TEST_TMPDIR/tokens")" = systemd.import_credentials=no ]
 }
+
+# Root could add a partition of the "Linux /srv" or the swap type, and
+# systemd-gpt-auto-generator would mount or use it at every later boot, setuid programs and
+# all; or leave a hibernation image, which the initrd would resume in place of the new boot.
+@test "the boot uses no partition and no hibernation image it was not built for" {
+    run_package
+
+    [ "$status" -eq 0 ]
+    tr ' ' '\n' <"$BATS_TEST_TMPDIR/pkg/usr/lib/aios/cmdline-hardening" >"$BATS_TEST_TMPDIR/tokens"
+    [ "$(grep '^systemd.gpt_auto' "$BATS_TEST_TMPDIR/tokens")" = systemd.gpt_auto=no ]
+    grep -qx noresume "$BATS_TEST_TMPDIR/tokens"
+    grep -qx nohibernate "$BATS_TEST_TMPDIR/tokens"
+}

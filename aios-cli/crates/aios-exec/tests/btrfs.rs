@@ -1,5 +1,5 @@
 use aios_exec::btrfs;
-use aios_exec::{FakeRunner, Output};
+use aios_exec::FakeRunner;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::Path;
@@ -52,7 +52,7 @@ fn mount_commands_and_top_mount_point() {
 }
 
 #[test]
-fn delete_recursive_checks_then_lets_btrfs_walk_the_nesting() {
+fn delete_recursive_lets_btrfs_walk_the_nesting() {
     let dir = tempfile::tempdir().unwrap();
     let top = dir.path();
     fs::create_dir_all(top.join("@root-cand/var/lib/machines")).unwrap();
@@ -61,10 +61,7 @@ fn delete_recursive_checks_then_lets_btrfs_walk_the_nesting() {
     btrfs::delete_recursive(&fake, &top.join("@root-cand")).unwrap();
     assert_eq!(
         calls_with(&fake, top),
-        [
-            "btrfs subvolume show $TOP/@root-cand",
-            "btrfs subvolume delete --recursive $TOP/@root-cand",
-        ]
+        ["btrfs subvolume delete --recursive $TOP/@root-cand",]
     );
     assert!(!top.join("@root-cand").exists());
 }
@@ -75,24 +72,6 @@ fn delete_recursive_skips_missing_paths() {
     let fake = FakeRunner::new();
     btrfs::delete_recursive(&fake, &dir.path().join("@usr-cand")).unwrap();
     assert!(fake.calls().is_empty());
-}
-
-#[test]
-fn a_non_subvolume_is_never_deleted() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("@etc-cand");
-    fs::create_dir(&path).unwrap();
-    let mut fake = FakeRunner::new();
-    fake.emulate_subvolumes().respond(
-        &["btrfs", "subvolume", "show"],
-        Output::failed(1, "ERROR: Not a Btrfs subvolume"),
-    );
-    let err = btrfs::delete_recursive(&fake, &path).unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        format!("{} exists but is not a subvolume", path.display())
-    );
-    assert_eq!(fake.calls().len(), 1);
 }
 
 #[test]

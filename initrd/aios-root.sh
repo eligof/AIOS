@@ -92,18 +92,19 @@ cmdline_value() {
     printf '%s\n' "$found"
 }
 
-# delete_subvol NAME: delete the subvolume $TOP/NAME, if present, with every subvolume
-# nested inside it (systemd creates /var/lib/machines and /var/lib/portables as subvolumes
-# inside @root-live). btrfs walks the nesting itself; subvolume names are never parsed,
-# so a nested subvolume named "x @home" cannot make this delete @home. Anything at NAME
-# that is not a subvolume is an error and is left alone rather than being guessed at. That
-# includes a symlink, even a dangling one: btrfs resolves the path, so it would delete the
-# target.
+# delete_subvol NAME: get the subvolume $TOP/NAME out of the way, if present, with every
+# subvolume nested inside it (systemd creates /var/lib/machines and /var/lib/portables as
+# subvolumes inside @root-live). btrfs walks the nesting itself; subvolume names are never
+# parsed, so a nested subvolume named "x @home" cannot make this delete @home. A symlink at
+# NAME, even a dangling one, is an error and is left alone: btrfs resolves the path, so it would
+# delete the target.
 #
 # Any user can make the delete fail, by leaving a read-only subvolume with another one inside,
 # or a path longer than PATH_MAX, in /var/tmp. The old root is then renamed out of the way,
-# whatever is in it, and aios-clean-roots.service deletes it later. The delete is tried first
-# because on a full disk btrfs still deletes when it no longer renames.
+# whatever it is, and aios-clean-roots.service deletes it later. The delete is tried first
+# because on a full disk btrfs still deletes when it no longer renames. Nothing asks `btrfs
+# subvolume show` first: it looks up the path of every subvolume on the disk, and fails for all
+# of them once a user has one in his home whose path is too long.
 # The body is a subshell so its variables stay local.
 delete_subvol() (
     target="$TOP/$1"
@@ -111,7 +112,6 @@ delete_subvol() (
         die "$1 is a symlink, not a subvolume"
     fi
     [ -e "$target" ] || exit 0
-    btrfs subvolume show "$target" >/dev/null || die "$1 exists but is not a subvolume"
     log "deleting $1"
     if btrfs subvolume delete --recursive "$target" >/dev/null; then
         exit 0

@@ -192,8 +192,6 @@ umount -l $AIOS_TOP" ]
     [ "$status" -eq 0 ]
     [ "$(count delete)" -eq 1 ]
     called "btrfs subvolume delete --recursive $AIOS_TOP/@root-live"
-    [ "$(call_index "btrfs subvolume show $AIOS_TOP/@root-live")" -lt \
-        "$(call_index "btrfs subvolume delete --recursive $AIOS_TOP/@root-live")" ]
     [ ! -e "$AIOS_TOP/@root-live/var/lib" ]
     [ -f "$AIOS_TOP/@root-live/.subvol" ]
 }
@@ -286,16 +284,30 @@ umount -l $AIOS_TOP" ]
 
 # Past the check of the generation nothing on the disk stops the boot: whatever is wrong there,
 # any user might have caused it, and every boot entry would stop at it.
-@test "a plain directory at @root-live is left alone, and the boot goes on from memory" {
+@test "a plain directory at @root-live is set aside like an old root" {
     mkdir -p "$AIOS_TOP/@root-live/var"
     touch "$AIOS_TOP/@root-live/var/data"
 
     run "$SCRIPT"
 
     [ "$status" -eq 0 ]
-    [[ "$output" == *"aios: @root-live exists but is not a subvolume"* ]]
-    from_memory
-    [ -f "$AIOS_TOP/@root-live/var/data" ]
+    [ -f "$AIOS_TOP/@stale-1/var/data" ]
+    [ -f "$AIOS_TOP/@root-live/.subvol" ]
+    [ -e "$AIOS_STALE_MARK" ]
+    [ ! -e "$AIOS_MEMORY_MARK" ]
+}
+
+# A subvolume with too long a path in a home makes `btrfs subvolume show` fail for every
+# subvolume there is: nothing may depend on it.
+@test "the boot asks btrfs about no subvolume" {
+    subvol @root-live
+    subvol @etc-live
+    subvol @usr-cand
+
+    run "$SCRIPT"
+
+    [ "$status" -eq 0 ]
+    [ "$(count show)" -eq 0 ]
 }
 
 @test "a symlink at a live name is not followed, and the boot goes on from memory" {

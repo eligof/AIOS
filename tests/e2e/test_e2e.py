@@ -85,6 +85,9 @@ REMOVE_FAIL_HEALTH = (
 # directories bound from /persist.
 SUID_PLACES = (f"/home/{USER}", "/persist", "/var/log", "/var/lib/flatpak")
 
+# The partition type "Linux /srv" (Discoverable Partitions Specification).
+GPT_SRV = "3b8f8425-20e0-4f3b-907f-1a25a76f98e8"
+
 # How aios-install says it failed: die's error line, or the exit trap's line for a command
 # that failed under set -e (installer/lib/common.sh, cleanup.sh). The whole line.
 INSTALL_FAILURE = r"aios-install: (?:error: |step \d+ \([^)\n]*\) failed)[^\n]*\n"
@@ -518,7 +521,23 @@ def test_03_runtime_state_is_ephemeral_and_declared_state_persists(machine: Mach
         " systemd-creds encrypt --with-key=host --name=tmpfiles.extra -"
         " /efi/loader/credentials/tmpfiles.extra.cred"
     )
-    # What any program of a user can leave: a read-only subvolume with another one in it,
+    # And a partition of the "Linux /srv" type in the gap before the ESP, which systemd would
+    # find and mount by itself, with a setuid program in it.
+    disk = "/dev/" + shell.check("lsblk -nso NAME,TYPE -l /dev/mapper/aios | awk '$2 == \"disk\" { print $1; exit }'")
+    shell.check(
+        f"echo 'start=34, size=2014, type={GPT_SRV}' | sfdisk --append --no-reread --force {disk} && partx -u {disk};"
+        f" part=$(lsblk -nlo PATH,PARTTYPE {disk} | awk '$2 == \"{GPT_SRV}\" {{ print $1 }}')"
+        " && mkfs.ext4 -q $part && mkdir -p /run/e2e-srv && mount $part /run/e2e-srv"
+        " && install -o root -m 4755 /usr/bin/true /run/e2e-srv/planted && umount /run/e2e-srv"
+    )
+    # What any program of a user can leave: a subvolume in the home whose path is too long
+    # for `btrfs subvolume show`, which the initrd once asked about the old root.
+    machine.as_user(
+        f"cd /home/{USER} && n=$(printf %0255d 0) && for i in $(seq 17); do"
+        " mkdir $n && cd ./$n || exit 1; done && btrfs subvolume create deep"
+    )
+    assert shell.run("btrfs subvolume show /").rc != 0, "the long path should have broken `show`"
+    # And a read-only subvolume with another one in it,
     # which the initrd's recursive delete of the old root cannot remove. It once stopped the
     # boot of every generation (spec §3 step 6).
     machine.as_user(
@@ -551,6 +570,9 @@ def test_03_runtime_state_is_ephemeral_and_declared_state_persists(machine: Mach
         assert machine.as_user(f"{planted} -u") == uid, planted
         shell.check(f"rm {planted}")
     shell.check("rm /efi/loader/credentials/tmpfiles.extra.cred")
+    assert GPT_SRV in shell.check(f"lsblk -nlo PARTTYPE {disk}"), "the planted partition is gone"
+    assert shell.run("findmnt /srv").rc == 1, "the boot mounted the planted partition"
+    assert shell.run("test -e /srv/planted").rc == 1
     assert shell.run("test -e /run/aios-e2e-credential").rc == 1, "the boot took the credential"
     # S5 §3.4: /var/tmp is a subvolume of its own, nested in the fresh root.
     assert shell.check("stat -c %i /var/tmp") == "256"

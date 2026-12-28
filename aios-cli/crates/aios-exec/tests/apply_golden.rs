@@ -65,11 +65,8 @@ btrfs property set -ts {top}/@gens/.0008.tmp ro true
 btrfs filesystem sync {top}
 fsync {esp}/EFI/Linux
 bootctl set-default ''
-btrfs subvolume show {top}/@usr-cand
 btrfs subvolume delete --recursive {top}/@usr-cand
-btrfs subvolume show {top}/@etc-cand
 btrfs subvolume delete --recursive {top}/@etc-cand
-btrfs subvolume show {top}/@root-cand
 btrfs subvolume delete --recursive {top}/@root-cand
 umount {top}
 ";
@@ -122,11 +119,8 @@ umount -R {cand}
 btrfs property set -ts {top}/@gens/.0001.tmp ro true
 btrfs filesystem sync {top}
 fsync {esp}/EFI/Linux
-btrfs subvolume show {top}/@usr-cand
 btrfs subvolume delete --recursive {top}/@usr-cand
-btrfs subvolume show {top}/@etc-cand
 btrfs subvolume delete --recursive {top}/@etc-cand
-btrfs subvolume show {top}/@root-cand
 btrfs subvolume delete --recursive {top}/@root-cand
 ";
 
@@ -233,13 +227,9 @@ fn the_generation_is_synced_before_ukis_get_their_names_and_those_before_bootctl
 /// What cleanup does once finalize renamed the image to `@gens/0008` but before the main
 /// UKI is installed: that generation would never boot, so it goes with the candidates.
 const CLEANUP_RENAMED: &str = "
-btrfs subvolume show {top}/@usr-cand
 btrfs subvolume delete --recursive {top}/@usr-cand
-btrfs subvolume show {top}/@etc-cand
 btrfs subvolume delete --recursive {top}/@etc-cand
-btrfs subvolume show {top}/@root-cand
 btrfs subvolume delete --recursive {top}/@root-cand
-btrfs subvolume show {top}/@gens/0008
 btrfs subvolume delete --recursive {top}/@gens/0008
 umount {top}
 ";
@@ -507,7 +497,6 @@ fn a_candidate_tree_that_will_not_unmount_keeps_its_subvolumes() {
             "
             umount {sbctl}
             umount -R {cand}
-            btrfs subvolume show {top}/@gens/.0008.tmp
             btrfs subvolume delete --recursive {top}/@gens/.0008.tmp
             umount {top}
             "
@@ -596,11 +585,8 @@ fn failures_after_the_main_uki_is_installed_are_warnings() {
         fx.expand(
             "
             bootctl set-default ''
-            btrfs subvolume show {top}/@usr-cand
             btrfs subvolume delete --recursive {top}/@usr-cand
-            btrfs subvolume show {top}/@etc-cand
             btrfs subvolume delete --recursive {top}/@etc-cand
-            btrfs subvolume show {top}/@root-cand
             btrfs subvolume delete --recursive {top}/@root-cand
             umount {top}
             "

@@ -101,7 +101,7 @@ package_set_sha256 = "…"            # sha256 of sorted `pacman -Qq` output
    - If the image has no `/usr/lib/aios/generation/etc` or `/usr/lib/aios/skeleton`, it fails with "aios: generation N has no /usr/<dir> — pick another boot entry". All of these checks come before anything is deleted.
    - Deletes `@root-live` and `@etc-live` if present, plus stale `@usr-cand`, `@etc-cand` and `@root-cand` left by a power loss mid-apply.
      - A symlink there, even a dangling one, is left alone ("aios: <name> is a symlink, not a subvolume"): btrfs resolves the path, so deleting through the link would delete its target.
-     - So is anything that is not a subvolume (`btrfs subvolume show`): "aios: <name> exists but is not a subvolume".
+     - Nothing asks `btrfs subvolume show`: it looks up the path of every subvolume on the disk and fails for all of them once a user has one in a home whose path is longer than about 4 KB. Whatever `delete` refuses, a plain directory too, is set aside as below. `aios apply` and `aios gc` go by the inode number (256) for the same reason.
      - Deletion is `btrfs subvolume delete --recursive`, which also removes nested subvolumes (systemd creates `/var/lib/machines` and `/var/lib/portables` as subvolumes). Subvolume names are never parsed.
      - A delete that fails does not stop the boot. Any user can make it fail, for every generation, by leaving a read-only subvolume with another one inside it, or a path longer than `PATH_MAX`, in `/var/tmp`. The script renames the old root to the first free `@stale-N` and goes on. (It tries the delete first: on a full disk btrfs still deletes when it no longer renames.) If any `@stale-N` exists it creates `/run/aios/stale-roots`, which starts `aios-clean-roots.service` once the system is up: it makes every nested subvolume writable, deletes the old root, and what btrfs still refuses it removes file by file. Tried in a VM with read-only, received, too deep and oddly named subvolumes.
    - Creates `@etc-live` and `@root-live` as new subvolumes and fills them from the verified image with coreutils `cp -a -T` (installed in the initrd as `/usr/lib/aios/initrd/cp`, so busybox's applet, which drops xattrs, can't stand in): `/run/aios/usr/lib/aios/generation/etc` and `/run/aios/usr/lib/aios/skeleton`.
@@ -437,9 +437,11 @@ net.ipv4.tcp_syncookies = 1
 Unprivileged user namespaces stay enabled, because Flatpak, bubblewrap and rootless podman need them. This is a documented trade-off.
 
 ### 5.3 Kernel cmdline (`cmdline-hardening`)
-`init_on_alloc=1 init_on_free=1 slab_nomerge page_alloc.shuffle=1 randomize_kstack_offset=on vsyscall=none debugfs=off systemd.import_credentials=no lsm=landlock,lockdown,yama,integrity,apparmor,bpf quiet`
+`init_on_alloc=1 init_on_free=1 slab_nomerge page_alloc.shuffle=1 randomize_kstack_offset=on vsyscall=none debugfs=off systemd.import_credentials=no systemd.gpt_auto=no noresume nohibernate lsm=landlock,lockdown,yama,integrity,apparmor,bpf quiet`
 
 `systemd.import_credentials=no`: systemd-stub hands every `loader/credentials/*.cred` on the ESP to the signed boot, and systemd always accepts one encrypted with the machine's own key. Root can make one at runtime, and `tmpfiles.extra` or `systemd.extra-unit.*` would then run as root at every later boot, although the UKI and the image are intact. AIOS uses no such credentials, so none is taken, from the firmware or the cmdline either. `extra_cmdline` cannot turn this back on (it is not on the allowed list).
+
+`systemd.gpt_auto=no`, `noresume`, `nohibernate`: systemd-gpt-auto-generator mounts any partition of the "Linux /srv" type on the root disk and uses any of the swap type, and the initrd resumes a hibernation image it finds. Root could leave either for the next boot, the first with setuid programs in it. AIOS mounts only what its fstab and its cmdline name, and has neither disk swap nor hibernation (§5.5).
 
 The renderer adds `lockdown=integrity` when `kernel.lockdown = "integrity"`, and nothing when it's `"none"`.
 

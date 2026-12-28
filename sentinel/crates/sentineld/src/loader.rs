@@ -16,7 +16,7 @@ use sentinel_sys::names;
 pub const PIN_ROOT: &str = "/sys/fs/bpf/aios-sentinel";
 
 /// Every map the daemon binds, from the S2 ABI and S5 §1.
-pub const MAP_NAMES: [&str; 32] = [
+pub const MAP_NAMES: [&str; 31] = [
     "EVENTS",
     "DROPS",
     "HEARTBEAT",
@@ -48,7 +48,6 @@ pub const MAP_NAMES: [&str; 32] = [
     "COMMITS",
     "DEV_CLASSES",
     "TOLD",
-    "COVERED",
 ];
 
 /// LSM programs as `(program name, kernel hook name)`. `Lsm::load` takes the
@@ -120,7 +119,7 @@ pub const OLD_PROGRAMS: [(&str, &str); 6] = [
 
 /// The BTF tracepoints, two programs on each, attached in this order: the
 /// kernel can skip the first, and the second then makes the record
-/// (`first_to_tell` in the eBPF crate). In the order of `COVERED`.
+/// (`first_to_tell` in the eBPF crate).
 const TRACEPOINTS: [([&str; 2], &str); 3] = [
     (["fork", "fork_2"], "sched_process_fork"),
     (["exit", "exit_2"], "sched_process_exit"),
@@ -960,8 +959,8 @@ pub struct RealKernel {
     /// removed or bpffs goes away, the programs stay attached while the
     /// daemon runs, and can be pinned again (S5 §1.2).
     links: Vec<(&'static str, aya::programs::links::FdLink)>,
-    /// The first program of each of `TRACEPOINTS` (`skipped`).
-    firsts: [std::sync::OnceLock<std::os::fd::OwnedFd>; TRACEPOINTS.len()],
+    /// The second program of each of `TRACEPOINTS` (`skipped`).
+    seconds: [std::sync::OnceLock<std::os::fd::OwnedFd>; TRACEPOINTS.len()],
     /// A second handle on EVENTS, whose first the drain thread owns: what a
     /// re-pin pins.
     events: aya::maps::MapData,
@@ -1250,7 +1249,7 @@ impl RealKernel {
             decoys: sides.decoys,
             _instance_lock: lock,
             links,
-            firsts: Default::default(),
+            seconds: Default::default(),
             events,
             commits,
             held: sentinel_sys::marks::HeldMarks::default(),
@@ -1476,7 +1475,7 @@ impl RealKernel {
             decoys: sides.decoys,
             _instance_lock: lock,
             links,
-            firsts: Default::default(),
+            seconds: Default::default(),
             events,
             commits,
             held,
@@ -1584,40 +1583,39 @@ impl RealKernel {
 
     /// The records a full ring lost, summed over the CPUs: slot 0 `EVENTS`,
     /// slot 1 `COMMITS` (S5 §3.2).
-    fn drop_count(&self, name: &str, slot: u32) -> Result<u64, KernelError> {
+    fn drop_count(&self, slot: u32) -> Result<u64, KernelError> {
         let m = self
             .bpf
-            .map(name)
-            .ok_or_else(|| KernelError(format!("{name} missing")))?;
+            .map("DROPS")
+            .ok_or_else(|| KernelError("DROPS missing".to_string()))?;
         let a = aya::maps::PerCpuArray::<_, u64>::try_from(m)
-            .map_err(|e| KernelError(format!("{name}: {e}")))?;
+            .map_err(|e| KernelError(format!("DROPS: {e}")))?;
         let per_cpu = a
             .get(&slot, 0)
-            .map_err(|e| KernelError(format!("{name}: {e}")))?;
+            .map_err(|e| KernelError(format!("DROPS: {e}")))?;
         Ok(per_cpu.iter().sum())
     }
 
-    /// How many events of `TRACEPOINTS[slot]` the kernel kept from both of its
-    /// programs: as lost as those the ring had no room for.
+    /// How many events of `TRACEPOINTS[slot]` the kernel may have kept from both
+    /// of its programs: as lost as those the ring had no room for. It is how
+    /// often the second was skipped, mostly with the record made by the first:
+    /// never too low, and it never falls.
     fn skipped(&self, slot: usize) -> Result<u64, KernelError> {
         use std::os::fd::AsFd;
-        let ([first, _], _) = TRACEPOINTS[slot];
-        let of = |e: &dyn std::fmt::Display| KernelError(format!("program {first}: {e}"));
-        if self.firsts[slot].get().is_none() {
-            let Some((_, link)) = self.links.iter().find(|(n, _)| *n == first) else {
+        let ([_, second], _) = TRACEPOINTS[slot];
+        let of = |e: &dyn std::fmt::Display| KernelError(format!("program {second}: {e}"));
+        if self.seconds[slot].get().is_none() {
+            let Some((_, link)) = self.links.iter().find(|(n, _)| *n == second) else {
                 return Err(of(&"not attached"));
             };
             let id = link.info().map_err(|e| of(&chain(&e)))?.program_id();
             let fd = sentinel_sys::bpfsys::prog_fd_by_id(id).map_err(|e| of(&e))?;
-            let _ = self.firsts[slot].set(fd);
+            let _ = self.seconds[slot].set(fd);
         }
-        let Some(fd) = self.firsts[slot].get() else {
-            return Ok(0);
+        let Some(fd) = self.seconds[slot].get() else {
+            return Err(of(&"no descriptor"));
         };
-        // In this order: one skipped in between makes it too high, not too low.
-        let covered = self.drop_count("COVERED", slot as u32)?;
-        let missed = sentinel_sys::bpfsys::prog_misses(fd.as_fd()).map_err(|e| of(&e))?;
-        Ok(missed.saturating_sub(covered))
+        sentinel_sys::bpfsys::prog_misses(fd.as_fd()).map_err(|e| of(&e))
     }
 
     /// Pin every map and link under `PIN_ROOT`; an existing pin is left in
@@ -3437,15 +3435,11 @@ impl Kernel for RealKernel {
     }
 
     fn drops(&self) -> Result<u64, KernelError> {
-        Ok(self.drop_count("DROPS", 0)? + self.skipped(0)?)
-    }
-
-    fn lost_exits(&self) -> Result<u64, KernelError> {
-        self.skipped(1)
+        Ok(self.drop_count(0)? + self.skipped(0)?)
     }
 
     fn commit_drops(&self) -> Result<u64, KernelError> {
-        Ok(self.drop_count("DROPS", 1)? + self.skipped(2)?)
+        Ok(self.drop_count(1)? + self.skipped(2)?)
     }
 
     fn lockdown_counts(&self) -> Result<[u64; NHOOKS], KernelError> {
@@ -3907,9 +3901,8 @@ mod tests {
         assert!(PINNED_LINKS.contains(&"guard_sigio"));
         assert!(PINNED_LINKS.contains(&"guard_rlimit"));
         assert!(MAP_NAMES.contains(&"LOADER_GEN"));
-        assert_eq!(MAP_NAMES.len(), 32);
+        assert_eq!(MAP_NAMES.len(), 31);
         assert!(MAP_NAMES.contains(&"TOLD"));
-        assert!(MAP_NAMES.contains(&"COVERED"));
         assert!(MAP_NAMES.contains(&"DEV_CLASSES"));
         assert!(MAP_NAMES.contains(&"EXECUTOR_EXE"));
         assert!(MAP_NAMES.contains(&"FILESYSTEMS"));

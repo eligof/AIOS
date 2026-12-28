@@ -108,7 +108,7 @@ unsafe extern "C" {
     fn shim_is_descendant(child: *const c_void, ancestor_tgid: u32) -> i32;
     fn shim_bpf_prog_type(attr: *const c_void, out: *mut u32) -> i32;
     fn shim_task_tgid(task: *const c_void, out: *mut u32) -> i32;
-    fn shim_task_moment(task: *const c_void, pid: *mut u32, out: *mut u64) -> i32;
+    fn shim_task_moment(task: *const c_void, exec: i32, pid: *mut u32, out: *mut u64) -> i32;
     fn shim_task_cgroup_id(task: *const c_void, out: *mut u64) -> i32;
     fn shim_live_cgroup_id(task: *const c_void, out: *mut u64) -> i32;
     fn shim_task_exit_code(task: *const c_void, out: *mut i32) -> i32;
@@ -203,11 +203,11 @@ pub unsafe fn file_fs(file: *const c_void) -> Option<(FsId, u32)> {
 }
 
 /// Thread-group id of an arbitrary `task_struct*`.
-/// `task`'s thread id, and a number no other event of a task with that id
-/// has, but another one of the same kind in the same program's life.
-pub unsafe fn task_moment(task: *const c_void) -> Option<(u32, u64)> {
+/// `task`'s thread id, and a number for its fork and its end, or for its last
+/// `exec`, that no other task's has.
+pub unsafe fn task_moment(task: *const c_void, exec: bool) -> Option<(u32, u64)> {
     let (mut pid, mut moment) = (0u32, 0u64);
-    (shim_task_moment(task, &mut pid, &mut moment) == 0).then_some((pid, moment))
+    (shim_task_moment(task, i32::from(exec), &mut pid, &mut moment) == 0).then_some((pid, moment))
 }
 
 pub unsafe fn task_tgid(task: *const c_void) -> Option<u32> {

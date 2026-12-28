@@ -386,7 +386,8 @@ pub fn at_large(
             Ok(_) => out.running.push((pid, born_by_ns)),
             Err(_) => out.ended.push((pid, born_by_ns)),
         }
-        if out.running.len().max(out.ended.len()) >= AT_ONCE {
+        // Not for the ended: any number of them may come before one that runs.
+        if out.running.len() >= AT_ONCE {
             break;
         }
     }
@@ -546,8 +547,7 @@ fn still_theirs(
 /// still be on its way: a record being written holds up those behind it, and
 /// `Daemon::look_after_quarantines` sees to what they tell.
 fn complete(k: &dyn Kernel, on: Trigger) -> bool {
-    on.drops
-        .is_some_and(|before| k.drops().is_ok_and(|now| now <= before))
+    on.drops.is_some() && k.drops().ok() == on.drops
 }
 
 /// The processes in what is `held` that may be of the tree, for all that is
@@ -1479,6 +1479,16 @@ mod tests {
         let loose = at_large(&k, &t, &src, &q, 1, on_200(), 20_000);
         assert_eq!(loose.running, vec![(310, 10_000), (302, 40_000)]);
         let loose = loose.running;
+
+        // However many ended ones come before them, those are found.
+        for pid in 10_000..10_000 + AT_ONCE as u32 + 1 {
+            t.on_fork_at(201, pid, 5_000);
+        }
+        let all = at_large(&k, &t, &src, &q, 1, on_200(), 20_000);
+        assert_eq!(
+            (all.running.clone(), all.ended.len()),
+            (loose.clone(), AT_ONCE + 1)
+        );
 
         q.leaky = true;
         k.fail_on.insert(format!("cgroup_attach {} 310", q.cgroup));

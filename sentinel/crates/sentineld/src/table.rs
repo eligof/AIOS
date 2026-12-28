@@ -362,6 +362,15 @@ impl Table {
         }
     }
 
+    /// The live processes that `there`, all that run, does not name, by pid and
+    /// serial.
+    pub fn not_in(&self, there: &std::collections::HashSet<u32>) -> Vec<(u32, u64)> {
+        let live = self.procs.iter().filter(|(pid, p)| {
+            !p.kthread && !there.contains(*pid) && !self.exited.contains_key(*pid)
+        });
+        live.map(|(pid, p)| (*pid, p.serial)).collect()
+    }
+
     /// Note an exit for the commits still to come (S5 §3.2), forgetting the
     /// oldest past [`MAX_RECENT_EXITS`].
     fn remember_exit(&mut self, pid: u32, ts_ns: u64) {

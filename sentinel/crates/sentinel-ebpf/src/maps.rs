@@ -147,11 +147,6 @@ pub const TOLD_IDS: u32 = 1 << 16;
 #[map]
 pub static TOLD: Array<u64> = Array::with_max_entries(3 * TOLD_IDS, 0);
 
-/// How many forks, exits and execs (`TOLD`'s order) the second program of each
-/// saw that the first did not.
-#[map]
-pub static COVERED: PerCpuArray<u64> = PerCpuArray::with_max_entries(3, 0);
-
 /// The generation of loader marks (S5 §2.4): `exec_commit` folds it into a
 /// loader mark, the loader checks count a mark only under the same value,
 /// and the daemon bumps it when a loader is removed.

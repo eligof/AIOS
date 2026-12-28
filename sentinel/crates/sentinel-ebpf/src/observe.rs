@@ -114,7 +114,7 @@ unsafe fn exec_payload(p: *mut RawEvent, bprm: *const c_void, mnt_id: u32, fs: F
 /// program and stack: the 4736-byte record lives in the ring.
 #[btf_tracepoint(function = "sched_process_exec")]
 pub fn process_exec(ctx: BtfTracePointContext) -> i32 {
-    unsafe { try_process_exec(ctx.arg(0), ctx.arg(2), false) };
+    unsafe { try_process_exec(ctx.arg(0), ctx.arg(2)) };
     0
 }
 
@@ -122,34 +122,30 @@ pub fn process_exec(ctx: BtfTracePointContext) -> i32 {
 /// ([`first_to_tell`]).
 #[btf_tracepoint(function = "sched_process_exec")]
 pub fn process_exec_2(ctx: BtfTracePointContext) -> i32 {
-    unsafe { try_process_exec(ctx.arg(0), ctx.arg(2), true) };
+    unsafe { try_process_exec(ctx.arg(0), ctx.arg(2)) };
     0
 }
 
 /// Whether nobody made a record yet of what happens to `task` now, for one of
 /// the two programs that every such event has. The kernel runs one after the
 /// other, in the order they were attached. It can skip the first (`shim_stay`
-/// in core.c); the second then makes the record, and counts it in `COVERED`.
-/// It is done at once otherwise, and hardly ever skipped as well. What both
-/// were is what the first was skipped more often than the second covered
-/// (`skipped` in the daemon's loader). When in doubt there are two records.
+/// in core.c), and the second then makes the record. That one is done at once
+/// otherwise, and hardly ever skipped as well. An event is lost only if the
+/// second was skipped, so that is what counts as lost (`skipped` in the
+/// daemon's loader). When in doubt there are two records.
 #[inline(always)]
-unsafe fn first_to_tell(slot: u32, task: *const c_void, second: bool) -> bool {
-    if let Some((pid, moment)) = shim::task_moment(task) {
-        let ids = crate::maps::TOLD_IDS;
-        if let Some(told) = crate::maps::TOLD.get_ptr_mut(slot * ids + (pid & (ids - 1))) {
-            if *told == moment {
-                return false;
-            }
-            *told = moment;
-        }
+unsafe fn first_to_tell(slot: u32, task: *const c_void) -> bool {
+    let Some((pid, moment)) = shim::task_moment(task, slot == 2) else {
+        return true;
+    };
+    let ids = crate::maps::TOLD_IDS;
+    let Some(told) = crate::maps::TOLD.get_ptr_mut(slot * ids + (pid & (ids - 1))) else {
+        return true;
+    };
+    if *told == moment {
+        return false;
     }
-    if second {
-        // No other run of this program gets in between on this processor.
-        if let Some(n) = crate::maps::COVERED.get_ptr_mut(slot) {
-            *n += 1;
-        }
-    }
+    *told = moment;
     true
 }
 
@@ -178,8 +174,8 @@ unsafe fn read_user_window(dst: *mut u8, cap: u64, start: u64, end: u64) -> u64 
 }
 
 /// The exec-commit record of the current task, which `bprm` just became.
-unsafe fn try_process_exec(task: *const c_void, bprm: *const c_void, second: bool) {
-    if first_to_tell(2, task, second) {
+unsafe fn try_process_exec(task: *const c_void, bprm: *const c_void) {
+    if first_to_tell(2, task) {
         shim::undisturbed(|| exec_record(task, bprm));
     }
 }
@@ -603,27 +599,27 @@ unsafe fn judge_listener(a: &shim::SockAddr) -> Result<i32, i32> {
 
 #[btf_tracepoint(function = "sched_process_fork")]
 pub fn fork(ctx: BtfTracePointContext) -> i32 {
-    unsafe { proc_event(&ctx, EventKind::Fork, false) };
+    unsafe { proc_event(&ctx, EventKind::Fork) };
     0
 }
 
 #[btf_tracepoint(function = "sched_process_exit")]
 pub fn exit(ctx: BtfTracePointContext) -> i32 {
-    unsafe { proc_event(&ctx, EventKind::Exit, false) };
+    unsafe { proc_event(&ctx, EventKind::Exit) };
     0
 }
 
 /// [`fork`] once more, for when the kernel skips that one ([`first_to_tell`]).
 #[btf_tracepoint(function = "sched_process_fork")]
 pub fn fork_2(ctx: BtfTracePointContext) -> i32 {
-    unsafe { proc_event(&ctx, EventKind::Fork, true) };
+    unsafe { proc_event(&ctx, EventKind::Fork) };
     0
 }
 
 /// [`exit`] once more, for when the kernel skips that one ([`first_to_tell`]).
 #[btf_tracepoint(function = "sched_process_exit")]
 pub fn exit_2(ctx: BtfTracePointContext) -> i32 {
-    unsafe { proc_event(&ctx, EventKind::Exit, true) };
+    unsafe { proc_event(&ctx, EventKind::Exit) };
     0
 }
 
@@ -634,12 +630,12 @@ pub fn exit_2(ctx: BtfTracePointContext) -> i32 {
 /// a thread that leaves others running is no exit -- reported, either would
 /// break or retire the live process's entry in the daemon's table. A task
 /// the check cannot read is reported as before.
-unsafe fn proc_event(ctx: &BtfTracePointContext, kind: EventKind, second: bool) {
+unsafe fn proc_event(ctx: &BtfTracePointContext, kind: EventKind) {
     // Before the look at the threads: the kernel counts what it skipped of
     // theirs as well.
     let first = match kind {
-        EventKind::Fork => first_to_tell(0, ctx.arg(1), second),
-        _ => first_to_tell(1, ctx.arg(0), second),
+        EventKind::Fork => first_to_tell(0, ctx.arg(1)),
+        _ => first_to_tell(1, ctx.arg(0)),
     };
     if !first {
         return;

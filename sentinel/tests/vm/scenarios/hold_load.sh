@@ -105,9 +105,9 @@ orphan() {
     counter $D/f
     kill -STOP $DAEMON
     flood
-    python3 $D/as_user.py "$1" sh -c '(sleep 2; "$0" "$1" &) & sleep 4; exec "$2" "$3" 200' \
+    python3 $D/as_user.py "$1" sh -c '(sleep 4; "$0" "$1" &) & sleep 6; exec "$2" "$3" 200' \
         $D/worker $D/w $D/chain $D/n &
-    sleep 0.5
+    sleep 2
     kill -CONT $DAEMON
     goes $D/w
 }
@@ -220,6 +220,11 @@ held() {
     fi
     [ -z "$(frozen)" ] || fail "$1: still frozen: $(frozen)"
     if [ "$3" != chain ] && [ "$3" != lost ]; then
+        asked | python3 -c 'import json, sys
+sys.exit(not any(a["id"] == sys.argv[1] and "no record says who started" in a["message"]
+                 for a in json.load(sys.stdin)))' "$qid" ||
+            [ "$said" = "critical failed" ] ||
+            fail "$1: a record tells of the worker: this tests nothing" $D/err
         w=$(count $D/w)
         sleep 0.5
         [ "$(count $D/w)" = "$w" ] || {
@@ -285,7 +290,8 @@ setpriv --reuid 1001 --regid 1001 --clear-groups $D/flood $D/f 400 &
 sleep 8
 pkill -9 -x flood || true
 echo "handled $(count $D/f) forks of another user's meanwhile"
-sleep 2
+# It looks for losses every 4 s when little happens.
+sleep 6
 now=$(overflows)
 [ "${now#* }" = "${was#* }" ] ||
     fail "looking after a big tree costs records: ${was#* } before, ${now#* } after" $D/err

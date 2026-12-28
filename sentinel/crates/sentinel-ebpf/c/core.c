@@ -69,17 +69,19 @@ int shim_task_tgid(const void *task, unsigned int *out) {
     return e;
 }
 
-/* What tells one event of `task` from any other of a task with the same id:
- * when it started, and how many programs it has run since. */
-int shim_task_moment(const void *task, unsigned int *pid, unsigned long long *out) {
+/* What tells `task`'s fork and its end, or its last exec, from those of any
+ * other task: when it started, its id, and for an exec how many it has done.
+ * Multiplied, so that no two sums of them come out the same. */
+int shim_task_moment(const void *task, int exec, unsigned int *pid, unsigned long long *out) {
     const struct task_struct *t = task;
-    unsigned long long start = 0;
+    unsigned long long start = 0, execs = 0;
     int id = 0, e = 0;
     e |= BPF_CORE_READ_INTO(&id, t, pid);
     e |= BPF_CORE_READ_INTO(&start, t, start_boottime);
-    e |= bpf_core_read(out, bpf_core_field_size(t->self_exec_id), &t->self_exec_id);
+    if (exec)
+        e |= BPF_CORE_READ_INTO(&execs, t, self_exec_id);
     *pid = (unsigned int)id;
-    *out += start;
+    *out = start ^ ((((unsigned long long)*pid << 32) + execs + 1) * 0x9E3779B97F4A7C15ULL);
     return e;
 }
 

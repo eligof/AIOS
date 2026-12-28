@@ -59,15 +59,8 @@ pub trait Kernel: Send {
 
     fn heartbeat(&mut self, ns: u64) -> Result<(), KernelError>;
     fn heartbeat_value(&self) -> Result<u64, KernelError>;
-    /// How many events no record tells of. It may be too high for the moment
-    /// that one is on its way, never too low.
+    /// How many events no record tells of, at most. It never falls.
     fn drops(&self) -> Result<u64, KernelError>;
-    /// How many ends of processes the kernel's hooks were not told of, besides
-    /// [`Kernel::drops`]. No program can hide by that: only its entry stays.
-    fn lost_exits(&self) -> Result<u64, KernelError> {
-        Ok(0)
-    }
-    /// Exec-commit records lost to a full `COMMITS` ring (S5 §3.2).
     fn commit_drops(&self) -> Result<u64, KernelError> {
         Ok(0)
     }
@@ -229,7 +222,6 @@ pub struct FakeKernel {
     pub heartbeat_ns: u64,
     pub drops_value: u64,
     pub commit_drops_value: u64,
-    pub lost_exits_value: u64,
     pub lockdown: [u64; NHOOKS],
     pub destroyed: Vec<u32>,
     pub rule_swaps: usize,
@@ -295,9 +287,6 @@ impl Kernel for FakeKernel {
     }
     fn drops(&self) -> Result<u64, KernelError> {
         Ok(self.drops_value)
-    }
-    fn lost_exits(&self) -> Result<u64, KernelError> {
-        Ok(self.lost_exits_value)
     }
     fn commit_drops(&self) -> Result<u64, KernelError> {
         Ok(self.commit_drops_value)

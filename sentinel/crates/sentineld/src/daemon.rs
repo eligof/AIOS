@@ -85,10 +85,10 @@ pub struct Daemon {
     handled_ns: u64,
     /// The last COMMITS drop count seen (S5 §3.2).
     last_commit_drops: u64,
-    /// How much of the two an alert has told of.
-    told_drops: u64,
-    told_commit_drops: u64,
-    told_lost_exits: u64,
+    /// When [`Daemon::sweep`] last looked, and what was gone then, by pid and
+    /// serial.
+    swept_ns: u64,
+    gone: Option<(u64, Vec<(u32, u64)>)>,
     /// Alerts kept in memory for `WatchAlerts` subscribers (Task 17).
     pub recent: std::collections::VecDeque<Alert>,
     /// The `WatchAlerts` subscribers: every stored alert goes to them.
@@ -272,9 +272,8 @@ impl Daemon {
             next_try_ns: 0,
             handled_ns: 0,
             last_commit_drops: 0,
-            told_drops: 0,
-            told_commit_drops: 0,
-            told_lost_exits: 0,
+            swept_ns: 0,
+            gone: None,
             recent: std::collections::VecDeque::new(),
             watch: std::sync::Arc::new(crate::watch::WatchHub::new()),
             store_failing: None,
@@ -1590,35 +1589,22 @@ impl Daemon {
         let now_ns = k.monotonic_ns();
         if let Ok(now) = k.drops() {
             if now > self.last_drops {
+                let lost = now - self.last_drops;
+                self.last_drops = now;
                 // After the look at the count, which one more may have got into.
                 self.dropped_ns = Some(k.monotonic_ns());
                 self.context.lost(now_ns);
-            }
-            // The count can be one too high for a moment (`Kernel::drops`):
-            // told is what it was at two looks.
-            let sure = now.min(std::mem::replace(&mut self.last_drops, now));
-            if sure > self.told_drops {
-                let lost = sure - std::mem::replace(&mut self.told_drops, sure);
-                self.raise_overflow("events", "events", lost, sure, k.wall_ms());
-            }
-        }
-        // One by one they are nothing: a busy computer has some.
-        if let Ok(now) = k.lost_exits() {
-            if now >= self.told_lost_exits.saturating_add(TELL_LOST_EXITS) {
-                let lost = now - std::mem::replace(&mut self.told_lost_exits, now);
-                self.raise_overflow("events", "ends of processes", lost, now, k.wall_ms());
+                self.raise_overflow("events", "events", lost, now, k.wall_ms());
             }
         }
         if let Ok(now) = k.commit_drops() {
             if now > self.last_commit_drops {
+                let lost = now - self.last_commit_drops;
+                self.last_commit_drops = now;
                 self.context.lost(now_ns);
                 self.table.distrust();
                 self.refresh_due = true;
-            }
-            let sure = now.min(std::mem::replace(&mut self.last_commit_drops, now));
-            if sure > self.told_commit_drops {
-                let lost = sure - std::mem::replace(&mut self.told_commit_drops, sure);
-                self.raise_overflow("commits", "exec-commit records", lost, sure, k.wall_ms());
+                self.raise_overflow("commits", "exec-commit records", lost, now, k.wall_ms());
             }
         }
         let rested = self
@@ -1629,9 +1615,37 @@ impl Daemon {
             self.refresh_due = false;
             self.refreshed_ns = Some(now_ns);
         }
+        self.sweep(now_ns);
         self.check_stuck(now_ns, k.wall_ms());
         let boot_ms = crate::loader::boottime_ns_now() / 1_000_000;
         self.tell_floods(boot_ms, &format_ts(k.wall_ms()));
+    }
+
+    /// End the entries of processes that are gone, though no record told of it:
+    /// a user can bring that about, and dead entries would pile up. Only once
+    /// the table is past the look at `/proc`: what the dead forked before is
+    /// known then.
+    fn sweep(&mut self, now_ns: u64) {
+        if let Some((at, gone)) = self.gone.take() {
+            if self.handled_ns <= at {
+                self.gone = Some((at, gone));
+                return;
+            }
+            for (pid, serial) in gone {
+                if self.table.get(pid).is_some_and(|p| p.serial == serial) {
+                    self.table.retire(pid);
+                }
+            }
+        }
+        if now_ns.saturating_sub(self.swept_ns) < REFRESH_EVERY_NS {
+            return;
+        }
+        self.swept_ns = now_ns;
+        let there: std::collections::HashSet<u32> = self.procs.pids().into_iter().collect();
+        // Without PID 1 it is no list of what runs.
+        if there.contains(&1) {
+            self.gone = Some((now_ns, self.table.not_in(&there)));
+        }
     }
 
     /// The high `kept-waiting` (spec §4): programs that never let go of what
@@ -1674,8 +1688,9 @@ impl Daemon {
     fn raise_overflow(&mut self, ring: &str, what: &str, lost: u64, total: u64, now_ms: u64) {
         let mut a = self.blank_alert(Builtin::SensorOverflow, "high", "alerted");
         a.ts = format_ts(now_ms);
-        a.message =
-            format!("{lost} {what} lost: the ring buffer was full, or the kernel skipped a hook");
+        a.message = format!(
+            "up to {lost} {what} lost: the ring buffer was full, or the kernel skipped a hook"
+        );
         a.event = serde_json::json!({
             "on": "sensor",
             "ring": ring,
@@ -2195,8 +2210,6 @@ const LOOK_AFTER_NS: u64 = 60_000_000_000;
 const LOOK_AGAIN_NS: u64 = 100_000_000;
 /// How many tries in vain are a critical alert.
 const TELL_AFTER: u32 = 3;
-/// Dead entries that so many lost ends leave in the table are told of.
-const TELL_LOST_EXITS: u64 = 1_000;
 /// How long what runs on may wait for its turn before it is told of.
 const TELL_WAITING_NS: u64 = 1_000_000_000;
 /// Why a quarantine may not hold all of its tree.
@@ -4930,30 +4943,37 @@ match = { dest = ["10.0.2.99/32"], port = [9] }
         assert_eq!(overflows, 2);
     }
 
-    /// A record on its way looks lost for a moment: no alert, but a freeze
-    /// takes it for lost. And lost ends are told of by the thousand.
+    /// What ended without a record of it goes from the table, once that is past
+    /// the look at `/proc`. A process that took the number stays.
     #[test]
-    fn what_only_looked_lost_is_not_told() {
+    fn dead_entries_are_swept_out() {
         let dir = tempfile::tempdir().unwrap();
         let (mut d, mut k) = daemon(dir.path());
-        let told = |d: &Daemon| -> Vec<u64> {
-            let all = d.store.read_all().unwrap().into_iter();
-            all.filter(|a| a.rule == "sensor-overflow")
-                .map(|a| a.event["dropped"].as_u64().unwrap())
-                .collect()
-        };
-        for drops in [0, 1, 0, 2, 1, 1] {
-            k.drops_value = drops;
-            d.check_drops(k.as_mut());
-            assert_eq!(d.last_drops, drops);
+        let mut src = FakeProc::default();
+        for (pid, ppid) in [(1, 0), (500, 1)] {
+            src.add(Proc {
+                pid,
+                ppid,
+                ..Default::default()
+            });
         }
-        assert_eq!(told(&d), vec![1]);
-        assert!(d.dropped_ns.is_some());
-        for ends in [999, 1000, 1999, 2500] {
-            k.lost_exits_value = ends;
-            d.check_drops(k.as_mut());
+        d.procs = Box::new(src);
+        d.seed_table();
+        for pid in [600, 601, 602] {
+            d.table.on_fork_at(500, pid, 1_000);
         }
-        assert_eq!(told(&d), vec![1, 1000, 1500]);
+        k.advance_ms(REFRESH_EVERY_NS / 1_000_000);
+        d.check_drops(k.as_mut());
+        d.check_drops(k.as_mut());
+        assert!(d.table.get(600).is_some(), "a fork of it may be queued");
+        d.table.on_fork_at(1, 601, 2_000);
+        d.handled_ns = k.monotonic_ns() + 1;
+        d.check_drops(k.as_mut());
+        let left: Vec<bool> = [1, 500, 600, 601, 602]
+            .iter()
+            .map(|pid| d.table.get(*pid).is_some())
+            .collect();
+        assert_eq!(left, [true, true, false, true, false]);
     }
 
     #[test]

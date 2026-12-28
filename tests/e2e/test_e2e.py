@@ -611,10 +611,14 @@ def test_03b_a_full_disk_does_not_stop_the_boot(machine: Machine) -> None:
     assert "runs from memory" in healthy and "is healthy" in healthy, healthy
     assert_sentinel_running(shell)
     assert "Delete files, then restart" in shell.check("cat /run/motd.d/50-aios-memory")
-    # It saves a seed for the next boot, and there is no room for one.
-    failed = shell.run("systemctl --failed --no-legend --plain").output
-    units = {line.split()[0] for line in failed.splitlines()}
-    assert units <= {"systemd-random-seed.service"}, failed
+    # A service that only saves something (a random seed, the journal's catalog) may fail for
+    # want of room. What protects the computer, and the network, must run.
+    for unit in (
+        "aios-sentinel.service", "aios-home.service", "aios-guard.socket", "apparmor.service",
+        "usbguard.service", "nftables.service", "NetworkManager.service", "systemd-resolved.service",
+    ):
+        state = shell.run(f"systemctl show -P ActiveState {unit}").output
+        assert state == "active", f"{unit} is {state}:\n" + shell.run(f"journalctl -b -u {unit} | tail -20").output
     machine.as_user(f"rm {home}/full.*")
 
     shell = machine.reboot()

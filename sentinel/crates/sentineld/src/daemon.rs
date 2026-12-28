@@ -490,6 +490,7 @@ impl Daemon {
         // The table does not know that a process became another user without a
         // new program, nor whose it is when its start was lost.
         p.uid = r.uid;
+        p.raised = r.raised;
         if r.kind == EventKind::Exec && !r.commit && !r.exe.is_empty() {
             p.exe = r.exe.clone();
             p.system = r.system;
@@ -548,11 +549,11 @@ impl Daemon {
         if !self.repeats.mark(a, now_ms) {
             return Kept::Not;
         }
-        if self.room.is_there_for(a, now_ms) {
-            return Kept::Whole;
-        }
-        if crate::room::acted(a) {
-            return Kept::Short;
+        match self.room.is_there_for(a, now_ms) {
+            crate::room::Fits::Whole => return Kept::Whole,
+            crate::room::Fits::Short => return Kept::Short,
+            crate::room::Fits::Not if crate::room::acted(a) => return Kept::Short,
+            crate::room::Fits::Not => {}
         }
         // No log has it: nothing may be told of as its repeat.
         let first = if a.repeat_of.is_empty() {
@@ -577,18 +578,21 @@ impl Daemon {
                 1 => "until there is room again, most are only counted".to_string(),
                 n => format!("since {}, {n} more were only counted", t.since),
             };
-            a.message =
-                format!(
-                "the {} alerts about {} programs{} have used up their room in the log: {more}, \
+            a.message = format!(
+                "the {} alerts about {}{} have used up their room in the log: {more}, \
                  the last about pid {last}",
                 t.kind.rule,
-                if t.kind.root { "root's" } else { "users'" },
-                if t.kind.let_run { " that the storm brake let run" } else { "" },
+                t.kind.whose.words(),
+                if t.kind.let_run {
+                    " that nothing stopped"
+                } else {
+                    ""
+                },
             );
             a.event = serde_json::json!({
                 "on": "flood",
                 "rule": t.kind.rule,
-                "root": t.kind.root,
+                "root": t.kind.whose == crate::room::Whose::Root,
                 "let_run": t.kind.let_run,
                 "since": t.since,
                 "left_out": t.left_out,
@@ -605,9 +609,12 @@ impl Daemon {
     /// `Status` but never stops the journal or the TTYs (spec §12).
     fn record(&mut self, mut a: Alert) -> String {
         // It serialises: see `Alert::compute_hash`.
-        let bytes = serde_json::to_string(&a).expect("Alert serialises").len();
-        if bytes > crate::room::LARGEST {
-            crate::room::shorten(&mut a);
+        let bytes = |a: &Alert| serde_json::to_string(a).expect("Alert serialises").len();
+        if bytes(&a) > crate::room::LARGEST {
+            crate::room::cut_strings(&mut a);
+            if bytes(&a) > crate::room::LARGEST {
+                crate::room::shorten(&mut a);
+            }
         }
         // Read the chain head before the append: that is what this record is
         // sealed onto, so the in-memory copy can mirror the on-disk one
@@ -645,6 +652,12 @@ impl Daemon {
             self.recent.pop_front();
         }
         id
+    }
+
+    /// The rules in force now are those this start began with (`Room`).
+    pub fn limit_later_rules(&mut self) {
+        let ids = self.rules.rules.iter().map(|r| r.id.clone());
+        self.room.begins_with(ids);
     }
 
     /// Use this run directory for records and the snapshot.
@@ -2100,7 +2113,8 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
             .iter()
             .filter(|a| a.outcome == "denied")
             .count();
-        assert!((25..60).contains(&denied), "{denied}");
+        // Half of the room for whole ones, and short ones after that.
+        assert!((60..200).contains(&denied), "{denied}");
         // The program whose alert was the first without room, which no other has.
         assert_eq!(flood[0].process.as_ref().unwrap().pid, denied as u32);
         let frozen = of("exec-memfd")
@@ -2170,7 +2184,8 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
             d.raise(Alert { id, ..a.clone() });
         };
         again(&mut d);
-        assert!(d.store.appended < 5_000 && newest(&d, "self-guard").shortened);
+        // Cut to what fits, but with all that led to it.
+        assert!(d.store.appended < 5_000 && !newest(&d, "self-guard").shortened);
         let room = std::mem::take(&mut d.room);
         d.room.at_once = 0;
         again(&mut d);

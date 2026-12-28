@@ -554,6 +554,7 @@ fn main() -> Result<()> {
         binds,
     );
     daemon.boot = sentineld::proc::boot_id();
+    daemon.limit_later_rules();
     // The snapshot's view of the latest load, what CONFIG holds, and the
     // snapshot itself, kept current by LoadGeneration (S5 §2.4).
     daemon.config_latest = snap.latest.clone();
@@ -603,6 +604,13 @@ fn main() -> Result<()> {
         a.message = sentineld::loader::degraded_message(&attached);
         let (on, off) = sentineld::loader::lsm_attached(&attached);
         a.event = serde_json::json!({ "on": "start", "attached": on, "missing": off });
+        daemon.raise(a);
+    }
+    if let Some(w) = daemon.store.damaged.clone() {
+        let now = kernel.lock().map(|k| k.wall_ms()).unwrap_or(0);
+        let mut a = daemon.blank_alert(Builtin::StoreDamaged, "critical", "alerted");
+        a.ts = sentinel_rules::record::format_ts(now);
+        a.message = w;
         daemon.raise(a);
     }
     if let Some(w) = daemon.store.links_warning.clone() {

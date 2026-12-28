@@ -111,8 +111,14 @@ pub fn parse_duration_ms(s: &str) -> Result<u64, String> {
     Ok(n * mult)
 }
 
+/// The longest id, and the longest description, of a rule: every alert of it
+/// carries both.
+const LONGEST_ID: usize = 64;
+const LONGEST_DESC: usize = 500;
+
 fn id_ok(id: &str) -> bool {
     !id.is_empty()
+        && id.len() <= LONGEST_ID
         && id
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
@@ -131,9 +137,12 @@ pub fn validate(rules: &[Rule]) -> Vec<RuleError> {
 
         if !id_ok(&r.id) {
             errors.push(err(format!(
-                "id {:?} must match [a-z0-9-]+ and be non-empty",
+                "id {:?} must match [a-z0-9-]+, at most {LONGEST_ID} characters",
                 r.id
             )));
+        }
+        if r.desc.len() > LONGEST_DESC {
+            errors.push(err(format!("desc is longer than {LONGEST_DESC} bytes")));
         }
         if let Some(_prev) = seen.insert(r.id.as_str(), 0) {
             errors.push(err(format!("duplicate rule id {:?}", r.id)));

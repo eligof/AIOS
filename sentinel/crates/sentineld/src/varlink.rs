@@ -197,6 +197,8 @@ pub const MAX_LIST_BYTES: usize = 8 << 20;
 struct ListQuery<'a> {
     min: u8,
     since: &'a str,
+    /// Only the alerts of this rule.
+    rule: Option<&'a str>,
     /// Only this alert and its repeats.
     of: Option<&'a str>,
     /// Each alert once, however often it came (spec 2026-12-23 alert grouping
@@ -215,6 +217,7 @@ impl ListQuery<'_> {
                 .map(severity_rank)
                 .unwrap_or(0),
             since: params.get("since").and_then(|s| s.as_str()).unwrap_or(""),
+            rule: params.get("rule").and_then(|r| r.as_str()),
             of: params.get("of").and_then(|i| i.as_str()),
             grouped: params.get("grouped").and_then(|g| g.as_bool()) == Some(true),
             limit: params
@@ -229,6 +232,7 @@ impl ListQuery<'_> {
     fn keeps(&self, a: &Alert) -> bool {
         severity_rank(&a.severity) >= self.min
             && (self.since.is_empty() || a.ts.as_str() >= self.since)
+            && self.rule.is_none_or(|rule| a.rule == rule)
             && self.of.is_none_or(|id| group_id(a) == id)
     }
 }

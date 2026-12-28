@@ -199,13 +199,16 @@ fn main() -> Result<()> {
             let here = state::ThisMachine {
                 same_pids: c.same_pids(),
             };
-            // Ids are in the order of time.
+            // One told in the hour before the alert was still going on, or has only just ended.
+            const AN_HOUR: u64 = 60 * 60 * 1000;
+            let at = |a: &serde_json::Value| {
+                sentinel_rules::record::parse_ts(explain::text(a, "ts")).unwrap_or(0)
+            };
             let floods = serde_json::json!({ "rule": "alert-flood" });
             let floods = list(&c.call("ListAlerts", floods)?, "alerts");
-            let flooded = floods.iter().any(|f| {
-                f["event"]["rule"] == group[0]["rule"]
-                    && explain::text(f, "id") > explain::text(&group[0], "id")
-            });
+            let flooded = floods
+                .iter()
+                .any(|f| f["event"]["rule"] == group[0]["rule"] && at(f) + AN_HOUR > at(&group[0]));
             let page = explain::explain(&group, &quarantines, &here, now_ms(), width(), flooded);
             print!("{page}");
         }

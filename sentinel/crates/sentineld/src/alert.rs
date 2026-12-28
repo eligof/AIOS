@@ -27,6 +27,10 @@ pub struct ProcRef {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub argv: String,
     pub uid: u32,
+    /// It has root's rights and another real uid, as `su` has, or what an
+    /// exploit of such a program leaves.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub raised: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub unit: String,
     /// When it started, in `CLOCK_BOOTTIME` ns as `/proc/<pid>/stat` gives it (spec
@@ -272,6 +276,13 @@ pub struct Store {
     /// Marks the live file the first time this instance writes it.
     marker: Option<Box<dyn FileMarker>>,
     live_marked: bool,
+    /// The good length of the live file after a write that failed part-way
+    /// and could not be cut back: nothing is written behind the piece.
+    torn_at: Option<u64>,
+    /// Set by `open` when a file of the log could not be read to its end and
+    /// was put aside: a damaged log must not keep Sentinel from starting, and
+    /// everybody from logging in.
+    pub damaged: Option<String>,
 }
 
 impl Store {
@@ -304,6 +315,8 @@ impl Store {
             links_warning: None,
             marker: None,
             live_marked: false,
+            torn_at: None,
+            damaged: None,
         };
         s.last = s.recover_last_hash()?;
         s.create_live()?;
@@ -462,11 +475,33 @@ impl Store {
                         ));
                         return Ok(last_hash);
                     }
-                    return err(format!("{shown}: line {}: {e}", i + 1));
+                    let to = self.put_aside(name)?;
+                    self.damaged = Some(format!(
+                        "{shown} is damaged (line {}: {e}): it is kept as {to}, and a new file \
+                         goes on from the record before",
+                        i + 1
+                    ));
+                    return Ok(last_hash);
                 }
             }
         }
         Ok(last_hash)
+    }
+
+    /// Give the file `name` a name that no read of the log takes for a part of
+    /// it, and say which.
+    fn put_aside(&self, name: &str) -> Result<String, StoreError> {
+        let to = (1..)
+            .map(|n| format!("damaged.{n}.jsonl"))
+            .find(|to| !self.dir.exists(to))
+            .expect("some number is free");
+        match self.dir.rename(name, &to).and_then(|()| self.dir.sync()) {
+            Ok(()) => Ok(self.dir.display_of(&to)),
+            Err(e) => err(format!(
+                "cannot put {} aside: {e}",
+                self.dir.display_of(name)
+            )),
+        }
     }
 
     /// Parsed `alerts.<n>.jsonl` names in the store directory, sorted by
@@ -575,6 +610,12 @@ impl Store {
         // The known-good length. A write that fails part-way (or whose sync
         // fails) is cut back to it: a torn line left under the next record
         // would read as tampering to `open` and `verify`.
+        if let Some(good) = self.torn_at {
+            if let Err(e) = f.set_len(good).and_then(|()| f.sync_all()) {
+                return err(format!("cannot cut {shown} back to {good} bytes: {e}"));
+            }
+            self.torn_at = None;
+        }
         let good = match f.metadata() {
             Ok(m) => m.len(),
             Err(e) => return err(format!("cannot stat {shown}: {e}")),
@@ -583,9 +624,12 @@ impl Store {
         if let Err(e) = write_and_sync(&mut f, &bytes) {
             return match f.set_len(good).and_then(|()| f.sync_all()) {
                 Ok(()) => err(format!("cannot write {shown}: {e}")),
-                Err(cut) => err(format!(
-                    "cannot write {shown}: {e}; cannot cut it back to {good} bytes: {cut}"
-                )),
+                Err(cut) => {
+                    self.torn_at = Some(good);
+                    err(format!(
+                        "cannot write {shown}: {e}; cannot cut it back to {good} bytes: {cut}"
+                    ))
+                }
             };
         }
         self.last = a.hash.clone();
@@ -1291,12 +1335,12 @@ mod tests {
         assert_eq!(s.verify().unwrap(), 1);
     }
 
-    // Review finding 2: tolerance is for the FINAL line only. A parse
-    // failure earlier in the live file is corruption or tampering, not a
-    // torn write, and must still be a hard error even though the file has
-    // a valid-looking last line after it.
+    // Tolerance is for the FINAL line only. A parse failure earlier in the
+    // live file is corruption or tampering, not a torn write: the file is
+    // put aside, with a critical alert. It must not keep Sentinel from
+    // starting, which would keep everybody from logging in.
     #[test]
-    fn a_torn_line_in_the_middle_of_the_live_file_still_hard_errors() {
+    fn a_damaged_live_file_is_put_aside_and_the_log_goes_on() {
         let dir = tempfile::tempdir().unwrap();
         {
             let mut s = Store::open(dir.path()).unwrap();
@@ -1310,21 +1354,31 @@ mod tests {
         // Corrupt the middle line only; the third line stays intact.
         let cut = lines[1].len() - 10;
         lines[1].truncate(cut);
-        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let damaged = lines.join("\n") + "\n";
+        std::fs::write(&path, &damaged).unwrap();
 
-        let err = Store::open(dir.path()).unwrap_err();
+        let mut s = Store::open(dir.path()).unwrap();
+        let why = s.damaged.clone().unwrap();
         assert!(
-            err.to_string().contains("line 2"),
-            "unexpected error: {err}"
+            why.contains("line 2") && why.contains("damaged.1.jsonl"),
+            "{why}"
         );
+        let kept = std::fs::read_to_string(dir.path().join("damaged.1.jsonl")).unwrap();
+        assert_eq!(kept, damaged);
+        s.append(store_alert("b")).unwrap();
+        // It chains from the last record before the damage, which is not in
+        // the log any more: verify says so.
+        assert_eq!(s.read_all().unwrap().len(), 1);
+        assert!(s.verify().is_err());
+        drop(s);
+        assert_eq!(Store::open(dir.path()).unwrap().damaged, None);
     }
 
-    // Review finding 2: a rotated file was only renamed into place after a
-    // complete, synced write, so it should never have a torn tail. Even a
-    // bad FINAL line there is corruption, not a crash-torn write, and must
-    // still be a hard error.
+    // A rotated file was only renamed into place after a complete, synced
+    // write, so it should never have a torn tail. Even a bad FINAL line there
+    // is corruption, not a crash-torn write.
     #[test]
-    fn a_torn_line_in_a_rotated_file_still_hard_errors() {
+    fn a_damaged_rotated_file_is_put_aside_too() {
         let dir = tempfile::tempdir().unwrap();
         {
             let mut s = Store::open(dir.path()).unwrap();
@@ -1339,11 +1393,31 @@ mod tests {
         let torn_len = text.trim_end_matches('\n').len() - 10;
         std::fs::write(&path, &text.as_bytes()[..torn_len]).unwrap();
 
-        let err = Store::open(dir.path()).unwrap_err();
-        assert!(
-            err.to_string().contains("line 1"),
-            "unexpected error: {err}"
-        );
+        let s = Store::open(dir.path()).unwrap();
+        assert!(s.damaged.unwrap().contains("line 1"));
+        assert!(!path.exists() && dir.path().join("damaged.1.jsonl").exists());
+    }
+
+    // What a full disk can leave: a piece of a record that could not be cut
+    // off again. Nothing is written behind it, where it would look like
+    // tampering.
+    #[test]
+    fn a_piece_of_a_record_is_cut_off_before_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path()).unwrap();
+        s.append(store_alert("a1")).unwrap();
+        let path = dir.path().join("alerts.jsonl");
+        let good = std::fs::metadata(&path).unwrap().len();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        std::io::Write::write_all(&mut f, b"{\"id\":\"a2\",\"ts").unwrap();
+        s.torn_at = Some(good);
+        s.append(store_alert("a3")).unwrap();
+        assert_eq!(s.verify().unwrap(), 2);
+        assert_eq!(s.torn_at, None);
+        assert!(Store::open(dir.path()).unwrap().damaged.is_none());
     }
 
     // Review finding 4: `open` must recover the head from the newest

@@ -370,6 +370,15 @@ fn builtin(b: Builtin) -> Guide {
                   trust it until you have set it up again.",
             commands: &["sentinel status", "sentinel verify"],
         },
+        Builtin::StoreDamaged => Guide {
+            means: "A part of Sentinel's alert log could not be read when it started. It was \
+                    kept under another name, and the log goes on in a new file.",
+            check: "Was the computer switched off hard, or the disk full, before this start?",
+            harmless: &[],
+            act: "If not, someone may have changed the log to hide alerts. The damaged file is \
+                  still there to look at, and the system's journal has its own copy.",
+            commands: &["sentinel verify", "journalctl -b -t sentineld -n 50"],
+        },
         Builtin::StoreMoved => Guide {
             means: "The folder with Sentinel's alerts is no longer where it was: the disk it is \
                     on was unmounted, or something was put in its place. Sentinel still writes \

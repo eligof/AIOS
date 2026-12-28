@@ -35,6 +35,8 @@ builtins! {
     BpfProbeRefused = "bpf-probe-refused",
     /// The bpffs that holds Sentinel's pins was taken.
     BpffsTamper = "bpffs-tamper",
+    /// A file of the alert log could not be read and was put aside.
+    StoreDamaged = "store-damaged",
     /// The path of the alert store leads elsewhere.
     StoreMoved = "store-moved",
     /// A map made to look like one of Sentinel's.

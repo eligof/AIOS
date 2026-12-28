@@ -83,6 +83,8 @@ pub struct Resolved {
     pub pid: u32,
     pub ppid: u32,
     pub uid: u32,
+    /// Root's rights with another real uid.
+    pub raised: bool,
     pub cgroup_id: u64,
     pub ts_ns: u64,
     /// The kernel rule-table set the hook judged this by (S5 §1.6):
@@ -592,6 +594,7 @@ impl Resolved {
             pid: h.pid,
             ppid: h.ppid,
             uid: h.uid,
+            raised: h.uid != 0 && h.euid == 0,
             cgroup_id: h.cgroup_id,
             ts_ns: h.ts_ns,
             set: h.set,
@@ -696,6 +699,7 @@ impl Resolved {
             pid: h.pid,
             ppid: h.ppid,
             uid: h.uid,
+            raised: h.uid != 0 && h.euid == 0,
             cgroup_id: h.cgroup_id,
             ts_ns: h.ts_ns,
             set: h.set,

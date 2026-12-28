@@ -12,28 +12,38 @@ pub struct RuleSetDiff {
     pub removed: Vec<String>,
     /// (id, per-field change lines)
     pub changed: Vec<(String, Vec<String>)>,
+    /// The rules both have come in another order. Of the rules the kernel
+    /// judges, the first that matches is the one that acts.
+    pub reordered: bool,
 }
 
 impl RuleSetDiff {
-    /// Human lines for the plan output.
+    /// Human lines for the plan output: what is gone first, as a long list
+    /// may be cut at its end.
     pub fn summary(&self) -> Vec<String> {
         let mut out = Vec::new();
-        for id in &self.added {
-            out.push(format!("+ {id}"));
-        }
         for id in &self.removed {
             out.push(format!("- {id}"));
+        }
+        if self.reordered {
+            out.push("the order of the rules changed".to_string());
         }
         for (id, fields) in &self.changed {
             for f in fields {
                 out.push(format!("{id}: {f}"));
             }
         }
+        for id in &self.added {
+            out.push(format!("+ {id}"));
+        }
         out
     }
 
     pub fn is_empty(&self) -> bool {
-        self.added.is_empty() && self.removed.is_empty() && self.changed.is_empty()
+        self.added.is_empty()
+            && self.removed.is_empty()
+            && self.changed.is_empty()
+            && !self.reordered
     }
 }
 
@@ -98,6 +108,11 @@ pub fn diff_rules(old: &[Rule], new: &[Rule]) -> RuleSetDiff {
             }
         }
     }
+    let common = |of: &[Rule], other: &BTreeMap<&str, &Rule>| -> Vec<String> {
+        let ids = of.iter().map(|r| r.id.clone());
+        ids.filter(|id| other.contains_key(id.as_str())).collect()
+    };
+    d.reordered = common(old, &nm) != common(new, &om);
     d.added.sort();
     d.removed.sort();
     d.changed.sort_by(|a, b| a.0.cmp(&b.0));

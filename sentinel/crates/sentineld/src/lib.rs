@@ -142,6 +142,11 @@ where
         r
     }
 
+    /// Whether a look-ahead holds records not handed out yet.
+    pub fn has_ahead(&self) -> bool {
+        !self.ahead.is_empty()
+    }
+
     /// Every fork queued behind the record being handled, oldest first. The
     /// `EVENTS` records stamped up to `until_ns` (`CLOCK_MONOTONIC`, the
     /// kernel's stamp) are taken out of the ring -- at most
@@ -329,7 +334,7 @@ pub fn drain(
         }
         // Batches until the ring is empty; none after a quiet poll, so an
         // idle daemon does not take the locks.
-        let mut more = rc > 0;
+        let mut more = rc > 0 || feed.borrow().has_ahead();
         while more {
             wedge_if(wedge_on.as_deref());
             handover.yield_to_waiters();
@@ -351,7 +356,10 @@ pub fn drain(
                     |r| {
                         d.on_record_with(r, k.as_mut(), &mut || {
                             feed.borrow_mut().forks_ahead(heartbeat::monotonic_ns())
-                        })
+                        });
+                        // A freeze may have taken a while; two in one batch
+                        // are no standstill.
+                        progress.fetch_add(1, Ordering::Relaxed);
                     },
                 )
             };

@@ -28,6 +28,18 @@ echo "processors: $(nproc)"
 # shellcheck disable=SC1091
 . "$SENTINEL/tests/vm/hold_lib.sh"
 ROUNDS=${1:-2}
+# With the lockdown as it is by default: a freeze must not be long enough for
+# it. It refuses a program outside /usr, which this one tries all the time.
+sed -i '/lockdown_after/d' $D/sentinel.toml
+cp /usr/bin/true $D/true
+: >$D/refused
+probe() {
+    sleep 1
+    while :; do
+        $D/true 2>/dev/null || date +%T >>$D/refused
+        sleep 0.2
+    done
+}
 
 # hogs UID N: N programs of the user UID that keep the processors busy.
 hogs() {
@@ -65,14 +77,23 @@ sys.exit(not any(a["rule"] == "freeze-escaped" and a["event"]["quarantine"] == s
                  for a in json.load(sys.stdin)))' "$1"
 }
 late=0
-# lost: chain, but the ring overflows before the daemon goes on, and the chain
-# is far past the gap.
-lost() {
+held=0
+atonce=0
+# unseen: the chain's first process forks a worker while the ring is full, and
+# only then runs what the rule freezes. No record ties the worker to it.
+unseen() {
     counter $D/n
+    counter $D/w
     counter $D/f
     kill -STOP $DAEMON
-    python3 $D/as_user.py "$1" $D/chain $D/n "$2" &
-    until [ "$(count $D/n)" -gt 300 ]; do sleep 0.01; done
+    flood
+    python3 $D/as_user.py "$1" sh -c '"$0" "$1" & exec "$2" "$3" 200' \
+        $D/worker $D/w $D/chain $D/n &
+    until [ "$(count $D/w)" -gt 100 ] && [ "$(count $D/n)" -gt 100 ]; do sleep 0.01; done
+    kill -CONT $DAEMON
+}
+# flood: another user's programs fork until the ring is full.
+flood() {
     # In a group of its own: a kill by name misses a program that forks.
     mkdir -p $FLOOD
     for _ in 1 2 3 4; do
@@ -81,11 +102,33 @@ lost() {
     done
     until [ "$(count $D/f)" -gt 15000 ]; do sleep 0.1; done
     echo 1 >$FLOOD/cgroup.kill
+}
+# lost: chain, but the ring overflows before the daemon goes on, and the chain
+# is far past the gap.
+lost() {
+    counter $D/n
+    counter $D/f
+    kill -STOP $DAEMON
+    python3 $D/as_user.py "$1" $D/chain $D/n "$2" &
+    until [ "$(count $D/n)" -gt 300 ]; do sleep 0.01; done
+    flood
     n=$(count $D/n)
     until [ "$(count $D/n)" -gt $((n + 300)) ]; do sleep 0.01; done
     kill -CONT $DAEMON
 }
 cp $D/chain $D/flood
+gcc -O2 -static -o $D/worker -x c - <<'C'
+#include <fcntl.h>
+#include <stdint.h>
+#include <sys/mman.h>
+#include <unistd.h>
+int main(int argc, char **argv)
+{
+	volatile uint64_t *n = mmap(0, 8, 3, MAP_SHARED, open(argv[1], O_RDWR), 0);
+	for (;; usleep(1000))
+		++*n;
+}
+C
 FLOOD=/sys/fs/cgroup/user.slice/user-1001.slice
 # held WHAT MS START: a chain that START starts, by a daemon that lets go of a
 # freeze which has not got on for MS.
@@ -97,6 +140,8 @@ held() {
     start --test-longest-hold-ms "$2"
     hits >$D/before
     "$3" app.slice/a.service 200
+    probe &
+    probe=$!
     i=0
     until qid=$(hits | grep -vxFf $D/before); do
         i=$((i + 1))
@@ -130,6 +175,32 @@ held() {
         late=$((late + 1))
     fi
     [ -z "$(frozen)" ] || fail "$1: still frozen: $(frozen)"
+    if [ "$3" = unseen ]; then
+        w=$(count $D/w)
+        sleep 0.5
+        [ "$(count $D/w)" = "$w" ] || {
+            cli show "$qid"
+            fail "$1: said \"$said\", and the worker runs on" $D/err
+        }
+    fi
+    kill $probe
+    [ ! -s $D/refused ] || fail "$1: the lockdown armed" $D/err
+    # Nor does it cost the user's other programs more than moments.
+    o=$(count $D/other.n)
+    i=0
+    until [ "$(count $D/other.n)" -gt "$o" ]; do
+        i=$((i + 1))
+        [ "$i" -le 100 ] || fail "$1: the user's other program stands still" $D/err
+        sleep 0.1
+    done
+    if [ "$2" != 5 ]; then
+        held=$((held + 1))
+        [ "$said" != "high frozen" ] || {
+            atonce=$((atonce + 1))
+            [ -n "$(cat "/sys/fs/cgroup/aios-sentinel.slice/q-$qid/cgroup.procs")" ] ||
+                fail "$1: the quarantine holds nothing" $D/err
+        }
+    fi
     echo "$1: $said after $n forks"
     cli quarantine kill "$qid" >/dev/null || true
 }
@@ -137,6 +208,7 @@ held() {
 r=0
 while [ $r -lt "$ROUNDS" ]; do
     held "records were lost" 2000 lost
+    held "records were lost before it" 2000 unseen
     r=$((r + 1))
 done
 asked | grep -q '"sensor-overflow"' || fail "no record was lost: this tests nothing"
@@ -157,5 +229,7 @@ while [ $r -lt "$ROUNDS" ]; do
     r=$((r + 1))
 done
 cli verify
-echo "ran on for a while, and told of: $late of $((ROUNDS * 5))"
+echo "ran on for a while, and told of: $late of $((ROUNDS * 6))"
+# "failed" each time would be honest, and no protection.
+[ $((atonce * 2)) -gt "$held" ] || fail "held at once only $atonce of $held times"
 echo "hold_load: PASS"

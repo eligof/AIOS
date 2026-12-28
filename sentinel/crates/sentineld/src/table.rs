@@ -45,10 +45,12 @@ struct Tomb {
 struct Origin {
     /// The tree it belongs to ([`Table::mark`]); 0 for none.
     tree: u64,
-    /// The stamp of its fork; 0 for one that was there at the start.
+    /// The stamp of its fork, or of the exec it was met by; 0 for one that
+    /// was there at the start.
     forked_ns: u64,
-    /// Fork records lead to it from a process that was there at the start.
-    traced: bool,
+    /// Its fork was never seen: who started it is not known, whatever `/proc`
+    /// says of its parent.
+    met_late: bool,
 }
 
 /// The live process table.
@@ -101,7 +103,6 @@ pub struct Table {
     committed_at: HashMap<u32, u64>,
     /// The last [`Proc::serial`] given.
     last_serial: u64,
-    /// Nothing for a process whose fork record was lost.
     origins: HashMap<u32, Origin>,
 }
 
@@ -118,11 +119,7 @@ impl Table {
             }
             p.argv = src.argv(p.pid);
             p.system = src.runs_usr(p.pid);
-            let traced = Origin {
-                traced: true,
-                ..Origin::default()
-            };
-            self.origins.insert(p.pid, traced);
+            self.origins.insert(p.pid, Origin::default());
             self.insert(p);
         }
     }
@@ -218,7 +215,8 @@ impl Table {
         let of = self.origins.get(&parent).copied().unwrap_or_default();
         let origin = Origin {
             forked_ns: ts_ns,
-            ..of
+            tree: of.tree,
+            met_late: false,
         };
         self.origins.insert(child, origin);
         if self.procs.contains_key(&child)
@@ -280,7 +278,12 @@ impl Table {
             (None, _) => 0,
         };
         if serial == 0 {
-            self.origins.remove(&pid);
+            let origin = Origin {
+                forked_ns: ts_ns,
+                met_late: true,
+                tree: 0,
+            };
+            self.origins.insert(pid, origin);
         }
         let fresh = if exited { None } else { src.read(pid) };
         let recorded = self
@@ -555,12 +558,61 @@ impl Table {
         all
     }
 
-    /// The stamp of the fork of the live process `pid`, 0 for one that was
-    /// there at the start; `None` when no record leads to it.
-    pub fn traced(&self, pid: u32) -> Option<u64> {
-        self.get(pid)?;
-        let origin = self.origins.get(&pid)?;
-        origin.traced.then_some(origin.forked_ns)
+    /// The stamp the process `pid` was there by, alive or a tombstone; 0 when
+    /// that is not known, or before the table.
+    pub fn began(&self, pid: u32) -> u64 {
+        match self.origins.get(&pid) {
+            Some(o) if !o.met_late => o.forked_ns,
+            _ => 0,
+        }
+    }
+
+    /// The stamp `pid` was first met at, by its fork or an exec; 0 for one
+    /// that was there at the start.
+    pub fn met_ns(&self, pid: u32) -> u64 {
+        self.origins.get(&pid).map_or(0, |o| o.forked_ns)
+    }
+
+    /// The live processes nothing leads to from one that was there at the
+    /// start: a fork record was lost, or a tombstone above them was evicted.
+    /// Each with the stamp at which what is known of its chain begins: nothing
+    /// that began later than that can have started it.
+    pub fn cut_off(&self) -> HashMap<u32, u64> {
+        // What each looked at turned out to be; a chain is walked once.
+        let mut found: HashMap<u32, Option<u64>> = HashMap::new();
+        for pid in self.procs.keys() {
+            let mut path = Vec::new();
+            let mut cur = *pid;
+            let is = loop {
+                if let Some(is) = found.get(&cur) {
+                    break *is;
+                }
+                // Unknown until the walk is done; a corrupt cycle ends here.
+                found.insert(cur, None);
+                path.push(cur);
+                let Some(o) = self.origins.get(&cur) else {
+                    break None;
+                };
+                if o.met_late {
+                    break Some(o.forked_ns);
+                }
+                if o.forked_ns == 0 {
+                    break None;
+                }
+                match self.procs.get(&cur).map(|p| p.ppid) {
+                    Some(up) if up != UNKNOWN_PARENT && self.procs.contains_key(&up) => cur = up,
+                    _ => break Some(o.forked_ns),
+                }
+            };
+            for p in path {
+                found.insert(p, is);
+            }
+        }
+        found
+            .into_iter()
+            .filter(|(pid, _)| self.get(*pid).is_some())
+            .filter_map(|(pid, at)| at.map(|at| (pid, at)))
+            .collect()
     }
 
     /// `pid` and every live descendant of it (spec §6: what a freeze takes).
@@ -733,7 +785,7 @@ mod tests {
 
     /// The mark of a tree goes on to every child, past the point where the
     /// table forgets the start of the chain. A process whose fork was lost has
-    /// none, nor counts as traced, whatever `/proc` says of its parent.
+    /// none, and is cut off, whatever `/proc` says of its parent.
     #[test]
     fn a_mark_outlives_the_start_of_a_long_chain() {
         let mut src = FakeProc::default();
@@ -748,14 +800,13 @@ mod tests {
         }
         assert!(t.get_any(200).is_none(), "the start is forgotten");
         assert_eq!(t.marked(7), vec![(500, 1_499)]);
-        assert_eq!(t.traced(500), Some(1_499));
-        assert_eq!(t.traced(1), Some(0));
+        assert!(t.cut_off().is_empty());
+        assert_eq!((t.began(500), t.began(1)), (1_499, 0));
 
         src.add(p(900, 1, "lost"));
         t.on_commit(900, 1, &src, None, "", 5_000);
-        assert_eq!(t.traced(900), None);
         t.on_fork_at(900, 901, 6_000);
-        assert_eq!(t.traced(901), None);
+        assert_eq!(t.cut_off(), HashMap::from([(900, 5_000), (901, 5_000)]));
 
         // The number of one of the tree goes to another process.
         t.on_exit_at(500, 7_000);

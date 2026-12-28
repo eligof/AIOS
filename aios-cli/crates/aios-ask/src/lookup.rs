@@ -539,34 +539,40 @@ fn logins(m: &Machine) -> Answer {
 /// Said of every list of sockets.
 const CONTAINERS: &str = "Programs in containers with a network of their own are not listed.";
 
+fn socket_notes(m: &Machine, note: &str) -> Vec<String> {
+    let mut all = notes(&[note, CONTAINERS]);
+    all.extend(sockets::silent(m.root, m.uid));
+    all
+}
+
 fn listening(m: &Machine) -> Answer {
     let sections = vec![
         section(
             "Open to other computers, unless the firewall stops them",
             30,
-            sockets::waiting(m.root, m.uid, false),
+            sockets::waiting(m.root, false),
         ),
         section(
             "Open to this computer only",
             30,
-            sockets::waiting(m.root, m.uid, true),
+            sockets::waiting(m.root, true),
         ),
         section("Firewall", 1, unit_states(m, false, &["nftables.service"])),
     ];
     let note = "The firewall AIOS comes with drops every connection from outside. Its rules are \
                 in the manifest's files/nftables.conf.";
-    (sections, notes(&[note, CONTAINERS]))
+    (sections, socket_notes(m, note))
 }
 
 fn connections(m: &Machine) -> Answer {
     let sections = vec![section(
         "Connected to other computers now",
         60,
-        sockets::connected(m.root, m.uid),
+        sockets::connected(m.root),
     )];
     let note = "This is one moment: a program that calls out now and then may be missing. \
                 Port 443 is encrypted web traffic, 853 encrypted DNS.";
-    (sections, notes(&[note, CONTAINERS]))
+    (sections, socket_notes(m, note))
 }
 
 fn network(m: &Machine) -> Answer {

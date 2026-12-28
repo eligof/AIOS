@@ -219,15 +219,25 @@ impl Table {
             met_late: false,
         };
         self.origins.insert(child, origin);
-        if self.procs.contains_key(&child)
-            && self.committed_at.get(&child).is_some_and(|c| *c > ts_ns)
-        {
-            return;
+        // A parent whose own fork was lost is nobody the table knows: by its
+        // number, the child would hang from whoever gets that next, and from
+        // the reaper by `/proc`.
+        let up = if self.procs.contains_key(&parent) {
+            parent
+        } else {
+            UNKNOWN_PARENT
+        };
+        if self.committed_at.get(&child).is_some_and(|c| *c > ts_ns) {
+            if let Some(mut p) = self.procs.get(&child).cloned() {
+                p.ppid = up;
+                self.insert(p);
+                return;
+            }
         }
         self.committed_at.remove(&child);
         let mut p = self.procs.get(&parent).cloned().unwrap_or_default();
         p.pid = child;
-        p.ppid = parent;
+        p.ppid = up;
         p.serial = 0;
         self.insert(p);
     }
@@ -781,6 +791,33 @@ mod tests {
         let (t, _) = seeded();
         assert_eq!(t.len(), 3);
         assert_eq!(t.get(200).unwrap().exe, "/usr/bin/bash");
+    }
+
+    /// The fork of 300 is lost: what it forks is cut off, also once 300 has
+    /// ended, the reaper has the child, that execs, and 300 is another's
+    /// number.
+    #[test]
+    fn a_child_of_a_parent_never_seen_stays_cut_off() {
+        let mut src = FakeProc::default();
+        src.add(p(1, 0, "init"));
+        src.add(p(200, 1, "sh"));
+        let mut t = Table::default();
+        t.seed(&src);
+        t.on_fork_at(300, 301, 5_000);
+        t.on_exit_at(300, 6_000);
+        src.add(p(301, 1, "payload"));
+        t.on_commit(301, 1, &src, None, "", 7_000);
+        t.on_fork_at(301, 302, 8_000);
+        t.on_fork_at(1, 300, 9_000);
+        assert_eq!(t.cut_off(), HashMap::from([(301, 5_000), (302, 5_000)]));
+        assert!(!t.descendants(300).contains(&301));
+
+        // A fork that comes after its child's exec still names the parent.
+        src.add(p(400, 1, "x"));
+        t.on_commit(400, 1, &src, None, "", 11_000);
+        t.on_fork_at(200, 400, 10_000);
+        assert!(t.descendants(200).contains(&400));
+        t.check();
     }
 
     /// The mark of a tree goes on to every child, past the point where the

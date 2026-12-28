@@ -16,7 +16,7 @@ use sentinel_sys::names;
 pub const PIN_ROOT: &str = "/sys/fs/bpf/aios-sentinel";
 
 /// Every map the daemon binds, from the S2 ABI and S5 §1.
-pub const MAP_NAMES: [&str; 30] = [
+pub const MAP_NAMES: [&str; 32] = [
     "EVENTS",
     "DROPS",
     "HEARTBEAT",
@@ -47,6 +47,8 @@ pub const MAP_NAMES: [&str; 30] = [
     "HOME_BINDS",
     "COMMITS",
     "DEV_CLASSES",
+    "TOLD",
+    "COVERED",
 ];
 
 /// LSM programs as `(program name, kernel hook name)`. `Lsm::load` takes the
@@ -116,9 +118,18 @@ pub const OLD_PROGRAMS: [(&str, &str); 6] = [
     ("guard_symlink", "guard_symlink_old"),
 ];
 
-/// The non-LSM programs: three BTF tracepoints, the fentry/fexit programs of
+/// The BTF tracepoints, two programs on each, attached in this order: the
+/// kernel can skip the first, and the second then makes the record
+/// (`first_to_tell` in the eBPF crate). In the order of `COVERED`.
+const TRACEPOINTS: [([&str; 2], &str); 3] = [
+    (["fork", "fork_2"], "sched_process_fork"),
+    (["exit", "exit_2"], "sched_process_exit"),
+    (["process_exec", "process_exec_2"], "sched_process_exec"),
+];
+
+/// The non-LSM programs: those of `TRACEPOINTS`, the fentry/fexit programs of
 /// `TRACING_PROGRAMS`, one tracepoint.
-pub const OTHER_PROGRAMS: [&str; 12] = [
+pub const OTHER_PROGRAMS: [&str; 15] = [
     "fork",
     "exit",
     "write_refused",
@@ -131,6 +142,9 @@ pub const OTHER_PROGRAMS: [&str; 12] = [
     "write_refused_open",
     "write_refused_want",
     "process_exec",
+    "fork_2",
+    "exit_2",
+    "process_exec_2",
 ];
 
 /// The fentry/fexit programs as `(program name, kernel function, fexit?)`.
@@ -189,7 +203,7 @@ fn tracing_program(
 /// gives no `FdLink` for a `TracePointLink`, so there is nothing to pin. A
 /// restart that reuses the pins therefore re-attaches that one program —
 /// cheap, and the alternative is losing memfd events after every restart.
-pub const PINNED_LINKS: [&str; 53] = [
+pub const PINNED_LINKS: [&str; 56] = [
     "exec_commit",
     "task_alloc",
     "exec",
@@ -235,6 +249,9 @@ pub const PINNED_LINKS: [&str; 53] = [
     "fork",
     "exit",
     "process_exec",
+    "fork_2",
+    "exit_2",
+    "process_exec_2",
     "write_refused",
     "write_refused_open",
     "write_refused_want",
@@ -943,6 +960,8 @@ pub struct RealKernel {
     /// removed or bpffs goes away, the programs stay attached while the
     /// daemon runs, and can be pinned again (S5 §1.2).
     links: Vec<(&'static str, aya::programs::links::FdLink)>,
+    /// The first program of each of `TRACEPOINTS` (`skipped`).
+    firsts: [std::sync::OnceLock<std::os::fd::OwnedFd>; TRACEPOINTS.len()],
     /// A second handle on EVENTS, whose first the drain thread owns: what a
     /// re-pin pins.
     events: aya::maps::MapData,
@@ -1231,6 +1250,7 @@ impl RealKernel {
             decoys: sides.decoys,
             _instance_lock: lock,
             links,
+            firsts: Default::default(),
             events,
             commits,
             held: sentinel_sys::marks::HeldMarks::default(),
@@ -1356,11 +1376,10 @@ impl RealKernel {
         // 5. Attach. The tracing programs first: if LSM fails we still observe.
         let mut attached = Vec::new();
         let mut links: Vec<(&'static str, aya::programs::links::FdLink)> = Vec::new();
-        for (name, tp) in [
-            ("fork", "sched_process_fork"),
-            ("exit", "sched_process_exit"),
-            ("process_exec", "sched_process_exec"),
-        ] {
+        for (name, tp) in TRACEPOINTS
+            .iter()
+            .flat_map(|(names, tp)| names.map(|name| (name, *tp)))
+        {
             let prog: &mut BtfTracePoint =
                 match bpf.program_mut(name).and_then(|p| p.try_into().ok()) {
                     Some(p) => p,
@@ -1457,6 +1476,7 @@ impl RealKernel {
             decoys: sides.decoys,
             _instance_lock: lock,
             links,
+            firsts: Default::default(),
             events,
             commits,
             held,
@@ -1564,17 +1584,40 @@ impl RealKernel {
 
     /// The records a full ring lost, summed over the CPUs: slot 0 `EVENTS`,
     /// slot 1 `COMMITS` (S5 §3.2).
-    fn drop_count(&self, slot: u32) -> Result<u64, KernelError> {
+    fn drop_count(&self, name: &str, slot: u32) -> Result<u64, KernelError> {
         let m = self
             .bpf
-            .map("DROPS")
-            .ok_or_else(|| KernelError("DROPS missing".to_string()))?;
+            .map(name)
+            .ok_or_else(|| KernelError(format!("{name} missing")))?;
         let a = aya::maps::PerCpuArray::<_, u64>::try_from(m)
-            .map_err(|e| KernelError(format!("DROPS: {e}")))?;
+            .map_err(|e| KernelError(format!("{name}: {e}")))?;
         let per_cpu = a
             .get(&slot, 0)
-            .map_err(|e| KernelError(format!("DROPS: {e}")))?;
+            .map_err(|e| KernelError(format!("{name}: {e}")))?;
         Ok(per_cpu.iter().sum())
+    }
+
+    /// How many events of `TRACEPOINTS[slot]` the kernel kept from both of its
+    /// programs: as lost as those the ring had no room for.
+    fn skipped(&self, slot: usize) -> Result<u64, KernelError> {
+        use std::os::fd::AsFd;
+        let ([first, _], _) = TRACEPOINTS[slot];
+        let of = |e: &dyn std::fmt::Display| KernelError(format!("program {first}: {e}"));
+        if self.firsts[slot].get().is_none() {
+            let Some((_, link)) = self.links.iter().find(|(n, _)| *n == first) else {
+                return Err(of(&"not attached"));
+            };
+            let id = link.info().map_err(|e| of(&chain(&e)))?.program_id();
+            let fd = sentinel_sys::bpfsys::prog_fd_by_id(id).map_err(|e| of(&e))?;
+            let _ = self.firsts[slot].set(fd);
+        }
+        let Some(fd) = self.firsts[slot].get() else {
+            return Ok(0);
+        };
+        // In this order: one skipped in between makes it too high, not too low.
+        let covered = self.drop_count("COVERED", slot as u32)?;
+        let missed = sentinel_sys::bpfsys::prog_misses(fd.as_fd()).map_err(|e| of(&e))?;
+        Ok(missed.saturating_sub(covered))
     }
 
     /// Pin every map and link under `PIN_ROOT`; an existing pin is left in
@@ -3394,11 +3437,15 @@ impl Kernel for RealKernel {
     }
 
     fn drops(&self) -> Result<u64, KernelError> {
-        self.drop_count(0)
+        Ok(self.drop_count("DROPS", 0)? + self.skipped(0)?)
+    }
+
+    fn lost_exits(&self) -> Result<u64, KernelError> {
+        self.skipped(1)
     }
 
     fn commit_drops(&self) -> Result<u64, KernelError> {
-        self.drop_count(1)
+        Ok(self.drop_count("DROPS", 1)? + self.skipped(2)?)
     }
 
     fn lockdown_counts(&self) -> Result<[u64; NHOOKS], KernelError> {
@@ -3839,6 +3886,18 @@ mod tests {
         assert_eq!(LSM_PROGRAMS[1], ("task_alloc", "task_alloc"));
     }
 
+    /// The kernel can skip one program of a tracepoint: each has a second.
+    #[test]
+    fn every_tracepoint_has_two_programs() {
+        for (pair, hook) in TRACEPOINTS {
+            assert_ne!(pair[0], pair[1], "{hook}");
+            for p in pair {
+                assert!(OTHER_PROGRAMS.contains(&p), "{p}");
+                assert!(PINNED_LINKS.contains(&p), "{p}");
+            }
+        }
+    }
+
     #[test]
     fn the_trust_maps_and_links_are_pinned() {
         assert!(MAP_NAMES.contains(&"TRUST"));
@@ -3848,14 +3907,16 @@ mod tests {
         assert!(PINNED_LINKS.contains(&"guard_sigio"));
         assert!(PINNED_LINKS.contains(&"guard_rlimit"));
         assert!(MAP_NAMES.contains(&"LOADER_GEN"));
-        assert_eq!(MAP_NAMES.len(), 30);
+        assert_eq!(MAP_NAMES.len(), 32);
+        assert!(MAP_NAMES.contains(&"TOLD"));
+        assert!(MAP_NAMES.contains(&"COVERED"));
         assert!(MAP_NAMES.contains(&"DEV_CLASSES"));
         assert!(MAP_NAMES.contains(&"EXECUTOR_EXE"));
         assert!(MAP_NAMES.contains(&"FILESYSTEMS"));
         assert!(!MAP_NAMES.contains(&"MOUNTS"));
         assert!(MAP_NAMES.contains(&"ACTIVE_SET"));
         assert!(PINNED_LINKS.contains(&"guard_pivotroot"));
-        assert_eq!(PINNED_LINKS.len(), 53);
+        assert_eq!(PINNED_LINKS.len(), 56);
     }
 
     /// A kernel that opens files through another function has that one watched.

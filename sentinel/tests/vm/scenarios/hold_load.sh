@@ -28,6 +28,9 @@ echo "processors: $(nproc)"
 # shellcheck disable=SC1091
 . "$SENTINEL/tests/vm/hold_lib.sh"
 ROUNDS=${1:-2}
+# Room for thousands of processes, whatever the size of the VM.
+echo 60000 >/proc/sys/kernel/threads-max
+ulimit -u 50000
 # With the lockdown as it is by default: a freeze must not be long enough for
 # it. It refuses a program outside /usr, which this one tries all the time.
 sed -i '/lockdown_after/d' $D/sentinel.toml
@@ -89,8 +92,41 @@ unseen() {
     flood
     python3 $D/as_user.py "$1" sh -c '"$0" "$1" & exec "$2" "$3" 200' \
         $D/worker $D/w $D/chain $D/n &
-    until [ "$(count $D/w)" -gt 100 ] && [ "$(count $D/n)" -gt 100 ]; do sleep 0.01; done
+    goes $D/w
+    goes $D/n
     kill -CONT $DAEMON
+}
+# orphan: the same, but it is the worker's parent that no record tells of. That
+# one forks it when the ring has room again, and ends; the worker runs another
+# program after that.
+orphan() {
+    counter $D/n
+    counter $D/w
+    counter $D/f
+    kill -STOP $DAEMON
+    flood
+    python3 $D/as_user.py "$1" sh -c '(sleep 2; "$0" "$1" &) & sleep 4; exec "$2" "$3" 200' \
+        $D/worker $D/w $D/chain $D/n &
+    sleep 0.5
+    kill -CONT $DAEMON
+    goes $D/w
+}
+# forgotten: the chain's first process leaves so many ended ones that the table
+# lets go of the first, and of the worker that one started.
+forgotten() {
+    counter $D/n
+    counter $D/w
+    python3 $D/as_user.py "$1" $D/forget 4300 $D/worker $D/w $D/chain $D/n 200 &
+    goes $D/w
+}
+# goes COUNTER: wait until it counts.
+goes() {
+    i=0
+    until [ "$(count "$1")" -gt 100 ]; do
+        i=$((i + 1))
+        [ "$i" -le 600 ] || fail "$1 does not count" $D/err
+        sleep 0.05
+    done
 }
 # flood: another user's programs fork until the ring is full.
 flood() {
@@ -100,7 +136,12 @@ flood() {
         sh -c 'echo $$ >"$0/cgroup.procs" && exec setpriv --reuid 1001 --regid 1001 \
             --clear-groups "$@"' $FLOOD $D/flood $D/f &
     done
-    until [ "$(count $D/f)" -gt 15000 ]; do sleep 0.1; done
+    i=0
+    until [ "$(count $D/f)" -gt 15000 ]; do
+        i=$((i + 1))
+        [ "$i" -le 300 ] || fail "the ring does not fill up" $D/err
+        sleep 0.1
+    done
     echo 1 >$FLOOD/cgroup.kill
 }
 # lost: chain, but the ring overflows before the daemon goes on, and the chain
@@ -117,6 +158,7 @@ lost() {
     kill -CONT $DAEMON
 }
 cp $D/chain $D/flood
+gcc -O2 -static -o $D/forget tests/vm/payloads/forget.c
 gcc -O2 -static -o $D/worker -x c - <<'C'
 #include <fcntl.h>
 #include <stdint.h>
@@ -137,6 +179,7 @@ held() {
     wait $DAEMON 2>/dev/null || true
     [ ! -e "$U/app.slice/a.service" ] || echo 1 >"$U/app.slice/a.service/cgroup.kill"
     pkill -9 -x crowd || true
+    pkill -9 -x forget || true
     start --test-longest-hold-ms "$2"
     hits >$D/before
     "$3" app.slice/a.service 200
@@ -158,7 +201,8 @@ held() {
         while n=$now && sleep 0.5 && now=$(count $D/n) && [ "$now" != "$n" ]; do
             i=$((i + 1))
             [ "$2" != 5 ] || [ "$said" != "critical failed" ] || break
-            [ "$i" -le 30 ] || {
+            # As long as Sentinel itself goes on trying.
+            [ "$i" -le 120 ] || {
                 asked | grep "\"message\": \"[^\"]" | sort | uniq -c | cut -c1-300 | tail -8
                 fail "$1: said \"$said\", and the chain runs on: $now forks" $D/err
             }
@@ -175,7 +219,7 @@ held() {
         late=$((late + 1))
     fi
     [ -z "$(frozen)" ] || fail "$1: still frozen: $(frozen)"
-    if [ "$3" = unseen ]; then
+    if [ "$3" != chain ] && [ "$3" != lost ]; then
         w=$(count $D/w)
         sleep 0.5
         [ "$(count $D/w)" = "$w" ] || {
@@ -202,16 +246,49 @@ held() {
         }
     fi
     echo "$1: $said after $n forks"
-    cli quarantine kill "$qid" >/dev/null || true
+    [ -n "$KEEP" ] || cli quarantine kill "$qid" >/dev/null || true
 }
+KEEP=
 
 r=0
 while [ $r -lt "$ROUNDS" ]; do
     held "records were lost" 2000 lost
     held "records were lost before it" 2000 unseen
+    held "and its parent's was, not the worker's" 2000 orphan
     r=$((r + 1))
 done
-asked | grep -q '"sensor-overflow"' || fail "no record was lost: this tests nothing"
+# overflows: how often it was told that records were lost, and how many were, in
+# all, since the start of the VM. Each new daemon tells of the old ones again.
+overflows() {
+    asked | python3 -c 'import json, sys
+all = [a["event"]["total"] for a in json.load(sys.stdin)
+       if a["rule"] == "sensor-overflow" and "events lost" in a["message"]]
+print(len(all), max(all, default=0))'
+}
+told=$(overflows)
+[ "${told#* }" -gt 0 ] || fail "no record was lost: this tests nothing"
+held "the table was made to forget" 2000 forgotten
+# A tree of thousands is taken, and looking after it leaves time for the rest.
+CROWD=8000
+KEEP=1
+told=$(overflows)
+held "eight thousand processes" 2000 chain
+KEEP=
+i=0
+until was=$(overflows) && [ "${was% *}" -gt "${told% *}" ]; do
+    i=$((i + 1))
+    [ "$i" -le 40 ] || fail "the new daemon does not tell of the old losses" $D/err
+    sleep 0.5
+done
+counter $D/f
+setpriv --reuid 1001 --regid 1001 --clear-groups $D/flood $D/f 400 &
+sleep 8
+pkill -9 -x flood || true
+echo "handled $(count $D/f) forks of another user's meanwhile"
+sleep 2
+now=$(overflows)
+[ "${now#* }" = "${was#* }" ] ||
+    fail "looking after a big tree costs records: ${was#* } before, ${now#* } after" $D/err
 CROWD=2000
 hogs 1001 12
 r=0
@@ -229,7 +306,7 @@ while [ $r -lt "$ROUNDS" ]; do
     r=$((r + 1))
 done
 cli verify
-echo "ran on for a while, and told of: $late of $((ROUNDS * 6))"
+echo "ran on for a while, and told of: $late of $((ROUNDS * 7 + 2))"
 # "failed" each time would be honest, and no protection.
 [ $((atonce * 2)) -gt "$held" ] || fail "held at once only $atonce of $held times"
 echo "hold_load: PASS"

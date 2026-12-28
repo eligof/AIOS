@@ -19,7 +19,9 @@ const RESCAN_ROUNDS: usize = 4;
 /// however many processes there are; the daemon goes on later
 /// (`Daemon::look_after_quarantines`).
 const HOLD_TRIES: usize = 3;
-const TAKE_FOR: std::time::Duration = std::time::Duration::from_secs(2);
+pub const TAKE_FOR: std::time::Duration = std::time::Duration::from_secs(2);
+/// How many processes of a tree a later try sets out to take.
+const AT_ONCE: usize = 4096;
 
 /// What a start read from `/proc` may be too early by: it comes in ticks of
 /// a hundredth of a second.
@@ -61,6 +63,14 @@ pub struct Trigger {
     /// `CLOCK_BOOTTIME` ns, or earlier: it started nothing before.
     pub root_ns: u64,
     pub root_boot_ns: u64,
+    /// How long the freeze may take; [`TAKE_FOR`] at most.
+    pub take_for: Option<std::time::Duration>,
+}
+
+impl Trigger {
+    fn until(&self) -> std::time::Instant {
+        std::time::Instant::now() + self.take_for.unwrap_or(TAKE_FOR).min(TAKE_FOR)
+    }
 }
 
 /// One quarantine. Serialised, it is its record in the run directory
@@ -161,6 +171,8 @@ struct Partial {
     leaky: bool,
     /// All that is held was seen to stand still.
     settled: bool,
+    /// Not all of the tree was looked at.
+    partial: bool,
     /// When to stop, done or not.
     until: std::time::Instant,
 }
@@ -293,7 +305,8 @@ pub fn freeze_with(
         unsure: HashSet::new(),
         leaky: false,
         settled: true,
-        until: std::time::Instant::now() + TAKE_FOR,
+        partial: false,
+        until: on.until(),
     };
 
     let known = table.descendants(on.pid);
@@ -324,10 +337,18 @@ pub fn freeze_with(
     }
 }
 
+/// What of a tree is not in its quarantine, each with the latest start its
+/// process may have.
+#[derive(Debug, Default, PartialEq)]
+pub struct Loose {
+    pub running: Vec<(u32, u64)>,
+    /// These have ended, though the table does not know yet: the records
+    /// still queued tell what they forked before.
+    pub ended: Vec<(u32, u64)>,
+}
+
 /// The processes `table` has marked as of `tree`, `q`'s, that run outside any
-/// quarantine: none, unless the freeze missed one. Each comes with the latest
-/// start it may have: a process started later has the number of one that
-/// ended. `frozen_ns` is when the freeze was done, by the records' clock.
+/// quarantine: none, unless the freeze missed one. `frozen_ns` is when the freeze was done, by the records' clock.
 pub fn at_large(
     k: &dyn Kernel,
     table: &Table,
@@ -336,30 +357,37 @@ pub fn at_large(
     tree: u64,
     on: Trigger,
     frozen_ns: u64,
-) -> Vec<(u32, u64)> {
+) -> Loose {
     let inside: HashSet<u32> = q.pids.iter().copied().collect();
-    let mut out = Vec::new();
+    let mut out = Loose::default();
+    // What is held is not asked for: there may be thousands, at every look.
     let mut marked = table.marked(tree);
-    // A parent before its children: what one that has the number of another
-    // forked is no more of the tree than it is.
+    marked.retain(|(pid, forked_ns)| !(inside.contains(pid) && *forked_ns <= frozen_ns));
+    // A parent before its children: what a process forked that has the number
+    // of an earlier one is no more of the tree than it is. By pid, since when.
     marked.sort_unstable_by_key(|(_, forked_ns)| *forked_ns);
-    let mut others = HashSet::new();
+    let mut others: HashMap<u32, u64> = HashMap::new();
     for (pid, forked_ns) in marked {
         let born_by_ns = match forked_ns {
             0 => on.event_ns,
             at => at.saturating_add(on.to_boot),
         };
-        if table.get(pid).is_some_and(|p| others.contains(&p.ppid))
-            || src.start_boot_ns(pid).is_some_and(|s| s > born_by_ns)
-        {
-            others.insert(pid);
+        let parent = table.get(pid).and_then(|p| others.get(&p.ppid));
+        if parent.is_some_and(|since| *since <= born_by_ns) {
+            others.insert(pid, 0);
             continue;
         }
-        if !(inside.contains(&pid) && forked_ns <= frozen_ns)
-            && k.cgroup_of(pid)
-                .is_ok_and(|c| !c.starts_with(QUARANTINE_SLICE))
-        {
-            out.push((pid, born_by_ns));
+        if let Some(s) = src.start_boot_ns(pid).filter(|s| *s > born_by_ns) {
+            others.insert(pid, s);
+            continue;
+        }
+        match k.cgroup_of(pid) {
+            Ok(c) if c.starts_with(QUARANTINE_SLICE) => {}
+            Ok(_) => out.running.push((pid, born_by_ns)),
+            Err(_) => out.ended.push((pid, born_by_ns)),
+        }
+        if out.running.len().max(out.ended.len()) >= AT_ONCE {
+            break;
         }
     }
     out
@@ -397,7 +425,8 @@ pub fn retake(
         unsure: HashSet::new(),
         leaky: false,
         settled: true,
-        until: std::time::Instant::now() + TAKE_FOR,
+        partial: false,
+        until: on.until(),
     };
     let taken = take_tree(k, &tree, table, src, q.killed, ahead, &mut st);
     st.let_go(k);
@@ -464,15 +493,25 @@ impl Tree {
 /// process is the tree's when it runs where the tree does, in what a freeze
 /// would hold for a process of it that is certain. No user gets one of theirs
 /// out of there, and root has easier ways to start one apart from a tree.
+///
+/// Whether it got through all of them by `until`: what it found is taken
+/// before the next try, so a tree of any size is taken in the end.
 fn still_theirs(
     k: &dyn Kernel,
     src: &dyn ProcSource,
     tree: &[(u32, u64)],
     mut origins: HashSet<String>,
-) -> (Vec<u32>, HashSet<String>) {
+    until: std::time::Instant,
+) -> (Vec<u32>, HashSet<String>, bool) {
     let mut pids = Vec::new();
     let mut unsure = Vec::new();
-    for (pid, born_by) in tree {
+    let mut all = true;
+    for (i, (pid, born_by)) in tree.iter().enumerate() {
+        // The first is what it is all about.
+        if i > 0 && std::time::Instant::now() >= until {
+            all = false;
+            break;
+        }
         let start = src.start_boot_ns(*pid);
         if start.is_some_and(|s| s > *born_by) {
             continue;
@@ -500,14 +539,15 @@ fn still_theirs(
             origins.insert(from);
         }
     }
-    (pids, origins)
+    (pids, origins, all)
 }
 
 /// Whether no record was dropped since the tree's first process began. One may
 /// still be on its way: a record being written holds up those behind it, and
 /// `Daemon::look_after_quarantines` sees to what they tell.
 fn complete(k: &dyn Kernel, on: Trigger) -> bool {
-    on.drops.is_some() && k.drops().ok() == on.drops
+    on.drops
+        .is_some_and(|before| k.drops().is_ok_and(|now| now <= before))
 }
 
 /// The processes in what is `held` that may be of the tree, for all that is
@@ -589,7 +629,8 @@ fn unexplained(
         if st.late() {
             break;
         }
-        if st.in_cgroup.contains(&pid) {
+        // Another user's thousands cost no more than this.
+        if st.in_cgroup.contains(&pid) || !k.cgroup_of(pid).is_ok_and(|c| held(&c)) {
             continue;
         }
         let fork = explained.get(&pid);
@@ -603,7 +644,7 @@ fn unexplained(
             None if table.get(pid).is_some() => suspect(pid),
             None => lost && fork.is_none(),
         };
-        if of_it && k.cgroup_of(pid).is_ok_and(|c| held(&c)) {
+        if of_it {
             out.push(pid);
         }
     }
@@ -684,7 +725,10 @@ fn take_tree(
         // Let go of in the middle, the tree ran on meanwhile: what was seen
         // of it is out of date. And what still ran at the last look is given
         // away by its fork's record only, if none was dropped.
-        st.leaky = !k.still_held() || st.late() || !(st.settled || k.drops().ok() == dropped);
+        st.leaky = !k.still_held()
+            || st.late()
+            || st.partial
+            || !(st.settled || k.drops().ok() == dropped);
         if !st.leaky {
             break;
         }
@@ -752,15 +796,19 @@ fn take_held(
         .collect();
     let settle_by = std::time::Instant::now() + ORIGIN_SETTLE;
     let mut seen = HashSet::new();
+    let until = st.until;
     let mut look = |k: &dyn Kernel, inside: &HashSet<u32>| {
+        // A part of what is left, so that some is left to take them in.
+        let now = std::time::Instant::now();
+        let look_until = now + until.saturating_duration_since(now) / 4;
         let forks = ahead();
         let (mut tree, cgroups) = tree.with(&forks);
         tree.retain(|(pid, _)| !inside.contains(pid));
         let events = cgroups.iter().filter_map(|id| k.cgroup_by_id(*id));
-        let (pids, origins) = still_theirs(k, src, &tree, events.collect());
-        (pids, origins, forks)
+        let (pids, origins, all) = still_theirs(k, src, &tree, events.collect(), look_until);
+        (pids, origins, forks, all)
     };
-    let (mut pids, mut origins, mut forks) = look(k, &st.in_cgroup);
+    let (mut pids, mut origins, mut forks, mut all) = look(k, &st.in_cgroup);
     // Of a tree that is inside already, what is left runs where that came from.
     origins.extend(st.original.values().cloned());
     if let (true, Some(uid)) = (origins.is_empty(), tree.on.uid) {
@@ -772,7 +820,7 @@ fn take_held(
         if !hold(k, st, origins, &mut seen, &spared, settle_by) {
             break;
         }
-        (pids, origins, forks) = look(k, &st.in_cgroup);
+        (pids, origins, forks, all) = look(k, &st.in_cgroup);
     }
 
     // Frozen first: a process moved into a frozen cgroup is frozen on the
@@ -782,6 +830,7 @@ fn take_held(
     st.froze = true;
     k.quarantine_add(st.cgroup_id)?;
     st.mapped = true;
+    st.partial = !all;
     loop {
         take_all(k, table, src, tree.on, pids, &forks, st)?;
         if st.settled {
@@ -793,7 +842,8 @@ fn take_held(
         for cg in &st.held {
             st.settled &= k.cgroup_settle(cg, ORIGIN_SETTLE / 2);
         }
-        (pids, _, forks) = look(k, &st.in_cgroup);
+        (pids, _, forks, all) = look(k, &st.in_cgroup);
+        st.partial = !all;
         if !st.settled || st.late() {
             return take_all(k, table, src, tree.on, pids, &forks, st);
         }
@@ -811,10 +861,10 @@ fn take_all(
     st: &mut Partial,
 ) -> Result<(), KernelError> {
     for pid in pids {
+        attach(k, st, pid)?;
         if st.late() {
             return Ok(());
         }
-        attach(k, st, pid)?;
     }
 
     // Whatever else of the tree runs is among what stands still and is not
@@ -1423,13 +1473,43 @@ mod tests {
             src.starts.insert(pid, start);
             k.pid_cgroups.insert(pid, ORIGIN.to_string());
         }
+        // One that 300 forked before that is of the tree.
+        t.on_fork_at(300, 302, 40_000);
+        k.pid_cgroups.insert(302, ORIGIN.to_string());
         let loose = at_large(&k, &t, &src, &q, 1, on_200(), 20_000);
-        assert_eq!(loose, vec![(310, 10_000)]);
+        assert_eq!(loose.running, vec![(310, 10_000), (302, 40_000)]);
+        let loose = loose.running;
 
         q.leaky = true;
         k.fail_on.insert(format!("cgroup_attach {} 310", q.cgroup));
         let taken = retake(&mut k, &t, &src, &mut q, loose, on_200(), &mut Vec::new);
         assert!(taken.is_err() && q.leaky);
+    }
+
+    /// With no time at all, the process it is about is still taken, and each
+    /// try takes more.
+    #[test]
+    fn a_tree_too_big_for_the_time_is_taken_bit_by_bit() {
+        let (mut t, mut k, mut src) = setup();
+        for pid in 300..310 {
+            t.on_fork_at(200, pid, 1_000);
+            src.add(p(pid, 200));
+            k.pid_cgroups.insert(pid, ORIGIN.to_string());
+        }
+        let on = Trigger {
+            take_for: Some(std::time::Duration::ZERO),
+            ..on_200()
+        };
+        let q = freeze_with(&mut k, &t, &src, "G4", on, false, &mut Vec::new);
+        let mut q = q.unwrap();
+        assert!(q.leaky && q.pids == vec![200]);
+        t.mark(200, 1);
+        for held in 2..5 {
+            let loose = at_large(&k, &t, &src, &q, 1, on, 20_000).running;
+            retake(&mut k, &t, &src, &mut q, loose, on, &mut Vec::new).unwrap();
+            assert_eq!(q.pids.len(), held);
+            assert!(q.leaky);
+        }
     }
 
     /// What was let go of in the middle is held and looked at again; when that

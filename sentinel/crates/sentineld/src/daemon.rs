@@ -75,6 +75,8 @@ pub struct Daemon {
     /// The quarantines looked after for a while: does all of the tree stand
     /// still?
     fresh: Vec<Fresh>,
+    /// What the heartbeat goes by ([`crate::drain`]).
+    pub progress: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     /// No try to take what a freeze missed before this.
     next_try_ns: u64,
     /// The last number given to a tree ([`Table::mark`]).
@@ -83,6 +85,10 @@ pub struct Daemon {
     handled_ns: u64,
     /// The last COMMITS drop count seen (S5 §3.2).
     last_commit_drops: u64,
+    /// How much of the two an alert has told of.
+    told_drops: u64,
+    told_commit_drops: u64,
+    told_lost_exits: u64,
     /// Alerts kept in memory for `WatchAlerts` subscribers (Task 17).
     pub recent: std::collections::VecDeque<Alert>,
     /// The `WatchAlerts` subscribers: every stored alert goes to them.
@@ -262,9 +268,13 @@ impl Daemon {
             dropped_ns: None,
             fresh: Vec::new(),
             last_tree: 0,
+            progress: None,
             next_try_ns: 0,
             handled_ns: 0,
             last_commit_drops: 0,
+            told_drops: 0,
+            told_commit_drops: 0,
+            told_lost_exits: 0,
             recent: std::collections::VecDeque::new(),
             watch: std::sync::Arc::new(crate::watch::WatchHub::new()),
             store_failing: None,
@@ -699,11 +709,10 @@ impl Daemon {
     fn add_quarantine(&mut self, mut q: action::Quarantine, k: &dyn Kernel) {
         q.frozen_at_ns = k.boottime_ns();
         let at = q.frozen_at_ns;
-        self.give_deadline(&mut q, at);
         self.adopt_origins(&mut q);
+        self.give_deadline(&mut q, at);
         self.record_quarantine(&q);
         let now = k.monotonic_ns();
-        self.next_try_ns = now.saturating_add(LOOK_AGAIN_NS);
         self.last_tree += 1;
         self.table.mark(q.root_pid, self.last_tree);
         self.fresh.push(Fresh {
@@ -712,6 +721,7 @@ impl Daemon {
             frozen_ns: now,
             tried_ns: now,
             next_ns: now,
+            found_ns: None,
             tries: 0,
             open: q.leaky,
             told: q.leaky,
@@ -721,20 +731,35 @@ impl Daemon {
     }
 
     /// A process taken out of another quarantine goes back to where that one
-    /// had it from: that one may be gone by then.
-    fn adopt_origins(&self, q: &mut action::Quarantine) {
-        for (pid, from) in &mut q.original {
-            if *from == q.cgroup {
+    /// had it from: that one may be gone by then. And it is that one's no
+    /// longer, which must not call it killed.
+    fn adopt_origins(&mut self, q: &mut action::Quarantine) {
+        let mut from: std::collections::HashMap<String, Vec<u32>> = Default::default();
+        for (pid, cgroup) in &q.original {
+            if *cgroup != q.cgroup && cgroup.starts_with(action::QUARANTINE_SLICE) {
+                from.entry(cgroup.clone()).or_default().push(*pid);
+            }
+        }
+        for (cgroup, pids) in from {
+            let all = self.quarantines.list();
+            let id = all.iter().find(|o| o.cgroup == cgroup);
+            let Some(id) = id.map(|o| o.alert_id.clone()) else {
                 continue;
+            };
+            let Some(mut other) = self.quarantines.take(&id) else {
+                continue;
+            };
+            for pid in pids {
+                if let Some(first) = other.original.remove(&pid) {
+                    q.original.insert(pid, first);
+                }
+                other.pids.retain(|p| *p != pid);
             }
-            let other = self
-                .quarantines
-                .list()
-                .into_iter()
-                .find(|o| o.cgroup == *from);
-            if let Some(first) = other.and_then(|o| o.original.get(pid)) {
-                from.clone_from(first);
+            if other.pids.is_empty() {
+                other.deadline_ns = None;
             }
+            self.record_quarantine(&other);
+            self.quarantines.insert(other);
         }
     }
 
@@ -763,11 +788,12 @@ impl Daemon {
         }
         let now = k.monotonic_ns();
         let to_boot = k.boottime_ns().saturating_sub(now);
-        let mut tried = false;
+        // The one tried goes to the end: each has its turn.
+        let mut tried: Option<Fresh> = None;
         for mut f in std::mem::take(&mut self.fresh) {
             // Once the table is past the last try, it knows what that missed.
             let due = now >= f.next_ns && (quiet || self.handled_ns > f.tried_ns);
-            if tried || !due {
+            if tried.is_some() || !due {
                 self.fresh.push(f);
                 continue;
             }
@@ -779,15 +805,28 @@ impl Daemon {
             let src = &*self.procs;
             let loose = action::at_large(k, &self.table, src, q, f.tree, on, f.frozen_ns);
             let over = now.saturating_sub(f.frozen_ns) > LOOK_AFTER_NS;
-            if loose.is_empty() && !q.leaky {
+            // A chain of forks is always ahead of the table: what that knows
+            // of it has ended, and the next one is in the queue, or was lost.
+            let goes_on = !loose.ended.is_empty() && {
+                let ended: std::collections::HashSet<u32> =
+                    loose.ended.iter().map(|(pid, _)| *pid).collect();
+                let kept = self.drops_by(on.root_ns);
+                kept.is_none()
+                    || k.drops().ok() != kept
+                    || ahead().iter().any(|fork| ended.contains(&fork.parent))
+            };
+            if loose.running.is_empty() && !goes_on && !q.leaky {
                 if f.open {
                     self.raise_escape(&q.clone(), &loose, Escape::Held, k.wall_ms());
                     f.open = false;
                     f.told = false;
                     f.tries = 0;
                 }
+                f.found_ns = None;
                 if !over {
-                    f.next_ns = now.saturating_add(LOOK_AGAIN_NS);
+                    let done = k.monotonic_ns();
+                    let took = done.saturating_sub(now);
+                    f.next_ns = done.saturating_add(LOOK_AGAIN_NS.max(took.saturating_mul(3)));
                     self.fresh.push(f);
                 }
                 continue;
@@ -796,29 +835,30 @@ impl Daemon {
                 self.raise_escape(&q.clone(), &loose, Escape::GaveUp, k.wall_ms());
                 continue;
             }
+            let found_ns = *f.found_ns.get_or_insert(now);
             if now < self.next_try_ns {
+                f.open = true;
+                if !f.told && now.saturating_sub(found_ns) > TELL_WAITING_NS {
+                    let why = "another quarantine is seen to first";
+                    self.raise_escape(&q.clone(), &loose, Escape::Tried(why), k.wall_ms());
+                    f.told = true;
+                }
+                f.next_ns = self.next_try_ns;
                 self.fresh.push(f);
                 continue;
             }
             let Some(mut q) = self.quarantines.take(&f.id) else {
                 continue;
             };
-            tried = true;
             let on = action::Trigger {
                 born_by_ns: self.handled_ns.saturating_add(to_boot),
                 drops: self.drops_by(on.root_ns),
+                take_for: self.take_for(),
                 ..on
             };
             let mut ahead_boot = || on_boottime(ahead(), to_boot);
-            let taken = action::retake(
-                k,
-                &self.table,
-                src,
-                &mut q,
-                loose.clone(),
-                on,
-                &mut ahead_boot,
-            );
+            let known = loose.running.iter().chain(&loose.ended).copied().collect();
+            let taken = action::retake(k, &self.table, src, &mut q, known, on, &mut ahead_boot);
             f.open = true;
             f.tries += 1;
             if !f.told && (taken.is_err() || f.tries >= TELL_AFTER) {
@@ -838,8 +878,15 @@ impl Daemon {
             self.give_deadline(&mut q, k.boottime_ns());
             self.record_quarantine(&q);
             self.quarantines.insert(q);
-            self.fresh.push(f);
+            tried = Some(f);
         }
+        self.fresh.extend(tried);
+    }
+
+    /// How long one freeze may take: with what comes after it, far less than
+    /// the lockdown waits.
+    fn take_for(&self) -> Option<std::time::Duration> {
+        Some(std::time::Duration::from_nanos(self.lockdown_after_ns / 3))
     }
 
     /// A deadline for `q` if it holds a service's process and has none.
@@ -862,7 +909,7 @@ impl Daemon {
     fn raise_escape(
         &mut self,
         q: &action::Quarantine,
-        loose: &[(u32, u64)],
+        loose: &action::Loose,
         how: Escape,
         wall_ms: u64,
     ) {
@@ -897,7 +944,7 @@ impl Daemon {
             "on": "quarantine",
             "quarantine": q.alert_id,
             "cgroup": q.cgroup,
-            "pids": loose.iter().take(64).map(|(pid, _)| *pid).collect::<Vec<u32>>(),
+            "pids": loose.running.iter().take(64).map(|(pid, _)| *pid).collect::<Vec<u32>>(),
             "unsure": q.unsure.iter().take(64).collect::<Vec<_>>(),
         });
         self.raise(a);
@@ -1543,22 +1590,35 @@ impl Daemon {
         let now_ns = k.monotonic_ns();
         if let Ok(now) = k.drops() {
             if now > self.last_drops {
-                let lost = now - self.last_drops;
-                self.last_drops = now;
                 // After the look at the count, which one more may have got into.
                 self.dropped_ns = Some(k.monotonic_ns());
                 self.context.lost(now_ns);
-                self.raise_overflow("events", "events", lost, now, k.wall_ms());
+            }
+            // The count can be one too high for a moment (`Kernel::drops`):
+            // told is what it was at two looks.
+            let sure = now.min(std::mem::replace(&mut self.last_drops, now));
+            if sure > self.told_drops {
+                let lost = sure - std::mem::replace(&mut self.told_drops, sure);
+                self.raise_overflow("events", "events", lost, sure, k.wall_ms());
+            }
+        }
+        // One by one they are nothing: a busy computer has some.
+        if let Ok(now) = k.lost_exits() {
+            if now >= self.told_lost_exits.saturating_add(TELL_LOST_EXITS) {
+                let lost = now - std::mem::replace(&mut self.told_lost_exits, now);
+                self.raise_overflow("events", "ends of processes", lost, now, k.wall_ms());
             }
         }
         if let Ok(now) = k.commit_drops() {
             if now > self.last_commit_drops {
-                let lost = now - self.last_commit_drops;
-                self.last_commit_drops = now;
                 self.context.lost(now_ns);
                 self.table.distrust();
                 self.refresh_due = true;
-                self.raise_overflow("commits", "exec-commit records", lost, now, k.wall_ms());
+            }
+            let sure = now.min(std::mem::replace(&mut self.last_commit_drops, now));
+            if sure > self.told_commit_drops {
+                let lost = sure - std::mem::replace(&mut self.told_commit_drops, sure);
+                self.raise_overflow("commits", "exec-commit records", lost, sure, k.wall_ms());
             }
         }
         let rested = self
@@ -1614,7 +1674,8 @@ impl Daemon {
     fn raise_overflow(&mut self, ring: &str, what: &str, lost: u64, total: u64, now_ms: u64) {
         let mut a = self.blank_alert(Builtin::SensorOverflow, "high", "alerted");
         a.ts = format_ts(now_ms);
-        a.message = format!("{lost} {what} dropped by a full ring buffer");
+        a.message =
+            format!("{lost} {what} lost: the ring buffer was full, or the kernel skipped a hook");
         a.event = serde_json::json!({
             "on": "sensor",
             "ring": ring,
@@ -1978,12 +2039,22 @@ impl Daemon {
             to_boot,
             uid: Some(r.uid),
             root_ns,
+            take_for: self.take_for(),
             // CLOCK_BOOTTIME is never behind the stamps' clock, so the stamp
             // itself is no later than the start on it.
             root_boot_ns: src.start_boot_ns(r.pid).unwrap_or(u64::MAX).min(root_ns),
         };
         let mut ahead_boot = || on_boottime(ahead(), to_boot);
-        match action::freeze_with(k, &self.table, src, id, on, kill, &mut ahead_boot) {
+        let start = k.monotonic_ns();
+        let taken = action::freeze_with(k, &self.table, src, id, on, kill, &mut ahead_boot);
+        let done = k.monotonic_ns();
+        let pause = LOOK_AGAIN_NS.max(done.saturating_sub(start).saturating_mul(3));
+        self.next_try_ns = self.next_try_ns.max(done.saturating_add(pause));
+        // It has its own limit, and is no standstill: more may follow.
+        if let Some(progress) = &self.progress {
+            progress.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        match taken {
             // What may run on is not frozen, whatever the quarantine holds.
             Ok(q) if q.leaky => (Outcome::Failed, LEAKY.to_string(), Some(q)),
             Ok(q) => {
@@ -2107,6 +2178,8 @@ struct Fresh {
     tried_ns: u64,
     /// When to look next.
     next_ns: u64,
+    /// Since when something is known to run on.
+    found_ns: Option<u64>,
     /// The tries since it last held.
     tries: u32,
     /// Something ran on, and no look has found yet that nothing does.
@@ -2122,6 +2195,10 @@ const LOOK_AFTER_NS: u64 = 60_000_000_000;
 const LOOK_AGAIN_NS: u64 = 100_000_000;
 /// How many tries in vain are a critical alert.
 const TELL_AFTER: u32 = 3;
+/// Dead entries that so many lost ends leave in the table are told of.
+const TELL_LOST_EXITS: u64 = 1_000;
+/// How long what runs on may wait for its turn before it is told of.
+const TELL_WAITING_NS: u64 = 1_000_000_000;
 /// Why a quarantine may not hold all of its tree.
 const LEAKY: &str = "the computer was too slow to hold the program still: part of it may run on";
 
@@ -2138,10 +2215,15 @@ enum Escape<'a> {
 /// What there is to say of the processes in `q` that no record explains.
 fn unsure(q: &action::Quarantine) -> Option<String> {
     (!q.unsure.is_empty()).then(|| {
+        let mut pids: Vec<String> = q.unsure.iter().take(16).map(u32::to_string).collect();
+        if q.unsure.len() > pids.len() {
+            pids.push("...".to_string());
+        }
         format!(
-            "no record says who started {} of the frozen processes: they may \
+            "no record says who started {} of the frozen processes ({}): they may \
              have nothing to do with this",
-            q.unsure.len()
+            q.unsure.len(),
+            pids.join(", ")
         )
     })
 }
@@ -2958,7 +3040,8 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
     fn a_program_frozen_twice_can_be_released() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut d, mut k) = daemon(tmp.path());
-        let home = k.pid_cgroups[&200].clone();
+        let home = SERVICE.to_string();
+        k.pid_cgroups.insert(200, home.clone());
         d.on_commit(&commit_event(200), k.as_mut());
         let first = d.quarantines.list()[0].clone();
         k.pid_cgroups.insert(200, first.cgroup.clone());
@@ -2966,6 +3049,49 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
         let all = d.quarantines.list();
         let second = all.iter().find(|q| q.alert_id != first.alert_id).unwrap();
         assert_eq!(second.original[&200], home);
+        let first = d.quarantines.get(&first.alert_id).unwrap();
+        assert!(second.deadline_ns.is_some(), "a service's, all the same");
+        assert!(first.pids.is_empty() && first.deadline_ns.is_none());
+    }
+
+    /// A chain of forks whose last process the table knows of has ended: the
+    /// next is in the queue.
+    #[test]
+    fn a_chain_ahead_of_the_table_is_taken_by_its_queued_forks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        k.advance_ms(1_000);
+        d.on_commit(&commit_event(200), k.as_mut());
+        d.table.on_fork_at(200, 300, 900_000_000);
+        k.pid_cgroups.insert(301, k.pid_cgroups[&200].clone());
+        k.advance_ms(1_000);
+        let queued = action::Fork {
+            parent: 300,
+            child: 301,
+            ts_ns: 950_000_000,
+            cgroup_id: 0,
+        };
+        d.look_after_quarantines(k.as_mut(), &mut || vec![queued], true);
+        assert!(d.quarantines.list()[0].pids.contains(&301));
+    }
+
+    /// One that cannot be held does not take the turns of another.
+    #[test]
+    fn each_quarantine_has_its_turn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        k.lets_go.set(usize::MAX);
+        d.on_commit(&commit_event(200), k.as_mut());
+        d.on_commit(&commit_event(200), k.as_mut());
+        k.calls.clear();
+        for _ in 0..6 {
+            k.advance_ms(2_000);
+            d.look_after_quarantines(k.as_mut(), &mut Vec::new, true);
+        }
+        for q in d.quarantines.list() {
+            let made = format!("cgroup_create {}", q.cgroup);
+            assert_eq!(k.calls.iter().filter(|c| **c == made).count(), 3);
+        }
     }
 
     /// A tree that cannot be held for a minute: the last word is that Sentinel
@@ -4793,6 +4919,7 @@ match = { dest = ["10.0.2.99/32"], port = [9] }
 
         k.drops_value = 9;
         d.check_drops(k.as_mut());
+        d.check_drops(k.as_mut());
         let overflows = d
             .store
             .read_all()
@@ -4801,6 +4928,32 @@ match = { dest = ["10.0.2.99/32"], port = [9] }
             .filter(|a| a.rule == "sensor-overflow")
             .count();
         assert_eq!(overflows, 2);
+    }
+
+    /// A record on its way looks lost for a moment: no alert, but a freeze
+    /// takes it for lost. And lost ends are told of by the thousand.
+    #[test]
+    fn what_only_looked_lost_is_not_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(dir.path());
+        let told = |d: &Daemon| -> Vec<u64> {
+            let all = d.store.read_all().unwrap().into_iter();
+            all.filter(|a| a.rule == "sensor-overflow")
+                .map(|a| a.event["dropped"].as_u64().unwrap())
+                .collect()
+        };
+        for drops in [0, 1, 0, 2, 1, 1] {
+            k.drops_value = drops;
+            d.check_drops(k.as_mut());
+            assert_eq!(d.last_drops, drops);
+        }
+        assert_eq!(told(&d), vec![1]);
+        assert!(d.dropped_ns.is_some());
+        for ends in [999, 1000, 1999, 2500] {
+            k.lost_exits_value = ends;
+            d.check_drops(k.as_mut());
+        }
+        assert_eq!(told(&d), vec![1, 1000, 1500]);
     }
 
     #[test]

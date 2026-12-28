@@ -308,6 +308,9 @@ pub fn drain(
         || next_event(ring),
         || commits.as_deref_mut().and_then(next_commit),
     ));
+    if let Ok(mut d) = daemon.lock() {
+        d.progress = Some(progress.clone());
+    }
     let mut quiet_rounds = 0u32;
     let mut checked = std::time::Instant::now();
     while !stop.load(Ordering::Relaxed) {

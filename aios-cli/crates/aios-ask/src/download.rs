@@ -3,7 +3,7 @@
 
 use aios_exec::{run_ok, sha256_file, Cmd, CommandRunner, ExecError};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
 /// A model file at a fixed address.
@@ -71,15 +71,22 @@ pub fn get_model(runner: &dyn CommandRunner, dir: &Path, model: &Model) -> Resul
 }
 
 /// Is the file at `path` still `model`? Asked before each start of the server: `/persist` is
-/// not covered by the verified image, so whoever was root once could have left another file.
-pub fn check_model(path: &Path, model: &Model) -> Result<(), ExecError> {
+/// not covered by the verified image, so whoever was root once could have left another file, or
+/// the right one where a user can change it after this look.
+pub fn check_model(path: &Path, model: &Model, owner: u32) -> Result<(), ExecError> {
+    let wrong = |why: String| {
+        let what = path.display();
+        ExecError::new(format!(
+            "{what} {why}: delete it and run `run0 aios ask --get-model`"
+        ))
+    };
+    let meta = fs::symlink_metadata(path).map_err(|e| ExecError::io(path, e))?;
+    if !meta.is_file() || meta.uid() != owner || meta.mode() & 0o022 != 0 {
+        return Err(wrong("is not a file that only root can change".into()));
+    }
     match sha256_file(path)? {
         got if got == model.sha256 => Ok(()),
-        got => Err(ExecError::new(format!(
-            "{} is not the expected file (SHA-256 {got}): delete it and run \
-             `run0 aios ask --get-model`",
-            path.display()
-        ))),
+        got => Err(wrong(format!("is not the expected file (SHA-256 {got})"))),
     }
 }
 
@@ -104,18 +111,28 @@ mod tests {
     }
 
     #[test]
-    fn a_file_that_was_swapped_is_not_the_model() {
+    fn a_file_that_was_swapped_or_that_a_user_can_change_is_not_the_model() {
         let d = TempDir::new().unwrap();
         let path = d.path().join(FILE);
+        let me = fs::metadata(d.path()).unwrap().uid();
+        let why = |path: &Path, owner| match check_model(path, &small(), owner) {
+            Ok(()) => String::new(),
+            Err(e) => e.to_string(),
+        };
         fs::write(&path, "model").unwrap();
-        assert_eq!(check_model(&path, &small()), Ok(()));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(why(&path, me), "");
+        assert!(why(&path, me + 1).contains("only root can change"));
+        let link = d.path().join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(why(&link, me).contains("only root can change"));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(why(&path, me).contains("only root can change"));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         fs::write(&path, "modem").unwrap();
-        let why = check_model(&path, &small()).unwrap_err().to_string();
-        assert!(
-            why.contains("is not the expected file") && why.contains("--get-model"),
-            "{why}"
-        );
-        assert!(check_model(&d.path().join("none"), &small()).is_err());
+        let swapped = why(&path, me);
+        assert!(swapped.contains("is not the expected file") && swapped.contains("--get-model"));
+        assert!(!why(&d.path().join("none"), me).is_empty());
     }
 
     #[test]

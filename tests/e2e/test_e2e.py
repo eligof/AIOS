@@ -674,14 +674,17 @@ def test_06b_a_question_goes_to_a_model_that_is_locked_in(machine: Machine) -> N
     assert shell.check("stat -c '%a %U %G' /run/aios-model.sock") == "660 root wheel"
     assert shell.run("systemctl is-active aios-model-server").output == "inactive"
 
-    # A file that is not the one --get-model downloads is not started, so neither is the toy.
+    # A file that is not the one --get-model downloads is not started, so neither is the toy,
+    # and it is looked at once for a question, not again and again.
     swapped = shell.run(question, 180)
     assert swapped.rc == 1, swapped.output
-    assert "is not the expected file" in shell.check("journalctl -b -o cat -u aios-model-server")
+    said = shell.check("journalctl -b -o cat -u aios-model-server")
+    assert said.count("is not the expected file") == 1, said
+    assert shell.run("systemctl is-failed aios-model-server aios-model").output.split() == ["inactive", "active"]
     shell.check(
-        "mkdir -p /run/systemd/system/aios-model-server.service.d"
-        " && printf '[Service]\\nExecStartPre=\\n' >/run/systemd/system/aios-model-server.service.d/toy.conf"
-        " && systemctl daemon-reload && systemctl reset-failed 'aios-model*'; systemctl restart aios-model.socket"
+        "systemctl stop aios-model.service && mkdir -p /run/systemd/system/aios-model-server.service.d"
+        " && printf '[Service]\\nExecCondition=\\n' >/run/systemd/system/aios-model-server.service.d/toy.conf"
+        " && systemctl daemon-reload"
     )
 
     asked = shell.run(question, 180)

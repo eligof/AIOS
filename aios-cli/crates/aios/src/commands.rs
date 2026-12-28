@@ -20,7 +20,7 @@ pub fn run(command: Command) -> Result<(), Failure> {
     } = &command
     {
         return match check_model {
-            Some(file) => Ok(aios_ask::check_model(file, &aios_ask::MODEL)?),
+            Some(file) => Ok(aios_ask::check_model(file, &aios_ask::MODEL, 0)?),
             None => ask(&cx, question),
         };
     }
@@ -309,6 +309,10 @@ fn fix_log(cx: &Context) -> Result<(), Failure> {
 fn get_model(cx: &Context) -> Result<(), Failure> {
     let dir = cx.layout.persist.join("aios/models");
     if aios_ask::get_model(cx.runner(), &dir, &aios_ask::MODEL)? {
+        // One that turned another file down runs on for a while. Not running is fine too.
+        let _ = cx
+            .runner()
+            .run(&Cmd::new("systemctl").args(["stop", "aios-model.service"]));
         println!("the model is in {}", dir.display());
     } else {
         println!("the model is there already");

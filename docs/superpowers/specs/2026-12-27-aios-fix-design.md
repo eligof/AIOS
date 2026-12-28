@@ -86,8 +86,8 @@ and imitates a password prompt to steal the password, which is true of every pro
 - `approved` is on the disk before anything is done. If it cannot be written, nothing is done.
 - Every entry also goes to the journal, as a second copy: `journalctl _UID=0 -t aios-guard`. Without
   `_UID=0` it would show what any program writes under that name.
-- Only what somebody was asked to approve is written there. A request for what is not possible is
-  refused before that and is only in the journal.
+- What is not possible, or when nobody can be asked, is refused before any prompt and is only in the
+  journal.
 - Refusals take 2 seconds each and are no longer added once the file has
   16 MiB, so that nobody can fill the disk with them; `--log` then says that it is full. Nothing is ever deleted: a flood must not
   push out what was done.

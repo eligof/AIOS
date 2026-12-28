@@ -1,7 +1,6 @@
 //! What each topic runs and reads. The commands are fixed: the question only chooses which
 //! packages `software` shows, by comparing names here.
 
-use crate::sockets::PATIENCE;
 use crate::{hardware, programs, sockets, Found, Report, Section, Topic};
 use aios_exec::{Cmd, CommandRunner};
 use std::path::{Path, PathBuf};
@@ -124,6 +123,10 @@ fn journal(m: &Machine, args: &[&str]) -> Found {
     // "-- No entries --", "-- Boot … --"; an entry starts with its time.
     let said_none = found.lines.iter().any(|l| l == "-- No entries --");
     found.lines.retain(|l| !l.starts_with("-- "));
+    // An entry can come without a text: it counts, and nothing is printed for it.
+    if status == 0 && !said_none && found.lines.is_empty() && found.problem.is_none() {
+        found.problem = Some("there are entries, but without a text".to_string());
+    }
     // A pattern that matches nothing ends with 1, and says so.
     if status == 1 && said_none && found.problem.as_deref() == Some("journalctl failed") {
         found.problem = None;
@@ -131,42 +134,18 @@ fn journal(m: &Machine, args: &[&str]) -> Found {
     found
 }
 
-/// The last `last` entries that match, and a line that says so if there are older ones: one more
-/// is asked for than shown.
-fn journal_last(
-    m: &Machine,
-    last: usize,
-    args: &[&str],
-    ask: impl Fn(&Machine, &[&str]) -> (Found, Found),
-) -> (Found, Found) {
-    let lines = format!("--lines={}", last + 1);
-    let mut args = args.to_vec();
-    args.push(&lines);
-    // Of what it searches for, journalctl prints the newest first.
-    let newest_first = args.iter().any(|a| a.starts_with("--grep="));
-    let cut = |mut found: Found| {
-        if found.lines.len() > last {
-            let said = "(only the last; there are older ones)".to_string();
-            if newest_first {
-                found.lines.truncate(last);
-                found.lines.push(said);
-            } else {
-                found.lines.drain(..found.lines.len() - last);
-                found.lines.insert(0, said);
-            }
-        }
-        found
-    };
-    let (system, others) = ask(m, &args);
-    (cut(system), cut(others))
-}
+/// How many entries are looked at to find the last ones of one kind.
+const LOOKED_AT: usize = 500;
 
-/// The entries that match `args` and one of `fields`: those only the system can have written,
-/// and the others. A sender chooses its name, facility and priority itself, but not the fields
-/// that start with `_`. So a flood of made-up entries cannot push out the system's own, and what
-/// a program of a user says (a screen lock reports a wrong password that way) is still shown.
-fn journal_by_writer(m: &Machine, args: &[&str], fields: &[&str]) -> (Found, Found) {
-    let mut only_system = args.to_vec();
+/// The last `last` entries that match `args` and one of `fields`: those only the system can have
+/// written, and the others. A sender chooses its name, facility and priority itself, but not the
+/// fields that start with `_`. So a flood of made-up entries cannot push out the system's own, and
+/// what a program of a user says (a screen lock reports a wrong password that way) is still shown.
+/// Each list says when there are older ones, or may be.
+fn journal_by_writer(m: &Machine, last: usize, args: &[&str], fields: &[&str]) -> (Found, Found) {
+    let lines = format!("--lines={LOOKED_AT}");
+    let args = [args, &[&lines]].concat();
+    let mut only_system = args.clone();
     for (i, writer) in ["_UID=0", "_SYSTEMD_SLICE=system.slice", "_TRANSPORT=kernel"]
         .iter()
         .enumerate()
@@ -178,9 +157,35 @@ fn journal_by_writer(m: &Machine, args: &[&str], fields: &[&str]) -> (Found, Fou
         only_system.push(writer);
     }
     let system = journal(m, &only_system);
-    let mut others = journal(m, &[args, fields].concat());
+    // journalctl can only ask for all, so the system's own are among them.
+    let mut others = journal(m, &[&args, fields].concat());
+    let not_all = others.lines.len() >= LOOKED_AT;
     others.lines.retain(|l| !system.lines.contains(l));
-    (system, others)
+    if not_all && others.lines.len() <= last && others.problem.is_none() {
+        let why = format!("only the last {LOOKED_AT} entries were looked at");
+        others.problem = Some(why);
+    }
+    // Of what it searches for, journalctl prints the newest first.
+    let newest_first = args.iter().any(|a| a.starts_with("--grep="));
+    (
+        cut(system, last, newest_first),
+        cut(others, last, newest_first),
+    )
+}
+
+/// The `last` newest lines, and one that says so if there were more.
+fn cut(mut found: Found, last: usize, newest_first: bool) -> Found {
+    if found.lines.len() > last {
+        let said = "(only the last; there are older ones)".to_string();
+        if newest_first {
+            found.lines.truncate(last);
+            found.lines.push(said);
+        } else {
+            found.lines.drain(..found.lines.len() - last);
+            found.lines.insert(0, said);
+        }
+    }
+    found
 }
 
 /// Said where [`journal_by_writer`]'s second part is shown.
@@ -303,14 +308,10 @@ fn biggest(du: &str, places: &[&str]) -> Vec<String> {
 }
 
 fn activity(m: &Machine) -> Answer {
-    let pause = m.pause;
-    let processor = sockets::in_time(m.root, PATIENCE, move |root| {
-        let before = programs::read(root)?;
-        std::thread::sleep(pause);
-        Ok(programs::processor(&before, &programs::read(root)?))
-    })
-    .and_then(|read| read);
-    let biggest = sockets::in_time(m.root, PATIENCE, programs::biggest);
+    let processor = programs::read(m.root).and_then(|before| {
+        std::thread::sleep(m.pause);
+        Ok(programs::processor(&before, &programs::read(m.root)?))
+    });
     let sections = vec![
         section(
             "Processor, over one second",
@@ -321,7 +322,7 @@ fn activity(m: &Machine) -> Answer {
         section(
             "Programs that hold most memory",
             10,
-            biggest.unwrap_or_else(Found::failed),
+            programs::biggest(m.root),
         ),
         section("Temperature", 10, hardware::temperature(m.root)),
     ];
@@ -428,7 +429,7 @@ fn service(m: &Machine) -> Answer {
 fn log(m: &Machine) -> Answer {
     let disk = "i/o error|medium error|nvme.*(error|timeout|reset)|ata[0-9.]+: .*(error|failed)\
                 |btrfs.*(error|corrupt)";
-    let of = |last, args: &[&str]| journal_last(m, last, args, |m, a| journal_by_writer(m, a, &[]));
+    let of = |last, args: &[&str]| journal_by_writer(m, last, args, &[]);
     let (system, others) = of(30, &["--boot", "--priority=err"]);
     let (system_before, others_before) = of(20, &["--boot=-1"]);
     let sections = vec![
@@ -460,6 +461,9 @@ fn security(m: &Machine) -> Answer {
     let mut serious = run(m, &["sentinel", "alerts", "--since", "7d", "--min", "high"]);
     let mut alerts = run(m, &["sentinel", "alerts", "--since", "7d"]);
     let mut frozen = run(m, &["sentinel", "quarantine", "list"]);
+    // `sentinel alerts` ends with the newest.
+    serious.lines.reverse();
+    alerts.lines.reverse();
     for found in [&mut serious, &mut alerts, &mut frozen] {
         found
             .lines
@@ -484,17 +488,17 @@ fn security(m: &Machine) -> Answer {
 
 fn logins(m: &Machine) -> Answer {
     // Both facilities of login programs; a filter on program names would miss some.
-    // Only from the start of a message, after what PAM puts before it: polkitd quotes the
-    // command line of whoever asks it, and sshd the name someone tried to log in with.
+    // Only from the start of a message, after what the programs themselves put there: polkitd
+    // quotes the command line of whoever asks it, and sshd the name someone tried to log in with.
     let of = |pattern: &str| {
-        let pattern = format!("--grep=^(error: )?(pam_[a-z0-9_]+\\([^)]*\\): )?({pattern})");
-        journal_last(m, 30, &["--since=-7d", &pattern], |m, args| {
-            journal_by_writer(m, args, &["SYSLOG_FACILITY=4", "SYSLOG_FACILITY=10"])
-        })
+        let before = "(error: |fatal: )?(PAM:? )?(pam_[a-z0-9_]+\\([^)]*\\): )?([0-9]+ more )?";
+        let pattern = format!("--grep=^{before}({pattern})").to_lowercase();
+        let both = ["SYSLOG_FACILITY=4", "SYSLOG_FACILITY=10"];
+        journal_by_writer(m, 30, &["--since=-7d", &pattern], &both)
     };
     let (refused, others_refused) = of(
         "failed password|authentication failure|invalid user|failed login|failed su\
-         |password check failed|access denied|maximum authentication attempts",
+         |too many login tries|password check failed|access denied|maximum authentication attempts",
     );
     let (logins, others_logins) = of("new session|accepted (password|publickey|keyboard)");
     let sections = vec![
@@ -540,12 +544,12 @@ fn listening(m: &Machine) -> Answer {
         section(
             "Open to other computers, unless the firewall stops them",
             30,
-            sockets::waiting(m.root, false),
+            sockets::waiting(m.root, m.uid, false),
         ),
         section(
             "Open to this computer only",
             30,
-            sockets::waiting(m.root, true),
+            sockets::waiting(m.root, m.uid, true),
         ),
         section("Firewall", 1, unit_states(m, false, &["nftables.service"])),
     ];
@@ -558,7 +562,7 @@ fn connections(m: &Machine) -> Answer {
     let sections = vec![section(
         "Connected to other computers now",
         60,
-        sockets::connected(m.root),
+        sockets::connected(m.root, m.uid),
     )];
     let note = "This is one moment: a program that calls out now and then may be missing. \
                 Port 443 is encrypted web traffic, 853 encrypted DNS.";
@@ -818,10 +822,10 @@ mod tests {
         ];
         let system = [
             &t[..],
-            &["--boot", "--priority=err", "--lines=31", "_UID=0"],
+            &["--boot", "--priority=err", "--lines=500", "_UID=0"],
         ]
         .concat();
-        let all = [&t[..], &["--boot", "--priority=err", "--lines=31"]].concat();
+        let all = [&t[..], &["--boot", "--priority=err", "--lines=500"]].concat();
         fake.respond(&all, Output::ok("1 kernel: real\n2 kernel: made up\n"));
         fake.respond(&system, Output::ok("0 sshd: old\n1 kernel: real\n"));
         let report = ask(&fake, Topic::Log, "");
@@ -976,6 +980,41 @@ mod tests {
         );
     }
 
+    /// The last 500 were all the system's, which says nothing about older ones of others; and an
+    /// entry without a text is one too.
+    #[test]
+    fn a_none_that_is_not_known_is_not_said() {
+        let journal: String = (0..500).map(|i| format!("{i} system\n")).collect();
+        let mut fake = FakeRunner::new();
+        fake.respond(&["timeout", "20", "journalctl"], Output::ok(journal));
+        let shown = ask(&fake, Topic::Logins, "").to_string();
+        assert!(
+            shown.contains("say other programs: could not check: only the last 500 entries"),
+            "{shown}"
+        );
+        let mut fake = FakeRunner::new();
+        fake.respond(&["timeout", "20", "journalctl"], Output::ok(""));
+        let shown = ask(&fake, Topic::Logins, "").to_string();
+        assert_eq!(shown.matches("but without a text").count(), 4, "{shown}");
+    }
+
+    /// `sentinel alerts` ends with the newest.
+    #[test]
+    fn the_newest_alerts_are_the_ones_shown() {
+        let mut fake = FakeRunner::new();
+        let alerts: String = (0..40).map(|n| format!("alert {n}\n")).collect();
+        fake.respond(&["timeout", "20", "sentinel", "alerts"], Output::ok(alerts));
+        let shown = ask(&fake, Topic::Security, "").to_string();
+        for heading in ["High and critical", "All alerts"] {
+            let list = shown.split(heading).nth(1).unwrap();
+            assert!(
+                list.lines().nth(1).unwrap().ends_with("alert 39"),
+                "{shown}"
+            );
+        }
+        assert!(!shown.contains("alert 0\n"), "{shown}");
+    }
+
     /// Any program can raise enough medium alerts to fill the list of all.
     #[test]
     fn serious_alerts_have_a_list_of_their_own() {
@@ -1046,7 +1085,9 @@ mod tests {
             .collect();
         assert_eq!(patterns.len(), 4);
         assert!(
-            patterns.iter().all(|p| p.starts_with("^(error: )?(pam_")),
+            patterns
+                .iter()
+                .all(|p| p.starts_with("^(error: |fatal: )?(pam:? )?(pam_")),
             "{patterns:?}"
         );
     }

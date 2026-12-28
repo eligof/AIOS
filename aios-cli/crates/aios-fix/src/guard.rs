@@ -109,22 +109,23 @@ impl Guard<'_> {
                 why
             })
         };
+        // Nobody was asked: the journal is enough, or whoever asks for what cannot be done again
+        // and again would fill the log.
+        let unasked = |why: String| {
+            eprintln!("uid {} asked for {:?}: {why:?}", peer.uid, repair.words());
+            why
+        };
         let approved = match offer(self.runner, repair) {
             Ok(offer) => match self.approve(peer, &offer) {
                 Ok(()) => Ok(offer),
-                Err(why) => {
+                Err(NotApproved::Refused(why)) => {
                     // Refused either way, whether it could be written down or not.
                     let _ = write(Event::Refused, &offer.what, &why);
                     Err(why)
                 }
+                Err(NotApproved::NobodyAsked(why)) => Err(unasked(why)),
             },
-            // Nobody was asked: the journal is enough, or whoever asks for what cannot be done
-            // again and again would fill the log.
-            Err(no) => {
-                let (what, why) = (repair.words(), no.why());
-                eprintln!("uid {} asked for {what:?}: {why:?}", peer.uid);
-                Err(why)
-            }
+            Err(no) => Err(unasked(no.why())),
         };
         let approved = match approved {
             Ok(offer) => offer,
@@ -157,29 +158,38 @@ impl Guard<'_> {
     }
 
     /// Have an administrator approve it, with the password.
-    fn approve(&self, peer: &Peer, offer: &Offer) -> Result<(), String> {
+    fn approve(&self, peer: &Peer, offer: &Offer) -> Result<(), NotApproved> {
         let process = format!("{},{},{}", peer.pid, peer.started, peer.uid);
         let cmd = Cmd::new("timeout")
             .args([ANSWER, "pkcheck", "--action-id", offer.repair.action()])
             .args(["--process", &process, "--allow-user-interaction"])
             .args(["--detail", "polkit.message", &offer.prompt()]);
-        let out = self.runner.run(&cmd).map_err(|e| e.to_string())?;
+        let out = self
+            .runner
+            .run(&cmd)
+            .map_err(|e| NotApproved::NobodyAsked(e.to_string()))?;
+        let refused = |why: &str| Err(NotApproved::Refused(why.to_string()));
         match (out.signal, out.status) {
             (None, 0) => Ok(()),
-            (None, 1) => Err("it was not approved".into()),
-            (None, 2) => Err(
-                "nobody could be asked for the password: run this on the desktop \
-                              or in a terminal"
+            (None, 1) => refused("it was not approved"),
+            (None, 2) => Err(NotApproved::NobodyAsked(
+                "nobody could be asked for the password: run this on the desktop or in a terminal"
                     .into(),
-            ),
-            (None, 3) => Err("the password prompt was closed".into()),
-            (None, 124) => Err("nobody answered the password prompt".into()),
+            )),
+            (None, 3) => refused("the password prompt was closed"),
+            (None, 124) => refused("nobody answered the password prompt"),
             _ => {
                 let why: String = out.stderr_text().trim().chars().take(300).collect();
-                Err(format!("the approval could not be asked for: {why}"))
+                refused(&format!("the approval could not be asked for: {why}"))
             }
         }
     }
+}
+
+/// Why there is no approval.
+enum NotApproved {
+    Refused(String),
+    NobodyAsked(String),
 }
 
 #[cfg(test)]
@@ -255,7 +265,9 @@ mod tests {
             fake.respond(&PKCHECK, Output::failed(status, "no"));
             assert!(matches!(ask(&fake, &log), Reply::Refused(_)), "{status}");
             assert!(!restarted(&fake));
-            assert_eq!(events(&log), [Event::Refused]);
+            // 2: nobody could be asked. Only the journal has that.
+            let written: &[Event] = if status == 2 { &[] } else { &[Event::Refused] };
+            assert_eq!(events(&log), written);
         }
         let log = d.path().join("killed");
         let mut fake = cups("failed");

@@ -2,12 +2,12 @@
 //! which raises three Sentinel alerts.
 
 use crate::Found;
+use rustix::fd::AsFd;
+use rustix::fs::{openat2, statx, AtFlags, Mode, OFlags, ResolveFlags, StatxFlags, CWD};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 const ESTABLISHED: u8 = 0x01;
 const UNCONNECTED: u8 = 0x07;
@@ -28,28 +28,6 @@ fn connection(state: u8) -> Option<&'static str> {
     }
 }
 
-/// How long the look at `/proc` may take. A program can run from a file system that answers
-/// when it likes, and to ask for the file it runs waits for that.
-pub const PATIENCE: Duration = Duration::from_secs(20);
-
-/// `look` at the computer, for as long as [`PATIENCE`]. A thread that still waits then ends
-/// with this process.
-pub fn in_time<T: Send + 'static>(
-    root: &Path,
-    patience: Duration,
-    look: impl FnOnce(&Path) -> T + Send + 'static,
-) -> Result<T, String> {
-    let (tell, told) = std::sync::mpsc::channel();
-    let root = root.to_path_buf();
-    std::thread::spawn(move || tell.send(look(&root)));
-    told.recv_timeout(patience)
-        .map_err(|_| "a program runs from a file system that does not answer".to_string())
-}
-
-fn found_in_time(root: &Path, look: impl FnOnce(&Path) -> Found + Send + 'static) -> Found {
-    in_time(root, PATIENCE, look).unwrap_or_else(Found::failed)
-}
-
 #[derive(Debug, PartialEq)]
 struct Socket {
     protocol: &'static str,
@@ -58,6 +36,8 @@ struct Socket {
     state: u8,
     uid: u32,
     inode: u64,
+    /// Something still waits to be sent.
+    unsent: bool,
 }
 
 /// Every process: its number and its directory below `root`.
@@ -72,19 +52,63 @@ pub fn processes(root: &Path) -> Vec<(u32, PathBuf)> {
 /// The file a process runs, as a process can call itself anything; `None` if this user may not
 /// see it. In a container of its own a program can give its file any path, so the path is
 /// marked unless it leads to the same file here.
+///
+/// A file system can be a program of a user's, which answers when it likes, and whoever waits
+/// for one cannot even be killed. So nothing here asks one: about the file that runs, only what
+/// the kernel has at hand, and about the path only if a file system of the kernel's own has it.
 pub fn program(process: &Path) -> Option<String> {
     let exe = process.join("exe");
     let path = fs::read_link(&exe).ok()?;
     let shown = path.to_string_lossy().into_owned();
-    let same = match (fs::metadata(&exe), fs::metadata(&path)) {
-        (Ok(runs), Ok(here)) => (runs.dev(), runs.ino()) == (here.dev(), here.ino()),
-        _ => false,
-    };
-    Some(if same {
+    let runs = file_id(CWD, &exe, AtFlags::empty());
+    let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    if !kernels_own(&mounts, &path) {
+        return Some(format!("{shown} (its file system was not asked)"));
+    }
+    // A path the kernel gave has no symlinks; one here could lead anywhere.
+    let how = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let only = ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS;
+    let here = openat2(CWD, &path, how, Mode::empty(), only)
+        .ok()
+        .and_then(|fd| file_id(&fd, Path::new(""), AtFlags::EMPTY_PATH));
+    Some(if runs.is_some() && runs == here {
         shown
     } else {
         format!("{shown} (in a container, or replaced since)")
     })
+}
+
+/// Device and inode, without asking the file system.
+fn file_id(dir: impl AsFd, path: &Path, flags: AtFlags) -> Option<(u32, u32, u64)> {
+    let flags = flags | AtFlags::STATX_DONT_SYNC;
+    let s = statx(dir, path, flags, StatxFlags::INO).ok()?;
+    Some((s.stx_dev_major, s.stx_dev_minor, s.stx_ino))
+}
+
+/// Is `path` on a file system the kernel runs itself, by the mounts of `mountinfo`?
+fn kernels_own(mountinfo: &str, path: &Path) -> bool {
+    const OWN: [&str; 12] = [
+        "btrfs", "erofs", "ext2", "ext3", "ext4", "f2fs", "overlay", "ramfs", "squashfs", "tmpfs",
+        "vfat", "xfs",
+    ];
+    // "ID PARENT DEV ROOT MOUNTPOINT OPTIONS [FIELD ...] - TYPE SOURCE OPTIONS"
+    let over = mountinfo.lines().filter_map(|line| {
+        let (before, after) = line.split_once(" - ")?;
+        let point = before.split(' ').nth(4)?;
+        let point = [
+            ("\\040", " "),
+            ("\\011", "\t"),
+            ("\\012", "\n"),
+            ("\\134", "\\"),
+        ]
+        .iter()
+        .fold(point.to_string(), |p, (code, c)| p.replace(code, c));
+        path.starts_with(&point)
+            .then(|| (point.len(), after.split(' ').next().unwrap_or("")))
+    });
+    // The longest mount point, and of several there the last.
+    over.max_by_key(|(len, _)| *len)
+        .is_some_and(|(_, kind)| OWN.contains(&kind))
 }
 
 /// The address `/proc/net` writes as 32-bit words in the byte order of the machine, in hex.
@@ -115,6 +139,7 @@ fn socket(protocol: &'static str, line: &str) -> Option<Socket> {
         state: u8::from_str_radix(f.get(3)?, 16).ok()?,
         uid: f.get(7)?.parse().ok()?,
         inode: f.get(9)?.parse().ok()?,
+        unsent: f.get(4)?.split(':').next()?.bytes().any(|b| b != b'0'),
     })
 }
 
@@ -145,12 +170,15 @@ fn sockets(root: &Path) -> (Vec<Socket>, Option<String>) {
     (all, problem)
 }
 
-/// The programs that hold each socket, by inode, as far as this user may see. A socket passes
-/// to the programs a process starts, so there may be several.
-fn holders(root: &Path) -> BTreeMap<u64, BTreeSet<String>> {
+/// The programs that hold each socket, by inode, as far as this user may see, and the names of
+/// those of `uid`'s own that do not show what they hold. A socket passes to the programs a
+/// process starts, so several may hold it.
+fn holders(root: &Path, uid: u32) -> (BTreeMap<u64, BTreeSet<String>>, BTreeSet<String>) {
     let mut found: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
+    let mut silent = BTreeSet::new();
     for (pid, dir) in processes(root) {
         let Ok(fds) = fs::read_dir(dir.join("fd")) else {
+            silent.extend(own_word(&dir, uid));
             continue;
         };
         let inodes: Vec<u64> = fds
@@ -173,7 +201,32 @@ fn holders(root: &Path) -> BTreeMap<u64, BTreeSet<String>> {
             found.entry(inode).or_default().insert(name.clone());
         }
     }
-    found
+    (found, silent)
+}
+
+/// What a process of `uid` calls itself.
+fn own_word(process: &Path, uid: u32) -> Option<String> {
+    let status = fs::read(process.join("status")).ok()?;
+    let status = String::from_utf8_lossy(&status);
+    let value = |key: &str| status.lines().find_map(|l| l.strip_prefix(key));
+    let theirs: u32 = value("Uid:")?.split_whitespace().next()?.parse().ok()?;
+    (theirs == uid).then(|| value("Name:").unwrap_or("?").trim().to_string())
+}
+
+/// A few of `names`, those that are not the system's first: a program can have any number of
+/// the system's hold its socket as well.
+fn some(names: &BTreeSet<String>) -> String {
+    const SHOWN: usize = 3;
+    let (system, others): (Vec<_>, Vec<_>) = names.iter().partition(|n| n.starts_with("/usr/"));
+    let all: Vec<&str> = others
+        .into_iter()
+        .chain(system)
+        .map(String::as_str)
+        .collect();
+    match all.len().saturating_sub(SHOWN) {
+        0 => all.join(" and "),
+        more => format!("{} and {more} more", all[..SHOWN].join(", ")),
+    }
 }
 
 fn user(root: &Path, uid: u32) -> String {
@@ -186,57 +239,61 @@ fn user(root: &Path, uid: u32) -> String {
     name.unwrap_or_else(|| format!("user {uid}"))
 }
 
-/// One line for each different one, with how often.
-fn rows(root: &Path, line: impl Fn(&Socket) -> Option<String>) -> Found {
+/// One line for each different one, with how often: what it is, then whose, as a name can be
+/// so long that the end of the line is cut.
+fn rows(root: &Path, uid: u32, line: impl Fn(&Socket) -> Option<String>) -> Found {
     let (sockets, problem) = sockets(root);
-    let holders = holders(root);
-    let mut rows: BTreeMap<String, u32> = BTreeMap::new();
+    let (holders, silent) = holders(root, uid);
+    let mut rows: BTreeMap<(String, String), u32> = BTreeMap::new();
     for s in &sockets {
         if let Some(what) = line(s) {
             let who = match holders.get(&s.inode) {
-                Some(programs) => Vec::from_iter(programs.iter().cloned()).join(" and "),
+                Some(programs) => some(programs),
+                None if s.inode == 0 => "its program is gone, the rest is still being sent".into(),
                 None => format!("a program of {}", user(root, s.uid)),
             };
-            *rows.entry(format!("{who}  {what}")).or_default() += 1;
+            *rows.entry((who, what)).or_default() += 1;
         }
     }
-    let lines = rows.into_iter().map(|(row, times)| match times {
-        1 => row,
-        _ => format!("{row}  ×{times}"),
+    let lines = rows.into_iter().map(|((who, what), times)| match times {
+        1 => format!("{what}  {who}"),
+        _ => format!("{what}  {who}  ×{times}"),
+    });
+    let silent = (!silent.is_empty()).then(|| {
+        format!(
+            "these programs do not show what they hold: {}",
+            some(&silent)
+        )
     });
     Found {
         lines: lines.collect(),
-        problem,
+        problem: problem.or(silent),
     }
 }
 
 /// Sockets that wait for others; `local` picks those only this computer reaches.
-pub fn waiting(root: &Path, local: bool) -> Found {
-    found_in_time(root, move |root| {
-        rows(root, |s| {
-            let waits = match s.protocol {
-                "tcp" => s.state == LISTEN,
-                _ => s.state == UNCONNECTED,
-            };
-            (waits && s.local.ip().is_loopback() == local)
-                .then(|| format!("{} port {} on {}", s.protocol, s.local.port(), s.local.ip()))
-        })
+pub fn waiting(root: &Path, uid: u32, local: bool) -> Found {
+    rows(root, uid, |s| {
+        let waits = match s.protocol {
+            "tcp" => s.state == LISTEN,
+            _ => s.state == UNCONNECTED,
+        };
+        (waits && s.local.ip().is_loopback() == local)
+            .then(|| format!("{} port {} on {}", s.protocol, s.local.port(), s.local.ip()))
     })
 }
 
 /// Connections to other computers.
-pub fn connected(root: &Path) -> Found {
-    found_in_time(root, |root| {
-        rows(root, |s| {
-            let state = match s.protocol {
-                "tcp" => connection(s.state)?,
-                _ => (s.state == ESTABLISHED).then_some("")?,
-            };
-            // Without an inode no program holds it any more: the kernel says goodbye.
-            let held = s.state == ESTABLISHED || s.inode != 0;
-            (held && !s.remote.ip().is_loopback() && s.remote.ip() != s.local.ip())
-                .then(|| format!("{} {}{state}", s.protocol, s.remote))
-        })
+pub fn connected(root: &Path, uid: u32) -> Found {
+    rows(root, uid, |s| {
+        let state = match s.protocol {
+            "tcp" => connection(s.state)?,
+            _ => (s.state == ESTABLISHED).then_some("")?,
+        };
+        // Without an inode no program holds it any more. What it wrote before may still go out.
+        let alive = s.inode != 0 || s.unsent;
+        (alive && !s.remote.ip().is_loopback() && s.remote.ip() != s.local.ip())
+            .then(|| format!("{} {}{state}", s.protocol, s.remote))
     })
 }
 
@@ -286,15 +343,15 @@ mod tests {
             + &row(to, "06060606:01BB", "06", 0, 0)
             + &row(to, "05050505:01BB", "05", 0, 0);
         let d = machine(&tcp, "", "");
-        let found = connected(d.path());
+        let found = connected(d.path(), 1000);
         assert_eq!(found.problem, None);
         let brave = d.path().join("brave").display().to_string();
         assert_eq!(
             found.lines,
             [
-                format!("{brave}  tcp 7.7.7.7:443 (connecting)"),
-                format!("{brave}  tcp 8.8.8.8:443 (half closed)"),
-                format!("{brave}  tcp 9.9.9.9:443 (half closed)"),
+                format!("tcp 7.7.7.7:443 (connecting)  {brave}"),
+                format!("tcp 8.8.8.8:443 (half closed)  {brave}"),
+                format!("tcp 9.9.9.9:443 (half closed)  {brave}"),
             ]
         );
     }
@@ -310,19 +367,69 @@ mod tests {
         fs::write(d.path().join("sleeper"), "").unwrap();
         symlink(d.path().join("sleeper"), d.path().join("proc/78/exe")).unwrap();
         symlink("socket:[501]", d.path().join("proc/78/fd/3")).unwrap();
-        let line = &connected(d.path()).lines[0];
+        let line = &connected(d.path(), 1000).lines[0];
         assert!(
-            line.contains("brave and ") && line.contains("sleeper  tcp"),
+            line.starts_with("tcp 8.8.8.8:443  ")
+                && line.contains("brave and ")
+                && line.ends_with("sleeper"),
             "{line}"
         );
     }
 
     #[test]
-    fn a_look_that_never_ends_is_given_up() {
-        let slow = |_: &Path| std::thread::sleep(Duration::from_secs(60));
-        let got = in_time(Path::new("/"), Duration::from_millis(50), slow);
-        assert!(got.unwrap_err().contains("does not answer"));
-        assert_eq!(in_time(Path::new("/"), PATIENCE, |_| 7), Ok(7));
+    fn only_the_kernels_own_file_systems_are_asked() {
+        let mounts = "1 0 0:1 / / rw shared:1 - btrfs /dev/x rw\n\
+                      2 1 0:2 / /home/eli/far rw - fuse.sshfs eli@far:/ rw\n\
+                      3 1 0:3 / /home/eli/far/near rw - tmpfs t rw\n";
+        let own = |path| kernels_own(mounts, Path::new(path));
+        assert!(own("/usr/bin/true") && own("/home/eli/farther") && own("/home/eli/far/near/x"));
+        assert!(!own("/home/eli/far/x"));
+        assert!(!kernels_own("", Path::new("/usr/bin/true")));
+        // A name with a space in it.
+        let odd = format!("{mounts}4 1 0:4 / /home/eli/a\\040b/long/enough rw - fuse f rw\n");
+        assert!(!kernels_own(&odd, Path::new("/home/eli/a b/long/enough/x")));
+        assert!(kernels_own(&odd, Path::new("/usr/bin/true")));
+    }
+
+    #[test]
+    fn a_crowd_of_the_systems_programs_does_not_hide_another() {
+        let mut names: BTreeSet<String> = (0..20).map(|n| format!("/usr/bin/a{n}")).collect();
+        names.insert("/var/tmp/x".into());
+        assert_eq!(
+            some(&names),
+            "/var/tmp/x, /usr/bin/a0, /usr/bin/a1 and 18 more"
+        );
+        let two = BTreeSet::from(["/usr/bin/a".to_string(), "/b".to_string()]);
+        assert_eq!(some(&two), "/b and /usr/bin/a");
+    }
+
+    #[test]
+    fn a_program_that_hides_what_it_holds_is_named() {
+        let d = machine("", "", "");
+        fs::create_dir_all(d.path().join("proc/79")).unwrap();
+        fs::write(
+            d.path().join("proc/79/status"),
+            "Name:\tshy\nUid:\t1000\t1000\n",
+        )
+        .unwrap();
+        let problem = connected(d.path(), 1000).problem.unwrap();
+        assert!(
+            problem.contains("do not show what they hold: shy"),
+            "{problem}"
+        );
+        // Those of others never do.
+        assert_eq!(connected(d.path(), 1001).problem, None);
+    }
+
+    #[test]
+    fn what_a_program_left_to_be_sent_is_listed() {
+        let far = row("0A00020A:C350", "08080808:01BB", "04", 0, 0);
+        let sending = far.replacen("00000000:00000000", "00261801:00000000", 1);
+        let d = machine(&(far + &sending), "", "");
+        assert_eq!(
+            connected(d.path(), 1000).lines,
+            ["tcp 8.8.8.8:443 (half closed)  its program is gone, the rest is still being sent"]
+        );
     }
 
     #[test]
@@ -340,15 +447,15 @@ mod tests {
         let udp = row("00000000:14E9", "00000000:0000", "07", 5, 11);
         let m = machine(&tcp, &tcp6, &udp);
         assert_eq!(
-            waiting(m.path(), true),
-            Found::all(vec!["a program of root  tcp port 631 on 127.0.0.1".into(),])
+            waiting(m.path(), 1000, true),
+            Found::all(vec!["tcp port 631 on 127.0.0.1  a program of root".into(),])
         );
         assert_eq!(
-            waiting(m.path(), false),
+            waiting(m.path(), 1000, false),
             Found::all(vec![
-                format!("{}/brave  tcp port 8080 on 0.0.0.0", m.path().display()),
-                "a program of root  tcp port 22 on ::".into(),
-                "a program of user 5  udp port 5353 on 0.0.0.0".into(),
+                format!("tcp port 8080 on 0.0.0.0  {}/brave", m.path().display()),
+                "tcp port 22 on ::  a program of root".into(),
+                "udp port 5353 on 0.0.0.0  a program of user 5".into(),
             ])
         );
     }
@@ -365,10 +472,10 @@ mod tests {
         let tcp6 = row(&mapped("0500A8C0:9C44"), &mapped(there), "01", 0, 13);
         let m = machine(&tcp, &tcp6, "");
         assert_eq!(
-            connected(m.path()),
+            connected(m.path(), 1000),
             Found::all(vec![
-                format!("{}/brave  tcp 203.0.0.10:443  ×2", m.path().display()),
-                "a program of root  tcp 203.0.0.10:443".into(),
+                format!("tcp 203.0.0.10:443  {}/brave  ×2", m.path().display()),
+                "tcp 203.0.0.10:443  a program of root".into(),
             ])
         );
     }
@@ -388,8 +495,8 @@ mod tests {
     #[test]
     fn what_cannot_be_read_is_a_problem() {
         let none = TempDir::new().unwrap();
-        assert!(connected(none.path()).problem.is_some());
+        assert!(connected(none.path(), 1000).problem.is_some());
         let m = machine("garbage\n", "", "");
-        assert!(waiting(m.path(), true).problem.is_some());
+        assert!(waiting(m.path(), 1000, true).problem.is_some());
     }
 }

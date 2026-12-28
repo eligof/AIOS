@@ -8,11 +8,11 @@ StopWhenUnneeded=yes
 
 [Service]
 # The file is on /persist, which nothing verifies at boot: is it still the one that was
-# downloaded? Two seconds, and the server reads the file next anyway.
-ExecStartPre=/usr/bin/aios ask --check-model /persist/aios/models/ask.gguf
-# Errors only (1): the log must not hold questions. No page, no list of what is in memory. No
-# answer is longer than what `aios ask` needs, whoever asks.
-ExecStart=/usr/bin/llama-server --model /persist/aios/models/ask.gguf --host /run/aios-model-server/model.sock --ctx-size 4096 --parallel 1 --predict 200 --offline --no-ui --no-slots --log-verbosity 1
+# downloaded? Two seconds, and the server reads the file next anyway. As a condition: the
+# answer will not be another one in five seconds.
+ExecCondition=/usr/bin/aios ask --check-model /persist/aios/models/ask.gguf
+# Errors only (1): the log must not hold questions. No page, no list of what is in memory.
+ExecStart=/usr/bin/llama-server --model /persist/aios/models/ask.gguf --host /run/aios-model-server/model.sock --ctx-size 4096 --parallel 1 --offline --no-ui --no-slots --log-verbosity 1
 Restart=on-failure
 RestartSec=5
 RuntimeDirectory=aios-model-server

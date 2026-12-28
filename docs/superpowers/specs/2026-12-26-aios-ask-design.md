@@ -78,12 +78,14 @@ Exit codes: 0 something was shown, 1 nothing could be.
 - **Cut lists say so:** `… 12 more`, or, of the last entries of a log, that there are older ones:
   one more is asked for than shown. High and critical alerts have a list of their own, as any
   program can raise enough of the others to fill one.
-- **Time limit** of 20 s for a command, and for the look at `/proc`: a program can run from a file
-  system that does not answer.
+- **Time limit** of 20 s for a command. A file system that is a program (FUSE) can keep whoever
+  asks it waiting for good, so the look at `/proc` asks none: a program that runs from one is
+  named by its path and marked.
 - **A search in the log starts at the beginning of a message.** polkitd quotes the command line of
   whoever asks it, and sshd the name someone tried to log in with.
 - **Half-closed connections are connections:** a program can send on after the server closed its
-  half. Every program that holds one is named.
+  half, and the kernel after the program ended. Up to three programs that hold one are named, those
+  that are not the system's first, and programs of the user that hide what they hold are named too.
 - **The system's word and a program's are kept apart.** A sender chooses the name, facility and
   priority of a log entry itself. `log` and `logins` therefore show first what only the system
   can have written (journald's own `_` fields: uid 0, `system.slice`, the kernel), with a limit of
@@ -141,12 +143,12 @@ revision and checked against a SHA-256 in the code, into `/persist/aios/models/`
 - It runs as a user of its own, without network, devices, home directories or capabilities, with
   a memory limit and no log of the questions. `wheel` may use its socket. Of `/run` it sees only
   its own directory: systemd-resolved listens there, and a lookup would carry data out.
-- Before each start the file is checked against the same SHA-256 (2 s): `/persist` is not covered
-  by the verified image, so whoever was root once could have left another file.
-- The proxy ends after 30 minutes even if a connection is open, and no answer is longer than 200
-  tokens, so nobody keeps the memory or the model for good. **Known limits:** a `wheel` user can
-  still delay the questions of another by asking all the time, and the server keeps the last
-  question in memory, so the time of an answer may tell another `wheel` user that they guessed it.
+- Before each start the file is checked against the same SHA-256 (2 s), and that only root can change
+  it: `/persist` is not covered by the verified image, so whoever was root once could have left
+  another file. It is a condition of the unit, so a wrong file is looked at once for a question.
+- **Known limits.** A `wheel` user can keep the model in memory by keeping a connection open, and
+  delay the questions of others by asking all the time. The server keeps the last question in
+  memory, so the time of an answer may tell another `wheel` user that they guessed it.
 - It gets the question and the list of topics, nothing else, and its answer is held to a list of
   topic names. The client checks this again: a name that is no topic is an error. The worst a
   wrong or tampered model can do is to show the wrong topic.

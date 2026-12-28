@@ -13,6 +13,7 @@
 #   AIOS_SENTINEL_CONF  sentinel config     (default /etc/aios/sentinel/sentinel.toml)
 #   AIOS_SENTINEL_STATE sentinel state file (default /run/aios-sentinel/state)
 #   AIOS_SYSTEMCTL      systemctl           (default systemctl)
+#   AIOS_MEMORY_MARK    the root is in memory (default /run/aios/root-in-memory)
 set -eu
 
 CMDLINE_FILE="${AIOS_CMDLINE_FILE:-/proc/cmdline}"
@@ -22,6 +23,7 @@ DMSETUP="${AIOS_DMSETUP:-dmsetup}"
 SENTINEL_CONF="${AIOS_SENTINEL_CONF:-/etc/aios/sentinel/sentinel.toml}"
 SENTINEL_STATE="${AIOS_SENTINEL_STATE:-/run/aios-sentinel/state}"
 SYSTEMCTL="${AIOS_SYSTEMCTL:-systemctl}"
+MEMORY_MARK="${AIOS_MEMORY_MARK:-/run/aios/root-in-memory}"
 
 fail() {
     printf 'aios-health: %s\n' "$*" >&2
@@ -124,7 +126,14 @@ fi
     fail "aios-usr has root hash ${12}, but the cmdline says aios.usrhash=$usrhash"
 
 etc_opts=$("$FINDMNT" -fno OPTIONS -M /etc) || fail "/etc is not mounted"
-has_opt "$etc_opts" "subvol=/@etc-live" || fail "/etc is not subvolume @etc-live ($etc_opts)"
+if [ -e "$MEMORY_MARK" ] && [ "$("$FINDMNT" -fno SOURCE -M /etc)" = aios-etc ] &&
+    [ "$("$FINDMNT" -fno FSTYPE -M /etc)" = tmpfs ]; then
+    # The initrd copied it from the same verified image. The generation is not at fault, so
+    # its boot entry must not count as a failed one.
+    printf 'aios-health: this boot runs from memory: the root could not be written to the disk (is it full?)\n' >&2
+else
+    has_opt "$etc_opts" "subvol=/@etc-live" || fail "/etc is not subvolume @etc-live ($etc_opts)"
+fi
 
 for mountpoint in /persist /home /var/log; do
     "$FINDMNT" -n "$mountpoint" >/dev/null || fail "$mountpoint is not mounted"

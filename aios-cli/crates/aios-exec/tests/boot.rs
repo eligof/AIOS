@@ -55,7 +55,6 @@ fn delete_gen(n: u32) -> String {
     format!(
         "
         fsync {{esp}}/EFI/Linux
-        btrfs subvolume show {{top}}/@gens/{gen}
         btrfs subvolume delete --recursive {{top}}/@gens/{gen}
         "
     )
@@ -292,10 +291,8 @@ fn gc_deletes_incomplete_generations_and_ignores_their_ukis_for_the_default() {
         calls[from + 1..],
         fx.expand(
             "
-            btrfs subvolume show {top}/@gens/0010
             btrfs subvolume delete --recursive {top}/@gens/0010
             fsync {esp}/EFI/Linux
-            btrfs subvolume show {top}/@gens/0011
             btrfs subvolume delete --recursive {top}/@gens/0011
             fsync {esp}/EFI/Linux
             btrfs filesystem sync {top}
@@ -326,10 +323,8 @@ fn gc_deletes_a_complete_generation_without_a_main_uki_but_never_the_booted_one(
         fx.calls(),
         fx.expand(
             "
-            btrfs subvolume show {top}/@gens/0008
             btrfs subvolume delete --recursive {top}/@gens/0008
             fsync {esp}/EFI/Linux
-            btrfs subvolume show {top}/@gens/0009
             btrfs subvolume delete --recursive {top}/@gens/0009
             btrfs filesystem sync {top}
             "
@@ -380,9 +375,7 @@ fn only_the_gc_command_deletes_in_flight_images() {
         fx.expand(
             "
             mount -t btrfs -o subvolid=5 /dev/mapper/aios {top}
-            btrfs subvolume show {top}/@gens/.0008.tmp
             btrfs subvolume delete --recursive {top}/@gens/.0008.tmp
-            btrfs subvolume show {top}/@gens/.0009.tmp
             btrfs subvolume delete --recursive {top}/@gens/.0009.tmp
             umount {top}
             "

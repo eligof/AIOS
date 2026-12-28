@@ -40,6 +40,13 @@ package() {
   install -Dm644 "$_root/base/cmdline-hardening" "$lib/aios/cmdline-hardening"
   install -Dm755 "$_root/base/aios-health.sh" "$lib/aios/aios-health.sh"
   install -Dm644 "$_root/base/aios-health.service" "$lib/systemd/system/aios-health.service"
+  # Enabled here, not in the manifest: a system that has the initrd half needs this half.
+  install -Dm755 "$_root/base/aios-clean-roots.sh" "$lib/aios/aios-clean-roots.sh"
+  install -Dm644 "$_root/base/aios-clean-roots.service" \
+    "$lib/systemd/system/aios-clean-roots.service"
+  install -dm755 "$lib/systemd/system/multi-user.target.wants"
+  ln -s ../aios-clean-roots.service \
+    "$lib/systemd/system/multi-user.target.wants/aios-clean-roots.service"
   install -Dm644 "$_root/base/NetworkManager/conf.d/90-aios-privacy.conf" \
     "$lib/NetworkManager/conf.d/90-aios-privacy.conf"
   install -Dm644 "$_root/base/NetworkManager/conf.d/90-aios-dns.conf" \

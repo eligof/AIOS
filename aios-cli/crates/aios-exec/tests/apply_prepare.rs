@@ -212,12 +212,10 @@ fn stale_images_are_deleted_before_anything_else() {
     }
     fx.run().unwrap();
     assert_eq!(
-        fx.calls()[3..8],
+        fx.calls()[3..6],
         fx.expand(
             "
-            btrfs subvolume show {top}/@gens/.0005.tmp
             btrfs subvolume delete --recursive {top}/@gens/.0005.tmp
-            btrfs subvolume show {top}/@gens/.0008.tmp
             btrfs subvolume delete --recursive {top}/@gens/.0008.tmp
             mountpoint -q {cand}
             "
@@ -253,13 +251,11 @@ fn stale_candidates_are_deleted_first() {
     mkdir(&fx.layout.subvol("@root-cand"));
     fx.run().unwrap();
     assert_eq!(
-        fx.calls()[3..9],
+        fx.calls()[3..7],
         fx.expand(
             "
             mountpoint -q {cand}
-            btrfs subvolume show {top}/@usr-cand
             btrfs subvolume delete --recursive {top}/@usr-cand
-            btrfs subvolume show {top}/@root-cand
             btrfs subvolume delete --recursive {top}/@root-cand
             btrfs subvolume create {top}/@usr-cand
             "
@@ -326,12 +322,11 @@ fn a_candidate_root_left_mounted_is_unmounted_before_anything_is_deleted() {
     fx.runner.respond(&["mountpoint"], Output::ok(""));
     fx.run().unwrap();
     assert_eq!(
-        fx.calls_after("{git}")[..4],
+        fx.calls_after("{git}")[..3],
         fx.expand(
             "
             mountpoint -q {cand}
             umount -R {cand}
-            btrfs subvolume show {top}/@root-cand
             btrfs subvolume delete --recursive {top}/@root-cand
             "
         )
@@ -516,9 +511,7 @@ fn a_failed_copy_deletes_the_candidates_made_so_far() {
         fx.calls_after("cp -a -T {usr}/lib/aios/generation/etc"),
         fx.expand(
             "
-            btrfs subvolume show {top}/@usr-cand
             btrfs subvolume delete --recursive {top}/@usr-cand
-            btrfs subvolume show {top}/@etc-cand
             btrfs subvolume delete --recursive {top}/@etc-cand
             umount {top}
             "

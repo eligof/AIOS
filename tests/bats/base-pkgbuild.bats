@@ -72,3 +72,40 @@ setting() {
     [ "$(setting "$dot" Resolve MulticastDNS)" = no ]
     [ "$(stat -c %a "$BATS_TEST_TMPDIR/pkg/usr/bin/aios-portal")" = 755 ]
 }
+
+@test "the unit that deletes old roots is there and started at every boot" {
+    run_package
+
+    [ "$status" -eq 0 ]
+    lib=$BATS_TEST_TMPDIR/pkg/usr/lib
+    [ "$(stat -c %a "$lib/aios/aios-clean-roots.sh")" = 755 ]
+    grep -qx "ExecStart=/usr/lib/aios/aios-clean-roots.sh" \
+        "$lib/systemd/system/aios-clean-roots.service"
+    link=$lib/systemd/system/multi-user.target.wants/aios-clean-roots.service
+    [ "$(readlink "$link")" = ../aios-clean-roots.service ]
+    [ -f "$link" ]
+}
+
+# systemd-stub hands every ESP/loader/credentials/*.cred to the initrd, and PID 1 takes what
+# is encrypted with the machine's own key, which root can do at runtime: tmpfiles.extra or
+# systemd.extra-unit.* would run as root at every later boot, whatever the signed UKI holds.
+@test "the boot takes no credentials from the ESP, the firmware or the cmdline" {
+    run_package
+
+    [ "$status" -eq 0 ]
+    tr ' ' '\n' <"$BATS_TEST_TMPDIR/pkg/usr/lib/aios/cmdline-hardening" >"$BATS_TEST_TMPDIR/tokens"
+    [ "$(grep '^systemd.import_credentials' "$BATS_TEST_TMPDIR/tokens")" = systemd.import_credentials=no ]
+}
+
+# Root could add a partition of the "Linux /srv" or the swap type, and
+# systemd-gpt-auto-generator would mount or use it at every later boot, setuid programs and
+# all; or leave a hibernation image, which the initrd would resume in place of the new boot.
+@test "the boot uses no partition and no hibernation image it was not built for" {
+    run_package
+
+    [ "$status" -eq 0 ]
+    tr ' ' '\n' <"$BATS_TEST_TMPDIR/pkg/usr/lib/aios/cmdline-hardening" >"$BATS_TEST_TMPDIR/tokens"
+    [ "$(grep '^systemd.gpt_auto' "$BATS_TEST_TMPDIR/tokens")" = systemd.gpt_auto=no ]
+    grep -qx noresume "$BATS_TEST_TMPDIR/tokens"
+    grep -qx nohibernate "$BATS_TEST_TMPDIR/tokens"
+}

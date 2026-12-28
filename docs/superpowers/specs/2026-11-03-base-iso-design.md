@@ -100,25 +100,27 @@ package_set_sha256 = "…"            # sha256 of sorted `pacman -Qq` output
    - Opens verity: `veritysetup open @gens/NNNN/usr.erofs aios-usr @gens/NNNN/usr.verity <hash>` (cryptsetup attaches read-only loop devices). A wrong hash fails here; a block that doesn't match its hash reads as EIO later. Then mounts `/dev/mapper/aios-usr` (erofs, ro) at `/run/aios/usr`. Either failing stops the boot with "aios: generation N does not verify — pick another boot entry".
    - If the image has no `/usr/lib/aios/generation/etc` or `/usr/lib/aios/skeleton`, it fails with "aios: generation N has no /usr/<dir> — pick another boot entry". All of these checks come before anything is deleted.
    - Deletes `@root-live` and `@etc-live` if present, plus stale `@usr-cand`, `@etc-cand` and `@root-cand` left by a power loss mid-apply.
-     - A symlink there, even a dangling one, fails with "aios: <name> is a symlink, not a subvolume": btrfs resolves the path, so deleting through the link would delete its target.
-     - Each must be a subvolume (`btrfs subvolume show`). Otherwise it fails with "aios: <name> exists but is not a subvolume".
+     - A symlink there, even a dangling one, is left alone ("aios: <name> is a symlink, not a subvolume"): btrfs resolves the path, so deleting through the link would delete its target.
+     - Nothing asks `btrfs subvolume show`: it looks up the path of every subvolume on the disk and fails for all of them once a user has one in a home whose path is longer than about 4 KB. Whatever `delete` refuses, a plain directory too, is set aside as below. `aios apply` and `aios gc` go by the inode number (256) for the same reason.
      - Deletion is `btrfs subvolume delete --recursive`, which also removes nested subvolumes (systemd creates `/var/lib/machines` and `/var/lib/portables` as subvolumes). Subvolume names are never parsed.
+     - A delete that fails does not stop the boot. Any user can make it fail, for every generation, by leaving a read-only subvolume with another one inside it, or a path longer than `PATH_MAX`, in `/var/tmp`. The script renames the old root to the first free `@stale-N` and goes on. (It tries the delete first: on a full disk btrfs still deletes when it no longer renames.) If any `@stale-N` exists it creates `/run/aios/stale-roots`, which starts `aios-clean-roots.service` once the system is up: it makes every nested subvolume writable, deletes the old root, and what btrfs still refuses it removes file by file. Tried in a VM with read-only, received, too deep and oddly named subvolumes.
    - Creates `@etc-live` and `@root-live` as new subvolumes and fills them from the verified image with coreutils `cp -a -T` (installed in the initrd as `/usr/lib/aios/initrd/cp`, so busybox's applet, which drops xattrs, can't stand in): `/run/aios/usr/lib/aios/generation/etc` and `/run/aios/usr/lib/aios/skeleton`.
    - Makes `/var/tmp` a nested subvolume (best effort, S5 §3.4).
+   - **Nothing on the disk stops the boot once the image is verified.** Any user can fill the disk or leave something there, and that would stop every boot entry alike. If `@root-live` or `@etc-live` cannot be made and filled (no space, a leftover that can be neither deleted nor renamed, something else at the name), this boot runs from memory: the script mounts tmpfs at `/sysroot`, `/sysroot/etc` and `/sysroot/var/tmp` and fills them from the same verified image. systemd takes the mounts it finds there for `sysroot.mount` and `sysroot-etc.mount`. `/run/aios/root-in-memory` tells the health check, which then accepts an `/etc` that is the tmpfs `aios-etc`, and `/run/motd.d/50-aios-memory` tells whoever logs in on a console to delete files and restart. Only a failure in memory too stops the boot.
    - Unmounts `/run/aios/usr` (lazily if that fails), then the top level, always with `umount -l`: the loop devices keep files in `@gens` open. `/run` survives switch-root, so nothing may stay mounted there.
 
    If the unit fails, `sysroot.mount` and `initrd-root-fs.target` fail, and `emergency.target` starts. The initrd's root account is locked, so no emergency shell opens and the boot stops there. Recovery is choosing another boot entry or booting the ISO (with Secure Boot disabled once the own keys are enrolled, §11 item 15).
 7. `sysroot.mount` mounts `@root-live`. The systemd fstab-generator mounts `/dev/mapper/aios-usr` (erofs, ro) at `/sysusr/usr` and `/sysroot/usr` from `mount.usr=`.
 8. `sysroot-etc.mount` (initrd unit, `After=sysroot.mount`) mounts `@etc-live` at `/sysroot/etc`. The mount is Required: the hook links it into `initrd-fs.target.requires/`, so a failed mount fails `initrd-fs.target` and the boot stops (as in step 6) rather than continuing with the root skeleton's empty `/etc`.
 9. switch-root. Real systemd mounts the rest from `/etc/fstab`, which `aios apply` generates:
-   - `/persist`, `/home`, `/var/log` as subvolumes.
+   - `/persist`, `/home`, `/var/log` as subvolumes, `nosuid,nodev`: a setuid-root program or a device node left there once would give root back after every reboot. The binds below have both options too. A container's own root file system is a mount of its own, so setuid programs in containers still work.
    - `/efi` with `noauto,x-systemd.automount,umask=0077`.
-   - A bind mount `/persist<path> → <path>` for every declared persistent directory (`bind,x-systemd.requires-mounts-for=/persist`).
+   - A bind mount `/persist<path> → <path>` for every declared persistent directory (`bind,nosuid,nodev,x-systemd.requires-mounts-for=/persist`).
    - Read-only bind mounts for managed home paths (§4.4).
 10. Declared persistent **files** become symlinks via `tmpfiles.d` (`L+ <path> - - - - /persist<path>`). Bind-mounting files is fragile. `tmpfiles.d/zz-aios-pkgdirs.conf` recreates the directories and symlinks that packages own outside `/usr` and `/etc` (§4.3 step 5).
 11. `aios-health.service` (`Type=oneshot`, `RequiredBy=boot-complete.target`, `Before=boot-complete.target`) runs `/usr/lib/aios/aios-health.sh`, which checks:
     - `/usr` is erofs, read-only, from `/dev/mapper/aios-usr`, and that device is a dm-verity target whose root digest (`dmsetup table aios-usr`, field 12) is the cmdline's `aios.usrhash=` (parsed under the initrd's rules).
-    - `/etc` is mounted from `@etc-live`.
+    - `/etc` is mounted from `@etc-live`, or is the tmpfs the initrd made in a boot from memory (step 6).
     - Both are read with `findmnt -fno <column> -M`, which matches the exact mount point and takes its first mount, so a mount stacked on top can't break the match.
     - `/persist`, `/home` and `/var/log` are mounted.
     - The `/etc/aios/generation.toml` id equals `aios.gen`.
@@ -435,7 +437,11 @@ net.ipv4.tcp_syncookies = 1
 Unprivileged user namespaces stay enabled, because Flatpak, bubblewrap and rootless podman need them. This is a documented trade-off.
 
 ### 5.3 Kernel cmdline (`cmdline-hardening`)
-`init_on_alloc=1 init_on_free=1 slab_nomerge page_alloc.shuffle=1 randomize_kstack_offset=on vsyscall=none debugfs=off lsm=landlock,lockdown,yama,integrity,apparmor,bpf quiet`
+`init_on_alloc=1 init_on_free=1 slab_nomerge page_alloc.shuffle=1 randomize_kstack_offset=on vsyscall=none debugfs=off systemd.import_credentials=no systemd.gpt_auto=no noresume nohibernate lsm=landlock,lockdown,yama,integrity,apparmor,bpf quiet`
+
+`systemd.import_credentials=no`: systemd-stub hands every `loader/credentials/*.cred` on the ESP to the signed boot, and systemd always accepts one encrypted with the machine's own key. Root can make one at runtime, and `tmpfiles.extra` or `systemd.extra-unit.*` would then run as root at every later boot, although the UKI and the image are intact. AIOS uses no such credentials, so none is taken, from the firmware or the cmdline either. `extra_cmdline` cannot turn this back on (it is not on the allowed list).
+
+`systemd.gpt_auto=no`, `noresume`, `nohibernate`: systemd-gpt-auto-generator mounts any partition of the "Linux /srv" type on the root disk and uses any of the swap type, and the initrd resumes a hibernation image it finds. Root could leave either for the next boot, the first with setuid programs in it. AIOS mounts only what its fstab and its cmdline name, and has neither disk swap nor hibernation (§5.5).
 
 The renderer adds `lockdown=integrity` when `kernel.lockdown = "integrity"`, and nothing when it's `"none"`.
 

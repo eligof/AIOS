@@ -81,6 +81,13 @@ REMOVE_FAIL_HEALTH = (
     f"extra_cmdline = [\"console=ttyS0,115200\"]/' {MANIFEST}"
 )
 
+# Everything that outlives a reboot and a user can enter: the three subvolumes, and one of the
+# directories bound from /persist.
+SUID_PLACES = (f"/home/{USER}", "/persist", "/var/log", "/var/lib/flatpak")
+
+# The partition type "Linux /srv" (Discoverable Partitions Specification).
+GPT_SRV = "3b8f8425-20e0-4f3b-907f-1a25a76f98e8"
+
 # How aios-install says it failed: die's error line, or the exit trap's line for a command
 # that failed under set -e (installer/lib/common.sh, cleanup.sh). The whole line.
 INSTALL_FAILURE = r"aios-install: (?:error: |step \d+ \([^)\n]*\) failed)[^\n]*\n"
@@ -504,10 +511,70 @@ def test_03_runtime_state_is_ephemeral_and_declared_state_persists(machine: Mach
     )
     shell.check(f"{SET_IMMUTABLE} /home/{USER}/.local")
     assert shell.run(f"mkdir /home/{USER}/.local/aios-e2e").rc != 0, "immutable"
+    # What root for a while could leave to be root again after the reboot: setuid programs in
+    # everything that persists, and a credential on the ESP, which systemd-stub hands to the
+    # signed boot (spec §3 step 9, §5.3).
+    for place in SUID_PLACES:
+        shell.check(f"install -o root -m 4755 /usr/bin/id {place}/aios-e2e-suid")
+    shell.check(
+        "mkdir -p /efi/loader/credentials && echo 'f /run/aios-e2e-credential' |"
+        " systemd-creds encrypt --with-key=host --name=tmpfiles.extra -"
+        " /efi/loader/credentials/tmpfiles.extra.cred"
+    )
+    # And a partition of the "Linux /srv" type in the gap before the ESP, which systemd would
+    # find and mount by itself, with a setuid program in it.
+    disk = "/dev/" + shell.check("lsblk -nso NAME,TYPE -l /dev/mapper/aios | awk '$2 == \"disk\" { print $1; exit }'")
+    # The installer made two partitions, so this is the third.
+    shell.check(
+        f"echo 'start=34, size=2014, type={GPT_SRV}' | sfdisk -q --append --no-reread --force {disk}"
+        f" && partx -u {disk} && udevadm settle && mkfs.ext4 -q {disk}3"
+        f" && mkdir -p /run/e2e-srv && mount {disk}3 /run/e2e-srv"
+        " && install -o root -m 4755 /usr/bin/true /run/e2e-srv/planted && umount /run/e2e-srv"
+    )
+    # What any program of a user can leave: a subvolume in the home whose path is too long
+    # for `btrfs subvolume show`, which the initrd once asked about the old root.
+    machine.as_user(
+        f"cd /home/{USER} && n=$(printf %0255d 0) && for i in $(seq 17); do"
+        " mkdir $n && cd ./$n || exit 1; done && btrfs subvolume create deep"
+    )
+    assert shell.run("btrfs subvolume show /").rc != 0, "the long path should have broken `show`"
+    # And a read-only subvolume with another one in it,
+    # which the initrd's recursive delete of the old root cannot remove. It once stopped the
+    # boot of every generation (spec §3 step 6).
+    machine.as_user(
+        "cd /var/tmp && btrfs subvolume create locked && btrfs subvolume create locked/inner"
+        " && btrfs property set -ts locked ro true"
+    )
 
     shell = machine.reboot()
 
     assert machine.gen() == 1
+    # The old root was set aside, and deleted once the system was up.
+    assert "setting it aside as @stale-1" in shell.check("journalctl -b -o cat -u aios-root")
+    cleaned = shell.check(
+        "for i in $(seq 60); do state=$(systemctl show -P ActiveState aios-clean-roots);"
+        " case $state in active|activating|deactivating) sleep 1 ;; *) break ;; esac; done;"
+        " systemctl show -P Result -P ExecMainStatus -P ConditionResult aios-clean-roots"
+    )
+    log = shell.check("journalctl -b -o cat -u aios-clean-roots")
+    assert sorted(cleaned.split()) == ["0", "success", "yes"], f"{cleaned}\n{log}"
+    left = shell.check(
+        "mkdir -p /run/e2e-top && mount -o subvolid=5 /dev/mapper/aios /run/e2e-top"
+        " && ls /run/e2e-top; umount /run/e2e-top"
+    )
+    assert "@root-live" in left and "@home" in left, left
+    assert "@stale" not in left, f"{left}\n{log}"
+    uid = shell.check(f"id -u {USER}")
+    for place in SUID_PLACES:
+        planted = f"{place}/aios-e2e-suid"
+        assert shell.check(f"stat -c '%u %a' {planted}") == "0 4755"
+        assert machine.as_user(f"{planted} -u") == uid, planted
+        shell.check(f"rm {planted}")
+    shell.check("rm /efi/loader/credentials/tmpfiles.extra.cred")
+    assert GPT_SRV in shell.check(f"lsblk -nlo PARTTYPE {disk}"), "the planted partition is gone"
+    assert shell.run("findmnt /srv").rc == 1, "the boot mounted the planted partition"
+    assert shell.run("test -e /srv/planted").rc == 1
+    assert shell.run("test -e /run/aios-e2e-credential").rc == 1, "the boot took the credential"
     # S5 §3.4: /var/tmp is a subvolume of its own, nested in the fresh root.
     assert shell.check("stat -c %i /var/tmp") == "256"
     assert shell.check("stat -c %d /var/tmp") != shell.check("stat -c %d /")
@@ -594,6 +661,52 @@ def test_04c_a_user_with_a_home_path_left_unbound_cannot_log_in(machine: Machine
     shell.check("aios home bind")
     assert shell.check(f"grep -v '^#' {ACCESS} || true") == ""
     shell.check(f"systemctl start user@{uid}.service")
+
+
+def test_04d_a_full_disk_does_not_stop_the_boot(machine: Machine) -> None:
+    """A user fills the disk to the last block and restarts. The initrd cannot rebuild the
+    root there, so that boot runs from memory, whole and healthy; with the files gone the
+    next one is on the disk again (spec §3 step 6). After test_04 to test_04c, which read the
+    log of the boot that test_03 ended with."""
+    home = f"/home/{USER}"
+    machine.as_user(
+        f"cd {home} && n=0; for size in 4G 1G 256M 64M 16M 4M 1M 256K 64K 4K; do"
+        " while fallocate -l $size full.$n 2>/dev/null; do n=$((n+1)); done; rm -f full.$n; done"
+    )
+    before = machine.as_user(f"df -h {home}; head -c 100000 /dev/urandom >{home}/full.more || echo full")
+    assert "full" in before.splitlines()[-1], before
+
+    shell = machine.reboot()
+
+    log = shell.check("journalctl -b -o cat -u aios-root")
+    assert "this boot runs from memory" in log, log
+    for path in ("/", "/etc", "/var/tmp"):
+        assert shell.check(f"findmnt -no FSTYPE {path}") == "tmpfs", path
+    assert machine.gen() == 1
+    assert_verified_usr(shell)
+    # The unit runs only while the boot entry is still on trial; the check itself, here.
+    healthy = shell.check("/usr/lib/aios/aios-health.sh 2>&1")
+    assert "runs from memory" in healthy and "is healthy" in healthy, healthy
+    assert_sentinel_running(shell)
+    assert "Delete files, then restart" in shell.check("cat /run/motd.d/50-aios-memory")
+    # A service that only saves something (a random seed, the journal's catalog) may fail for
+    # want of room. What protects the computer, and the network, must run.
+    for unit in (
+        "aios-sentinel.service", "aios-home.service", "aios-guard.socket", "apparmor.service",
+        "usbguard.service", "NetworkManager.service", "systemd-resolved.service",
+    ):
+        state = shell.run(f"systemctl show -P ActiveState {unit}").output
+        assert state == "active", f"{unit} is {state}:\n" + shell.run(f"journalctl -b -u {unit} | tail -20").output
+    # nftables.service ends when the rules are loaded.
+    rules = shell.check("nft list ruleset")
+    assert re.search(r"hook input .*policy drop", rules), rules
+    machine.as_user(f"rm {home}/full.*")
+
+    shell = machine.reboot()
+
+    assert shell.check("findmnt -no FSTYPE /") == "btrfs"
+    assert "subvol=/@etc-live" in shell.check("findmnt -no OPTIONS /etc")
+    assert shell.run("test -e /run/aios/root-in-memory").rc == 1
 
 
 def test_05_sentinel_alerts_on_persistence_and_guards_the_plan(machine: Machine) -> None:

@@ -19,6 +19,7 @@ setup() {
     export AIOS_SENTINEL_CONF="$BATS_TEST_TMPDIR/sentinel.toml"
     export AIOS_SENTINEL_STATE="$BATS_TEST_TMPDIR/sentinel-state"
     export AIOS_SYSTEMCTL="$BATS_TEST_TMPDIR/systemctl"
+    export AIOS_MEMORY_MARK="$BATS_TEST_TMPDIR/root-in-memory"
 
     mkdir -p "$FAKE_MOUNTS/var" "$FAKE_DM"
     mnt /usr ro,relatime "$USR_DEV" erofs
@@ -356,4 +357,22 @@ sentinel() {
 
     [ "$status" -eq 1 ]
     [ "$output" = "aios-health: /home is not mounted" ]
+}
+
+@test "a root the initrd built in memory is healthy, one it did not is not" {
+    mnt /etc rw,relatime,mode=755 aios-etc tmpfs
+
+    run "$SCRIPT"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"/etc is not subvolume @etc-live"* ]]
+
+    : >"$AIOS_MEMORY_MARK"
+    run "$SCRIPT"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"runs from memory"* ]]
+
+    # The mark allows that one mount, no other.
+    mnt /etc rw,relatime /dev/sda1 ext4
+    run "$SCRIPT"
+    [ "$status" -ne 0 ]
 }

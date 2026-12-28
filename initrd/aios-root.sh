@@ -6,7 +6,11 @@
 # it as /usr). Then, after deleting stale live subvolumes and leftover apply candidates,
 # rebuilds @etc-live and @root-live from that verified image: the generation's /etc
 # (/usr/lib/aios/generation/etc) and the root skeleton (/usr/lib/aios/skeleton).
-# Needs sh, cat, mkdir, rmdir and chmod (busybox from the base hook), mount and umount,
+#
+# A generation that does not verify stops the boot. Nothing else on the disk does: any user can
+# fill it or leave something there, and that would stop every boot entry alike. If the root
+# cannot be rebuilt on the disk, this boot gets one in memory.
+# Needs sh, cat, mkdir, rmdir, mv and chmod (busybox from the base hook), mount and umount,
 # btrfs, veritysetup, and coreutils cp at /usr/lib/aios/initrd/cp (busybox's cp applet
 # would drop xattrs).
 #
@@ -16,6 +20,10 @@
 #   AIOS_TOP           btrfs top-level mount       (default /run/aios/top)
 #   AIOS_USR_MNT       where the image is mounted  (default /run/aios/usr)
 #   AIOS_CP            coreutils cp                (default /usr/lib/aios/initrd/cp)
+#   AIOS_STALE_MARK    old roots were set aside    (default /run/aios/stale-roots)
+#   AIOS_MEMORY_MARK   the root is in memory       (default /run/aios/root-in-memory)
+#   AIOS_SYSROOT       where the root is mounted   (default /sysroot)
+#   AIOS_MOTD_DIR      messages for console logins (default /run/motd.d)
 set -eu
 
 CMDLINE_FILE="${AIOS_CMDLINE_FILE:-/proc/cmdline}"
@@ -23,6 +31,10 @@ DEVICE="${AIOS_DEVICE:-/dev/mapper/aios}"
 TOP="${AIOS_TOP:-/run/aios/top}"
 USR_MNT="${AIOS_USR_MNT:-/run/aios/usr}"
 CP="${AIOS_CP:-/usr/lib/aios/initrd/cp}"
+STALE_MARK="${AIOS_STALE_MARK:-/run/aios/stale-roots}"
+MEMORY_MARK="${AIOS_MEMORY_MARK:-/run/aios/root-in-memory}"
+SYSROOT="${AIOS_SYSROOT:-/sysroot}"
+MOTD_DIR="${AIOS_MOTD_DIR:-/run/motd.d}"
 # The verity device: mount.usr= on the UKI cmdline names it.
 USR_DEVICE=/dev/mapper/aios-usr
 
@@ -80,12 +92,19 @@ cmdline_value() {
     printf '%s\n' "$found"
 }
 
-# delete_subvol NAME: delete the subvolume $TOP/NAME, if present, with every subvolume
-# nested inside it (systemd creates /var/lib/machines and /var/lib/portables as subvolumes
-# inside @root-live). btrfs walks the nesting itself; subvolume names are never parsed,
-# so a nested subvolume named "x @home" cannot make this delete @home. Anything at NAME
-# that is not a subvolume stops the boot rather than being guessed at. That includes a
-# symlink, even a dangling one: btrfs resolves the path, so it would delete the target.
+# delete_subvol NAME: get the subvolume $TOP/NAME out of the way, if present, with every
+# subvolume nested inside it (systemd creates /var/lib/machines and /var/lib/portables as
+# subvolumes inside @root-live). btrfs walks the nesting itself; subvolume names are never
+# parsed, so a nested subvolume named "x @home" cannot make this delete @home. A symlink at
+# NAME, even a dangling one, is an error and is left alone: btrfs resolves the path, so it would
+# delete the target.
+#
+# Any user can make the delete fail, by leaving a read-only subvolume with another one inside,
+# or a path longer than PATH_MAX, in /var/tmp. The old root is then renamed out of the way,
+# whatever it is, and aios-clean-roots.service deletes it later. The delete is tried first
+# because on a full disk btrfs still deletes when it no longer renames. Nothing asks `btrfs
+# subvolume show` first: it looks up the path of every subvolume on the disk, and fails for all
+# of them once a user has one in his home whose path is too long.
 # The body is a subshell so its variables stay local.
 delete_subvol() (
     target="$TOP/$1"
@@ -93,9 +112,16 @@ delete_subvol() (
         die "$1 is a symlink, not a subvolume"
     fi
     [ -e "$target" ] || exit 0
-    btrfs subvolume show "$target" >/dev/null || die "$1 exists but is not a subvolume"
     log "deleting $1"
-    btrfs subvolume delete --recursive "$target" >/dev/null
+    if btrfs subvolume delete --recursive "$target" >/dev/null; then
+        exit 0
+    fi
+    n=1
+    while [ -e "$TOP/@stale-$n" ] || [ -L "$TOP/@stale-$n" ]; do
+        n=$((n + 1))
+    done
+    log "cannot delete $1, setting it aside as @stale-$n"
+    mv "$target" "$TOP/@stale-$n"
 )
 
 # check_image NAME: $TOP/NAME is there, as itself. A symlink (even a dangling one) at @gens,
@@ -163,18 +189,10 @@ for dir in lib/aios/generation/etc lib/aios/skeleton; do
     [ -d "$USR_MNT/$dir" ] || die "generation $gen has no /usr/$dir — pick another boot entry"
 done
 
-for stale in @root-live @etc-live @usr-cand @etc-cand @root-cand; do
-    delete_subvol "$stale"
+# Leftovers of an interrupted apply: only the next apply needs their names.
+for stale in @usr-cand @etc-cand @root-cand; do
+    delete_subvol "$stale" || log "warning: $stale stays"
 done
-
-# Fresh subvolumes filled from the verified image; cp -a keeps owners, modes, times and
-# xattrs (file capabilities, SELinux labels).
-log "copy the generation's /etc -> @etc-live"
-btrfs subvolume create "$TOP/@etc-live" >/dev/null
-"$CP" -a -T "$USR_MNT/lib/aios/generation/etc" "$TOP/@etc-live"
-log "copy the root skeleton -> @root-live"
-btrfs subvolume create "$TOP/@root-live" >/dev/null
-"$CP" -a -T "$USR_MNT/lib/aios/skeleton" "$TOP/@root-live"
 
 # S5 §3.4: /var/tmp as a subvolume nested in the fresh root -- a filesystem
 # identity of its own for Sentinel's exe_on, disk backed (no RAM cap for
@@ -197,6 +215,60 @@ make_var_tmp() (
         mkdir -m 1777 "$vt" || log "warning: cannot recreate $vt"
     fi
 )
-# The guard keeps it best effort even if a line above ever fails unguarded.
-make_var_tmp || log "warning: /var/tmp setup failed; the boot goes on"
-log "generation $gen ready"
+
+# root_on_disk: @etc-live and @root-live as fresh subvolumes, filled from the verified image;
+# the initrd's mount units mount them. cp -a keeps owners, modes, times and xattrs (file
+# capabilities, SELinux labels). Called as a condition, where set -e does not work, so every
+# step says what its failure means.
+root_on_disk() {
+    delete_subvol @root-live || return 1
+    delete_subvol @etc-live || return 1
+    log "copy the generation's /etc -> @etc-live"
+    btrfs subvolume create "$TOP/@etc-live" >/dev/null || return 1
+    "$CP" -a -T "$USR_MNT/lib/aios/generation/etc" "$TOP/@etc-live" || return 1
+    log "copy the root skeleton -> @root-live"
+    btrfs subvolume create "$TOP/@root-live" >/dev/null || return 1
+    "$CP" -a -T "$USR_MNT/lib/aios/skeleton" "$TOP/@root-live" || return 1
+    make_var_tmp || log "warning: /var/tmp setup failed; the boot goes on"
+}
+
+# root_in_memory: the same two, on tmpfs. They are mounted right here, where sysroot.mount and
+# sysroot-etc.mount would mount the subvolumes: systemd takes a mount it finds at its place for
+# the unit's own. /var/tmp is a file system of its own, as on the disk. The mark is for
+# aios-health.sh, the message for whoever logs in on a console.
+root_in_memory() {
+    # What was begun only takes up room.
+    delete_subvol @root-live || true
+    delete_subvol @etc-live || true
+    mount -t tmpfs -o mode=0755 aios-root "$SYSROOT"
+    "$CP" -a -T "$USR_MNT/lib/aios/skeleton" "$SYSROOT"
+    mount -t tmpfs -o mode=0755 aios-etc "$SYSROOT/etc"
+    "$CP" -a -T "$USR_MNT/lib/aios/generation/etc" "$SYSROOT/etc"
+    mount -t tmpfs -o mode=1777 aios-var-tmp "$SYSROOT/var/tmp" ||
+        log "warning: /var/tmp stays on the root in memory"
+    : >"$MEMORY_MARK"
+    (
+        mkdir -p "$MOTD_DIR" &&
+            printf '%s\n' "AIOS could not write to the disk at boot. Most likely it is full." \
+                "This session runs from memory. Delete files, then restart." \
+                >"$MOTD_DIR/50-aios-memory"
+    ) || log "warning: no message for the console logins"
+}
+
+where=""
+if ! root_on_disk; then
+    log "cannot rebuild the root on the disk (is it full?): this boot runs from memory"
+    root_in_memory
+    where=", in memory"
+fi
+
+# Old roots set aside in this boot or an earlier one: /run outlives switch-root, and the mark
+# there starts aios-clean-roots.service. Without it they only take up room.
+for old in "$TOP"/@stale-*; do
+    if [ -e "$old" ]; then
+        # In a subshell: a failed redirection of `:` would end the script.
+        (: >"$STALE_MARK") || log "warning: cannot mark the old roots for deletion"
+        break
+    fi
+done
+log "generation $gen ready$where"

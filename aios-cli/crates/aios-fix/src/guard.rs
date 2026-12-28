@@ -90,7 +90,7 @@ impl Guard<'_> {
                 return Reply::Refused(why);
             }
         };
-        let mut write = |event: Event, what: &str, detail: &str| {
+        let entry = |event: Event, what: &str, detail: &str| {
             let entry = Entry {
                 at: rfc3339_utc((self.now)()),
                 uid: peer.uid,
@@ -100,6 +100,10 @@ impl Guard<'_> {
             };
             // The journal's copy. Debug escapes what could forge a line.
             eprintln!("{entry:?}");
+            entry
+        };
+        let mut write = |event: Event, what: &str, detail: &str| {
+            let entry = entry(event, what, detail);
             if event == Event::Refused && log.is_full() {
                 return Ok(());
             }
@@ -112,7 +116,7 @@ impl Guard<'_> {
         // Nobody was asked: the journal is enough, or whoever asks for what cannot be done again
         // and again would fill the log.
         let unasked = |why: String| {
-            eprintln!("uid {} asked for {:?}: {why:?}", peer.uid, repair.words());
+            entry(Event::Refused, &repair.words(), &why);
             why
         };
         let approved = match offer(self.runner, repair) {

@@ -605,7 +605,9 @@ def test_03b_a_full_disk_does_not_stop_the_boot(machine: Machine) -> None:
         assert shell.check(f"findmnt -no FSTYPE {path}") == "tmpfs", path
     assert machine.gen() == 1
     assert_verified_usr(shell)
-    assert shell.check("systemctl is-active aios-health.service") == "active"
+    # The unit runs only while the boot entry is still on trial; the check itself, here.
+    healthy = shell.check("/usr/lib/aios/aios-health.sh 2>&1")
+    assert "runs from memory" in healthy and "is healthy" in healthy, healthy
     assert_sentinel_running(shell)
     assert "Delete files, then restart" in shell.check("cat /run/motd.d/50-aios-memory")
     failed = shell.run("systemctl --failed --no-legend").output

@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 aios-exec = { path = "../aios-exec" }
 aios-gen = { path = "../aios-gen" }
+rustix.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]

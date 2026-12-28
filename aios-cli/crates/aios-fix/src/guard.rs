@@ -90,7 +90,7 @@ impl Guard<'_> {
                 return Reply::Refused(why);
             }
         };
-        let mut write = |event: Event, what: &str, detail: &str| {
+        let entry = |event: Event, what: &str, detail: &str| {
             let entry = Entry {
                 at: rfc3339_utc((self.now)()),
                 uid: peer.uid,
@@ -100,6 +100,10 @@ impl Guard<'_> {
             };
             // The journal's copy. Debug escapes what could forge a line.
             eprintln!("{entry:?}");
+            entry
+        };
+        let mut write = |event: Event, what: &str, detail: &str| {
+            let entry = entry(event, what, detail);
             if event == Event::Refused && log.is_full() {
                 return Ok(());
             }
@@ -109,17 +113,27 @@ impl Guard<'_> {
                 why
             })
         };
-        let approved = offer(self.runner, repair)
-            .map_err(|no| (repair.words(), no.why()))
-            .and_then(|offer| match self.approve(peer, &offer) {
+        // Nobody was asked: the journal is enough, or whoever asks for what cannot be done again
+        // and again would fill the log.
+        let unasked = |why: String| {
+            entry(Event::Refused, &repair.words(), &why);
+            why
+        };
+        let approved = match offer(self.runner, repair) {
+            Ok(offer) => match self.approve(peer, &offer) {
                 Ok(()) => Ok(offer),
-                Err(why) => Err((offer.what, why)),
-            });
+                Err(NotApproved::Refused(why)) => {
+                    // Refused either way, whether it could be written down or not.
+                    let _ = write(Event::Refused, &offer.what, &why);
+                    Err(why)
+                }
+                Err(NotApproved::NobodyAsked(why)) => Err(unasked(why)),
+            },
+            Err(no) => Err(unasked(no.why())),
+        };
         let approved = match approved {
             Ok(offer) => offer,
-            Err((what, why)) => {
-                // Refused either way, whether it could be written down or not.
-                let _ = write(Event::Refused, &what, &why);
+            Err(why) => {
                 // The pause is for whoever asked, not for the next one.
                 drop(log);
                 std::thread::sleep(self.pause);
@@ -148,29 +162,38 @@ impl Guard<'_> {
     }
 
     /// Have an administrator approve it, with the password.
-    fn approve(&self, peer: &Peer, offer: &Offer) -> Result<(), String> {
+    fn approve(&self, peer: &Peer, offer: &Offer) -> Result<(), NotApproved> {
         let process = format!("{},{},{}", peer.pid, peer.started, peer.uid);
         let cmd = Cmd::new("timeout")
             .args([ANSWER, "pkcheck", "--action-id", offer.repair.action()])
             .args(["--process", &process, "--allow-user-interaction"])
             .args(["--detail", "polkit.message", &offer.prompt()]);
-        let out = self.runner.run(&cmd).map_err(|e| e.to_string())?;
+        let out = self
+            .runner
+            .run(&cmd)
+            .map_err(|e| NotApproved::NobodyAsked(e.to_string()))?;
+        let refused = |why: &str| Err(NotApproved::Refused(why.to_string()));
         match (out.signal, out.status) {
             (None, 0) => Ok(()),
-            (None, 1) => Err("it was not approved".into()),
-            (None, 2) => Err(
-                "nobody could be asked for the password: run this on the desktop \
-                              or in a terminal"
+            (None, 1) => refused("it was not approved"),
+            (None, 2) => Err(NotApproved::NobodyAsked(
+                "nobody could be asked for the password: run this on the desktop or in a terminal"
                     .into(),
-            ),
-            (None, 3) => Err("the password prompt was closed".into()),
-            (None, 124) => Err("nobody answered the password prompt".into()),
+            )),
+            (None, 3) => refused("the password prompt was closed"),
+            (None, 124) => refused("nobody answered the password prompt"),
             _ => {
                 let why: String = out.stderr_text().trim().chars().take(300).collect();
-                Err(format!("the approval could not be asked for: {why}"))
+                refused(&format!("the approval could not be asked for: {why}"))
             }
         }
     }
+}
+
+/// Why there is no approval.
+enum NotApproved {
+    Refused(String),
+    NobodyAsked(String),
 }
 
 #[cfg(test)]
@@ -246,7 +269,9 @@ mod tests {
             fake.respond(&PKCHECK, Output::failed(status, "no"));
             assert!(matches!(ask(&fake, &log), Reply::Refused(_)), "{status}");
             assert!(!restarted(&fake));
-            assert_eq!(events(&log), [Event::Refused]);
+            // 2: nobody could be asked. Only the journal has that.
+            let written: &[Event] = if status == 2 { &[] } else { &[Event::Refused] };
+            assert_eq!(events(&log), written);
         }
         let log = d.path().join("killed");
         let mut fake = cups("failed");
@@ -263,11 +288,14 @@ mod tests {
     fn what_needs_no_repair_asks_for_no_password() {
         let d = TempDir::new().unwrap();
         let fake = cups("active");
+        let log = d.path().join("log");
         assert_eq!(
-            ask(&fake, &d.path().join("log")),
+            ask(&fake, &log),
             Reply::Refused("cups has not failed, it is active".into())
         );
         assert_eq!(fake.calls(), [SHOW]);
+        // Asked again and again it must not fill the log: only the journal has it.
+        assert_eq!(fs::read_to_string(&log).unwrap(), "");
     }
 
     #[test]

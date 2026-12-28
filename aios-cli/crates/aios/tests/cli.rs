@@ -1306,4 +1306,16 @@ fn fix_log_finds_a_changed_entry() {
     let out = m.aios(&["fix", "--log"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(text(&out.stderr).contains("line 1 (2026-12-27T10:00:00Z) was changed"));
+    // What was changed can also be the time, and hold what a terminal would act on.
+    let changed = fs::read_to_string(&path)
+        .unwrap()
+        .replace("2026-12-27T10:00:00Z", "\\u001b[2Jnone changed");
+    fs::write(&path, changed).unwrap();
+    let out = m.aios(&["fix", "--log"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!out.stderr.contains(&0x1b) && !out.stdout.contains(&0x1b));
+    // A full one says so.
+    fs::write(&path, "x\n".repeat(aios_fix::log::FULL as usize / 2)).unwrap();
+    let out = m.aios(&["fix", "--log"]);
+    assert!(text(&out.stdout).contains("The log is full"));
 }

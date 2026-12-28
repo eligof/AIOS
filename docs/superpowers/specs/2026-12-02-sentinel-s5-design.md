@@ -119,7 +119,7 @@ is unresolved and, as systemd-shutdown, signals, unmounts, mount moves, `pivot_r
 names `lib64`, `lib`, `bin`, `sbin`, `usr`, `etc`, `run`, mounts on or under `/usr` and
 the own mounts of `/usr`, `/etc`, `/run`, and `pivot_root(2)` in PID 1's namespace;
 attach-mode ptrace of PID 1 is refused. Kill switches (`/proc/sysrq-trigger`,
-`hard_offline_page`, `soft_offline_page`), recognised by name in every mount of procfs and
+`hard_offline_page`, `soft_offline_page`, `kernel.ftrace_enabled`), recognised by name in every mount of procfs and
 sysfs (each mount of procfs is a file system of its own, and sysfs has one for each network
 namespace, so an identity names only one copy), and the kill routes past task_kill
 (`F_SETOWN`/`F_SETSIG`, `RLIMIT_CPU`, a perf event with `sigtrap`,
@@ -171,7 +171,16 @@ can starve the daemon under its watchdog.
 verifier treats `file->f_path.dentry` as untrusted, so `bpf_inode_storage_get` cannot be
 called on the dentries a walk reaches (spike row c). The walk covers the target and seven
 ancestors. Entries up to two levels below a guarded directory are marked one by one, and
-guarded files are marked by their own identity: the daemon's executable, systemd-shutdown,
+the checks on names (unlink, rmdir, rename, link, create, mkdir, mknod, symlink) sit on the
+`inode_*` hooks, not on the `path_*` ones: overlayfs changes the files of its upper layer
+without a path hook, and root may mount an overlay whose upper layer is any directory.
+Renaming, exchanging or removing a directory above a guarded one is refused, and where such a
+directory is a mount point the one under the mount is marked as well: a private mount
+namespace can take the mount off its own copy, and a rename or a removal there would move or
+detach the mount in every namespace. Whether the store's path still leads to the store is
+looked at whenever the mount table changes and every five seconds; if not, a critical
+`store-moved` says so, once (never at the final shutdown).
+Guarded files are marked by their own identity: the daemon's executable, systemd-shutdown,
 the ELF interpreter and every file PID 1 maps. Attribute changes are refused too:
 `inode_setattr`, `inode_file_setattr` (`chattr`), `inode_setxattr`, `inode_removexattr`. A
 mount directly on a guarded inode is refused; a mount over an ancestor, or on anything
@@ -286,7 +295,8 @@ as binding amendments.
 - A mount over an ancestor of the alert store or the pin directory is reported, not
   refused, and outlives the daemon: a restart resolving the path then writes a fresh,
   empty chain on the mount (the pins are safe: a restart drives only the live kernel
-  side). Renaming or exchanging such an ancestor is refused: nothing would show it.
+  side). So is a lazy unmount of the store's own file system, which the shutdown makes too.
+  `store-moved` tells of either.
 - Soft reboot is unverified with the guard on.
 
 **PID 1 and boot integrity.** Code running inside PID 1 has what PID 1 may do:
@@ -400,8 +410,9 @@ f).
   not refused, and with the guard on it cannot open its pins (`BPF_OBJ_GET` comes first).
   Scenarios that restart run `--no-selfguard` or from tmpfs or btrfs. A listed loader
   there never gets its mark (a warning).
-- File marks on regular files do not match: old hardlinks, `open_by_handle_at`, and an
-  unlink or rename through the overlay of a backing-keyed mark are not refused.
+- File marks on regular files that are themselves on an overlay do not match: old hardlinks
+  and `open_by_handle_at` are not refused there. The other way round, an overlay over guarded
+  files that are not on one, is refused (§1.4, `inode_*` hooks).
 
 ## 2. Daemon lifecycle (S5a)
 

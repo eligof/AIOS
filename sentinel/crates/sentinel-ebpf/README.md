@@ -96,28 +96,29 @@ S5 §3 changed the layout:
 | 16 | `guard_nice` | `task_setnice` | 2 | the daemon's nice value: only the daemon |
 | 17 | `guard_ioprio` | `task_setioprio` | 2 | the daemon's I/O priority: only the daemon |
 | 18 | `guard_perf` | `perf_event_alloc` | 1 | per-task perf events aimed at the daemon (`CONFIG.daemon_tgid`): only the daemon |
-| 19 | `guard_unlink` | `path_unlink` | 2 | file guard; PID 1's loader names |
-| 20 | `guard_rmdir` | `path_rmdir` | 2 | the same |
-| 21 | `guard_rename` | `path_rename` | 5 | file guard on both names; loader names on both |
+| 19 | `guard_unlink` | `inode_unlink` | 2 | file guard; PID 1's loader names |
+| 20 | `guard_rmdir` | `inode_rmdir` | 2 | the same |
+| 21 | `guard_rename` | `inode_rename` | 4 | file guard on both names; loader names on both |
 | 22 | `guard_truncate` | `path_truncate` | 1 | file guard |
 | 23 | `guard_setattr` | `inode_setattr` | 3 | file guard (mode, owner, times, size; `ftruncate`, `O_RDONLY\|O_TRUNC`) |
 | 24 | `guard_fileattr` | `inode_file_setattr` | 2 | file guard (`chattr` flags) |
 | 25 | `guard_setxattr` | `inode_setxattr` | 6 | file guard |
 | 26 | `guard_removexattr` | `inode_removexattr` | 3 | file guard |
-| 27 | `guard_link` | `path_link` | 3 | file guard on source and destination; loader names |
-| 28 | `guard_mkdir` | `path_mkdir` | 3 | file guard; loader names; a child cgroup of the daemon's |
-| 29 | `guard_mknod` | `path_mknod` | 4 | file guard (also `open(O_CREAT)`); loader names |
-| 30 | `guard_symlink` | `path_symlink` | 3 | file guard; loader names |
-| 31 | `guard_bpf_map` | `bpf_map` | 2 | backstop: any new fd to a guarded map |
-| 32 | `guard_bpf_prog` | `bpf_prog` | 1 | backstop: any new fd to a guarded program; a program that writes its context (`kprobe_write_ctx`) |
-| 33 | `guard_umount` | `sb_umount` | 2 | unmounting a mount the pins hang on or an own mount of `/usr`, `/etc`, `/run`, or a peer's copy of one: only PID 1 as systemd-shutdown (not the daemon either); a subtree too large to walk |
-| 34 | `guard_move_mount` | `move_mount` | 2 | moving or covering such a mount; mounts over PID 1's files or `/usr`; the file guard's mount rule |
-| 35 | `guard_sb_mount` | `sb_mount` | 5 | `MS_MOVE` in PID 1's namespace, propagation changes of guarded mounts, mounts over the pins or PID 1's files; the file guard's mount rule |
-| 36 | `guard_prog_load` | `bpf_prog_load` | 4 | the instruction scan of every load but the daemon's; sched_ext struct_ops |
-| 37 | `guard_pivotroot` | `sb_pivotroot` | 2 | `pivot_root(2)` in PID 1's mount namespace |
-| 38 | `guard_cgroup_move` | `inode_permission` | 3 | the write check without an open: a move of the daemon (`CGROUP_MOVE`), `CLONE_INTO_CGROUP` into its cgroup. Before Linux 7.4 the hook has no `idmap`, so ret@2: `guard_cgroup_move_old` is loaded instead, when the verifier refuses the first (`loader::OLD_PROGRAMS`) |
-| 39 | `guard_cgroup_v1` | `sb_set_mnt_opts` | 4 | a cgroup v1 superblock, by `mount(2)` or `fsconfig(2)` |
-| 40 | `bpf` | `bpf` | 4 | Bpf event; hostile program types, `BPF_OBJ_GET`, `*_GET_FD_BY_ID` of guarded ids |
+| 27 | `guard_link` | `inode_link` | 3 | file guard on source and destination; loader names |
+| 28 | `guard_mkdir` | `inode_mkdir` | 3 | file guard; loader names; a child cgroup of the daemon's |
+| 29 | `guard_create` | `inode_create` | 3 | file guard (`open(O_CREAT)`); loader names |
+| 30 | `guard_mknod` | `inode_mknod` | 4 | file guard; loader names |
+| 31 | `guard_symlink` | `inode_symlink` | 3 | file guard; loader names |
+| 32 | `guard_bpf_map` | `bpf_map` | 2 | backstop: any new fd to a guarded map |
+| 33 | `guard_bpf_prog` | `bpf_prog` | 1 | backstop: any new fd to a guarded program; a program that writes its context (`kprobe_write_ctx`) |
+| 34 | `guard_umount` | `sb_umount` | 2 | unmounting a mount the pins hang on or an own mount of `/usr`, `/etc`, `/run`, or a peer's copy of one: only PID 1 as systemd-shutdown (not the daemon either); a subtree too large to walk |
+| 35 | `guard_move_mount` | `move_mount` | 2 | moving or covering such a mount; mounts over PID 1's files or `/usr`; the file guard's mount rule |
+| 36 | `guard_sb_mount` | `sb_mount` | 5 | `MS_MOVE` in PID 1's namespace, propagation changes of guarded mounts, mounts over the pins or PID 1's files; the file guard's mount rule |
+| 37 | `guard_prog_load` | `bpf_prog_load` | 4 | the instruction scan of every load but the daemon's; sched_ext struct_ops |
+| 38 | `guard_pivotroot` | `sb_pivotroot` | 2 | `pivot_root(2)` in PID 1's mount namespace |
+| 39 | `guard_cgroup_move` | `inode_permission` | 3 | the write check without an open: a move of the daemon (`CGROUP_MOVE`), `CLONE_INTO_CGROUP` into its cgroup. Before Linux 7.4 the hook has no `idmap`, so ret@2: `guard_cgroup_move_old` is loaded instead, when the verifier refuses the first (`loader::OLD_PROGRAMS`) |
+| 40 | `guard_cgroup_v1` | `sb_set_mnt_opts` | 4 | a cgroup v1 superblock, by `mount(2)` or `fsconfig(2)` |
+| 41 | `bpf` | `bpf` | 4 | Bpf event; hostile program types, `BPF_OBJ_GET`, `*_GET_FD_BY_ID` of guarded ids |
 
 ### Tracing programs
 
@@ -155,10 +156,10 @@ S5 §3 changed the layout:
 | 20 | `uid` | `u32` | real uid |
 | 24 | `euid` | `u32` | effective uid |
 | 28 | `_pad1` | `u32` | 0 |
-| 32 | `cgroup_id` | `u64` | cgroup v2 id |
-| 40 | `ts_ns` | `u64` | `bpf_ktime_get_ns` (`CLOCK_MONOTONIC`) |
-| 48 | `facts` | `[u32; 7]` | fact groups: `G_FLAGS` 0, `G_UID` 1, `G_MOUNT` 2, `G_DEST` 3, `G_PORT` 4, `G_DEVICE` 5, `G_PTRACE` 6; in a judged event the facts that decided, in a lockdown or quarantine refusal the uid facts only. `G_UID` is built from the real uid, except on Module events, which judge the effective uid (S5 §3 review, F6: a setuid-root helper's request is root's) |
-| 76 | `_pad2` | `u32` | 0 |
+| 33 | `cgroup_id` | `u64` | cgroup v2 id |
+| 41 | `ts_ns` | `u64` | `bpf_ktime_get_ns` (`CLOCK_MONOTONIC`) |
+| 49 | `facts` | `[u32; 7]` | fact groups: `G_FLAGS` 0, `G_UID` 1, `G_MOUNT` 2, `G_DEST` 3, `G_PORT` 4, `G_DEVICE` 5, `G_PTRACE` 6; in a judged event the facts that decided, in a lockdown or quarantine refusal the uid facts only. `G_UID` is built from the real uid, except on Module events, which judge the effective uid (S5 §3 review, F6: a setuid-root helper's request is root's) |
+| 77 | `_pad2` | `u32` | 0 |
 
 The header describes the current task, except a `guard_sigio` refusal, which describes its target (the daemon): `file_send_sigiotask` may run in interrupt context, where the current task is a bystander.
 
@@ -185,15 +186,15 @@ Payloads by kind:
 | Offset | Field | Type | Meaning |
 |---|---|---|---|
 | 0 | `hdr` | `EventHeader` | `kind = 13`; `matched_rule` -1, `kverdict` 0; the uid facts (real uid), the image's facts (`facts_kern::exec_file_facts`, shared with the check: memfd or deleted, `F_OUTSIDE_USR`, `F_USERNS_FS`, the `FILESYSTEMS` slots, nested subvolumes included) and `F_STDIO_SOCKET` |
-| 80 | `exe` | `[u8; 256]` | `bprm->filename`: the path `execve` was given |
-| 336 | `argv` | `[u8; 256]` | the argument block from `mm->arg_start`, NUL-separated, read no further than `arg_end` |
-| 592 | `env` | `[u8; 4096]` | every `LD_*` entry of the environment, in order, each with its NUL (`ENV_WINDOW`; code scanning alert #85) |
-| 4688 | `exe_id` | `FileId` | `bprm->file` (the interpreter, for a script); `FileId::NONE` if unreadable |
+| 81 | `exe` | `[u8; 256]` | `bprm->filename`: the path `execve` was given |
+| 337 | `argv` | `[u8; 256]` | the argument block from `mm->arg_start`, NUL-separated, read no further than `arg_end` |
+| 593 | `env` | `[u8; 4096]` | every `LD_*` entry of the environment, in order, each with its NUL (`ENV_WINDOW`; code scanning alert #85) |
+| 4689 | `exe_id` | `FileId` | `bprm->file` (the interpreter, for a script); `FileId::NONE` if unreadable |
 | 4712 | `exe_len`, `argv_len` | `u16` × 2 | bytes of `exe` and `argv` |
-| 4716 | `env_len` | `u32` | bytes of `env` written |
-| 4720 | `env_total` | `u64` | `env_end - env_start` |
-| 4728 | `stdio_inet` | `u32` | bit i: fd i (0–2) is an `AF_INET`/`AF_INET6` socket (`shim_stdio_inet`: `S_IFSOCK`, then `sock->sk->skc_family`; `AF_UNIX` is not) |
-| 4732 | `env_incomplete` | `u32` | 1: `env` may lack an `LD_*` entry (below); `env_truncated`, and `env_ld`, in user space |
+| 4717 | `env_len` | `u32` | bytes of `env` written |
+| 4721 | `env_total` | `u64` | `env_end - env_start` |
+| 4729 | `stdio_inet` | `u32` | bit i: fd i (0–2) is an `AF_INET`/`AF_INET6` socket (`shim_stdio_inet`: `S_IFSOCK`, then `sock->sk->skc_family`; `AF_UNIX` is not) |
+| 4733 | `env_incomplete` | `u32` | 1: `env` may lack an `LD_*` entry (below); `env_truncated`, and `env_ld`, in user space |
 
 - The argv read is clamped (`read_user_window`): at most the field's size and never past `arg_end`. A fixed read would run past the stack top, fail with `-EFAULT` and zero the buffer (the Critic's `env -i LD_PRELOAD=x`). A range that cannot be read gives 0 bytes.
 - The environment is walked whole (`env_ld_entries`, code scanning alert #85: the first 4 KiB alone let padding hide an `LD_PRELOAD` past them). A `bpf_loop` of at most `MAX_ENV_STEPS` (128 Ki) steps reads each entry up to 127 bytes at a time with `bpf_probe_read_user_str`, on the callback's stack, and records where the entries starting with `LD_` start, at most `MAX_LD_ENTRIES` (8). Each is then copied into `env` at an offset below 2 KiB, at most 2 KiB long, so the verifier sees the write inside the window. `env_incomplete` is set when the walk did not reach `env_end` (unreadable, or out of steps), there was a ninth `LD_*` entry, or one did not fit; user space fails closed on it.
@@ -242,7 +243,7 @@ A self-guard event carries `hdr.guard`; the daemon raises a critical `self-guard
 | 16 | `usr_mnt_id` | `u32` | the mount `/usr` is reached through: what the lockdown and the module source check compare when `usr_fs` is unset (`FsId::NONE`), as before S5 §3 |
 | 20 | `mnt_ns_inum` | `u32` | nsfs inode of PID 1's mount namespace (the daemon runs only there): `MS_MOVE`, `pivot_root` and the mount rules judge by it. 0 = unset |
 | 24 | `usr_fs` | `FsId` | `/usr`'s filesystem (S5 §3.1): the lockdown allows exec only from it (a namespace copy and a bind of it included), and a module file on it raises no `F_OUTSIDE_USR`. `FsId::NONE` when the daemon does not trust it (below): `usr_mnt_id` decides, and a critical `usr-identity` says why |
-| 40 | `root_mnt_id` | `u64` | `mnt_id_unique` of the mount PID 1's root directory is the root of (`mounts::root_mount_id(1)`): an exec commit whose process's root is anything else gets `F_FOREIGN_ROOT` (code scanning alert #99). 0 = unset, or PID 1's root is no mount's root: every commit gets it |
+| 41 | `root_mnt_id` | `u64` | `mnt_id_unique` of the mount PID 1's root directory is the root of (`mounts::root_mount_id(1)`): an exec commit whose process's root is anything else gets `F_FOREIGN_ROOT` (code scanning alert #99). 0 = unset, or PID 1's root is no mount's root: every commit gets it |
 
 `usr_fs` and `usr_mnt_id` come from `loader::read_usr_check` (`--usr-dir`, debug builds only, names a stand-in for the VM scenarios; default `/usr`). `/usr`'s filesystem is trusted when `/usr` is the root of a filesystem identity (`fileid::fs_root`) and the directory holding PID 1's executable (`dirname(readlink /proc/1/exe)`; a directory's `statx` identity is the kernel's even on overlayfs) is on it. A PID 1 outside `/usr` vouches for nothing (only the VM's virtme-ng-init): the filesystem check stands and the start logs one line. A `/usr` that is no filesystem root, or a mismatch, keeps the mount-id check. The pin watch re-reads both on every mount-table change and rewrites the two fields, read-modify-write (`Kernel::refresh_usr`).
 

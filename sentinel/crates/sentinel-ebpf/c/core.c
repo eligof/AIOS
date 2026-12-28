@@ -1061,8 +1061,10 @@ int shim_proc_task_knob(const void *file, unsigned int *tgid)
  * filesystem and its name, never by its identity: each mount of procfs is a
  * superblock of its own and sysfs has one for each network namespace, so a
  * FileId names one copy out of as many as root cares to mount. The names occur
- * nowhere else in the two. 1 for a switch, 0 for any other file and for what
- * cannot be read. */
+ * nowhere else in the two. ftrace_enabled is one as well: Sentinel's programs
+ * hang on ftrace, and only the kernel's own refusal to switch it off while
+ * they do (7.3) stands before that. 1 for a switch, 0 for any other file and
+ * for what cannot be read. */
 int shim_kill_switch(const void *file)
 {
 	const struct file *f = file;
@@ -1087,8 +1089,10 @@ int shim_kill_switch(const void *file)
 	if (bpf_probe_read_kernel_str(n, sizeof(n), name) < 0)
 		return 0;
 	if (magic == SENTINEL_PROC_SUPER_MAGIC)
-		return n[0] == NAME8('s', 'y', 's', 'r', 'q', '-', 't', 'r') &&
-		       n[1] == NAME8('i', 'g', 'g', 'e', 'r', 0, 0, 0);
+		return (n[0] == NAME8('s', 'y', 's', 'r', 'q', '-', 't', 'r') &&
+			n[1] == NAME8('i', 'g', 'g', 'e', 'r', 0, 0, 0)) ||
+		       (n[0] == NAME8('f', 't', 'r', 'a', 'c', 'e', '_', 'e') &&
+			n[1] == NAME8('n', 'a', 'b', 'l', 'e', 'd', 0, 0));
 	return (n[0] == NAME8('h', 'a', 'r', 'd', '_', 'o', 'f', 'f') ||
 		n[0] == NAME8('s', 'o', 'f', 't', '_', 'o', 'f', 'f')) &&
 	       n[1] == NAME8('l', 'i', 'n', 'e', '_', 'p', 'a', 'g') &&

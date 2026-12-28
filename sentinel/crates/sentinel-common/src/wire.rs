@@ -858,8 +858,8 @@ pub enum GuardReason {
     /// loader would run inside PID 1 on its next re-exec.
     Loader = 12,
     /// A write-open of a kernel interface that kills processes outside
-    /// task_kill: `/proc/sysrq-trigger`, `hard_offline_page`,
-    /// `soft_offline_page`.
+    /// task_kill, or switches Sentinel's programs off: `/proc/sysrq-trigger`,
+    /// `hard_offline_page`, `soft_offline_page`, `kernel.ftrace_enabled`.
     KillSwitch = 13,
     /// `pivot_root(2)` in PID 1's mount namespace by anyone but the daemon
     /// and PID 1 as systemd-shutdown: it re-roots PID 1 and the daemon onto

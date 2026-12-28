@@ -674,6 +674,16 @@ def test_06b_a_question_goes_to_a_model_that_is_locked_in(machine: Machine) -> N
     assert shell.check("stat -c '%a %U %G' /run/aios-model.sock") == "660 root wheel"
     assert shell.run("systemctl is-active aios-model-server").output == "inactive"
 
+    # A file that is not the one --get-model downloads is not started, so neither is the toy.
+    swapped = shell.run(question, 180)
+    assert swapped.rc == 1, swapped.output
+    assert "is not the expected file" in shell.check("journalctl -b -o cat -u aios-model-server")
+    shell.check(
+        "mkdir -p /run/systemd/system/aios-model-server.service.d"
+        " && printf '[Service]\\nExecStartPre=\\n' >/run/systemd/system/aios-model-server.service.d/toy.conf"
+        " && systemctl daemon-reload && systemctl reset-failed 'aios-model*'; systemctl restart aios-model.socket"
+    )
+
     asked = shell.run(question, 180)
     status = shell.run("systemctl status --no-pager aios-model aios-model-server").output
     # A toy may also pick nothing.
@@ -693,6 +703,9 @@ def test_06b_a_question_goes_to_a_model_that_is_locked_in(machine: Machine) -> N
     assert len(links) == 1 and links[0].startswith("lo "), links
     seen = shell.check(f"nsenter -t {pid} -m find /persist /home /root -type f 2>/dev/null; true")
     assert seen.split() == [model], seen
+    # No way out through another service either: of /run it sees its own socket.
+    seen = shell.check(f"nsenter -t {pid} -m find /run -mindepth 1 -maxdepth 2")
+    assert sorted(seen.split()) == ["/run/aios-model-server", "/run/aios-model-server/model.sock"], seen
     shell.check("journalctl --sync")
     assert shell.run("journalctl -b -u 'aios-model*' | grep -c zqxmarker").output == "0"
 

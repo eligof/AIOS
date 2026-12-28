@@ -109,17 +109,26 @@ impl Guard<'_> {
                 why
             })
         };
-        let approved = offer(self.runner, repair)
-            .map_err(|no| (repair.words(), no.why()))
-            .and_then(|offer| match self.approve(peer, &offer) {
+        let approved = match offer(self.runner, repair) {
+            Ok(offer) => match self.approve(peer, &offer) {
                 Ok(()) => Ok(offer),
-                Err(why) => Err((offer.what, why)),
-            });
+                Err(why) => {
+                    // Refused either way, whether it could be written down or not.
+                    let _ = write(Event::Refused, &offer.what, &why);
+                    Err(why)
+                }
+            },
+            // Nobody was asked: the journal is enough, or whoever asks for what cannot be done
+            // again and again would fill the log.
+            Err(no) => {
+                let (what, why) = (repair.words(), no.why());
+                eprintln!("uid {} asked for {what:?}: {why:?}", peer.uid);
+                Err(why)
+            }
+        };
         let approved = match approved {
             Ok(offer) => offer,
-            Err((what, why)) => {
-                // Refused either way, whether it could be written down or not.
-                let _ = write(Event::Refused, &what, &why);
+            Err(why) => {
                 // The pause is for whoever asked, not for the next one.
                 drop(log);
                 std::thread::sleep(self.pause);
@@ -263,11 +272,14 @@ mod tests {
     fn what_needs_no_repair_asks_for_no_password() {
         let d = TempDir::new().unwrap();
         let fake = cups("active");
+        let log = d.path().join("log");
         assert_eq!(
-            ask(&fake, &d.path().join("log")),
+            ask(&fake, &log),
             Reply::Refused("cups has not failed, it is active".into())
         );
         assert_eq!(fake.calls(), [SHOW]);
+        // Asked again and again it must not fill the log: only the journal has it.
+        assert_eq!(fs::read_to_string(&log).unwrap(), "");
     }
 
     #[test]

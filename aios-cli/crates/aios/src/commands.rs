@@ -16,9 +16,13 @@ pub fn run(command: Command) -> Result<(), Failure> {
     if let Command::Ask {
         question,
         get_model: false,
+        check_model,
     } = &command
     {
-        return ask(&cx, question);
+        return match check_model {
+            Some(file) => Ok(aios_ask::check_model(file, &aios_ask::MODEL)?),
+            None => ask(&cx, question),
+        };
     }
     if let Command::Fix { repair, log: false } = &command {
         return fix(&cx, repair);
@@ -278,10 +282,21 @@ fn fix_log(cx: &Context) -> Result<(), Failure> {
         };
         println!("{}", aios_exec::escape_unprintable(&(line + &detail)));
     }
+    if text.len() as u64 >= aios_fix::log::FULL {
+        println!(
+            "The log is full: what was refused since is only in the journal (`journalctl _UID=0 \
+             -t aios-guard`)."
+        );
+    }
     if problems.is_empty() {
         println!("{} entries, none changed", entries.len());
         Ok(())
     } else {
+        // A line that was changed can hold anything.
+        let problems: Vec<String> = problems
+            .iter()
+            .map(|p| aios_exec::escape_unprintable(p))
+            .collect();
         Err(Failure::op(format!(
             "aios: the log was changed or damaged; the journal has a copy (`journalctl \
              _UID=0 -t aios-guard`):\n  {}",

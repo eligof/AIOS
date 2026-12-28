@@ -8,6 +8,9 @@ After=aios-model-server.service aios-model.socket
 
 [Service]
 ExecStart=/usr/lib/systemd/systemd-socket-proxyd --exit-idle-time=5min /run/aios-model-server/model.sock
+# A connection that never ends keeps it from being idle, and 4.4 GB in use. The next question
+# starts it again.
+RuntimeMaxSec=30min
 # The same user as the server, whose directory nobody else may enter.
 User=aios-model
 DynamicUser=yes

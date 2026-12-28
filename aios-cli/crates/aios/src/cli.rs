@@ -84,6 +84,9 @@ pub enum Command {
         /// Download the local model, 2.7 GB (root)
         #[arg(long, conflicts_with = "question")]
         get_model: bool,
+        /// For aios-model-server.service: is this file the model `--get-model` downloads?
+        #[arg(long, hide = true, value_name = "FILE", conflicts_with_all = ["question", "get_model"])]
+        check_model: Option<PathBuf>,
     },
     /// Repair something, with an administrator's password for each repair. Without a repair:
     /// what is possible now

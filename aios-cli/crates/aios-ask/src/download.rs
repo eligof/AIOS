@@ -70,6 +70,19 @@ pub fn get_model(runner: &dyn CommandRunner, dir: &Path, model: &Model) -> Resul
     Ok(true)
 }
 
+/// Is the file at `path` still `model`? Asked before each start of the server: `/persist` is
+/// not covered by the verified image, so whoever was root once could have left another file.
+pub fn check_model(path: &Path, model: &Model) -> Result<(), ExecError> {
+    match sha256_file(path)? {
+        got if got == model.sha256 => Ok(()),
+        got => Err(ExecError::new(format!(
+            "{} is not the expected file (SHA-256 {got}): delete it and run \
+             `run0 aios ask --get-model`",
+            path.display()
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -88,6 +101,21 @@ mod tests {
         let mut fake = FakeRunner::new();
         fake.respond(&["curl"], Output::ok(text));
         fake
+    }
+
+    #[test]
+    fn a_file_that_was_swapped_is_not_the_model() {
+        let d = TempDir::new().unwrap();
+        let path = d.path().join(FILE);
+        fs::write(&path, "model").unwrap();
+        assert_eq!(check_model(&path, &small()), Ok(()));
+        fs::write(&path, "modem").unwrap();
+        let why = check_model(&path, &small()).unwrap_err().to_string();
+        assert!(
+            why.contains("is not the expected file") && why.contains("--get-model"),
+            "{why}"
+        );
+        assert!(check_model(&d.path().join("none"), &small()).is_err());
     }
 
     #[test]

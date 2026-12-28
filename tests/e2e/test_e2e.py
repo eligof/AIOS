@@ -563,6 +563,40 @@ def test_03_runtime_state_is_ephemeral_and_declared_state_persists(machine: Mach
     assert "block id dead:beef" in shell.check("usbguard list-rules")
 
 
+def test_03b_a_full_disk_does_not_stop_the_boot(machine: Machine) -> None:
+    """A user fills the disk to the last block and restarts. The initrd cannot rebuild the
+    root there, so that boot runs from memory, whole and healthy; with the files gone the
+    next one is on the disk again (spec §3 step 6)."""
+    home = f"/home/{USER}"
+    machine.as_user(
+        f"cd {home} && n=0; for size in 4G 1G 256M 64M 16M 4M 1M 256K 64K 4K; do"
+        " while fallocate -l $size full.$n 2>/dev/null; do n=$((n+1)); done; rm -f full.$n; done"
+    )
+    before = machine.as_user(f"df -h {home}; head -c 100000 /dev/urandom >{home}/full.more || echo full")
+    assert "full" in before.splitlines()[-1], before
+
+    shell = machine.reboot()
+
+    log = shell.check("journalctl -b -o cat -u aios-root")
+    assert "this boot runs from memory" in log, log
+    for path in ("/", "/etc", "/var/tmp"):
+        assert shell.check(f"findmnt -no FSTYPE {path}") == "tmpfs", path
+    assert machine.gen() == 1
+    assert_verified_usr(shell)
+    assert shell.check("systemctl is-active aios-health.service") == "active"
+    assert_sentinel_running(shell)
+    assert "Delete files, then restart" in shell.check("cat /run/motd.d/50-aios-memory")
+    failed = shell.run("systemctl --failed --no-legend").output
+    assert failed == "", failed
+    machine.as_user(f"rm {home}/full.*")
+
+    shell = machine.reboot()
+
+    assert shell.check("findmnt -no FSTYPE /") == "btrfs"
+    assert "subvol=/@etc-live" in shell.check("findmnt -no OPTIONS /etc")
+    assert shell.run("test -e /run/aios/root-in-memory").rc == 1
+
+
 def test_04_a_planted_symlink_does_not_redirect_the_home_bind(machine: Machine) -> None:
     """(g) code scanning alert #56: `aios home bind` followed no symlink. It renamed the
     planted one aside, kept as evidence and reported in the journal, made the file again and

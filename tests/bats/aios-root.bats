@@ -25,6 +25,10 @@ setup() {
     export CALLS="$BATS_TEST_TMPDIR/calls"
     export FAILS="$BATS_TEST_TMPDIR/fails"
     export AIOS_STALE_MARK="$BATS_TEST_TMPDIR/run/stale-roots"
+    export AIOS_MEMORY_MARK="$BATS_TEST_TMPDIR/run/root-in-memory"
+    export AIOS_SYSROOT="$BATS_TEST_TMPDIR/sysroot"
+    export AIOS_MOTD_DIR="$BATS_TEST_TMPDIR/run/motd.d"
+    mkdir "$AIOS_SYSROOT"
     mkdir "$BATS_TEST_TMPDIR/run"
     : >"$CALLS"
 
@@ -89,6 +93,22 @@ mount_usr() {
     printf 'mount -t erofs -o ro /dev/mapper/aios-usr %s' "$AIOS_USR_MNT"
 }
 
+# from_memory: the root and /etc were built in memory, from the verified image, and mounted
+# where the initrd's mount units would have put the ones on the disk.
+from_memory() {
+    called "mount -t tmpfs -o mode=0755 aios-root $AIOS_SYSROOT"
+    called "cp -a -T $SKELETON $AIOS_SYSROOT"
+    called "mount -t tmpfs -o mode=0755 aios-etc $AIOS_SYSROOT/etc"
+    called "cp -a -T $GEN_ETC $AIOS_SYSROOT/etc"
+    called "mount -t tmpfs -o mode=1777 aios-var-tmp $AIOS_SYSROOT/var/tmp"
+    [ -d "$AIOS_SYSROOT/persist" ]
+    [ -f "$AIOS_SYSROOT/etc/aios/generation.toml" ]
+    [ -e "$AIOS_MEMORY_MARK" ]
+    grep -q "Delete files, then restart" "$AIOS_MOTD_DIR/50-aios-memory"
+    [ "$(tail -n 1 "$CALLS")" = "umount -l $AIOS_TOP" ]
+    [[ "$output" == *"aios: generation 0007 ready, in memory"* ]]
+}
+
 # stops_before_work: nothing was deleted, created or copied, and the top level was
 # unmounted last.
 stops_before_work() {
@@ -132,6 +152,8 @@ umount -l $AIOS_TOP" ]
     [ "$(cat "$AIOS_TOP/@gens/0007/usr.erofs")" = "erofs 0007" ]
     [ -f "$AIOS_TOP/@gens/.subvol" ]
     [[ "$output" == *"aios: generation 0007 ready"* ]]
+    [ "$(grep -c tmpfs "$CALLS")" -eq 0 ]
+    [ ! -e "$AIOS_MEMORY_MARK" ]
 }
 
 @test "first boot without live subvolumes deletes nothing" {
@@ -262,46 +284,96 @@ umount -l $AIOS_TOP" ]
     [[ "$output" == *"aios: generation 0007 ready"* ]]
 }
 
-@test "a plain directory at @root-live fails without deleting anything" {
+# Past the check of the generation nothing on the disk stops the boot: whatever is wrong there,
+# any user might have caused it, and every boot entry would stop at it.
+@test "a plain directory at @root-live is left alone, and the boot goes on from memory" {
     mkdir -p "$AIOS_TOP/@root-live/var"
     touch "$AIOS_TOP/@root-live/var/data"
-    subvol @etc-live
-    subvol @usr-cand
 
     run "$SCRIPT"
 
-    [ "$status" -eq 1 ]
+    [ "$status" -eq 0 ]
     [[ "$output" == *"aios: @root-live exists but is not a subvolume"* ]]
-    stops_before_work
+    from_memory
     [ -f "$AIOS_TOP/@root-live/var/data" ]
-    [ -f "$AIOS_TOP/@etc-live/.subvol" ]
-    [ -f "$AIOS_TOP/@usr-cand/.subvol" ]
 }
 
-@test "a symlink at a live name fails without following it" {
+@test "a symlink at a live name is not followed, and the boot goes on from memory" {
     subvol @home
     touch "$AIOS_TOP/@home/user-file"
     ln -s @home "$AIOS_TOP/@root-live"
 
     run "$SCRIPT"
 
-    [ "$status" -eq 1 ]
+    [ "$status" -eq 0 ]
     [[ "$output" == *"aios: @root-live is a symlink, not a subvolume"* ]]
-    stops_before_work
+    from_memory
     [ -f "$AIOS_TOP/@home/.subvol" ]
     [ -f "$AIOS_TOP/@home/user-file" ]
+    [ ! -e "$AIOS_TOP/@home/etc" ]
     [ -L "$AIOS_TOP/@root-live" ]
 }
 
-@test "a dangling symlink at a candidate name fails too" {
+@test "a dangling symlink at a candidate name is left alone and changes nothing else" {
     ln -s /nonexistent "$AIOS_TOP/@etc-cand"
 
     run "$SCRIPT"
 
-    [ "$status" -eq 1 ]
+    [ "$status" -eq 0 ]
     [[ "$output" == *"aios: @etc-cand is a symlink, not a subvolume"* ]]
-    stops_before_work
     [ -L "$AIOS_TOP/@etc-cand" ]
+    [ -f "$AIOS_TOP/@root-live/.subvol" ]
+    [ ! -e "$AIOS_MEMORY_MARK" ]
+}
+
+@test "an old root that can be neither deleted nor renamed leaves the boot to memory" {
+    subvol @root-live
+    fail_call "btrfs subvolume delete --recursive $AIOS_TOP/@root-live"
+    cat >"$BIN/mv" <<'MV'
+#!/bin/sh
+echo "mv: No space left on device" >&2
+exit 1
+MV
+    chmod +x "$BIN/mv"
+
+    run "$SCRIPT"
+
+    [ "$status" -eq 0 ]
+    from_memory
+}
+
+# A full disk: any user can fill it, and so can a download.
+@test "a root that does not fit on the disk is built in memory" {
+    for step in "btrfs subvolume create $AIOS_TOP/@etc-live" \
+        "cp -a -T $GEN_ETC $AIOS_TOP/@etc-live" \
+        "btrfs subvolume create $AIOS_TOP/@root-live" \
+        "cp -a -T $SKELETON $AIOS_TOP/@root-live"; do
+        rm -rf "$AIOS_SYSROOT" "$AIOS_MEMORY_MARK" "$AIOS_TOP/@root-live" "$AIOS_TOP/@etc-live"
+        mkdir "$AIOS_SYSROOT"
+        : >"$CALLS"
+        printf '%s\n' "$step" >"$FAILS"
+
+        run "$SCRIPT"
+
+        [ "$status" -eq 0 ]
+        called "$step"
+        from_memory
+        # What was begun on the disk only takes up room there.
+        [ ! -e "$AIOS_TOP/@etc-live" ]
+        [ ! -e "$AIOS_TOP/@root-live" ]
+    done
+}
+
+@test "a root that cannot be built in memory either stops the boot" {
+    printf '%s\n' "cp -a -T $GEN_ETC $AIOS_TOP/@etc-live" \
+        "cp -a -T $GEN_ETC $AIOS_SYSROOT/etc" >"$FAILS"
+
+    run "$SCRIPT"
+
+    [ "$status" -eq 1 ]
+    [ "$(tail -n 2 "$CALLS")" = "umount $AIOS_USR_MNT
+umount -l $AIOS_TOP" ]
+    [ ! -e "$AIOS_MEMORY_MARK" ]
 }
 
 # Anything but the real files of @gens/NNNN would point the loop devices elsewhere, so a
@@ -431,17 +503,6 @@ umount -l $AIOS_TOP" ]
 umount -l $AIOS_TOP" ]
         [ -f "$AIOS_TOP/@root-live/.subvol" ]
     done
-}
-
-@test "a failed copy fails the boot and still unmounts both" {
-    fail_call "cp -a -T $GEN_ETC $AIOS_TOP/@etc-live"
-
-    run "$SCRIPT"
-
-    [ "$status" -eq 1 ]
-    [ "$(grep -c '^cp ' "$CALLS")" -eq 1 ]
-    [ "$(tail -n 2 "$CALLS")" = "umount $AIOS_USR_MNT
-umount -l $AIOS_TOP" ]
 }
 
 @test "a failed top-level mount touches nothing and unmounts nothing" {

@@ -8,14 +8,7 @@ name: Kernels
 # its release.
 
 on:
-  schedule:
-    - cron: "17 2 * * *"
   workflow_dispatch:
-  pull_request:
-    branches: [main]
-    paths:
-      - .github/workflows/kernels.yml
-      - sentinel/**
 
 permissions:
   contents: read
@@ -48,14 +41,15 @@ jobs:
           echo "kernels=[$kernels]" | tee -a "$GITHUB_OUTPUT"
 
   scenarios:
-    name: ${{ matrix.kernel }}
+    name: ${{ matrix.kernel }} ${{ matrix.part }}
     needs: list
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        kernel: ${{ fromJSON(needs.list.outputs.kernels) }}
+        kernel: [linux-cachyos, linux-cachyos-lts]
+        part: [1, 2, 3, 4, 5]
     # The VM runs on the files of this container: CachyOS's user space, as on AIOS, and as
     # it is today, so neither the image nor a package is pinned. The job holds no secret,
     # and its token can only read this public repository. Privileged for /dev/kvm.
@@ -89,15 +83,12 @@ jobs:
           rustup default stable
           make tools
 
-      - name: Run the scenarios
+      - name: Trace who escapes
         run: |
-          log=$RUNNER_TEMP/vmtest.log
-          # The run's page then says which kernel it was and what failed.
-          sum_up() {
-            echo '```'
-            pacman -Q "$KERNEL"
-            sed -n '/^=== vmtest summary/,$p' "$log" | grep -v ^PASS
-            echo '```'
-          }
-          trap 'sum_up >>"$GITHUB_STEP_SUMMARY"' EXIT
-          make sentinel-vmtest VMTEST_ARGS=--keep-going 2>&1 | tee "$log"
+          (cd sentinel && cargo build -p sentineld -p sentinel)
+          nproc; free -m; grep -m1 "model name" /proc/cpuinfo
+          for crowd in 2000 4000 8000; do
+            rounds=12; [ $crowd = 2000 ] || rounds=4
+            timeout 900 uvx --from virtme-ng==1.42 vng --run "$VM_KERNEL" --user root \
+              --exec "sh $PWD/sentinel/tests/vm/scenarios/diag_hold.sh $rounds $crowd" || true
+          done

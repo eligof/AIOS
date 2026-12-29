@@ -10,7 +10,9 @@
 #      a freeze is let go of in the middle, here after 100 ms and after 5.
 # Held to: a chain that runs on is told of, by a critical alert that says
 # "failed" or by a `freeze-escaped`, and is taken in the end all the same. With
-# 5 ms, which no freeze here can keep to, "failed" may be all there is.
+# 5 ms, which no freeze here can keep to, "failed" may be all there is. With 2 s,
+# the limit that ships, each is held at the first try. The daemon has the share of
+# the processor its slice gives it, and the busy programs are next to that slice.
 #   hold_load.sh [ROUNDS] (default 2 of each kind)
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -242,6 +244,9 @@ sys.exit(not any(a["id"] == sys.argv[1] and "no record says who started" in a["m
         [ "$i" -le 100 ] || fail "$1: the user's other program stands still" $D/err
         sleep 0.1
     done
+    # With the time that ships, the first try holds, whatever the load.
+    [ "$2" != 2000 ] || [ "$said" = "high frozen" ] ||
+        fail "$1: said \"$said\", and not at the first try" $D/err
     if [ "$2" != 5 ]; then
         held=$((held + 1))
         [ "$said" != "high frozen" ] || {

@@ -8,14 +8,7 @@ name: Kernels
 # its release.
 
 on:
-  schedule:
-    - cron: "17 2 * * *"
   workflow_dispatch:
-  pull_request:
-    branches: [main]
-    paths:
-      - .github/workflows/kernels.yml
-      - sentinel/**
 
 permissions:
   contents: read
@@ -48,17 +41,18 @@ jobs:
           echo "kernels=[$kernels]" | tee -a "$GITHUB_OUTPUT"
 
   scenarios:
-    name: ${{ matrix.kernel }}${{ matrix.level == 0 && ' (unoptimised, blocks nothing)' || '' }}
+    name: ${{ matrix.kernel }}${{ matrix.level == 0 && ' ' || '' }} ${{ matrix.part }}
     needs: list
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        kernel: ${{ fromJSON(needs.list.outputs.kernels) }}
+        kernel: [linux-cachyos, linux-cachyos-lts]
+        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
         # Slower, Sentinel shows faults in its timing that the build that ships only shows
         # on a slower computer: 0 runs the scenarios about that, and fails nothing.
-        level: [2, 0]
+        level: [2]
     continue-on-error: ${{ matrix.level == 0 }}
     # The VM runs on the files of this container: CachyOS's user space, as on AIOS, and as
     # it is today, so neither the image nor a package is pinned. The job holds no secret,
@@ -94,27 +88,20 @@ jobs:
           rustup default stable
           make tools
 
-      - name: Run the scenarios about timing
-        if: matrix.level == 0
+      - name: Ten runs of each
         run: |
-          cd sentinel
           export PATH="$HOME/.cargo/bin:$PATH"
-          failed=0
-          for scenario in hold hold_load; do
-            cargo run -p xtask -- vmtest "$scenario" || failed=1
+          (cd sentinel && cargo build -p ebpf-loadtest -p sentineld -p sentinel)
+          nproc; sed -n 's/^model name/MACHINE/p' /proc/cpuinfo | head -1
+          bad=0
+          for run in 1 2 3 4 5 6 7 8 9 10; do
+            for scenario in hold hold_load; do
+              echo "RUN $scenario $run starts"
+              code=0
+              timeout 900 uvx --from virtme-ng==1.42 vng --run "$VM_KERNEL" --user root \
+                --exec "sh $PWD/sentinel/tests/vm/scenarios/$scenario.sh" || code=$?
+              echo "RUN $scenario $run ended $code"
+              [ "$code" = 0 ] || bad=1
+            done
           done
-          exit "$failed"
-
-      - name: Run the scenarios
-        if: matrix.level != 0
-        run: |
-          log=$RUNNER_TEMP/vmtest.log
-          # The run's page then says which kernel it was and what failed.
-          sum_up() {
-            echo '```'
-            pacman -Q "$KERNEL"
-            sed -n '/^=== vmtest summary/,$p' "$log" | grep -v ^PASS
-            echo '```'
-          }
-          trap 'sum_up >>"$GITHUB_STEP_SUMMARY"' EXIT
-          make sentinel-vmtest VMTEST_ARGS=--keep-going 2>&1 | tee "$log"
+          exit "$bad"

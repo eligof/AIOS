@@ -367,6 +367,10 @@ pub fn at_large(
     // of an earlier one is no more of the tree than it is. By pid, since when.
     marked.sort_unstable_by_key(|(_, forked_ns)| *forked_ns);
     let mut others: HashMap<u32, u64> = HashMap::new();
+    // Of so many, most have ended: one look at all of `/proc` tells which.
+    let there: Option<HashSet<u32>> = (marked.len() >= AT_ONCE)
+        .then(|| src.pids().into_iter().collect())
+        .filter(|all: &HashSet<u32>| all.contains(&1));
     for (pid, forked_ns) in marked {
         let born_by_ns = match forked_ns {
             0 => on.event_ns,
@@ -375,6 +379,10 @@ pub fn at_large(
         let parent = table.get(pid).and_then(|p| others.get(&p.ppid));
         if parent.is_some_and(|since| *since <= born_by_ns) {
             others.insert(pid, 0);
+            continue;
+        }
+        if there.as_ref().is_some_and(|all| !all.contains(&pid)) {
+            out.ended.push((pid, born_by_ns));
             continue;
         }
         if let Some(s) = src.start_boot_ns(pid).filter(|s| *s > born_by_ns) {
@@ -1481,6 +1489,9 @@ mod tests {
         let loose = loose.running;
 
         // However many ended ones come before them, those are found.
+        for (pid, ppid) in [(300, 1), (302, 300), (310, 201)] {
+            src.add(p(pid, ppid));
+        }
         for pid in 10_000..10_000 + AT_ONCE as u32 + 1 {
             t.on_fork_at(201, pid, 5_000);
         }

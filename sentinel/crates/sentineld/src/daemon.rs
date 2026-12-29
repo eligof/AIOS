@@ -83,12 +83,14 @@ pub struct Daemon {
     last_tree: u64,
     /// The stamp of the last record handled: how far the table is.
     handled_ns: u64,
+    /// The same, of `EVENTS` alone, which has the forks.
+    events_ns: u64,
     /// The last COMMITS drop count seen (S5 §3.2).
     last_commit_drops: u64,
     /// When [`Daemon::sweep`] last looked, and what was gone then, by pid and
     /// serial.
     swept_ns: u64,
-    gone: Option<(u64, Vec<(u32, u64)>)>,
+    gone: Option<(u64, std::collections::HashSet<(u32, u64)>)>,
     /// Alerts kept in memory for `WatchAlerts` subscribers (Task 17).
     pub recent: std::collections::VecDeque<Alert>,
     /// The `WatchAlerts` subscribers: every stored alert goes to them.
@@ -271,6 +273,7 @@ impl Daemon {
             progress: None,
             next_try_ns: 0,
             handled_ns: 0,
+            events_ns: 0,
             last_commit_drops: 0,
             swept_ns: 0,
             gone: None,
@@ -1622,30 +1625,34 @@ impl Daemon {
     }
 
     /// End the entries of processes that are gone, though no record told of it:
-    /// a user can bring that about, and dead entries would pile up. Only once
-    /// the table is past the look at `/proc`: what the dead forked before is
-    /// known then.
+    /// a user can bring that about, and dead entries would pile up. Gone is
+    /// what `/proc` did not have at two looks in a row, once `EVENTS` is past
+    /// the first of them: what the dead forked is known then, and marked. A
+    /// commit says nothing about that, it is in a ring of its own.
     fn sweep(&mut self, now_ns: u64) {
-        if let Some((at, gone)) = self.gone.take() {
-            if self.handled_ns <= at {
-                self.gone = Some((at, gone));
-                return;
-            }
-            for (pid, serial) in gone {
-                if self.table.get(pid).is_some_and(|p| p.serial == serial) {
-                    self.table.retire(pid);
-                }
-            }
-        }
         if now_ns.saturating_sub(self.swept_ns) < REFRESH_EVERY_NS {
             return;
         }
         self.swept_ns = now_ns;
         let there: std::collections::HashSet<u32> = self.procs.pids().into_iter().collect();
         // Without PID 1 it is no list of what runs.
-        if there.contains(&1) {
-            self.gone = Some((now_ns, self.table.not_in(&there)));
+        if !there.contains(&1) {
+            return;
         }
+        let mut gone = self.table.not_in(&there);
+        if let Some((at, before)) = &self.gone {
+            if self.events_ns <= *at {
+                return;
+            }
+            gone.retain(|dead| {
+                let again = before.contains(dead);
+                if again {
+                    self.table.retire(dead.0);
+                }
+                !again
+            });
+        }
+        self.gone = Some((now_ns, gone.into_iter().collect()));
     }
 
     /// The high `kept-waiting` (spec §4): programs that never let go of what
@@ -2003,6 +2010,7 @@ impl Daemon {
         let ts_ns = match r {
             crate::Record::Event(ev) => {
                 self.on_event_with(ev, k, ahead);
+                self.events_ns = self.events_ns.max(ev.hdr.ts_ns);
                 ev.hdr.ts_ns
             }
             crate::Record::Commit(c) => {
@@ -4962,13 +4970,18 @@ match = { dest = ["10.0.2.99/32"], port = [9] }
         for pid in [600, 601, 602] {
             d.table.on_fork_at(500, pid, 1_000);
         }
-        k.advance_ms(REFRESH_EVERY_NS / 1_000_000);
-        d.check_drops(k.as_mut());
-        d.check_drops(k.as_mut());
+        let look = |d: &mut Daemon, k: &mut Box<FakeKernel>| {
+            k.advance_ms(REFRESH_EVERY_NS / 1_000_000);
+            d.check_drops(k.as_mut());
+        };
+        look(&mut d, &mut k);
+        // A commit alone says nothing of the forks.
+        d.handled_ns = u64::MAX;
+        look(&mut d, &mut k);
         assert!(d.table.get(600).is_some(), "a fork of it may be queued");
         d.table.on_fork_at(1, 601, 2_000);
-        d.handled_ns = k.monotonic_ns() + 1;
-        d.check_drops(k.as_mut());
+        d.events_ns = u64::MAX;
+        look(&mut d, &mut k);
         let left: Vec<bool> = [1, 500, 600, 601, 602]
             .iter()
             .map(|pid| d.table.get(*pid).is_some())

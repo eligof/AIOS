@@ -81,11 +81,22 @@ python3 $D/as_user.py app.slice/stuck.service sh -c "echo x >$D/mnt/x" &
 caught "next to a program that cannot be frozen" app.slice/a.service 200
 
 # killed MS: the daemon is killed so many ms after it hears of a chain, and the
-# next one lets go of whatever it held.
+# next one lets go of whatever it held. With "seen" for MS, as soon as it holds
+# the user's programs, or after 3 s.
 held=0
 killed() {
     chain app.slice/a.service 200
-    sleep "0.$1"
+    if [ "$1" = seen ]; then
+        i=0
+        on=0
+        until [ "$on" = 1 ] || [ "$i" -gt 3000 ]; do
+            i=$((i + 1))
+            read -r on </sys/fs/cgroup/user.slice/user-65534.slice/cgroup.freeze
+            sleep 0.001
+        done
+    else
+        sleep "0.$1"
+    fi
     kill -9 $DAEMON
     wait $DAEMON 2>/dev/null || true
     [ -z "$(frozen)" ] || held=$((held + 1))
@@ -95,7 +106,7 @@ killed() {
     i=0
     until [ -z "$(frozen)" ]; do
         i=$((i + 1))
-        [ "$i" -le 30 ] || fail "killed after $1 ms: still frozen: $(frozen)" $D/err
+        [ "$i" -le 30 ] || fail "killed after ($1) ms: still frozen: $(frozen)" $D/err
         sleep 0.1
     done
     pkill -9 -x chain || true
@@ -103,12 +114,12 @@ killed() {
     # the next round, or that ends before it hears of its chain.
     sleep 1
 }
-for ms in 005 010 020 030 040 050 060 070 080 100; do killed $ms; done
+for ms in 005 010 020 030 040 050 060 070 080 100 seen seen seen; do killed $ms; done
 fsfreeze -u $D/mnt
 o=$(count $D/other.n)
 sleep 0.2
 [ "$(count $D/other.n)" -gt "$o" ] || fail "the user's other program stands still"
-echo "killed 10 times, $held of them while it held the user's programs"
+echo "killed 13 times, $held of them while it held the user's programs"
 [ "$held" -gt 0 ] || fail "it was never killed in the middle"
 
 kill -9 $DAEMON

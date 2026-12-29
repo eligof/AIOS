@@ -126,6 +126,13 @@ pub fn process_exec_2(ctx: BtfTracePointContext) -> i32 {
     0
 }
 
+/// Wakes the daemon for the record of one of the two above ([`emit::wake`]).
+#[btf_tracepoint(function = "sched_process_exec")]
+pub fn process_exec_wake(_ctx: BtfTracePointContext) -> i32 {
+    emit::wake(&crate::maps::COMMITS);
+    0
+}
+
 /// Whether nobody made a record yet of what happens to `task` now, for one of
 /// the two programs that every such event has. The kernel runs one after the
 /// other, in the order they were attached. It can skip the first (`shim_stay`
@@ -233,7 +240,7 @@ unsafe fn exec_record(task: *const c_void, bprm: *const c_void) {
     if shim::task_sees_system_root(task, root) != Some(true) {
         f.0[G_FLAGS] |= F_FOREIGN_ROOT;
     }
-    e.submit(0);
+    e.submit(emit::WAKES_NOBODY);
 }
 
 /// Bytes of an environment entry one step of the walk reads: on the
@@ -623,6 +630,20 @@ pub fn exit_2(ctx: BtfTracePointContext) -> i32 {
     0
 }
 
+/// Wakes the daemon for the record of [`fork`] or [`fork_2`] ([`emit::wake`]).
+#[btf_tracepoint(function = "sched_process_fork")]
+pub fn fork_wake(_ctx: BtfTracePointContext) -> i32 {
+    emit::wake(&crate::maps::EVENTS);
+    0
+}
+
+/// Wakes the daemon for the record of [`exit`] or [`exit_2`] ([`emit::wake`]).
+#[btf_tracepoint(function = "sched_process_exit")]
+pub fn exit_wake(_ctx: BtfTracePointContext) -> i32 {
+    emit::wake(&crate::maps::EVENTS);
+    0
+}
+
 /// fork: arg0 parent task, arg1 child task. exit: arg0 task. Observe only.
 ///
 /// Both tracepoints fire per thread, and these events are about processes
@@ -671,7 +692,7 @@ unsafe fn proc_record(ctx: &BtfTracePointContext, kind: EventKind) {
             (*p).payload.proc_.exit_code = shim::task_exit_code(task).unwrap_or(0);
         }
     }
-    e.submit(0);
+    e.submit(emit::WAKES_NOBODY);
 }
 
 #[lsm(hook = "file_open")]

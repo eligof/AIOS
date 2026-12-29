@@ -311,6 +311,8 @@ pub fn freeze_with(
 
     let known = table.descendants(on.pid);
     let tree = Tree {
+        running: HashSet::new(),
+        ended: HashSet::new(),
         active: last_active(table, on, known.iter().copied()),
         known: known.into_iter().map(|p| (p, on.born_by_ns)).collect(),
         on,
@@ -411,13 +413,16 @@ pub fn retake(
     table: &Table,
     src: &dyn ProcSource,
     q: &mut Quarantine,
-    known: Vec<(u32, u64)>,
+    loose: &Loose,
     on: Trigger,
     ahead: &mut dyn FnMut() -> Vec<Fork>,
 ) -> Result<(), KernelError> {
     // One that was killed may have been removed.
     q.cgroup_id = k.cgroup_create(&q.cgroup)?;
+    let known: Vec<(u32, u64)> = loose.running.iter().chain(&loose.ended).copied().collect();
     let tree = Tree {
+        running: loose.running.iter().map(|(pid, _)| *pid).collect(),
+        ended: loose.ended.iter().map(|(pid, _)| *pid).collect(),
         active: last_active(table, on, known.iter().map(|(pid, _)| *pid)),
         known,
         on,
@@ -454,6 +459,10 @@ struct Tree {
     /// The process of the triggering event and its live descendants, as of
     /// that event, each with the latest start its process may have.
     known: Vec<(u32, u64)>,
+    /// Those of them seen to run, and seen to have ended, just before; none
+    /// when nobody looked.
+    running: HashSet<u32>,
+    ended: HashSet<u32>,
     /// See [`last_active`].
     active: HashMap<u32, u64>,
     on: Trigger,
@@ -480,8 +489,9 @@ fn last_active(table: &Table, on: Trigger, pids: impl Iterator<Item = u32>) -> H
 }
 
 impl Tree {
-    /// Every pid of the tree, the triggering process first, then those that
-    /// forked or were forked last: should the time not be enough for all, it is
+    /// Every pid of the tree, the triggering process first, then those seen to
+    /// run, and last those seen to have ended, of which only what they forked
+    /// counts. Among each, those come first that forked or were forked last: should the time not be enough for all, it is
     /// for what goes on, not for thousands that sleep. `forks` add their
     /// children. Each has the latest start its process may have: the
     /// triggering event for the table's, its own fork for a queued child.
@@ -513,8 +523,15 @@ impl Tree {
                 *last = f.ts_ns.max(*last);
             }
         }
+        // A number the queue shows given again is of a new process.
+        let forked: HashSet<u32> = forks.iter().map(|f| f.child).collect();
+        let seen_to = |pid: &u32| match pid {
+            _ if self.running.contains(pid) => 0,
+            _ if self.ended.contains(pid) && !forked.contains(pid) => 2,
+            _ => 1,
+        };
         let last = |pid: &u32| active.get(pid).copied().unwrap_or(0);
-        order.sort_by_cached_key(|p| (*p != self.on.pid, std::cmp::Reverse(last(p))));
+        order.sort_by_cached_key(|p| (*p != self.on.pid, seen_to(p), std::cmp::Reverse(last(p))));
         let mut seen = HashSet::new();
         let pids = order
             .into_iter()
@@ -550,13 +567,14 @@ fn still_theirs(
     let mut all = true;
     // Of thousands in one cgroup, one is asked for it, and it for the others.
     let mut cgroups: Vec<String> = Vec::new();
+    let mut looked_at: HashSet<String> = HashSet::new();
     let mut within: HashMap<u32, usize> = HashMap::new();
     let mut cgroup_of = |pid: u32| {
         if let Some(i) = within.get(&pid) {
             return Some(cgroups[*i].clone());
         }
         let path = k.cgroup_of(pid).ok()?;
-        if !cgroups.contains(&path) {
+        if looked_at.insert(path.clone()) {
             for tid in k.cgroup_threads(&path) {
                 within.insert(tid, cgroups.len());
             }
@@ -575,8 +593,13 @@ fn still_theirs(
         if start.is_some_and(|s| s > *born_by) {
             continue;
         }
-        // One that is gone is in none.
-        let Some(from) = cgroup_of(*pid) else {
+        // One that is gone is in none. Without a start it may just have ended,
+        // after the look at its cgroup: it is asked itself.
+        let from = match start {
+            Some(_) => cgroup_of(*pid),
+            None => k.cgroup_of(*pid).ok(),
+        };
+        let Some(from) = from else {
             continue;
         };
         if start.is_some() {
@@ -1565,7 +1588,6 @@ mod tests {
         k.pid_cgroups.insert(302, ORIGIN.to_string());
         let loose = at_large(&k, &t, &src, &q, 1, on_200(), 20_000);
         assert_eq!(loose.running, vec![(310, 10_000), (302, 40_000)]);
-        let loose = loose.running;
 
         // However many ended ones come before them, those are found.
         for (pid, ppid) in [(300, 1), (302, 300), (310, 201)] {
@@ -1576,13 +1598,13 @@ mod tests {
         }
         let all = at_large(&k, &t, &src, &q, 1, on_200(), 20_000);
         assert_eq!(
-            (all.running.clone(), all.ended.len()),
-            (loose.clone(), AT_ONCE + 1)
+            (&all.running, all.ended.len()),
+            (&loose.running, AT_ONCE + 1)
         );
 
         q.leaky = true;
         k.fail_on.insert(format!("cgroup_attach {} 310", q.cgroup));
-        let taken = retake(&mut k, &t, &src, &mut q, loose, on_200(), &mut Vec::new);
+        let taken = retake(&mut k, &t, &src, &mut q, &loose, on_200(), &mut Vec::new);
         assert!(taken.is_err() && q.leaky);
     }
 
@@ -1605,8 +1627,8 @@ mod tests {
         assert!(q.leaky && q.pids == vec![200]);
         t.mark(200, 1);
         for held in 2..5 {
-            let loose = at_large(&k, &t, &src, &q, 1, on, 20_000).running;
-            retake(&mut k, &t, &src, &mut q, loose, on, &mut Vec::new).unwrap();
+            let loose = at_large(&k, &t, &src, &q, 1, on, 20_000);
+            retake(&mut k, &t, &src, &mut q, &loose, on, &mut Vec::new).unwrap();
             assert_eq!(q.pids.len(), held);
             assert!(q.leaky);
         }
@@ -1924,14 +1946,17 @@ mod tests {
         }
         let known = || [200, 201, 202, 203].into_iter();
         let tree = Tree {
+            running: HashSet::new(),
+            ended: HashSet::new(),
             active: last_active(&t, on, known()),
             known: known().map(|pid| (pid, 5_000)).collect(),
             on,
             again: false,
         };
-        let order = |forks: &[Fork]| -> Vec<u32> {
+        let order_of = |tree: &Tree, forks: &[Fork]| -> Vec<u32> {
             tree.with(forks).0.into_iter().map(|(pid, _)| pid).collect()
         };
+        let order = |forks: &[Fork]| order_of(&tree, forks);
         assert_eq!(order(&[]), [200, 201, 203, 202]);
         let queued = Fork {
             parent: 202,
@@ -1940,6 +1965,17 @@ mod tests {
             cgroup_id: 0,
         };
         assert_eq!(order(&[queued]), [200, 202, 204, 201, 203]);
+
+        // One that is seen to run is not kept waiting by any number that have
+        // ended, however long ago it last forked, nor by the queue.
+        let again = Tree {
+            running: HashSet::from([201]),
+            ended: HashSet::from([200, 202, 203]),
+            again: true,
+            on: Trigger { pid: 1, ..on },
+            ..tree
+        };
+        assert_eq!(order_of(&again, &[queued]), [201, 204, 202, 203, 200]);
     }
 
     /// One look at a cgroup tells of all that run in it. One whose main thread
@@ -1961,6 +1997,11 @@ mod tests {
         assert_eq!(pids, [at(200, "/a"), at(201, "/a"), at(202, "/b")]);
         assert_eq!(origins, HashSet::from(["/a".into(), "/b".into()]));
         assert!(all);
+
+        // It ended after that look: the list has it still, but it is nowhere.
+        src.starts.remove(&201);
+        let (pids, ..) = still_theirs(&k, &src, &tree, HashSet::new(), until);
+        assert_eq!(pids, [at(200, "/a"), at(202, "/b")]);
     }
 
     /// A process the quarantine holds that is no moved pid -- one forked

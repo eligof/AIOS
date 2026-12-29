@@ -142,7 +142,10 @@ chain() {
     # Not while it holds the user's programs, for an earlier chain: stopped, it
     # would never let go of them.
     kill -STOP $DAEMON
+    i=0
     until [ -z "$(frozen)" ]; do
+        i=$((i + 1))
+        [ "$i" -le 400 ] || fail "before a chain: still frozen: $(frozen)" $D/err
         kill -CONT $DAEMON
         sleep 0.05
         kill -STOP $DAEMON

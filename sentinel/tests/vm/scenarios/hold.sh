@@ -15,7 +15,7 @@
 # The daemon is late each time: it is stopped until the chain has gone on for
 # hundreds of forks. After each, everything else of the user's runs on. So it
 # does
-#   7. after a daemon was killed at ten moments of a freeze, once the next runs.
+#   7. after a daemon was killed at thirteen moments of a freeze, once the next runs.
 # And a chain is frozen
 #   8. with thousands of processes of its own around it, up to eight, at the
 #      first try. That takes longer than a freeze may hang before a thread of the

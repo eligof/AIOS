@@ -44,7 +44,7 @@ jobs:
     name: ${{ matrix.kernel }}${{ matrix.level == 0 && ' ' || '' }} ${{ matrix.part }}
     needs: list
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
@@ -95,7 +95,7 @@ jobs:
           nproc; sed -n 's/^model name/MACHINE/p' /proc/cpuinfo | head -1
           bad=0
           for run in 1 2 3 4 5 6 7 8 9 10; do
-            for scenario in hold hold_load; do
+            for scenario in hold hold_load unseen_forks; do
               echo "RUN $scenario $run starts"
               code=0
               timeout 900 uvx --from virtme-ng==1.42 vng --run "$VM_KERNEL" --user root \

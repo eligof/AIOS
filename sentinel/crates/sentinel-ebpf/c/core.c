@@ -1297,3 +1297,11 @@ int shim_stdio_inet(const void *task, unsigned int *mask)
 	}
 	return 0;
 }
+
+/* DIAGNOSIS ONLY */
+void shim_untold(int exit) {
+    if (exit)
+        bpf_printk("UNTOLD exit");
+    else
+        bpf_printk("UNTOLD fork");
+}

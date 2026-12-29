@@ -8,14 +8,7 @@ name: Kernels
 # its release.
 
 on:
-  schedule:
-    - cron: "17 2 * * *"
   workflow_dispatch:
-  pull_request:
-    branches: [main]
-    paths:
-      - .github/workflows/kernels.yml
-      - sentinel/**
 
 permissions:
   contents: read
@@ -48,17 +41,24 @@ jobs:
           echo "kernels=[$kernels]" | tee -a "$GITHUB_OUTPUT"
 
   scenarios:
-    name: ${{ matrix.kernel }}${{ matrix.level == 0 && ' (unoptimised, blocks nothing)' || '' }}
+    name: ${{ matrix.kernel }} apart=${{ matrix.apart }} weight=${{ matrix.weight }} part=${{ matrix.part }}
     needs: list
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        kernel: ${{ fromJSON(needs.list.outputs.kernels) }}
+        kernel: [linux-cachyos, linux-cachyos-lts]
+        part: [1, 2, 3, 4]
+        apart: [false, true]
+        weight: [10000, 100]
+        exclude:
+          - {kernel: linux-cachyos-lts, part: 3}
+          - {kernel: linux-cachyos-lts, part: 4}
+          - {kernel: linux-cachyos-lts, weight: 100}
         # Slower, Sentinel shows faults in its timing that the build that ships only shows
         # on a slower computer: 0 runs the scenarios about that, and fails nothing.
-        level: [2, 0]
+        level: [2]
     continue-on-error: ${{ matrix.level == 0 }}
     # The VM runs on the files of this container: CachyOS's user space, as on AIOS, and as
     # it is today, so neither the image nor a package is pinned. The job holds no secret,
@@ -94,27 +94,16 @@ jobs:
           rustup default stable
           make tools
 
-      - name: Run the scenarios about timing
-        if: matrix.level == 0
+      - name: Count what nobody recorded
         run: |
-          cd sentinel
           export PATH="$HOME/.cargo/bin:$PATH"
-          failed=0
-          for scenario in hold hold_load; do
-            cargo run -p xtask -- vmtest "$scenario" || failed=1
+          sed -i 's/WAKE_APART: bool = false/WAKE_APART: bool = ${{ matrix.apart }}/' sentinel/crates/sentinel-ebpf/src/observe.rs
+          sed -i 's/^CPUWeight=.*/CPUWeight=${{ matrix.weight }}/' packaging/aios-sentinel/aios_sentinel.slice
+          git diff --stat
+          (cd sentinel && cargo build -p ebpf-loadtest -p sentineld -p sentinel)
+          sed -n 's/^model name/MACHINE/p' /proc/cpuinfo | head -1
+          for run in 1 2 3 4 5; do
+            echo "RUN $run starts"
+            timeout 600 uvx --from virtme-ng==1.42 vng --run "$VM_KERNEL" --user root \
+              --exec "sh $PWD/sentinel/tests/vm/scenarios/skip_diag.sh 10" || echo "RUN $run ended badly"
           done
-          exit "$failed"
-
-      - name: Run the scenarios
-        if: matrix.level != 0
-        run: |
-          log=$RUNNER_TEMP/vmtest.log
-          # The run's page then says which kernel it was and what failed.
-          sum_up() {
-            echo '```'
-            pacman -Q "$KERNEL"
-            sed -n '/^=== vmtest summary/,$p' "$log" | grep -v ^PASS
-            echo '```'
-          }
-          trap 'sum_up >>"$GITHUB_STEP_SUMMARY"' EXIT
-          make sentinel-vmtest VMTEST_ARGS=--keep-going 2>&1 | tee "$log"

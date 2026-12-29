@@ -76,6 +76,7 @@ pub unsafe fn undisturbed(f: impl FnOnce()) {
 }
 
 unsafe extern "C" {
+    pub fn shim_untold(exit: i32);
     fn shim_stay();
     fn shim_stay_end();
     fn shim_sockaddr(address: *const c_void, out: *mut SockAddr) -> i32;

@@ -128,7 +128,7 @@ const TRACEPOINTS: [([&str; 2], &str); 3] = [
 
 /// The non-LSM programs: those of `TRACEPOINTS`, the fentry/fexit programs of
 /// `TRACING_PROGRAMS`, one tracepoint.
-pub const OTHER_PROGRAMS: [&str; 15] = [
+pub const OTHER_PROGRAMS: [&str; 17] = [
     "fork",
     "exit",
     "write_refused",
@@ -143,6 +143,8 @@ pub const OTHER_PROGRAMS: [&str; 15] = [
     "process_exec",
     "fork_2",
     "exit_2",
+    "fork_3",
+    "exit_3",
     "process_exec_2",
 ];
 
@@ -202,7 +204,7 @@ fn tracing_program(
 /// gives no `FdLink` for a `TracePointLink`, so there is nothing to pin. A
 /// restart that reuses the pins therefore re-attaches that one program —
 /// cheap, and the alternative is losing memfd events after every restart.
-pub const PINNED_LINKS: [&str; 56] = [
+pub const PINNED_LINKS: [&str; 58] = [
     "exec_commit",
     "task_alloc",
     "exec",
@@ -250,6 +252,8 @@ pub const PINNED_LINKS: [&str; 56] = [
     "process_exec",
     "fork_2",
     "exit_2",
+    "fork_3",
+    "exit_3",
     "process_exec_2",
     "write_refused",
     "write_refused_open",
@@ -1378,6 +1382,10 @@ impl RealKernel {
         for (name, tp) in TRACEPOINTS
             .iter()
             .flat_map(|(names, tp)| names.map(|name| (name, *tp)))
+            .chain([
+                ("fork_3", "sched_process_fork"),
+                ("exit_3", "sched_process_exit"),
+            ])
         {
             let prog: &mut BtfTracePoint =
                 match bpf.program_mut(name).and_then(|p| p.try_into().ok()) {

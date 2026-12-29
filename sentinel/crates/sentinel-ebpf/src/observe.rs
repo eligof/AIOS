@@ -623,6 +623,48 @@ pub fn exit_2(ctx: BtfTracePointContext) -> i32 {
     0
 }
 
+/// DIAGNOSIS ONLY: the record wakes nobody (BPF_RB_NO_WAKEUP), the last program does.
+const WAKE_APART: bool = false;
+
+/// DIAGNOSIS ONLY: tells of an event that neither program made a record of.
+#[btf_tracepoint(function = "sched_process_fork")]
+pub fn fork_3(ctx: BtfTracePointContext) -> i32 {
+    unsafe {
+        if untold(0, ctx.arg(1)) {
+            shim::shim_untold(0);
+        }
+    }
+    if WAKE_APART {
+        emit::wake();
+    }
+    0
+}
+
+#[btf_tracepoint(function = "sched_process_exit")]
+pub fn exit_3(ctx: BtfTracePointContext) -> i32 {
+    unsafe {
+        if untold(1, ctx.arg(0)) {
+            shim::shim_untold(1);
+        }
+    }
+    if WAKE_APART {
+        emit::wake();
+    }
+    0
+}
+
+#[inline(always)]
+unsafe fn untold(slot: u32, task: *const c_void) -> bool {
+    let Some((pid, moment)) = shim::task_moment(task, false) else {
+        return true;
+    };
+    let ids = crate::maps::TOLD_IDS;
+    match crate::maps::TOLD.get(slot * ids + (pid & (ids - 1))) {
+        Some(told) => *told != moment,
+        None => true,
+    }
+}
+
 /// fork: arg0 parent task, arg1 child task. exit: arg0 task. Observe only.
 ///
 /// Both tracepoints fire per thread, and these events are about processes
@@ -671,7 +713,7 @@ unsafe fn proc_record(ctx: &BtfTracePointContext, kind: EventKind) {
             (*p).payload.proc_.exit_code = shim::task_exit_code(task).unwrap_or(0);
         }
     }
-    e.submit(0);
+    e.submit(if WAKE_APART { 1 } else { 0 });
 }
 
 #[lsm(hook = "file_open")]

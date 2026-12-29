@@ -27,3 +27,10 @@ pub fn reserve_commit() -> Option<RingBufEntry<ExecCommit>> {
     }
     e
 }
+
+/// DIAGNOSIS ONLY: wake the daemon (BPF_RB_FORCE_WAKEUP) with an item it skips.
+pub fn wake() {
+    if let Some(e) = EVENTS.reserve::<u64>(0) {
+        e.discard(2);
+    }
+}

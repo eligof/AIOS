@@ -29,7 +29,15 @@ start() {
         --alerts $D/alerts --socket $SOCK --state $D/state "$@" >$D/out 2>$D/err &
     DAEMON=$!
     wait_ready $D/err
+    # Its share of the processor, as systemd gives it. Not before it is ready: it
+    # guards the group it starts in, and the next daemon could not get in there.
+    echo $DAEMON >$OWN/cgroup.procs
 }
+WEIGHT=$(sed -n 's/^CPUWeight=//p' ../packaging/aios-sentinel/aios_sentinel.slice)
+OWN=/sys/fs/cgroup/aios_sentinel.slice/aios-sentinel.service
+echo +cpu >/sys/fs/cgroup/cgroup.subtree_control
+mkdir -p $OWN
+echo "${WEIGHT:?the slice of the daemon has no CPUWeight}" >${OWN%/*}/cpu.weight
 start
 
 # The user's own control groups, given to them as systemd gives them: they may

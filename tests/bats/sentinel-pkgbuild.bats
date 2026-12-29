@@ -180,6 +180,11 @@ stop_lines() {
     [ "$status" -eq 1 ] || { echo "status $status: $output"; return 1; }
 }
 
+@test "the daemon's slice comes first when the processor is busy" {
+    # Another user's busy programs made a freeze wait until its time was over.
+    [ "$(sed -n '/^\[Slice\]$/,$ s/^CPUWeight=//p' "$SLICE")" = 10000 ]
+}
+
 @test "the daemon's slice refuses a manual stop, as its unit does" {
     # S5 §4.0: a stop of the slice reached the unit as a dependency; the
     # manager's signals are refused, so the unit ended failed with the

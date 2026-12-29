@@ -45,3 +45,9 @@ sentinel-rules = { path = "crates/sentinel-rules" }
 sentinel-detect = { path = "crates/sentinel-detect" }
 sentinel-client = { path = "crates/sentinel-client" }
 sentinel-ebpf-build = { path = "crates/sentinel-ebpf-build" }
+
+# The VM scenarios run this build, for its test switches and checks. Without
+# optimisation it takes a tree of thousands three times as long as the build
+# that ships, and a freeze has a time limit.
+[profile.dev]
+opt-level = 2

@@ -99,7 +99,8 @@ jobs:
           export PATH="$HOME/.cargo/bin:$PATH"
           sed -i 's/WAKE_APART: bool = false/WAKE_APART: bool = ${{ matrix.apart }}/' sentinel/crates/sentinel-ebpf/src/observe.rs
           sed -i 's/^CPUWeight=.*/CPUWeight=${{ matrix.weight }}/' packaging/aios-sentinel/aios_sentinel.slice
-          git diff --stat
+          grep -q 'WAKE_APART: bool = ${{ matrix.apart }}' sentinel/crates/sentinel-ebpf/src/observe.rs
+          grep -qx 'CPUWeight=${{ matrix.weight }}' packaging/aios-sentinel/aios_sentinel.slice
           (cd sentinel && cargo build -p ebpf-loadtest -p sentineld -p sentinel)
           sed -n 's/^model name/MACHINE/p' /proc/cpuinfo | head -1
           for run in 1 2 3 4 5; do

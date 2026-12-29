@@ -770,6 +770,26 @@ fn may_hold(cgroup: &str, spared: &[String]) -> bool {
             .any(|s| s == c || s.starts_with(&format!("{c}/"))))
 }
 
+thread_local!(static T0: std::cell::Cell<Option<(std::time::Instant, u64, u64)>> =
+    const { std::cell::Cell::new(None) });
+fn sched() -> (u64, u64) {
+    let s = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap_or_default();
+    let mut n = s.split_whitespace().map(|v| v.parse::<u64>().unwrap_or(0) / 1000);
+    (n.next().unwrap_or(0), n.next().unwrap_or(0))
+}
+fn diag_start() {
+    let (r, w) = sched();
+    T0.set(Some((std::time::Instant::now(), r, w)));
+}
+/// Temporary: when a step ended, in us since the freeze began, and how much of
+/// that this thread ran and how much it waited for a processor.
+fn diag(what: std::fmt::Arguments) {
+    if let Some((t, r0, w0)) = T0.get() {
+        let (r, w) = sched();
+        eprintln!("DIAG at={} ran={} waited={} {what}", t.elapsed().as_micros(), r - r0, w - w0);
+    }
+}
+
 /// Freeze what holds the `origins`, but for what was looked at before, and
 /// wait for it to settle until `settle_by`. Whether it froze any.
 fn hold(
@@ -830,7 +850,9 @@ fn take_tree(
 ) -> Result<(), KernelError> {
     let tries = if tree.again { 1 } else { HOLD_TRIES };
     let dropped = k.drops().ok();
-    for _ in 0..tries {
+    diag_start();
+    diag(format_args!("start again={} known={}", tree.again, tree.known.len()));
+    for i in 0..tries {
         k.hold_anew();
         take_held(k, tree, table, src, ahead, st)?;
         // Let go of in the middle, the tree ran on meanwhile: what was seen
@@ -840,6 +862,11 @@ fn take_tree(
             || st.late()
             || st.partial
             || !(st.settled || k.drops().ok() == dropped);
+        diag(format_args!(
+            "try={i} leaky={} lost_hold={} late={} partial={} settled={} dropped={} moved={}",
+            st.leaky, !k.still_held(), st.late(), st.partial, st.settled,
+            k.drops().ok() != dropped, st.moved.len()
+        ));
         if !st.leaky {
             break;
         }
@@ -923,6 +950,7 @@ fn take_held(
     let events = events.iter().filter_map(|id| k.cgroup_by_id(*id)).collect();
     let (_, origins, _) = still_theirs(k, src, &first, events, until);
     hold(k, st, origins, &mut seen, &spared, settle_by);
+    diag(format_args!("first-hold held={} settled={}", st.held.len(), st.settled));
     let mut look = |k: &dyn Kernel, inside: &HashSet<u32>| {
         // A part of what is left, so that some is left to take them in.
         let now = std::time::Instant::now();
@@ -932,7 +960,9 @@ fn take_held(
         tree.retain(|(pid, _)| !inside.contains(pid));
         k.gets_on();
         let events = cgroups.iter().filter_map(|id| k.cgroup_by_id(*id));
+        let asked = tree.len();
         let (pids, origins, all) = still_theirs(k, src, &tree, events.collect(), look_until);
+        diag(format_args!("look asked={asked} found={} all={all}", pids.len()));
         (pids, origins, forks, all)
     };
     let (mut pids, mut origins, mut forks, mut all) = look(k, &st.in_cgroup);
@@ -1007,6 +1037,7 @@ fn take_all(
         }
     }
 
+    diag(format_args!("attached moved={}", st.moved.len()));
     // Whatever else of the tree runs is among what stands still and is not
     // explained; before the rescan, which takes its children.
     for pid in unexplained(k, table, src, on, forks, st) {
@@ -1018,6 +1049,7 @@ fn take_all(
         }
     }
 
+    diag(format_args!("unexplained unsure={}", st.unsure.len()));
     // Rescan until a round adds nothing. A child forked by a process still
     // waiting its turn shows up only in `/proc` when its fork never reached
     // the ring (a full ring drops it) and its origin could not be held.
@@ -1038,6 +1070,7 @@ fn take_all(
                 added += 1;
             }
         }
+        diag(format_args!("rescan added={added}"));
         if added == 0 {
             break;
         }

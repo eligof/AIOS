@@ -197,7 +197,9 @@ held() {
     said=$(outcome "$qid")
     sleep 0.5
     now=$(count $D/n)
+    ran=
     if [ "$now" != "$n" ]; then
+        ran=", and RAN ON after that"
         # Frozen late is told of; never at all, or in silence, is the hole.
         i=0
         while n=$now && sleep 0.5 && now=$(count $D/n) && [ "$now" != "$n" ]; do
@@ -220,7 +222,14 @@ held() {
             fail "$1: said \"$said\", the chain ran on for a while, and no alert says so" $D/err
         late=$((late + 1))
     fi
-    [ -z "$(frozen)" ] || fail "$1: still frozen: $(frozen)"
+    # A later try holds the user's programs too, for a moment.
+    i=0
+    until still=$(frozen) && [ -z "$still" ]; do
+        i=$((i + 1))
+        [ "$i" -le 40 ] || fail "$1: still frozen: $still" $D/err
+        sleep 0.25
+    done
+    [ "$i" = 0 ] || echo "$1: STILL FROZEN at $i looks"
     if [ "$3" != chain ] && [ "$3" != lost ]; then
         asked | python3 -c 'import json, sys
 sys.exit(not any(a["id"] == sys.argv[1] and "no record says who started" in a["message"]
@@ -247,6 +256,9 @@ sys.exit(not any(a["id"] == sys.argv[1] and "no record says who started" in a["m
     # With the time that ships, the first try holds, whatever the load.
     [ "$2" != 2000 ] || [ "$said" = "high frozen" ] ||
         fail "$1: said \"$said\", and not at the first try" $D/err
+    # Nor does it say so of a chain that runs on, with every record there.
+    [ "$2" != 2000 ] || [ "$3" != chain ] || [ -z "$ran" ] ||
+        fail "$1: said \"$said\", and the chain ran on" $D/err
     if [ "$2" != 5 ]; then
         held=$((held + 1))
         [ "$said" != "high frozen" ] || {
@@ -255,7 +267,7 @@ sys.exit(not any(a["id"] == sys.argv[1] and "no record says who started" in a["m
                 fail "$1: the quarantine holds nothing" $D/err
         }
     fi
-    echo "$1: $said after $n forks"
+    echo "$1: $said after $n forks$ran"
     [ -n "$KEEP" ] || cli quarantine kill "$qid" >/dev/null || true
 }
 KEEP=
@@ -282,6 +294,9 @@ held "the table was made to forget" 2000 forgotten
 CROWD=8000
 KEEP=1
 told=$(overflows)
+# How often the kernel skipped a program: it counts as a record lost, though the
+# other program for the same event has made it most of the time.
+skips() { bpftool prog show | grep -oE '^[0-9]+: \w+ +name \w+|recursion_misses [0-9]+' | tr '\n' ' '; }
 held "eight thousand processes" 2000 chain
 KEEP=
 i=0
@@ -290,6 +305,7 @@ until was=$(overflows) && [ "${was% *}" -gt "${told% *}" ]; do
     [ "$i" -le 40 ] || fail "the new daemon does not tell of the old losses" $D/err
     sleep 0.5
 done
+skipped=$(skips)
 counter $D/f
 setpriv --reuid 1001 --regid 1001 --clear-groups $D/flood $D/f 400 &
 sleep 8
@@ -298,8 +314,11 @@ echo "handled $(count $D/f) forks of another user's meanwhile"
 # It looks for losses every 4 s when little happens.
 sleep 6
 now=$(overflows)
-[ "${now#* }" = "${was#* }" ] ||
+[ "${now#* }" = "${was#* }" ] || {
+    echo "SKIPPED before: $skipped"
+    echo "SKIPPED after: $(skips)"
     fail "looking after a big tree costs records: ${was#* } before, ${now#* } after" $D/err
+}
 CROWD=2000
 hogs 1001 12
 r=0

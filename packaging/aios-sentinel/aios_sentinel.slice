@@ -19,9 +19,10 @@
 # unit's start pulls in (Conflicts=): see S5 §4.5.
 #
 # CPUWeight: a freeze holds a program still for two seconds at most, and needs a
-# tenth of one of the processor. Among another user's busy programs, as their
-# equal, it waited for its turn until the two seconds were over. The weight counts
-# against what is next to the slice: all users together have 100.
+# tenth of one of the processor. With no weight of its own it has as much as all
+# users together: their busy programs made it wait for up to half a second, and as
+# the equal of each of them it waited until the two seconds were over. The weight
+# counts against what is next to the slice: all users together have 100.
 
 [Unit]
 Description=AIOS: Sentinel's slice, kept until the final shutdown

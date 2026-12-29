@@ -29,7 +29,11 @@ pub fn reserve_commit() -> Option<RingBufEntry<ExecCommit>> {
 }
 
 /// DIAGNOSIS ONLY: wake the daemon (BPF_RB_FORCE_WAKEUP) with an item it skips.
+/// It sleeps only when nothing waits: with this much waiting, it is awake.
 pub fn wake() {
+    if EVENTS.query(0) > 16384 {
+        return;
+    }
     if let Some(e) = EVENTS.reserve::<u64>(0) {
         e.discard(2);
     }

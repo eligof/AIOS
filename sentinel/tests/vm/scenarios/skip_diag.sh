@@ -314,24 +314,32 @@ miss() {
         END {print m["fork"]+0, m["fork_2"]+0, m["fork_3"]+0, m["exit"]+0, m["exit_2"]+0, m["exit_3"]+0}'
 }
 
-drops() { bpftool map dump name DROPS | grep -A64 'key: *00 00' | grep -oE 'value.*' | head -1; }
+
+drops() { bpftool -j map dump name DROPS | python3 -c 'import json, sys
+def n(v): return int.from_bytes(bytes(int(x, 16) for x in v), "little")
+print(sum(n(c["value"]) for e in json.load(sys.stdin)[:1] for c in e["values"]))'; }
+stop() { setpriv --reuid 1001 --regid 1001 --clear-groups sh -c 'kill -9 -1' || true; }
+overflows
 r=0
-while [ $r -lt "${1:-10}" ]; do
-    counter $D/f
-    a=$(miss); tf=$(grep -c 'UNTOLD fork' $D/trace || true); te=$(grep -c 'UNTOLD exit' $D/trace || true)
-    mkdir -p $FLOOD
-    sh -c 'echo $$ >"$0/cgroup.procs" && exec setpriv --reuid 1001 --regid 1001 \
-        --clear-groups "$@"' $FLOOD $D/flood $D/f 400 &
-    sleep 8
-    pkill -9 -x flood || true
-    n=$(count $D/f)
-    sleep 6
-    b=$(miss)
-    left=$(grep -c . $FLOOD/cgroup.procs || true)
-    echo 1 >$FLOOD/cgroup.kill
-    echo "DIAG weight $(cat ${OWN%/*}/cpu.weight) left $left forks $n misses(f f2 f3 e e2 e3) $(echo "$a $b" |
-        awk '{for(i=1;i<=6;i++) printf "%d ", $(i+6)-$i}') untold_fork $(($(grep -c 'UNTOLD fork' $D/trace || true) - tf)) untold_exit $(($(grep -c 'UNTOLD exit' $D/trace || true) - te))"
-    sleep 1
+while [ $r -lt "${1:-3}" ]; do
+    for many in ${2:-1 2 4 12}; do
+        counter $D/f
+        a=$(miss); tf=$(grep -c 'UNTOLD fork' $D/trace || true); te=$(grep -c 'UNTOLD exit' $D/trace || true)
+        d=$(drops)
+        i=0
+        while [ $i -lt "$many" ]; do
+            setpriv --reuid 1001 --regid 1001 --clear-groups $D/flood $D/f 400 &
+            i=$((i + 1))
+        done
+        sleep 8
+        stop
+        n=$(count $D/f)
+        sleep 1
+        [ "$(count $D/f)" = "$n" ] || echo "STILL FLOODS"
+        b=$(miss)
+        echo "DIAG many $many weight $(cat ${OWN%/*}/cpu.weight) forks $n misses(f f2 f3 e e2 e3) $(echo "$a $b" |
+            awk '{for(i=1;i<=6;i++) printf "%d ", $(i+6)-$i}') untold_fork $(($(grep -c 'UNTOLD fork' $D/trace || true) - tf)) untold_exit $(($(grep -c 'UNTOLD exit' $D/trace || true) - te)) ringfull $(($(drops) - d))"
+    done
     r=$((r + 1))
 done
 overflows

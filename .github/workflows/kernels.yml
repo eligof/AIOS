@@ -49,13 +49,12 @@ jobs:
       fail-fast: false
       matrix:
         kernel: [linux-cachyos, linux-cachyos-lts]
-        part: [1, 2, 3, 4]
+        part: [1, 2, 3, 4, 5]
         apart: [false, true]
         weight: [10000, 100]
         exclude:
-          - {kernel: linux-cachyos-lts, part: 3}
-          - {kernel: linux-cachyos-lts, part: 4}
-          - {kernel: linux-cachyos-lts, weight: 100}
+          - {apart: true, weight: 100}
+          - {kernel: linux-cachyos-lts}
         # Slower, Sentinel shows faults in its timing that the build that ships only shows
         # on a slower computer: 0 runs the scenarios about that, and fails nothing.
         level: [2]
@@ -103,8 +102,8 @@ jobs:
           grep -qx 'CPUWeight=${{ matrix.weight }}' packaging/aios-sentinel/aios_sentinel.slice
           (cd sentinel && cargo build -p ebpf-loadtest -p sentineld -p sentinel)
           sed -n 's/^model name/MACHINE/p' /proc/cpuinfo | head -1
-          for run in 1 2 3 4 5; do
+          for run in $(seq 20); do
             echo "RUN $run starts"
             timeout 600 uvx --from virtme-ng==1.42 vng --run "$VM_KERNEL" --user root \
-              --exec "sh $PWD/sentinel/tests/vm/scenarios/skip_diag.sh 10" || echo "RUN $run ended badly"
+              --exec "sh $PWD/sentinel/tests/vm/scenarios/skip_orig.sh" || echo "RUN $run ended badly"
           done

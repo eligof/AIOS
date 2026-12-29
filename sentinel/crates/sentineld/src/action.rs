@@ -175,6 +175,10 @@ struct Partial {
     partial: bool,
     /// When to stop, done or not.
     until: std::time::Instant,
+    /// Something the tree leads to was not held: nobody looked there.
+    unheld: bool,
+    /// All of the user's programs were held, or tried to.
+    users: bool,
 }
 
 impl Partial {
@@ -306,6 +310,8 @@ pub fn freeze_with(
         leaky: false,
         settled: true,
         partial: false,
+        unheld: false,
+        users: false,
         until: on.until(),
     };
 
@@ -405,6 +411,18 @@ pub fn at_large(
     out
 }
 
+/// What a later try found.
+#[derive(Debug, PartialEq)]
+pub struct Retaken {
+    /// How many it took that were outside.
+    pub moved: usize,
+    /// Nothing of the tree can be left outside, whatever record was lost: all
+    /// it leads to stood still and was looked through, and so were the user's
+    /// own programs, which is where PID 1 moves a process for its user. Root
+    /// moves one anywhere.
+    pub proven: bool,
+}
+
 /// Take what is left of `q`'s tree outside it, `known` and what the queue and
 /// [`unexplained`] add, as [`freeze_with`] does, into
 /// the same quarantine. What it holds already stays there, whatever happens.
@@ -416,7 +434,7 @@ pub fn retake(
     loose: &Loose,
     on: Trigger,
     ahead: &mut dyn FnMut() -> Vec<Fork>,
-) -> Result<(), KernelError> {
+) -> Result<Retaken, KernelError> {
     // One that was killed may have been removed.
     q.cgroup_id = k.cgroup_create(&q.cgroup)?;
     let known: Vec<(u32, u64)> = loose.running.iter().chain(&loose.ended).copied().collect();
@@ -442,6 +460,8 @@ pub fn retake(
         leaky: false,
         settled: true,
         partial: false,
+        unheld: false,
+        users: false,
         until: on.until(),
     };
     let taken = take_tree(k, &tree, table, src, q.killed, ahead, &mut st);
@@ -450,8 +470,12 @@ pub fn retake(
     q.unsure.extend(&st.unsure);
     q.killed &= st.unsure.is_empty();
     q.leaky = st.leaky || taken.is_err();
+    let found = Retaken {
+        moved: st.moved.len(),
+        proven: !q.leaky && st.settled && st.users && !st.unheld,
+    };
     q.pids = k.cgroup_procs(&q.cgroup).unwrap_or(st.moved);
-    taken
+    taken.map(|()| found)
 }
 
 /// The tree a freeze takes, as the table knows it.
@@ -759,17 +783,20 @@ fn hold(
     let mut froze = false;
     for origin in origins {
         let Some(mut cg) = k.cgroup_of_root(&origin) else {
+            // One that is gone holds nobody.
+            st.unheld |= k.cgroup_frozen(&origin).is_ok();
             continue;
         };
         if cg == CGROUP_ROOT {
             // All of it is a user's: better than nothing.
             cg = origin;
         }
-        if !seen.insert(cg.clone()) || !may_hold(&cg, spared) {
+        if !seen.insert(cg.clone()) {
             continue;
         }
         // Someone else's freeze (or an unreadable one) is left as it is.
-        if k.cgroup_frozen(&cg).unwrap_or(true) {
+        if !may_hold(&cg, spared) || k.cgroup_frozen(&cg).unwrap_or(true) {
+            st.unheld = true;
             continue;
         }
         st.held.push(cg.clone());
@@ -779,6 +806,7 @@ fn hold(
         if k.cgroup_freeze(&cg, true).is_err() {
             st.held.pop();
             let _ = k.cgroup_note_held(&st.cgroup, &st.held);
+            st.unheld = true;
             continue;
         }
         k.gets_on();
@@ -885,6 +913,7 @@ fn take_held(
     // is held before each of its thousands is asked for its own: they are
     // looked at once then, standing still, and not run on meanwhile.
     st.settled = true;
+    st.unheld = false;
     let (first, events) = tree.with(&ahead());
     let first: Vec<_> = first
         .into_iter()
@@ -913,12 +942,25 @@ fn take_held(
         // A program can remove the cgroup it left. It is among its user's.
         origins.insert(format!("{CGROUP_ROOT}/user.slice/user-{uid}.slice"));
     }
+    // With records lost, one of the tree may be anywhere its user can have it
+    // moved to, and nothing leads there.
+    let user = tree.on.uid.filter(|uid| *uid != 0);
+    if let (true, false, Some(uid)) = (tree.again, complete(k, tree.on), user) {
+        origins.insert(format!("{CGROUP_ROOT}/user.slice/user-{uid}.slice"));
+        st.users = true;
+    }
+    let unseen = |k: &dyn Kernel, seen: &HashSet<String>, origins: &HashSet<String>| {
+        let roots = origins.iter().filter_map(|o| k.cgroup_of_root(o));
+        roots.into_iter().any(|cg| !seen.contains(&cg))
+    };
     for _ in 0..ORIGIN_ROUNDS {
-        if !hold(k, st, origins, &mut seen, &spared, settle_by) {
+        if !hold(k, st, origins.clone(), &mut seen, &spared, settle_by) {
             break;
         }
         (pids, origins, forks, all) = look(k, &st.in_cgroup);
     }
+
+    st.unheld |= unseen(k, &seen, &origins);
 
     // Frozen first: a process moved into a frozen cgroup is frozen on the
     // way in, so nothing of the tree runs again once it is taken. And mapped:
@@ -939,7 +981,8 @@ fn take_held(
         for cg in &st.held {
             st.settled &= k.cgroup_settle(cg, ORIGIN_SETTLE / 2);
         }
-        (pids, _, forks, all) = look(k, &st.in_cgroup);
+        (pids, origins, forks, all) = look(k, &st.in_cgroup);
+        st.unheld |= unseen(k, &seen, &origins);
         st.partial = !all;
         if !st.settled || st.late() {
             return take_all(k, table, src, tree.on, pids, &forks, st);

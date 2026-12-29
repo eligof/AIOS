@@ -117,18 +117,22 @@ pub const OLD_PROGRAMS: [(&str, &str); 6] = [
     ("guard_symlink", "guard_symlink_old"),
 ];
 
-/// The BTF tracepoints, two programs on each, attached in this order: the
+/// The BTF tracepoints, three programs on each, attached in this order: the
 /// kernel can skip the first, and the second then makes the record
-/// (`first_to_tell` in the eBPF crate).
-const TRACEPOINTS: [([&str; 2], &str); 3] = [
-    (["fork", "fork_2"], "sched_process_fork"),
-    (["exit", "exit_2"], "sched_process_exit"),
-    (["process_exec", "process_exec_2"], "sched_process_exec"),
+/// (`first_to_tell` in the eBPF crate). The third wakes the daemon for it
+/// (`emit::wake` there).
+const TRACEPOINTS: [([&str; 3], &str); 3] = [
+    (["fork", "fork_2", "fork_wake"], "sched_process_fork"),
+    (["exit", "exit_2", "exit_wake"], "sched_process_exit"),
+    (
+        ["process_exec", "process_exec_2", "process_exec_wake"],
+        "sched_process_exec",
+    ),
 ];
 
 /// The non-LSM programs: those of `TRACEPOINTS`, the fentry/fexit programs of
 /// `TRACING_PROGRAMS`, one tracepoint.
-pub const OTHER_PROGRAMS: [&str; 15] = [
+pub const OTHER_PROGRAMS: [&str; 18] = [
     "fork",
     "exit",
     "write_refused",
@@ -144,6 +148,9 @@ pub const OTHER_PROGRAMS: [&str; 15] = [
     "fork_2",
     "exit_2",
     "process_exec_2",
+    "fork_wake",
+    "exit_wake",
+    "process_exec_wake",
 ];
 
 /// The fentry/fexit programs as `(program name, kernel function, fexit?)`.
@@ -202,7 +209,7 @@ fn tracing_program(
 /// gives no `FdLink` for a `TracePointLink`, so there is nothing to pin. A
 /// restart that reuses the pins therefore re-attaches that one program —
 /// cheap, and the alternative is losing memfd events after every restart.
-pub const PINNED_LINKS: [&str; 56] = [
+pub const PINNED_LINKS: [&str; 59] = [
     "exec_commit",
     "task_alloc",
     "exec",
@@ -251,6 +258,9 @@ pub const PINNED_LINKS: [&str; 56] = [
     "fork_2",
     "exit_2",
     "process_exec_2",
+    "fork_wake",
+    "exit_wake",
+    "process_exec_wake",
     "write_refused",
     "write_refused_open",
     "write_refused_want",
@@ -1602,7 +1612,7 @@ impl RealKernel {
     /// never too low, and it never falls.
     fn skipped(&self, slot: usize) -> Result<u64, KernelError> {
         use std::os::fd::AsFd;
-        let ([_, second], _) = TRACEPOINTS[slot];
+        let ([_, second, _], _) = TRACEPOINTS[slot];
         let of = |e: &dyn std::fmt::Display| KernelError(format!("program {second}: {e}"));
         if self.seconds[slot].get().is_none() {
             let Some((_, link)) = self.links.iter().find(|(n, _)| *n == second) else {
@@ -3887,10 +3897,11 @@ mod tests {
 
     /// The kernel can skip one program of a tracepoint: each has a second.
     #[test]
-    fn every_tracepoint_has_two_programs() {
-        for (pair, hook) in TRACEPOINTS {
-            assert_ne!(pair[0], pair[1], "{hook}");
-            for p in pair {
+    fn every_tracepoint_has_two_programs_and_one_that_wakes() {
+        for (names, hook) in TRACEPOINTS {
+            assert_ne!(names[0], names[1], "{hook}");
+            assert!(names[2].ends_with("_wake"), "{hook}");
+            for p in names {
                 assert!(OTHER_PROGRAMS.contains(&p), "{p}");
                 assert!(PINNED_LINKS.contains(&p), "{p}");
             }
@@ -3914,7 +3925,7 @@ mod tests {
         assert!(!MAP_NAMES.contains(&"MOUNTS"));
         assert!(MAP_NAMES.contains(&"ACTIVE_SET"));
         assert!(PINNED_LINKS.contains(&"guard_pivotroot"));
-        assert_eq!(PINNED_LINKS.len(), 56);
+        assert_eq!(PINNED_LINKS.len(), 59);
     }
 
     /// A kernel that opens files through another function has that one watched.

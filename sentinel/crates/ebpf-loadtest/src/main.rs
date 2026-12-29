@@ -868,6 +868,9 @@ fn load(enforce: bool, selfguard: bool, guard_dir: Option<std::path::PathBuf>) -
     attach_btf_tp(&mut bpf, &btf, "fork_2", "sched_process_fork")?;
     attach_btf_tp(&mut bpf, &btf, "exit_2", "sched_process_exit")?;
     attach_btf_tp(&mut bpf, &btf, "process_exec_2", "sched_process_exec")?;
+    attach_btf_tp(&mut bpf, &btf, "fork_wake", "sched_process_fork")?;
+    attach_btf_tp(&mut bpf, &btf, "exit_wake", "sched_process_exit")?;
+    attach_btf_tp(&mut bpf, &btf, "process_exec_wake", "sched_process_exec")?;
 
     {
         let prog: &mut aya::programs::FExit = bpf

@@ -7,8 +7,9 @@
  * tells only its own counter (`recursion_misses`). Since Linux 7.4 a
  * tracepoint's program can be put aside for another task in the middle, whose
  * fork, exec or end then goes unseen: a busy computer lost thousands. That is
- * why the record is made between these two. It can still happen just before
- * the first and just after the second (`first_to_tell`). An LSM program is
+ * why the record is made between these two, and wakes nobody (`WAKES_NOBODY` in
+ * emit.rs). It can still happen just before the first and just after the second
+ * (`first_to_tell`). An LSM program is
  * never skipped. */
 extern void bpf_preempt_disable(void) __ksym __weak;
 extern void bpf_preempt_enable(void) __ksym __weak;

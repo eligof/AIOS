@@ -49,4 +49,50 @@ while [ $r -lt "${1:-3}" ]; do
     [ $((exits * 200)) -lt "$n" ] || fail "exits go unseen: $exits of $n" $D/err
     r=$((r + 1))
 done
+# The same for execs: twelve programs that become themselves again and again.
+cat >$D/again <<'SH'
+#!/bin/sh
+echo >>"$1"
+exec "$0" "$1"
+SH
+chmod 755 $D/again
+: >$D/execs
+chmod 666 $D/execs
+execs=$(skipped process_exec_2) || fail "process_exec_2 is not there" $D/err
+i=0
+while [ $i -lt 12 ]; do
+    setpriv --reuid 1001 --regid 1001 --clear-groups $D/again $D/execs &
+    i=$((i + 1))
+done
+sleep 8
+setpriv --reuid 1001 --regid 1001 --clear-groups sh -c 'kill -9 -1' || true
+n=$(wc -l <$D/execs)
+[ "$n" -gt 2000 ] || fail "only $n execs: this tests nothing" $D/err
+execs=$(($(skipped process_exec_2) - execs))
+echo "of $n execs, $execs may be lost"
+[ $((execs * 200)) -lt "$n" ] || fail "execs go unseen: $execs of $n" $D/err
+# The record of a fork wakes nobody, so another program has to: with a fork and
+# an exit every 10 ms and nothing else, the daemon wakes for each such pair, and
+# not only when its own time is up, four times a second.
+sleep 3
+switches() { cat /proc/$DAEMON/task/*/status | awk '/^voluntary_ctxt/ { n += $2 } END { print n }'; }
+counter $D/f
+idle=$(switches)
+sleep 3
+idle=$(($(switches) - idle))
+setpriv --reuid 1001 --regid 1001 --clear-groups $D/flood $D/f 10000 &
+goes=0
+until [ "$(count $D/f)" -gt 10 ]; do
+    goes=$((goes + 1))
+    [ "$goes" -le 100 ] || fail "nothing forks" $D/err
+    sleep 0.1
+done
+n=$(count $D/f)
+woken=$(switches)
+sleep 3
+woken=$(($(switches) - woken))
+n=$(($(count $D/f) - n))
+setpriv --reuid 1001 --regid 1001 --clear-groups sh -c 'kill -9 -1' || true
+echo "woken $woken times for $n forks and as many exits, and $idle times for none"
+[ $(((woken - idle) * 2)) -gt "$n" ] || fail "no fork wakes the daemon: $woken times for $n" $D/err
 echo "unseen_forks: PASS"

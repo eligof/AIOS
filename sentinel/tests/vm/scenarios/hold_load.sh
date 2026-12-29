@@ -222,11 +222,11 @@ held() {
             fail "$1: said \"$said\", the chain ran on for a while, and no alert says so" $D/err
         late=$((late + 1))
     fi
-    # A later try holds the user's programs too, for a moment.
+    # A later try holds the user's programs too, for 2 s at most.
     i=0
     until still=$(frozen) && [ -z "$still" ]; do
         i=$((i + 1))
-        [ "$i" -le 40 ] || fail "$1: still frozen: $still" $D/err
+        [ "$i" -le 10 ] || fail "$1: still frozen: $still" $D/err
         sleep 0.25
     done
     [ "$i" = 0 ] || echo "$1: STILL FROZEN at $i looks"

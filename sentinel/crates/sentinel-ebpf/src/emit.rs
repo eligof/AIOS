@@ -43,8 +43,8 @@ const WAITING: u64 = 0;
 /// Wake the daemon if a record waits in `ring`, with an item that it skips. No
 /// other task gets the processor before the item is done: the daemon reads
 /// nothing past one that is not. When the kernel skips this program the daemon
-/// looks 250 ms after it fell asleep at the latest (`drain` in sentineld), and
-/// with a full ring it has more to do than it can.
+/// looks 250 ms after it fell asleep at the latest (`drain` in sentineld).
+/// What a full ring has no room for is counted.
 #[inline(always)]
 pub fn wake(ring: &RingBuf) {
     if ring.query(WAITING) == 0 {

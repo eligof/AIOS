@@ -859,8 +859,7 @@ impl Daemon {
                 ..on
             };
             let mut ahead_boot = || on_boottime(ahead(), to_boot);
-            let known = loose.running.iter().chain(&loose.ended).copied().collect();
-            let taken = action::retake(k, &self.table, src, &mut q, known, on, &mut ahead_boot);
+            let taken = action::retake(k, &self.table, src, &mut q, &loose, on, &mut ahead_boot);
             f.open = true;
             f.tries += 1;
             if !f.told && (taken.is_err() || f.tries >= TELL_AFTER) {

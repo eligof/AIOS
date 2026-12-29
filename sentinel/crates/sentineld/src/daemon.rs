@@ -727,6 +727,7 @@ impl Daemon {
             tries: 0,
             open: q.leaky,
             told: q.leaky,
+            vain: 0,
             settled: Default::default(),
             on: q.on.take(),
         });
@@ -818,23 +819,26 @@ impl Daemon {
                 .collect();
             // A chain of forks is always ahead of the table: what that knows
             // of it has ended, and the next one is in the queue, or was lost.
-            // One lost before a try that held all of the tree was taken by it:
-            // the user's programs are not held for that again.
-            let goes_on = !loose.ended.is_empty() && {
+            // One lost before a try that proves nothing was left was taken by
+            // it: the user's programs are not held for that again.
+            let queued = !loose.ended.is_empty() && {
                 let ended: std::collections::HashSet<u32> =
                     loose.ended.iter().map(|(pid, _)| *pid).collect();
-                let kept = self.drops_by(on.root_ns);
-                let lost = kept.is_none() || k.drops().ok() != kept;
-                (lost && !had_ended.is_subset(&f.settled))
-                    || ahead().iter().any(|fork| ended.contains(&fork.parent))
+                ahead().iter().any(|fork| ended.contains(&fork.parent))
             };
+            let goes_on = queued
+                || !had_ended.is_subset(&f.settled) && {
+                    let kept = self.drops_by(on.root_ns);
+                    kept.is_none() || k.drops().ok() != kept
+                };
             if loose.running.is_empty() && !goes_on && !q.leaky {
                 if f.open {
                     self.raise_escape(&q.clone(), &loose, Escape::Held, k.wall_ms());
-                    f.open = false;
-                    f.told = false;
-                    f.tries = 0;
                 }
+                f.open = false;
+                f.told = false;
+                f.tries = 0;
+                f.vain = 0;
                 f.found_ns = None;
                 if !over {
                     let done = k.monotonic_ns();
@@ -850,8 +854,8 @@ impl Daemon {
             }
             let found_ns = *f.found_ns.get_or_insert(now);
             if now < self.next_try_ns {
-                f.open = true;
-                if !f.told && now.saturating_sub(found_ns) > TELL_WAITING_NS {
+                f.open |= !loose.running.is_empty() || queued || q.leaky;
+                if f.open && !f.told && now.saturating_sub(found_ns) > TELL_WAITING_NS {
                     let why = "another quarantine is seen to first";
                     self.raise_escape(&q.clone(), &loose, Escape::Tried(why), k.wall_ms());
                     f.told = true;
@@ -870,19 +874,19 @@ impl Daemon {
                 ..on
             };
             let mut ahead_boot = || on_boottime(ahead(), to_boot);
-            let before: std::collections::HashSet<u32> = q.pids.iter().copied().collect();
             let taken = action::retake(k, &self.table, src, &mut q, &loose, on, &mut ahead_boot);
-            let all_held = taken.is_ok() && !q.leaky;
-            if all_held {
+            let proven = taken.as_ref().is_ok_and(|t| t.proven);
+            if proven {
                 f.settled = had_ended;
             }
-            // Nothing got away when there was nothing to find.
-            f.open |= !all_held
-                || !loose.running.is_empty()
-                || q.pids.iter().any(|pid| !before.contains(pid));
             f.tries += 1;
-            if !f.told && (taken.is_err() || f.tries >= TELL_AFTER) {
-                let why = taken.map_or_else(|e| e.to_string(), |()| LEAKY.to_string());
+            // Nothing got away when it is proven that there was nothing to find.
+            if !proven || !loose.running.is_empty() || taken.as_ref().is_ok_and(|t| t.moved > 0) {
+                f.open = true;
+                f.vain += 1;
+            }
+            if !f.told && (taken.is_err() || f.vain >= TELL_AFTER) {
+                let why = taken.map_or_else(|e| e.to_string(), |_| LEAKY.to_string());
                 self.raise_escape(&q, &loose, Escape::Tried(&why), k.wall_ms());
                 f.told = true;
             }
@@ -2227,8 +2231,10 @@ struct Fresh {
     open: bool,
     /// That was told by a critical alert.
     told: bool,
-    /// Those that had ended by the last try that held all of the tree, with
-    /// when they were forked: what they left behind was taken then.
+    /// The tries since then that found something, or prove nothing.
+    vain: u32,
+    /// Those that had ended by the last try that proves nothing was left
+    /// ([`action::Retaken`]), with when they were forked.
     settled: std::collections::HashSet<(u32, u64)>,
     on: Option<action::Trigger>,
 }
@@ -3117,13 +3123,15 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
         assert!(d.quarantines.list()[0].pids.contains(&301));
     }
 
-    /// Records were lost, one of them of an exit: a look that holds all of the
-    /// tree settles what that process may have left behind. It holds the user's
-    /// programs once, not for a minute, and nothing is said to have escaped.
+    /// Records were lost, one of them of an exit: a look that holds all the
+    /// tree leads to, and the user's programs, settles what that process may
+    /// have left behind. It holds them once, not for a minute, and nothing is
+    /// said to have escaped.
     #[test]
     fn an_ended_process_is_not_looked_for_again_and_again() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut d, mut k) = daemon(tmp.path());
+        k.pid_cgroups.insert(1, "/init.scope".to_string());
         k.advance_ms(1_000);
         d.on_commit(&commit_event(200), k.as_mut());
         k.drops_value = 1;
@@ -3137,12 +3145,62 @@ match = { exe = ["/usr/bin/bash"], stdio_socket = true }
             }
             k.calls.iter().filter(|c| **c == made).count()
         };
-        assert_eq!(look(&mut d, 5), 1);
-        // Another, which that look knew nothing of.
-        d.table.on_fork_at(200, 302, 950_000_000);
-        assert_eq!(look(&mut d, 5), 2);
+        assert_eq!(look(&mut d, 4), 1);
+        // Others, which the looks before knew nothing of.
+        for more in 1..=3 {
+            d.table.on_fork_at(200, 301 + more, 950_000_000);
+            assert_eq!(look(&mut d, 4), 1 + more as usize);
+        }
         let told = d.read_view().alerts;
         assert!(told.iter().all(|a| a.rule != "freeze-escaped"), "{told:?}");
+    }
+
+    /// A look that could not hold where the tree leads to proves nothing: it is
+    /// looked for again, and told of.
+    #[test]
+    fn a_look_that_did_not_hold_all_settles_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        // PID 1 is in the same cgroup, which is not held for that.
+        let (mut d, mut k) = daemon(tmp.path());
+        k.advance_ms(1_000);
+        d.on_commit(&commit_event(200), k.as_mut());
+        k.drops_value = 1;
+        d.table.on_fork_at(200, 300, 900_000_000);
+        for _ in 0..4 {
+            k.advance_ms(3_000);
+            d.look_after_quarantines(k.as_mut(), &mut Vec::new, true);
+        }
+        let a = newest(&d, "freeze-escaped");
+        assert_eq!((&*a.severity, &*a.outcome), ("critical", "failed"));
+    }
+
+    /// A user has PID 1 move a worker from a system service to a unit of their
+    /// own, and its record is lost: nothing leads there, so it is looked for
+    /// among all of the user's programs.
+    #[test]
+    fn a_lost_worker_moved_to_the_users_own_unit_is_taken() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut k) = daemon(tmp.path());
+        k.pid_cgroups.insert(1, "/init.scope".to_string());
+        k.pid_cgroups.insert(200, SERVICE.to_string());
+        let mut src = FakeProc::default();
+        src.add(p(1, 0, "/usr/lib/systemd/systemd"));
+        src.add(p(200, 1, "/usr/bin/bash"));
+        src.add(p(301, 1, "/tmp/payload"));
+        d.procs = Box::new(src);
+        k.advance_ms(1_000);
+        d.on_commit(&commit_event(200), k.as_mut());
+        let uid = d.fresh[0].on.unwrap().uid.unwrap();
+        let unit = format!("/sys/fs/cgroup/user.slice/user-{uid}.slice/w.service");
+        k.pid_cgroups.insert(301, unit);
+        k.drops_value = 1;
+        d.table.on_fork_at(200, 300, 900_000_000);
+        k.advance_ms(3_000);
+        d.look_after_quarantines(k.as_mut(), &mut Vec::new, true);
+        assert!(d.quarantines.list()[0].pids.contains(&301));
+        k.advance_ms(3_000);
+        d.look_after_quarantines(k.as_mut(), &mut Vec::new, true);
+        assert_eq!(newest(&d, "freeze-escaped").outcome, "frozen");
     }
 
     /// One that cannot be held does not take the turns of another.

@@ -510,6 +510,16 @@ fn builtin(b: Builtin) -> Guide {
             act: "Look at those alerts now, and stop what you don't know by hand.",
             commands: &["sentinel alerts --since 1h", "sentinel quarantine list"],
         },
+        Builtin::FreezeEscaped => Guide {
+            means: "Sentinel froze a program, but part of it ran on for a while. This can happen \
+                    when the computer is very busy, and an attacker can cause that on purpose. \
+                    The alert says whether that part is frozen now.",
+            check: "Which program is it? The alert that froze it says so.",
+            harmless: &[],
+            act: "If you don't know it, end what is frozen. If the alert says part of it may still \
+                  run, disconnect from the network and restart the computer.",
+            commands: &["sentinel quarantine list", "sentinel alerts --since 1h"],
+        },
         Builtin::QuarantineExpired => Guide {
             means: "A background service was frozen and nobody decided in time, so Sentinel \
                     ended it. It would have blocked the system otherwise.",

@@ -140,6 +140,13 @@ pub static DENY_KFUNCS: HashMap<u32, u8> = HashMap::with_max_entries(MAX_DENY_KF
 #[map]
 pub static CGROUP_MOVE: Array<u64> = Array::with_max_entries(2, 0);
 
+/// How many ids of tasks `TOLD` keeps apart, for each of the three events.
+pub const TOLD_IDS: u32 = 1 << 16;
+/// The last fork, exit and exec of each id that a record was made of
+/// (`observe::first_to_tell`).
+#[map]
+pub static TOLD: Array<u64> = Array::with_max_entries(3 * TOLD_IDS, 0);
+
 /// The generation of loader marks (S5 §2.4): `exec_commit` folds it into a
 /// loader mark, the loader checks count a mark only under the same value,
 /// and the daemon bumps it when a loader is removed.

@@ -65,7 +65,19 @@ pub struct SockAddr {
     pub addr: [u8; 16],
 }
 
+/// Run `f` without letting another task onto the processor: the kernel would
+/// skip the same program for it (`shim_stay` in core.c). For the tracing
+/// programs whose records nothing else gives.
+#[inline(always)]
+pub unsafe fn undisturbed(f: impl FnOnce()) {
+    shim_stay();
+    f();
+    shim_stay_end();
+}
+
 unsafe extern "C" {
+    fn shim_stay();
+    fn shim_stay_end();
     fn shim_sockaddr(address: *const c_void, out: *mut SockAddr) -> i32;
     fn shim_sock_laddr(sock: *const c_void, out: *mut SockAddr) -> i32;
     fn shim_sock_type(sock: *const c_void, out: *mut u16) -> i32;
@@ -96,6 +108,7 @@ unsafe extern "C" {
     fn shim_is_descendant(child: *const c_void, ancestor_tgid: u32) -> i32;
     fn shim_bpf_prog_type(attr: *const c_void, out: *mut u32) -> i32;
     fn shim_task_tgid(task: *const c_void, out: *mut u32) -> i32;
+    fn shim_task_moment(task: *const c_void, exec: i32, pid: *mut u32, out: *mut u64) -> i32;
     fn shim_task_cgroup_id(task: *const c_void, out: *mut u64) -> i32;
     fn shim_live_cgroup_id(task: *const c_void, out: *mut u64) -> i32;
     fn shim_task_exit_code(task: *const c_void, out: *mut i32) -> i32;
@@ -190,6 +203,13 @@ pub unsafe fn file_fs(file: *const c_void) -> Option<(FsId, u32)> {
 }
 
 /// Thread-group id of an arbitrary `task_struct*`.
+/// `task`'s thread id, and a number for its fork and its end, or for its last
+/// `exec`, that no other task's has.
+pub unsafe fn task_moment(task: *const c_void, exec: bool) -> Option<(u32, u64)> {
+    let (mut pid, mut moment) = (0u32, 0u64);
+    (shim_task_moment(task, i32::from(exec), &mut pid, &mut moment) == 0).then_some((pid, moment))
+}
+
 pub unsafe fn task_tgid(task: *const c_void) -> Option<u32> {
     let mut v: u32 = 0;
     if shim_task_tgid(task, &mut v) == 0 {

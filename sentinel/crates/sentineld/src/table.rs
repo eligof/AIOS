@@ -40,6 +40,19 @@ struct Tomb {
     depth: u32,
 }
 
+/// How the table knows a process.
+#[derive(Debug, Clone, Copy, Default)]
+struct Origin {
+    /// The tree it belongs to ([`Table::mark`]); 0 for none.
+    tree: u64,
+    /// The stamp of its fork, or of the exec it was met by; 0 for one that
+    /// was there at the start.
+    forked_ns: u64,
+    /// Its fork was never seen: who started it is not known, whatever `/proc`
+    /// says of its parent.
+    met_late: bool,
+}
+
 /// The live process table.
 ///
 /// `procs` holds live processes and *tombstones*: pids that have exited but
@@ -90,6 +103,7 @@ pub struct Table {
     committed_at: HashMap<u32, u64>,
     /// The last [`Proc::serial`] given.
     last_serial: u64,
+    origins: HashMap<u32, Origin>,
 }
 
 impl Table {
@@ -105,6 +119,7 @@ impl Table {
             }
             p.argv = src.argv(p.pid);
             p.system = src.runs_usr(p.pid);
+            self.origins.insert(p.pid, Origin::default());
             self.insert(p);
         }
     }
@@ -197,15 +212,32 @@ impl Table {
         if child == parent {
             return;
         }
-        if self.procs.contains_key(&child)
-            && self.committed_at.get(&child).is_some_and(|c| *c > ts_ns)
-        {
-            return;
+        let of = self.origins.get(&parent).copied().unwrap_or_default();
+        let origin = Origin {
+            forked_ns: ts_ns,
+            tree: of.tree,
+            met_late: false,
+        };
+        self.origins.insert(child, origin);
+        // A parent whose own fork was lost is nobody the table knows: by its
+        // number, the child would hang from whoever gets that next, and from
+        // the reaper by `/proc`.
+        let up = if self.procs.contains_key(&parent) {
+            parent
+        } else {
+            UNKNOWN_PARENT
+        };
+        if self.committed_at.get(&child).is_some_and(|c| *c > ts_ns) {
+            if let Some(mut p) = self.procs.get(&child).cloned() {
+                p.ppid = up;
+                self.insert(p);
+                return;
+            }
         }
         self.committed_at.remove(&child);
         let mut p = self.procs.get(&parent).cloned().unwrap_or_default();
         p.pid = child;
-        p.ppid = parent;
+        p.ppid = up;
         p.serial = 0;
         self.insert(p);
     }
@@ -255,6 +287,14 @@ impl Table {
             (None, Some(old)) if !self.exited.contains_key(&pid) => old.serial,
             (None, _) => 0,
         };
+        if serial == 0 {
+            let origin = Origin {
+                forked_ns: ts_ns,
+                met_late: true,
+                tree: 0,
+            };
+            self.origins.insert(pid, origin);
+        }
         let fresh = if exited { None } else { src.read(pid) };
         let recorded = self
             .procs
@@ -320,6 +360,15 @@ impl Table {
             };
             self.evict(oldest);
         }
+    }
+
+    /// The live processes that `there`, all that run, does not name, by pid and
+    /// serial.
+    pub fn not_in(&self, there: &std::collections::HashSet<u32>) -> Vec<(u32, u64)> {
+        let live = self.procs.iter().filter(|(pid, p)| {
+            !p.kthread && !there.contains(*pid) && !self.exited.contains_key(*pid)
+        });
+        live.map(|(pid, p)| (*pid, p.serial)).collect()
     }
 
     /// Note an exit for the commits still to come (S5 §3.2), forgetting the
@@ -398,6 +447,7 @@ impl Table {
             self.buried.remove(&t.seq);
         }
         self.committed_at.remove(&pid);
+        self.origins.remove(&pid);
         self.children.remove(&pid);
         self.unlink(pid, p.ppid);
     }
@@ -499,6 +549,89 @@ impl Table {
             }
             p.system = src.runs_usr(*pid);
         }
+    }
+
+    /// Mark `pid` and every live descendant of it as of `tree`, a number of the
+    /// caller's. Whatever they fork from now on is, too, however long the chain
+    /// gets: the table forgets the start of a long one.
+    pub fn mark(&mut self, pid: u32, tree: u64) {
+        let mut all = self.descendants(pid);
+        all.push(pid);
+        for pid in all {
+            if self.procs.contains_key(&pid) {
+                self.origins.entry(pid).or_default().tree = tree;
+            }
+        }
+    }
+
+    /// The live processes of `tree`, each with the stamp of its fork, 0 for
+    /// none known.
+    pub fn marked(&self, tree: u64) -> Vec<(u32, u64)> {
+        let mut all: Vec<(u32, u64)> = self
+            .origins
+            .iter()
+            .filter(|(pid, o)| o.tree == tree && self.get(**pid).is_some())
+            .map(|(pid, o)| (*pid, o.forked_ns))
+            .collect();
+        all.sort_unstable();
+        all
+    }
+
+    /// The stamp the process `pid` was there by, alive or a tombstone; 0 when
+    /// that is not known, or before the table.
+    pub fn began(&self, pid: u32) -> u64 {
+        match self.origins.get(&pid) {
+            Some(o) if !o.met_late => o.forked_ns,
+            _ => 0,
+        }
+    }
+
+    /// The stamp `pid` was first met at, by its fork or an exec; 0 for one
+    /// that was there at the start.
+    pub fn met_ns(&self, pid: u32) -> u64 {
+        self.origins.get(&pid).map_or(0, |o| o.forked_ns)
+    }
+
+    /// The live processes nothing leads to from one that was there at the
+    /// start: a fork record was lost, or a tombstone above them was evicted.
+    /// Each with the stamp at which what is known of its chain begins: nothing
+    /// that began later than that can have started it.
+    pub fn cut_off(&self) -> HashMap<u32, u64> {
+        // What each looked at turned out to be; a chain is walked once.
+        let mut found: HashMap<u32, Option<u64>> = HashMap::new();
+        for pid in self.procs.keys() {
+            let mut path = Vec::new();
+            let mut cur = *pid;
+            let is = loop {
+                if let Some(is) = found.get(&cur) {
+                    break *is;
+                }
+                // Unknown until the walk is done; a corrupt cycle ends here.
+                found.insert(cur, None);
+                path.push(cur);
+                let Some(o) = self.origins.get(&cur) else {
+                    break None;
+                };
+                if o.met_late {
+                    break Some(o.forked_ns);
+                }
+                if o.forked_ns == 0 {
+                    break None;
+                }
+                match self.procs.get(&cur).map(|p| p.ppid) {
+                    Some(up) if up != UNKNOWN_PARENT && self.procs.contains_key(&up) => cur = up,
+                    _ => break Some(o.forked_ns),
+                }
+            };
+            for p in path {
+                found.insert(p, is);
+            }
+        }
+        found
+            .into_iter()
+            .filter(|(pid, _)| self.get(*pid).is_some())
+            .filter_map(|(pid, at)| at.map(|at| (pid, at)))
+            .collect()
     }
 
     /// `pid` and every live descendant of it (spec §6: what a freeze takes).
@@ -667,6 +800,64 @@ mod tests {
         let (t, _) = seeded();
         assert_eq!(t.len(), 3);
         assert_eq!(t.get(200).unwrap().exe, "/usr/bin/bash");
+    }
+
+    /// The fork of 300 is lost: what it forks is cut off, also once 300 has
+    /// ended, the reaper has the child, that execs, and 300 is another's
+    /// number.
+    #[test]
+    fn a_child_of_a_parent_never_seen_stays_cut_off() {
+        let mut src = FakeProc::default();
+        src.add(p(1, 0, "init"));
+        src.add(p(200, 1, "sh"));
+        let mut t = Table::default();
+        t.seed(&src);
+        t.on_fork_at(300, 301, 5_000);
+        t.on_exit_at(300, 6_000);
+        src.add(p(301, 1, "payload"));
+        t.on_commit(301, 1, &src, None, "", 7_000);
+        t.on_fork_at(301, 302, 8_000);
+        t.on_fork_at(1, 300, 9_000);
+        assert_eq!(t.cut_off(), HashMap::from([(301, 5_000), (302, 5_000)]));
+        assert!(!t.descendants(300).contains(&301));
+
+        // A fork that comes after its child's exec still names the parent.
+        src.add(p(400, 1, "x"));
+        t.on_commit(400, 1, &src, None, "", 11_000);
+        t.on_fork_at(200, 400, 10_000);
+        assert!(t.descendants(200).contains(&400));
+        t.check();
+    }
+
+    /// The mark of a tree goes on to every child, past the point where the
+    /// table forgets the start of the chain. A process whose fork was lost has
+    /// none, and is cut off, whatever `/proc` says of its parent.
+    #[test]
+    fn a_mark_outlives_the_start_of_a_long_chain() {
+        let mut src = FakeProc::default();
+        src.add(p(1, 0, "init"));
+        src.add(p(200, 1, "sh"));
+        let mut t = Table::default();
+        t.seed(&src);
+        t.mark(200, 7);
+        for pid in 200..500 {
+            t.on_fork_at(pid, pid + 1, 1_000 + u64::from(pid));
+            t.on_exit_at(pid, 1_001 + u64::from(pid));
+        }
+        assert!(t.get_any(200).is_none(), "the start is forgotten");
+        assert_eq!(t.marked(7), vec![(500, 1_499)]);
+        assert!(t.cut_off().is_empty());
+        assert_eq!((t.began(500), t.began(1)), (1_499, 0));
+
+        src.add(p(900, 1, "lost"));
+        t.on_commit(900, 1, &src, None, "", 5_000);
+        t.on_fork_at(900, 901, 6_000);
+        assert_eq!(t.cut_off(), HashMap::from([(900, 5_000), (901, 5_000)]));
+
+        // The number of one of the tree goes to another process.
+        t.on_exit_at(500, 7_000);
+        t.on_fork_at(1, 500, 8_000);
+        assert!(t.marked(7).is_empty());
     }
 
     /// Review B: a pid is given again, a serial is not.

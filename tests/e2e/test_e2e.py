@@ -290,6 +290,9 @@ def assert_sentinel_running(shell: Shell) -> None:
     if unit != "active" or state != "ok":
         journal = shell.run("journalctl -b -u aios-sentinel --no-pager | tail -50").output
         raise AssertionError(f"aios-sentinel is {unit!r}, state {state!r}:\n{journal}")
+    # A freeze must not wait for its turn behind the busy programs of any user.
+    weight = shell.check("cat /sys/fs/cgroup/aios_sentinel.slice/cpu.weight")
+    assert weight == "10000", weight
 
 
 def assert_sentinel_rendered(shell: Shell) -> None:

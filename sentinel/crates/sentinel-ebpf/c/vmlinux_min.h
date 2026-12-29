@@ -43,6 +43,8 @@ struct task_struct {
     unsigned int flags;
     int pid; int tgid;
     int exit_code;
+    unsigned long long start_boottime;
+    unsigned long long self_exec_id;
     struct list_head thread_node;
     struct signal_struct *signal;
     struct task_struct *real_parent;

@@ -45,3 +45,9 @@ sentinel-rules = { path = "crates/sentinel-rules" }
 sentinel-detect = { path = "crates/sentinel-detect" }
 sentinel-client = { path = "crates/sentinel-client" }
 sentinel-ebpf-build = { path = "crates/sentinel-ebpf-build" }
+
+# The VM scenarios run this build, for its test switches and checks. Optimised,
+# its timing is near that of the build that ships (opt-level 3, no checks); the
+# workflow `Kernels` also runs those about timing without it.
+[profile.dev]
+opt-level = 2

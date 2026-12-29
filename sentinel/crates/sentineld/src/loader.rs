@@ -2,6 +2,7 @@
 //! pins everything under `/sys/fs/bpf/aios-sentinel/` (spec §8.1, §12).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
 use crate::kernel::{ActiveSet, Kernel, KernelError, Returned, NHOOKS};
 use crate::plan::{apply_tables, ExeOn, TableSink};
@@ -15,7 +16,7 @@ use sentinel_sys::names;
 pub const PIN_ROOT: &str = "/sys/fs/bpf/aios-sentinel";
 
 /// Every map the daemon binds, from the S2 ABI and S5 §1.
-pub const MAP_NAMES: [&str; 30] = [
+pub const MAP_NAMES: [&str; 31] = [
     "EVENTS",
     "DROPS",
     "HEARTBEAT",
@@ -46,6 +47,7 @@ pub const MAP_NAMES: [&str; 30] = [
     "HOME_BINDS",
     "COMMITS",
     "DEV_CLASSES",
+    "TOLD",
 ];
 
 /// LSM programs as `(program name, kernel hook name)`. `Lsm::load` takes the
@@ -115,9 +117,22 @@ pub const OLD_PROGRAMS: [(&str, &str); 6] = [
     ("guard_symlink", "guard_symlink_old"),
 ];
 
-/// The non-LSM programs: three BTF tracepoints, the fentry/fexit programs of
+/// The BTF tracepoints, three programs on each, attached in this order: the
+/// kernel can skip the first, and the second then makes the record
+/// (`first_to_tell` in the eBPF crate). The third wakes the daemon for it
+/// (`emit::wake` there).
+const TRACEPOINTS: [([&str; 3], &str); 3] = [
+    (["fork", "fork_2", "fork_wake"], "sched_process_fork"),
+    (["exit", "exit_2", "exit_wake"], "sched_process_exit"),
+    (
+        ["process_exec", "process_exec_2", "process_exec_wake"],
+        "sched_process_exec",
+    ),
+];
+
+/// The non-LSM programs: those of `TRACEPOINTS`, the fentry/fexit programs of
 /// `TRACING_PROGRAMS`, one tracepoint.
-pub const OTHER_PROGRAMS: [&str; 12] = [
+pub const OTHER_PROGRAMS: [&str; 18] = [
     "fork",
     "exit",
     "write_refused",
@@ -130,6 +145,12 @@ pub const OTHER_PROGRAMS: [&str; 12] = [
     "write_refused_open",
     "write_refused_want",
     "process_exec",
+    "fork_2",
+    "exit_2",
+    "process_exec_2",
+    "fork_wake",
+    "exit_wake",
+    "process_exec_wake",
 ];
 
 /// The fentry/fexit programs as `(program name, kernel function, fexit?)`.
@@ -188,7 +209,7 @@ fn tracing_program(
 /// gives no `FdLink` for a `TracePointLink`, so there is nothing to pin. A
 /// restart that reuses the pins therefore re-attaches that one program —
 /// cheap, and the alternative is losing memfd events after every restart.
-pub const PINNED_LINKS: [&str; 53] = [
+pub const PINNED_LINKS: [&str; 59] = [
     "exec_commit",
     "task_alloc",
     "exec",
@@ -234,6 +255,12 @@ pub const PINNED_LINKS: [&str; 53] = [
     "fork",
     "exit",
     "process_exec",
+    "fork_2",
+    "exit_2",
+    "process_exec_2",
+    "fork_wake",
+    "exit_wake",
+    "process_exec_wake",
     "write_refused",
     "write_refused_open",
     "write_refused_want",
@@ -410,6 +437,10 @@ struct Hold {
     /// When the freeze last got on, and what it holds.
     since: std::sync::Mutex<Option<(std::time::Instant, Vec<String>)>>,
     changed: std::sync::Condvar,
+    /// The freeze lost its hold: it was let go of. Until the next one starts.
+    lost: std::sync::atomic::AtomicBool,
+    /// What was held is being let go of now.
+    letting_go: std::sync::atomic::AtomicBool,
 }
 
 impl Hold {
@@ -417,14 +448,26 @@ impl Hold {
         Hold {
             since: std::sync::Mutex::new(None),
             changed: std::sync::Condvar::new(),
+            lost: std::sync::atomic::AtomicBool::new(false),
+            letting_go: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
-    /// These are held; none, once a freeze has let go.
+    /// These are held; none, once a freeze has let go. While the thread lets
+    /// go of what was held before, this waits: it would thaw what is held anew.
     fn is(&self, held: &[String]) {
         let Ok(mut at) = self.since.lock() else {
             return;
         };
+        while self.letting_go.load(Ordering::Relaxed) {
+            let Ok(now) = self.changed.wait(at) else {
+                return;
+            };
+            at = now;
+        }
+        if held.is_empty() {
+            self.lost.store(false, Ordering::Relaxed);
+        }
         *at = (!held.is_empty()).then(|| (std::time::Instant::now(), held.to_vec()));
         self.changed.notify_all();
     }
@@ -451,6 +494,8 @@ impl Hold {
                 None => std::time::Duration::from_secs(3_600),
             };
             if left.is_zero() {
+                self.lost.store(true, Ordering::Relaxed);
+                self.letting_go.store(true, Ordering::Relaxed);
                 return at.take().map(|(_, held)| held).unwrap_or_default();
             }
             let Ok((now, _)) = self.changed.wait_timeout(at, left) else {
@@ -458,6 +503,13 @@ impl Hold {
             };
             at = now;
         }
+    }
+
+    /// All that [`Hold::too_long`] gave is let go of.
+    fn let_go(&self) {
+        let _at = self.since.lock();
+        self.letting_go.store(false, Ordering::Relaxed);
+        self.changed.notify_all();
     }
 }
 
@@ -471,6 +523,7 @@ pub fn watch_hold(longest: std::time::Duration) -> std::io::Result<()> {
                 Err(e) => eprintln!("sentineld: {cg:?} stays frozen, the freeze hangs: {e}"),
             }
         }
+        HOLD.let_go();
     })
     .map(|_| ())
 }
@@ -916,6 +969,8 @@ pub struct RealKernel {
     /// removed or bpffs goes away, the programs stay attached while the
     /// daemon runs, and can be pinned again (S5 §1.2).
     links: Vec<(&'static str, aya::programs::links::FdLink)>,
+    /// The second program of each of `TRACEPOINTS` (`skipped`).
+    seconds: [std::sync::OnceLock<std::os::fd::OwnedFd>; TRACEPOINTS.len()],
     /// A second handle on EVENTS, whose first the drain thread owns: what a
     /// re-pin pins.
     events: aya::maps::MapData,
@@ -1204,6 +1259,7 @@ impl RealKernel {
             decoys: sides.decoys,
             _instance_lock: lock,
             links,
+            seconds: Default::default(),
             events,
             commits,
             held: sentinel_sys::marks::HeldMarks::default(),
@@ -1329,11 +1385,10 @@ impl RealKernel {
         // 5. Attach. The tracing programs first: if LSM fails we still observe.
         let mut attached = Vec::new();
         let mut links: Vec<(&'static str, aya::programs::links::FdLink)> = Vec::new();
-        for (name, tp) in [
-            ("fork", "sched_process_fork"),
-            ("exit", "sched_process_exit"),
-            ("process_exec", "sched_process_exec"),
-        ] {
+        for (name, tp) in TRACEPOINTS
+            .iter()
+            .flat_map(|(names, tp)| names.map(|name| (name, *tp)))
+        {
             let prog: &mut BtfTracePoint =
                 match bpf.program_mut(name).and_then(|p| p.try_into().ok()) {
                     Some(p) => p,
@@ -1430,6 +1485,7 @@ impl RealKernel {
             decoys: sides.decoys,
             _instance_lock: lock,
             links,
+            seconds: Default::default(),
             events,
             commits,
             held,
@@ -1548,6 +1604,28 @@ impl RealKernel {
             .get(&slot, 0)
             .map_err(|e| KernelError(format!("DROPS: {e}")))?;
         Ok(per_cpu.iter().sum())
+    }
+
+    /// How many events of `TRACEPOINTS[slot]` the kernel may have kept from both
+    /// of its programs: as lost as those the ring had no room for. It is how
+    /// often the second was skipped, mostly with the record made by the first:
+    /// never too low, and it never falls.
+    fn skipped(&self, slot: usize) -> Result<u64, KernelError> {
+        use std::os::fd::AsFd;
+        let ([_, second, _], _) = TRACEPOINTS[slot];
+        let of = |e: &dyn std::fmt::Display| KernelError(format!("program {second}: {e}"));
+        if self.seconds[slot].get().is_none() {
+            let Some((_, link)) = self.links.iter().find(|(n, _)| *n == second) else {
+                return Err(of(&"not attached"));
+            };
+            let id = link.info().map_err(|e| of(&chain(&e)))?.program_id();
+            let fd = sentinel_sys::bpfsys::prog_fd_by_id(id).map_err(|e| of(&e))?;
+            let _ = self.seconds[slot].set(fd);
+        }
+        let Some(fd) = self.seconds[slot].get() else {
+            return Err(of(&"no descriptor"));
+        };
+        sentinel_sys::bpfsys::prog_misses(fd.as_fd()).map_err(|e| of(&e))
     }
 
     /// Pin every map and link under `PIN_ROOT`; an existing pin is left in
@@ -3367,11 +3445,11 @@ impl Kernel for RealKernel {
     }
 
     fn drops(&self) -> Result<u64, KernelError> {
-        self.drop_count(0)
+        Ok(self.drop_count(0)? + self.skipped(0)?)
     }
 
     fn commit_drops(&self) -> Result<u64, KernelError> {
-        self.drop_count(1)
+        Ok(self.drop_count(1)? + self.skipped(2)?)
     }
 
     fn lockdown_counts(&self) -> Result<[u64; NHOOKS], KernelError> {
@@ -3534,11 +3612,30 @@ impl Kernel for RealKernel {
         note_held(q, HELD, held).map_err(|e| KernelError(format!("cgroup_note_held {q}: {e}")))
     }
 
+    fn hold_anew(&mut self) {
+        HOLD.is(&[]);
+    }
+
+    fn gets_on(&self) {
+        HOLD.gets_on();
+    }
+
+    fn still_held(&self) -> bool {
+        // Under the lock: the thread takes what is held and says so in one.
+        let _at = HOLD.since.lock();
+        !HOLD.lost.load(Ordering::Relaxed)
+    }
+
     fn cgroup_children(&self, path: &str) -> Result<Vec<String>, KernelError> {
         child_dirs(&names::path_of(path))
             .map_err(|e| KernelError(format!("cgroup_children {path}: {e}")))
     }
 
+    fn cgroup_threads(&self, path: &str) -> Vec<u32> {
+        let all = std::fs::read_to_string(cgroup_file(path, "cgroup.threads"));
+        HOLD.gets_on();
+        all.map(|body| parse_procs(&body)).unwrap_or_default()
+    }
     fn cgroup_procs(&self, path: &str) -> Result<Vec<u32>, KernelError> {
         members(path).map_err(|e| KernelError(format!("cgroup_procs {path}: {e}")))
     }
@@ -3798,6 +3895,19 @@ mod tests {
         assert_eq!(LSM_PROGRAMS[1], ("task_alloc", "task_alloc"));
     }
 
+    /// The kernel can skip one program of a tracepoint: each has a second.
+    #[test]
+    fn every_tracepoint_has_two_programs_and_one_that_wakes() {
+        for (names, hook) in TRACEPOINTS {
+            assert_ne!(names[0], names[1], "{hook}");
+            assert!(names[2].ends_with("_wake"), "{hook}");
+            for p in names {
+                assert!(OTHER_PROGRAMS.contains(&p), "{p}");
+                assert!(PINNED_LINKS.contains(&p), "{p}");
+            }
+        }
+    }
+
     #[test]
     fn the_trust_maps_and_links_are_pinned() {
         assert!(MAP_NAMES.contains(&"TRUST"));
@@ -3807,14 +3917,15 @@ mod tests {
         assert!(PINNED_LINKS.contains(&"guard_sigio"));
         assert!(PINNED_LINKS.contains(&"guard_rlimit"));
         assert!(MAP_NAMES.contains(&"LOADER_GEN"));
-        assert_eq!(MAP_NAMES.len(), 30);
+        assert_eq!(MAP_NAMES.len(), 31);
+        assert!(MAP_NAMES.contains(&"TOLD"));
         assert!(MAP_NAMES.contains(&"DEV_CLASSES"));
         assert!(MAP_NAMES.contains(&"EXECUTOR_EXE"));
         assert!(MAP_NAMES.contains(&"FILESYSTEMS"));
         assert!(!MAP_NAMES.contains(&"MOUNTS"));
         assert!(MAP_NAMES.contains(&"ACTIVE_SET"));
         assert!(PINNED_LINKS.contains(&"guard_pivotroot"));
-        assert_eq!(PINNED_LINKS.len(), 53);
+        assert_eq!(PINNED_LINKS.len(), 59);
     }
 
     /// A kernel that opens files through another function has that one watched.
@@ -4510,6 +4621,14 @@ mod tests {
         let (held, at) = watch.join().unwrap();
         assert_eq!(held, [a.clone(), b]);
         assert!(at.duration_since(last) >= ms(500), "since it hangs");
+        assert!(hold.lost.load(Ordering::Relaxed), "the freeze can tell");
+        // Nothing is held anew before all of that is let go of.
+        let next = std::thread::spawn(move || hold.is(&[]));
+        std::thread::sleep(ms(100));
+        assert!(!next.is_finished());
+        hold.let_go();
+        next.join().unwrap();
+        assert!(!hold.lost.load(Ordering::Relaxed));
         assert!(at.duration_since(last) < ms(5_000));
 
         // One that has let go hangs no more, however long that is ago, and the next one has all of

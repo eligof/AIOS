@@ -3,6 +3,27 @@
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_core_read.h>
 
+/* The kernel skips a tracing program that already runs on the processor, and
+ * tells only its own counter (`recursion_misses`). Since Linux 7.4 a
+ * tracepoint's program can be put aside for another task in the middle, whose
+ * fork, exec or end then goes unseen: a busy computer lost thousands. That is
+ * why the record is made between these two, and wakes nobody (`WAKES_NOBODY` in
+ * emit.rs). It can still happen just before the first and just after the second
+ * (`first_to_tell`). An LSM program is
+ * never skipped. */
+extern void bpf_preempt_disable(void) __ksym __weak;
+extern void bpf_preempt_enable(void) __ksym __weak;
+
+void shim_stay(void) {
+    if (bpf_ksym_exists(bpf_preempt_disable))
+        bpf_preempt_disable();
+}
+
+void shim_stay_end(void) {
+    if (bpf_ksym_exists(bpf_preempt_enable))
+        bpf_preempt_enable();
+}
+
 int shim_current_core(const void *task, struct sentinel_task_core *o) {
     const struct task_struct *t = task;
     int e = 0;
@@ -46,6 +67,22 @@ int shim_task_tgid(const void *task, unsigned int *out) {
     int v = 0;
     int e = BPF_CORE_READ_INTO(&v, t, tgid);
     *out = (unsigned int)v;
+    return e;
+}
+
+/* What tells `task`'s fork and its end, or its last exec, from those of any
+ * other task: when it started, its id, and for an exec how many it has done.
+ * Multiplied, so that no two sums of them come out the same. */
+int shim_task_moment(const void *task, int exec, unsigned int *pid, unsigned long long *out) {
+    const struct task_struct *t = task;
+    unsigned long long start = 0, execs = 0;
+    int id = 0, e = 0;
+    e |= BPF_CORE_READ_INTO(&id, t, pid);
+    e |= BPF_CORE_READ_INTO(&start, t, start_boottime);
+    if (exec)
+        e |= BPF_CORE_READ_INTO(&execs, t, self_exec_id);
+    *pid = (unsigned int)id;
+    *out = start ^ ((((unsigned long long)*pid << 32) + execs + 1) * 0x9E3779B97F4A7C15ULL);
     return e;
 }
 

@@ -142,6 +142,11 @@ where
         r
     }
 
+    /// Whether a look-ahead holds records not handed out yet.
+    pub fn has_ahead(&self) -> bool {
+        !self.ahead.is_empty()
+    }
+
     /// Every fork queued behind the record being handled, oldest first. The
     /// `EVENTS` records stamped up to `until_ns` (`CLOCK_MONOTONIC`, the
     /// kernel's stamp) are taken out of the ring -- at most
@@ -303,6 +308,9 @@ pub fn drain(
         || next_event(ring),
         || commits.as_deref_mut().and_then(next_commit),
     ));
+    if let Ok(mut d) = daemon.lock() {
+        d.progress = Some(progress.clone());
+    }
     let mut quiet_rounds = 0u32;
     let mut checked = std::time::Instant::now();
     while !stop.load(Ordering::Relaxed) {
@@ -329,7 +337,7 @@ pub fn drain(
         }
         // Batches until the ring is empty; none after a quiet poll, so an
         // idle daemon does not take the locks.
-        let mut more = rc > 0;
+        let mut more = rc > 0 || feed.borrow().has_ahead();
         while more {
             wedge_if(wedge_on.as_deref());
             handover.yield_to_waiters();
@@ -351,12 +359,26 @@ pub fn drain(
                     |r| {
                         d.on_record_with(r, k.as_mut(), &mut || {
                             feed.borrow_mut().forks_ahead(heartbeat::monotonic_ns())
-                        })
+                        });
+                        // A freeze may have taken a while; two in one batch
+                        // are no standstill.
+                        progress.fetch_add(1, Ordering::Relaxed);
                     },
                 )
             };
             progress.fetch_add(1, Ordering::Relaxed);
             more = n > 0;
+        }
+        // The rings are empty: what the table does not know now, no record
+        // tells. A freeze may have missed something that makes no events.
+        {
+            let (Ok(mut d), Ok(mut k)) = (daemon.lock(), kernel.lock()) else {
+                threads::fatal(POISONED);
+            };
+            if d.has_fresh_quarantines() {
+                let mut ahead = || feed.borrow_mut().forks_ahead(heartbeat::monotonic_ns());
+                d.look_after_quarantines(k.as_mut(), &mut ahead, true);
+            }
         }
         quiet_rounds += 1;
         // Roughly every 4 s of polling.

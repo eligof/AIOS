@@ -59,8 +59,8 @@ pub trait Kernel: Send {
 
     fn heartbeat(&mut self, ns: u64) -> Result<(), KernelError>;
     fn heartbeat_value(&self) -> Result<u64, KernelError>;
+    /// How many events no record tells of, at most. It never falls.
     fn drops(&self) -> Result<u64, KernelError>;
-    /// Exec-commit records lost to a full `COMMITS` ring (S5 §3.2).
     fn commit_drops(&self) -> Result<u64, KernelError> {
         Ok(0)
     }
@@ -142,6 +142,16 @@ pub trait Kernel: Send {
     /// instance that dies then leaves it frozen, and the next one lets go of
     /// it (`loader::let_go_of_held`).
     fn cgroup_note_held(&mut self, q: &str, held: &[String]) -> Result<(), KernelError>;
+    /// A freeze starts to hold anew: what became of the hold before does not
+    /// count.
+    fn hold_anew(&mut self) {}
+    /// The freeze gets on, whatever it asks `/proc`.
+    fn gets_on(&self) {}
+    /// Whether all noted by [`Kernel::cgroup_note_held`] was held all the
+    /// time since: nobody let go of it because the freeze hung.
+    fn still_held(&self) -> bool {
+        true
+    }
     /// The names of the direct child cgroups of `path`, sorted (S5 §2.3:
     /// the `q-*` quarantines a previous instance left). A missing `path`
     /// is an error the caller reads as "none".
@@ -149,6 +159,12 @@ pub trait Kernel: Send {
     /// The processes that run in `path`, those that ended their main thread
     /// included.
     fn cgroup_procs(&self, path: &str) -> Result<Vec<u32>, KernelError>;
+    /// The threads that run in `path` itself, in one look. A main thread that
+    /// has ended is not among them, so a process whose number is runs there.
+    /// None when that cannot be told: each is to be asked then.
+    fn cgroup_threads(&self, _path: &str) -> Vec<u32> {
+        Vec::new()
+    }
     /// A cgroup's id (its inode): the key of the `QUARANTINE` map.
     fn cgroup_id(&self, path: &str) -> Result<u64, KernelError>;
 
@@ -193,6 +209,8 @@ pub struct FakeKernel {
     pub cgroups: HashMap<String, u64>,
     pub frozen: HashSet<String>,
     pub killed: HashSet<String>,
+    /// How many more times what is held is let go of in the middle.
+    pub lets_go: std::cell::Cell<usize>,
     /// The cgroups a user may do with as they like, and the innermost around
     /// them that is root's; none for one that is gone.
     pub users: HashMap<String, String>,
@@ -203,6 +221,8 @@ pub struct FakeKernel {
     pub pid_cgroups: HashMap<u32, String>,
     /// What `cgroup_procs` answers, per cgroup path.
     pub cgroup_pids: HashMap<String, Vec<u32>>,
+    /// What `cgroup.threads` of a path has.
+    pub cgroup_tids: HashMap<String, Vec<u32>>,
     /// Pids `cgroup_attach` and `cgroup_return` find gone, and ones that end
     /// around the write of the latter.
     pub gone: std::collections::HashSet<u32>,
@@ -413,6 +433,11 @@ impl Kernel for FakeKernel {
     fn cgroup_frozen(&self, path: &str) -> Result<bool, KernelError> {
         Ok(self.frozen.contains(path))
     }
+    fn still_held(&self) -> bool {
+        let left = self.lets_go.get();
+        self.lets_go.set(left.saturating_sub(1));
+        left == 0
+    }
     fn cgroup_settle(&self, _path: &str, _limit: std::time::Duration) -> bool {
         true
     }
@@ -451,6 +476,9 @@ impl Kernel for FakeKernel {
             .collect();
         v.sort();
         Ok(v)
+    }
+    fn cgroup_threads(&self, path: &str) -> Vec<u32> {
+        self.cgroup_tids.get(path).cloned().unwrap_or_default()
     }
     fn cgroup_procs(&self, path: &str) -> Result<Vec<u32>, KernelError> {
         Ok(self.cgroup_pids.get(path).cloned().unwrap_or_default())

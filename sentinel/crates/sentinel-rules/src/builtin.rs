@@ -65,6 +65,8 @@ builtins! {
     AlertFlood = "alert-flood",
     /// Too many automatic actions.
     StormBrake = "storm-brake",
+    /// Part of a frozen program ran on.
+    FreezeEscaped = "freeze-escaped",
     /// A quarantine's deadline passed.
     QuarantineExpired = "quarantine-expired",
     /// A quarantine without a record was found.

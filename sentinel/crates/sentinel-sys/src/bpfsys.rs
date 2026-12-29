@@ -249,6 +249,7 @@ impl<'a> RcuBarrier<'a> {
 
 const BPF_OBJ_PIN: libc::c_long = 6;
 const BPF_LINK_GET_FD_BY_ID: libc::c_long = 30;
+const BPF_PROG_GET_FD_BY_ID: libc::c_long = 13;
 
 /// `union bpf_attr` as `BPF_OBJ_PIN` reads it.
 #[repr(C)]
@@ -281,6 +282,42 @@ pub fn link_fd_by_id(id: u32) -> io::Result<OwnedFd> {
     let fd = unsafe { sys_bpf(BPF_LINK_GET_FD_BY_ID, &mut attr) }?;
     // SAFETY: the kernel just returned this fd; nothing else owns it.
     Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+}
+
+/// A new fd to the BPF program with id `id`.
+pub fn prog_fd_by_id(id: u32) -> io::Result<OwnedFd> {
+    let mut attr: [u32; 3] = [id, 0, 0];
+    // SAFETY: a 12-byte, fully initialised prefix of the GET_FD_BY_ID attr.
+    let fd = unsafe { sys_bpf(BPF_PROG_GET_FD_BY_ID, &mut attr) }?;
+    // SAFETY: the kernel just returned this fd; nothing else owns it.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+}
+
+/// How often the kernel skipped the program `prog`, because it ran on that
+/// processor already (`bpf_prog_info.recursion_misses`).
+pub fn prog_misses(prog: BorrowedFd<'_>) -> io::Result<u64> {
+    /// Where the count is in `struct bpf_prog_info`: ABI, never moved.
+    const MISSES: usize = 208 / 8;
+    #[repr(C)]
+    struct InfoAttr {
+        fd: u32,
+        len: u32,
+        info: u64,
+    }
+    let mut info = [0u64; MISSES + 1];
+    let len = std::mem::size_of_val(&info) as u32;
+    let mut attr = InfoAttr {
+        fd: prog.as_raw_fd() as u32,
+        len,
+        info: info.as_mut_ptr() as u64,
+    };
+    // SAFETY: `info` is `len` writable bytes and outlives the call; zeroed, it
+    // asks for none of the arrays the kernel can fill.
+    unsafe { sys_bpf(BPF_OBJ_GET_INFO_BY_FD, &mut attr) }?;
+    if attr.len < len {
+        return Err(io::Error::from(io::ErrorKind::Unsupported));
+    }
+    Ok(info[MISSES])
 }
 
 #[cfg(test)]

@@ -56,7 +56,7 @@ unsafe fn try_exec(ctx: &LsmContext) -> Result<i32, i32> {
                     facts_kern::set_uid_facts(p, core.uid);
                     exec_payload(p, bprm, mnt_id, fs);
                     (*p).hdr.kverdict = KVerdict::Denied as u8;
-                    e.submit(0);
+                    e.submit(emit::WAKES);
                 }
                 None => e.discard(0),
             }
@@ -80,7 +80,7 @@ unsafe fn try_exec(ctx: &LsmContext) -> Result<i32, i32> {
             if facts_kern::fill_header_judged(p, EventKind::Exec as u8, &j) {
                 exec_payload(p, bprm, mnt_id, fs);
                 crate::engine::record_verdict(p, &v, deny.is_some());
-                e.submit(0);
+                e.submit(emit::WAKES);
             } else {
                 e.discard(0);
             }
@@ -118,6 +118,44 @@ pub fn process_exec(ctx: BtfTracePointContext) -> i32 {
     0
 }
 
+/// [`process_exec`] once more, for when the kernel skips that one
+/// ([`first_to_tell`]).
+#[btf_tracepoint(function = "sched_process_exec")]
+pub fn process_exec_2(ctx: BtfTracePointContext) -> i32 {
+    unsafe { try_process_exec(ctx.arg(0), ctx.arg(2)) };
+    0
+}
+
+/// Wakes the daemon for the record of one of the two above ([`emit::wake`]).
+#[btf_tracepoint(function = "sched_process_exec")]
+pub fn process_exec_wake(_ctx: BtfTracePointContext) -> i32 {
+    emit::wake(&crate::maps::COMMITS);
+    0
+}
+
+/// Whether nobody made a record yet of what happens to `task` now, for one of
+/// the two programs that every such event has. The kernel runs one after the
+/// other, in the order they were attached. It can skip the first (`shim_stay`
+/// in core.c), and the second then makes the record. That one is done at once
+/// otherwise, and hardly ever skipped as well. An event is lost only if the
+/// second was skipped, so that is what counts as lost (`skipped` in the
+/// daemon's loader). When in doubt there are two records.
+#[inline(always)]
+unsafe fn first_to_tell(slot: u32, task: *const c_void) -> bool {
+    let Some((pid, moment)) = shim::task_moment(task, slot == 2) else {
+        return true;
+    };
+    let ids = crate::maps::TOLD_IDS;
+    let Some(told) = crate::maps::TOLD.get_ptr_mut(slot * ids + (pid & (ids - 1))) else {
+        return true;
+    };
+    if *told == moment {
+        return false;
+    }
+    *told = moment;
+    true
+}
+
 /// Copy `[start, end)` of user memory into `dst`: at most `cap` bytes (a
 /// power of two) and never past `end` (S5 §3.2: a fixed read of a short
 /// environment runs past the stack top, fails, and zeroes the buffer). The
@@ -144,6 +182,13 @@ unsafe fn read_user_window(dst: *mut u8, cap: u64, start: u64, end: u64) -> u64 
 
 /// The exec-commit record of the current task, which `bprm` just became.
 unsafe fn try_process_exec(task: *const c_void, bprm: *const c_void) {
+    if first_to_tell(2, task) {
+        shim::undisturbed(|| exec_record(task, bprm));
+    }
+}
+
+#[inline(always)]
+unsafe fn exec_record(task: *const c_void, bprm: *const c_void) {
     let Some(mut e) = emit::reserve_commit() else {
         return;
     };
@@ -195,7 +240,7 @@ unsafe fn try_process_exec(task: *const c_void, bprm: *const c_void) {
     if shim::task_sees_system_root(task, root) != Some(true) {
         f.0[G_FLAGS] |= F_FOREIGN_ROOT;
     }
-    e.submit(0);
+    e.submit(emit::WAKES_NOBODY);
 }
 
 /// Bytes of an environment entry one step of the walk reads: on the
@@ -401,7 +446,7 @@ unsafe fn decide_dest(a: &shim::SockAddr, slot: u32, record_all: bool) -> Result
                     facts_kern::set_uid_facts(p, core.uid);
                     net_payload(p, a, port);
                     (*p).hdr.kverdict = KVerdict::Denied as u8;
-                    e.submit(0);
+                    e.submit(emit::WAKES);
                 }
                 None => e.discard(0),
             }
@@ -419,7 +464,7 @@ unsafe fn decide_dest(a: &shim::SockAddr, slot: u32, record_all: bool) -> Result
             if facts_kern::fill_header_judged(p, EventKind::Connect as u8, &j) {
                 net_payload(p, a, port);
                 crate::engine::record_verdict(p, &v, deny.is_some());
-                e.submit(0);
+                e.submit(emit::WAKES);
             } else {
                 e.discard(0);
             }
@@ -548,7 +593,7 @@ unsafe fn judge_listener(a: &shim::SockAddr) -> Result<i32, i32> {
         if facts_kern::fill_header_judged(p, EventKind::Listen as u8, &j) {
             net_payload(p, a, port);
             crate::engine::record_verdict(p, &v, deny.is_some());
-            e.submit(0);
+            e.submit(emit::WAKES);
         } else {
             e.discard(0);
         }
@@ -561,12 +606,42 @@ unsafe fn judge_listener(a: &shim::SockAddr) -> Result<i32, i32> {
 
 #[btf_tracepoint(function = "sched_process_fork")]
 pub fn fork(ctx: BtfTracePointContext) -> i32 {
-    unsafe { proc_event(&ctx, EventKind::Fork) }
+    unsafe { proc_event(&ctx, EventKind::Fork) };
+    0
 }
 
 #[btf_tracepoint(function = "sched_process_exit")]
 pub fn exit(ctx: BtfTracePointContext) -> i32 {
-    unsafe { proc_event(&ctx, EventKind::Exit) }
+    unsafe { proc_event(&ctx, EventKind::Exit) };
+    0
+}
+
+/// [`fork`] once more, for when the kernel skips that one ([`first_to_tell`]).
+#[btf_tracepoint(function = "sched_process_fork")]
+pub fn fork_2(ctx: BtfTracePointContext) -> i32 {
+    unsafe { proc_event(&ctx, EventKind::Fork) };
+    0
+}
+
+/// [`exit`] once more, for when the kernel skips that one ([`first_to_tell`]).
+#[btf_tracepoint(function = "sched_process_exit")]
+pub fn exit_2(ctx: BtfTracePointContext) -> i32 {
+    unsafe { proc_event(&ctx, EventKind::Exit) };
+    0
+}
+
+/// Wakes the daemon for the record of [`fork`] or [`fork_2`] ([`emit::wake`]).
+#[btf_tracepoint(function = "sched_process_fork")]
+pub fn fork_wake(_ctx: BtfTracePointContext) -> i32 {
+    emit::wake(&crate::maps::EVENTS);
+    0
+}
+
+/// Wakes the daemon for the record of [`exit`] or [`exit_2`] ([`emit::wake`]).
+#[btf_tracepoint(function = "sched_process_exit")]
+pub fn exit_wake(_ctx: BtfTracePointContext) -> i32 {
+    emit::wake(&crate::maps::EVENTS);
+    0
 }
 
 /// fork: arg0 parent task, arg1 child task. exit: arg0 task. Observe only.
@@ -576,21 +651,34 @@ pub fn exit(ctx: BtfTracePointContext) -> i32 {
 /// a thread that leaves others running is no exit -- reported, either would
 /// break or retire the live process's entry in the daemon's table. A task
 /// the check cannot read is reported as before.
-unsafe fn proc_event(ctx: &BtfTracePointContext, kind: EventKind) -> i32 {
+unsafe fn proc_event(ctx: &BtfTracePointContext, kind: EventKind) {
+    // Before the look at the threads: the kernel counts what it skipped of
+    // theirs as well.
+    let first = match kind {
+        EventKind::Fork => first_to_tell(0, ctx.arg(1)),
+        _ => first_to_tell(1, ctx.arg(0)),
+    };
+    if !first {
+        return;
+    }
     let process = match kind {
         EventKind::Fork => shim::task_is_leader(ctx.arg(1)),
         _ => shim::task_group_dead(ctx.arg(0)),
     };
-    if process == Some(false) {
-        return 0;
+    if process != Some(false) {
+        shim::undisturbed(|| proc_record(ctx, kind));
     }
+}
+
+#[inline(always)]
+unsafe fn proc_record(ctx: &BtfTracePointContext, kind: EventKind) {
     let Some(mut e) = emit::reserve() else {
-        return 0;
+        return;
     };
     let p = e.as_mut_ptr();
     if facts_kern::fill_header(p, kind as u8).is_none() {
         e.discard(0);
-        return 0;
+        return;
     }
     match kind {
         EventKind::Fork => {
@@ -604,8 +692,7 @@ unsafe fn proc_event(ctx: &BtfTracePointContext, kind: EventKind) -> i32 {
             (*p).payload.proc_.exit_code = shim::task_exit_code(task).unwrap_or(0);
         }
     }
-    e.submit(0);
-    0
+    e.submit(emit::WAKES_NOBODY);
 }
 
 #[lsm(hook = "file_open")]
@@ -695,7 +782,7 @@ unsafe fn try_open(ctx: &LsmContext) -> Result<i32, i32> {
                 i += 1;
             }
             crate::engine::record_verdict(p, &v, deny.is_some());
-            e.submit(0);
+            e.submit(emit::WAKES);
         } else {
             e.discard(0);
         }
@@ -736,7 +823,7 @@ unsafe fn try_memfd(ctx: &TracePointContext) -> u32 {
     (*p).payload.memfd.flags = flags as u32;
     (*p).payload.memfd._pad = 0;
     (*p).hdr.matched_rule = crate::engine::evaluate_event(p).matched;
-    e.submit(0);
+    e.submit(emit::WAKES);
     0
 }
 
@@ -818,7 +905,7 @@ unsafe fn try_ptrace(ctx: &LsmContext) -> Result<i32, i32> {
             if guard_target {
                 crate::guard::mark_refused(p, GuardReason::Ptrace);
             }
-            e.submit(0);
+            e.submit(emit::WAKES);
         } else {
             e.discard(0);
         }
@@ -906,7 +993,7 @@ unsafe fn report_module(id: u32, file: Option<*const c_void>) {
     }
     (*p).payload.module.read_id = id;
     (*p).hdr.matched_rule = crate::engine::evaluate_event(p).matched;
-    e.submit(0);
+    e.submit(emit::WAKES);
 }
 
 /// kernel_module_request(char *kmod_name, ret@1) (S5 §3.5): the kernel is
@@ -946,7 +1033,7 @@ unsafe fn emit_module_request(name: *const u8) {
     (*p).payload.module.source = MODULE_REQUEST;
     (*p).hdr.facts[G_FLAGS] |= F_MODULE_REQUEST;
     (*p).hdr.matched_rule = crate::engine::evaluate_event(p).matched;
-    e.submit(0);
+    e.submit(emit::WAKES);
 }
 
 #[lsm(hook = "bpf")]
@@ -1003,7 +1090,7 @@ unsafe fn try_bpf(ctx: &LsmContext) -> Result<i32, i32> {
             if let Some(r) = refusal {
                 crate::guard::mark_refused(p, r);
             }
-            e.submit(0);
+            e.submit(emit::WAKES);
         } else {
             e.discard(0);
         }
@@ -1065,7 +1152,7 @@ unsafe fn try_signal(ctx: &LsmContext) -> Result<i32, i32> {
             if refuse {
                 crate::guard::mark_refused(p, GuardReason::Signal);
             }
-            e.submit(0);
+            e.submit(emit::WAKES);
         } else {
             e.discard(0);
         }
@@ -1135,7 +1222,7 @@ unsafe fn try_write_refused(ctx: &FExitContext) -> Result<(), ()> {
         path.path_len = n as u16;
     }
     (*p).hdr.matched_rule = crate::engine::evaluate_event(p).matched;
-    e.submit(0);
+    e.submit(emit::WAKES);
     Ok(())
 }
 
@@ -1218,6 +1305,6 @@ unsafe fn report_refusal(m: *const c_void) -> Result<(), ()> {
     o.mode = 0;
     o.mount_root = id;
     (*p).hdr.matched_rule = crate::engine::evaluate_event(p).matched;
-    e.submit(0);
+    e.submit(emit::WAKES);
     Ok(())
 }

@@ -13,6 +13,20 @@ pub const QUARANTINE_SLICE: &str = "/sys/fs/cgroup/aios-sentinel.slice";
 /// keeps forking faster than this is a `kill` case, not a `freeze` case.
 const RESCAN_ROUNDS: usize = 4;
 
+/// How often a freeze holds its tree again after what it held was let go of
+/// in the middle (`loader::watch_hold`), and how long all of it may take.
+/// Nothing else is handled meanwhile, and the lockdown must not arm for it,
+/// however many processes there are; the daemon goes on later
+/// (`Daemon::look_after_quarantines`).
+const HOLD_TRIES: usize = 3;
+pub const TAKE_FOR: std::time::Duration = std::time::Duration::from_secs(2);
+/// How many processes of a tree a later try sets out to take.
+const AT_ONCE: usize = 4096;
+
+/// What a start read from `/proc` may be too early by: it comes in ticks of
+/// a hundredth of a second.
+const START_TICK_NS: u64 = 10_000_000;
+
 /// A fork the drain has taken out of the ring but the table has not seen
 /// yet: one queued behind the event being handled (code scanning alert #81).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,7 +41,7 @@ pub struct Fork {
 }
 
 /// What a freeze is about.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Trigger {
     pub pid: u32,
     /// When the triggering event happened, in `CLOCK_BOOTTIME` ns: every
@@ -35,6 +49,28 @@ pub struct Trigger {
     pub born_by_ns: u64,
     /// The cgroup it happened in, by its id; 0 for none known.
     pub cgroup_id: u64,
+    /// How many records the full ring had dropped ([`Kernel::drops`]); `None`
+    /// when some were since `pid` began.
+    pub drops: Option<u64>,
+    /// When the event happened that all this is about: `born_by_ns`, but for a
+    /// [`retake`], whose table is of a later time.
+    pub event_ns: u64,
+    /// How far `CLOCK_BOOTTIME` is ahead of the records' stamps.
+    pub to_boot: u64,
+    /// Whose process it was.
+    pub uid: Option<u32>,
+    /// When `pid` itself began, by the records' clock and in
+    /// `CLOCK_BOOTTIME` ns, or earlier: it started nothing before.
+    pub root_ns: u64,
+    pub root_boot_ns: u64,
+    /// How long the freeze may take; [`TAKE_FOR`] at most.
+    pub take_for: Option<std::time::Duration>,
+}
+
+impl Trigger {
+    fn until(&self) -> std::time::Instant {
+        std::time::Instant::now() + self.take_for.unwrap_or(TAKE_FOR).min(TAKE_FOR)
+    }
 }
 
 /// One quarantine. Serialised, it is its record in the run directory
@@ -61,6 +97,16 @@ pub struct Quarantine {
     /// it holds a service's process, or when it was adopted without a record.
     #[serde(default)]
     pub deadline_ns: Option<u64>,
+    /// Those of its processes that no record ties to the tree or to anything
+    /// else ([`unexplained`]). With any, nothing is killed but by hand.
+    #[serde(default)]
+    pub unsure: Vec<u32>,
+    /// It may not hold all of the tree: the hold was let go of each time.
+    #[serde(skip)]
+    pub leaky: bool,
+    /// What it is about, until the daemon takes it over with the quarantine.
+    #[serde(skip)]
+    pub on: Option<Trigger>,
 }
 
 /// Whether a process in this cgroup belongs to a service (S5 §2.3): the
@@ -86,7 +132,9 @@ impl Quarantine {
     /// Any of its processes came from a service, so a manager may be waiting
     /// on it and it gets a deadline (S5 §2.3).
     pub fn holds_a_service(&self) -> bool {
-        self.original.values().any(|c| origin_is_service(c))
+        self.original
+            .iter()
+            .any(|(pid, c)| origin_is_service(c) && !self.unsure.contains(pid))
     }
 }
 
@@ -117,9 +165,27 @@ struct Partial {
     /// The tree's origin cgroups this freeze froze, to thaw once the
     /// quarantine holds the tree (code scanning alert #81).
     held: Vec<String>,
+    /// See [`Quarantine::unsure`].
+    unsure: HashSet<u32>,
+    /// See [`Quarantine::leaky`].
+    leaky: bool,
+    /// All that is held was seen to stand still.
+    settled: bool,
+    /// Not all of the tree was looked at.
+    partial: bool,
+    /// When to stop, done or not.
+    until: std::time::Instant,
+    /// Something the tree leads to was not held: nobody looked there.
+    unheld: bool,
+    /// All of the user's programs were held, or tried to.
+    users: bool,
 }
 
 impl Partial {
+    fn late(&self) -> bool {
+        std::time::Instant::now() >= self.until
+    }
+
     /// Put the machine back as it was. Spec §6: after a failed action the
     /// process is neither frozen nor killed — and it must not be left in a
     /// cgroup that nothing holds a record of either, because the caller is
@@ -189,6 +255,9 @@ pub fn freeze(
         pid: root_pid,
         born_by_ns,
         cgroup_id: 0,
+        drops: Some(0),
+        event_ns: born_by_ns,
+        ..Trigger::default()
     };
     freeze_with(k, table, src, alert_id, on, kill, &mut Vec::new)
 }
@@ -237,13 +306,25 @@ pub fn freeze_with(
         froze: false,
         mapped: false,
         held: Vec::new(),
+        unsure: HashSet::new(),
+        leaky: false,
+        settled: true,
+        partial: false,
+        unheld: false,
+        users: false,
+        until: on.until(),
     };
 
+    let known = table.descendants(on.pid);
     let tree = Tree {
-        known: table.descendants(on.pid),
+        running: HashSet::new(),
+        ended: HashSet::new(),
+        active: last_active(table, on, known.iter().copied()),
+        known: known.into_iter().map(|p| (p, on.born_by_ns)).collect(),
         on,
+        again: false,
     };
-    match take_tree(k, &tree, src, kill, ahead, &mut st) {
+    match take_tree(k, &tree, table, src, kill, ahead, &mut st) {
         Ok(()) => Ok(Quarantine {
             alert_id: alert_id.to_string(),
             cgroup: st.cgroup,
@@ -251,9 +332,12 @@ pub fn freeze_with(
             pids: st.inside,
             original: st.original,
             root_pid: on.pid,
-            killed: kill,
+            killed: kill && st.unsure.is_empty(),
             frozen_at_ns: 0,
             deadline_ns: None,
+            unsure: st.unsure.iter().copied().collect(),
+            leaky: st.leaky,
+            on: Some(on),
         }),
         Err(e) => {
             st.undo(k);
@@ -262,30 +346,189 @@ pub fn freeze_with(
     }
 }
 
+/// What of a tree is not in its quarantine, each with the latest start its
+/// process may have.
+#[derive(Debug, Default, PartialEq)]
+pub struct Loose {
+    pub running: Vec<(u32, u64)>,
+    /// These have ended, though the table does not know yet: the records
+    /// still queued tell what they forked before.
+    pub ended: Vec<(u32, u64)>,
+}
+
+/// The processes `table` has marked as of `tree`, `q`'s, that run outside any
+/// quarantine: none, unless the freeze missed one. `frozen_ns` is when the freeze was done, by the records' clock.
+pub fn at_large(
+    k: &dyn Kernel,
+    table: &Table,
+    src: &dyn ProcSource,
+    q: &Quarantine,
+    tree: u64,
+    on: Trigger,
+    frozen_ns: u64,
+) -> Loose {
+    let inside: HashSet<u32> = q.pids.iter().copied().collect();
+    let mut out = Loose::default();
+    // What is held is not asked for: there may be thousands, at every look.
+    let mut marked = table.marked(tree);
+    marked.retain(|(pid, forked_ns)| !(inside.contains(pid) && *forked_ns <= frozen_ns));
+    // A parent before its children: what a process forked that has the number
+    // of an earlier one is no more of the tree than it is. By pid, since when.
+    marked.sort_unstable_by_key(|(_, forked_ns)| *forked_ns);
+    let mut others: HashMap<u32, u64> = HashMap::new();
+    // Of so many, most have ended: one look at all of `/proc` tells which.
+    let there: Option<HashSet<u32>> = (marked.len() >= AT_ONCE)
+        .then(|| src.pids().into_iter().collect())
+        .filter(|all: &HashSet<u32>| all.contains(&1));
+    for (pid, forked_ns) in marked {
+        let born_by_ns = match forked_ns {
+            0 => on.event_ns,
+            at => at.saturating_add(on.to_boot),
+        };
+        let parent = table.get(pid).and_then(|p| others.get(&p.ppid));
+        if parent.is_some_and(|since| *since <= born_by_ns) {
+            others.insert(pid, 0);
+            continue;
+        }
+        if there.as_ref().is_some_and(|all| !all.contains(&pid)) {
+            out.ended.push((pid, born_by_ns));
+            continue;
+        }
+        if let Some(s) = src.start_boot_ns(pid).filter(|s| *s > born_by_ns) {
+            others.insert(pid, s);
+            continue;
+        }
+        match k.cgroup_of(pid) {
+            Ok(c) if c.starts_with(QUARANTINE_SLICE) => {}
+            Ok(_) => out.running.push((pid, born_by_ns)),
+            Err(_) => out.ended.push((pid, born_by_ns)),
+        }
+        // Not for the ended: any number of them may come before one that runs.
+        if out.running.len() >= AT_ONCE {
+            break;
+        }
+    }
+    out
+}
+
+/// What a later try found.
+#[derive(Debug, PartialEq)]
+pub struct Retaken {
+    /// How many it took that were outside.
+    pub moved: usize,
+    /// Nothing of the tree can be left outside, whatever record was lost: all
+    /// it leads to stood still and was looked through, and so were the user's
+    /// own programs, which is where PID 1 moves a process for its user. Root
+    /// moves one anywhere.
+    pub proven: bool,
+}
+
+/// Take what is left of `q`'s tree outside it, `known` and what the queue and
+/// [`unexplained`] add, as [`freeze_with`] does, into
+/// the same quarantine. What it holds already stays there, whatever happens.
+pub fn retake(
+    k: &mut dyn Kernel,
+    table: &Table,
+    src: &dyn ProcSource,
+    q: &mut Quarantine,
+    loose: &Loose,
+    on: Trigger,
+    ahead: &mut dyn FnMut() -> Vec<Fork>,
+) -> Result<Retaken, KernelError> {
+    // One that was killed may have been removed.
+    q.cgroup_id = k.cgroup_create(&q.cgroup)?;
+    let known: Vec<(u32, u64)> = loose.running.iter().chain(&loose.ended).copied().collect();
+    let tree = Tree {
+        running: loose.running.iter().map(|(pid, _)| *pid).collect(),
+        ended: loose.ended.iter().map(|(pid, _)| *pid).collect(),
+        active: last_active(table, on, known.iter().map(|(pid, _)| *pid)),
+        known,
+        on,
+        again: true,
+    };
+    let mut st = Partial {
+        cgroup: q.cgroup.clone(),
+        cgroup_id: q.cgroup_id,
+        moved: Vec::new(),
+        inside: Vec::new(),
+        in_cgroup: k.cgroup_procs(&q.cgroup)?.into_iter().collect(),
+        original: std::mem::take(&mut q.original),
+        froze: true,
+        mapped: true,
+        held: Vec::new(),
+        unsure: HashSet::new(),
+        leaky: false,
+        settled: true,
+        partial: false,
+        unheld: false,
+        users: false,
+        until: on.until(),
+    };
+    let taken = take_tree(k, &tree, table, src, q.killed, ahead, &mut st);
+    st.let_go(k);
+    q.original = st.original;
+    q.unsure.extend(&st.unsure);
+    q.killed &= st.unsure.is_empty();
+    q.leaky = st.leaky || taken.is_err();
+    let found = Retaken {
+        moved: st.moved.len(),
+        proven: !q.leaky && st.settled && st.users && !st.unheld,
+    };
+    q.pids = k.cgroup_procs(&q.cgroup).unwrap_or(st.moved);
+    taken.map(|()| found)
+}
+
 /// The tree a freeze takes, as the table knows it.
 struct Tree {
     /// The process of the triggering event and its live descendants, as of
-    /// that event.
-    known: Vec<u32>,
+    /// that event, each with the latest start its process may have.
+    known: Vec<(u32, u64)>,
+    /// Those of them seen to run, and seen to have ended, just before; none
+    /// when nobody looked.
+    running: HashSet<u32>,
+    ended: HashSet<u32>,
+    /// See [`last_active`].
+    active: HashMap<u32, u64>,
     on: Trigger,
+    /// A [`retake`].
+    again: bool,
+}
+
+/// When each of `pids` last forked or was forked, in `CLOCK_BOOTTIME` ns, as
+/// far as the table knows.
+fn last_active(table: &Table, on: Trigger, pids: impl Iterator<Item = u32>) -> HashMap<u32, u64> {
+    let mut active = HashMap::new();
+    for pid in pids {
+        let at = match table.met_ns(pid) {
+            0 => 0,
+            ns => ns.saturating_add(on.to_boot),
+        };
+        let parent = table.get(pid).map(|p| p.ppid);
+        for of in [Some(pid), parent].into_iter().flatten() {
+            let last: &mut u64 = active.entry(of).or_default();
+            *last = at.max(*last);
+        }
+    }
+    active
 }
 
 impl Tree {
-    /// Every pid of the tree, the table's first, then the children `forks`
-    /// add in order, each with the latest start its process may have: the
+    /// Every pid of the tree, the triggering process first, then those seen to
+    /// run, and last those seen to have ended, of which only what they forked
+    /// counts. Among each, those come first that forked or were forked last: should the time not be enough for all, it is
+    /// for what goes on, not for thousands that sleep. `forks` add their
+    /// children. Each has the latest start its process may have: the
     /// triggering event for the table's, its own fork for a queued child.
     /// A pid the queue shows given to a child of a process outside the tree
     /// is the tree's no longer: its old process exited. With them, the ids of
     /// the cgroups the events of the tree happened in.
     fn with(&self, forks: &[Fork]) -> (Vec<(u32, u64)>, HashSet<u64>) {
-        let mut born: HashMap<u32, u64> = self
-            .known
-            .iter()
-            .map(|&p| (p, self.on.born_by_ns))
-            .collect();
-        let mut order = self.known.clone();
-        let mut parents: HashSet<u32> = self.known.iter().copied().collect();
-        parents.insert(self.on.pid);
+        let mut born: HashMap<u32, u64> = self.known.iter().copied().collect();
+        let mut order: Vec<u32> = self.known.iter().map(|(p, _)| *p).collect();
+        let mut parents: HashSet<u32> = order.iter().copied().collect();
+        if !self.again {
+            parents.insert(self.on.pid);
+        }
         let mut cgroups = HashSet::from([self.on.cgroup_id]);
         for f in forks.iter().filter(|f| f.child != f.parent) {
             if parents.contains(&f.parent) {
@@ -297,6 +540,22 @@ impl Tree {
                 born.remove(&f.child);
             }
         }
+        let mut active = self.active.clone();
+        for f in forks {
+            for pid in [f.parent, f.child] {
+                let last = active.entry(pid).or_default();
+                *last = f.ts_ns.max(*last);
+            }
+        }
+        // A number the queue shows given again is of a new process.
+        let forked: HashSet<u32> = forks.iter().map(|f| f.child).collect();
+        let seen_to = |pid: &u32| match pid {
+            _ if self.running.contains(pid) => 0,
+            _ if self.ended.contains(pid) && !forked.contains(pid) => 2,
+            _ => 1,
+        };
+        let last = |pid: &u32| active.get(pid).copied().unwrap_or(0);
+        order.sort_by_cached_key(|p| (*p != self.on.pid, seen_to(p), std::cmp::Reverse(last(p))));
         let mut seen = HashSet::new();
         let pids = order
             .into_iter()
@@ -317,26 +576,59 @@ impl Tree {
 /// process is the tree's when it runs where the tree does, in what a freeze
 /// would hold for a process of it that is certain. No user gets one of theirs
 /// out of there, and root has easier ways to start one apart from a tree.
+///
+/// Whether it got through all of them by `until`: what it found is taken
+/// before the next try, so a tree of any size is taken in the end.
 fn still_theirs(
     k: &dyn Kernel,
     src: &dyn ProcSource,
     tree: &[(u32, u64)],
     mut origins: HashSet<String>,
-) -> (Vec<u32>, HashSet<String>) {
+    until: std::time::Instant,
+) -> (Vec<(u32, String)>, HashSet<String>, bool) {
     let mut pids = Vec::new();
     let mut unsure = Vec::new();
-    for (pid, born_by) in tree {
+    let mut all = true;
+    // Of thousands in one cgroup, one is asked for it, and it for the others.
+    let mut cgroups: Vec<String> = Vec::new();
+    let mut looked_at: HashSet<String> = HashSet::new();
+    let mut within: HashMap<u32, usize> = HashMap::new();
+    let mut cgroup_of = |pid: u32| {
+        if let Some(i) = within.get(&pid) {
+            return Some(cgroups[*i].clone());
+        }
+        let path = k.cgroup_of(pid).ok()?;
+        if looked_at.insert(path.clone()) {
+            for tid in k.cgroup_threads(&path) {
+                within.insert(tid, cgroups.len());
+            }
+            cgroups.push(path.clone());
+        }
+        Some(path)
+    };
+    for (i, (pid, born_by)) in tree.iter().enumerate() {
+        // The first is what it is all about.
+        if i > 0 && std::time::Instant::now() >= until {
+            all = false;
+            break;
+        }
         let start = src.start_boot_ns(*pid);
+        k.gets_on();
         if start.is_some_and(|s| s > *born_by) {
             continue;
         }
-        // One that is gone is in none.
-        let Ok(from) = k.cgroup_of(*pid) else {
+        // One that is gone is in none. Without a start it may just have ended,
+        // after the look at its cgroup: it is asked itself.
+        let from = match start {
+            Some(_) => cgroup_of(*pid),
+            None => k.cgroup_of(*pid).ok(),
+        };
+        let Some(from) = from else {
             continue;
         };
         if start.is_some() {
-            pids.push(*pid);
-            origins.insert(from);
+            origins.insert(from.clone());
+            pids.push((*pid, from));
         } else {
             unsure.push((*pid, from));
         }
@@ -349,11 +641,120 @@ fn still_theirs(
     let theirs: HashSet<String> = origins.iter().filter_map(&mut held_for).collect();
     for (pid, from) in unsure {
         if theirs.is_empty() || held_for(&from).is_some_and(|c| theirs.contains(&c)) {
-            pids.push(pid);
-            origins.insert(from);
+            origins.insert(from.clone());
+            pids.push((pid, from));
         }
     }
-    (pids, origins)
+    (pids, origins, all)
+}
+
+/// Whether no record was dropped since the tree's first process began. One may
+/// still be on its way: a record being written holds up those behind it, and
+/// `Daemon::look_after_quarantines` sees to what they tell.
+fn complete(k: &dyn Kernel, on: Trigger) -> bool {
+    on.drops.is_some() && k.drops().ok() == on.drops
+}
+
+/// The processes in what is `held` that may be of the tree, for all that is
+/// known: they began after its first process, and no record says who started
+/// them. The ring drops records when it is full, which any user can bring
+/// about, and more so on a slow machine; and the table lets go of the oldest
+/// ends when a user leaves it thousands ([`Table::cut_off`]). A chain of forks
+/// with such a gap is tied to its tree by nothing. All that is held stands
+/// still, so whatever of the tree got past the gap is here. `/proc`'s parent
+/// explains nothing: a program may have its orphans given to another of its
+/// own.
+///
+/// This may name a program that has nothing to do with the tree, started by
+/// the same user in the same moment. It can be released again; so none of
+/// these is killed.
+fn unexplained(
+    k: &dyn Kernel,
+    table: &Table,
+    src: &dyn ProcSource,
+    on: Trigger,
+    forks: &[Fork],
+    st: &Partial,
+) -> Vec<u32> {
+    if st.held.is_empty() {
+        return Vec::new();
+    }
+    let lost = !complete(k, on);
+    let cut_off = table.cut_off();
+    k.gets_on();
+    let suspect = |pid: u32| cut_off.get(&pid).is_some_and(|at| *at >= on.root_ns);
+    let pids = if lost {
+        src.pids()
+    } else {
+        cut_off.keys().copied().collect()
+    };
+    // Each is asked once, however many forks there are.
+    let mut starts: HashMap<u32, Option<u64>> = HashMap::new();
+    let mut start_of = |pid: u32| {
+        *starts.entry(pid).or_insert_with(|| {
+            k.gets_on();
+            src.start_boot_ns(pid)
+        })
+    };
+    // Is it the process the table has by this number?
+    let known = |pid: u32, start: u64| {
+        table.get(pid).is_some()
+            && start
+                <= match table.met_ns(pid) {
+                    0 => on.event_ns,
+                    at => at.saturating_add(on.to_boot),
+                }
+    };
+    let mut explained: HashMap<u32, u64> = HashMap::new();
+    if lost {
+        for f in forks.iter().filter(|f| f.child != f.parent) {
+            if st.late() {
+                return Vec::new();
+            }
+            // The table first: it is at hand.
+            if explained.contains_key(&f.parent)
+                || (table.get(f.parent).is_some()
+                    && !suspect(f.parent)
+                    && start_of(f.parent).is_some_and(|s| known(f.parent, s)))
+            {
+                explained.insert(f.child, f.ts_ns);
+            } else {
+                explained.remove(&f.child);
+            }
+        }
+    }
+    let held = |cgroup: &str| {
+        st.held.iter().any(|h| {
+            cgroup
+                .strip_prefix(h.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+    };
+    let mut out = Vec::new();
+    for pid in pids {
+        if st.late() {
+            break;
+        }
+        // Another user's thousands cost no more than this.
+        if st.in_cgroup.contains(&pid) || !k.cgroup_of(pid).is_ok_and(|c| held(&c)) {
+            continue;
+        }
+        let fork = explained.get(&pid);
+        let of_it = match start_of(pid) {
+            Some(s) if known(pid, s) => suspect(pid),
+            Some(s) => {
+                lost && s.saturating_add(START_TICK_NS) > on.root_boot_ns
+                    && fork.is_none_or(|at| s > *at)
+            }
+            // It does not let itself be looked at, or is gone.
+            None if table.get(pid).is_some() => suspect(pid),
+            None => lost && fork.is_none(),
+        };
+        if of_it {
+            out.push(pid);
+        }
+    }
+    out
 }
 
 /// Whether a freeze may hold `cgroup` while it takes its tree: never a
@@ -382,17 +783,20 @@ fn hold(
     let mut froze = false;
     for origin in origins {
         let Some(mut cg) = k.cgroup_of_root(&origin) else {
+            // One that is gone holds nobody.
+            st.unheld |= k.cgroup_frozen(&origin).is_ok();
             continue;
         };
         if cg == CGROUP_ROOT {
             // All of it is a user's: better than nothing.
             cg = origin;
         }
-        if !seen.insert(cg.clone()) || !may_hold(&cg, spared) {
+        if !seen.insert(cg.clone()) {
             continue;
         }
         // Someone else's freeze (or an unreadable one) is left as it is.
-        if k.cgroup_frozen(&cg).unwrap_or(true) {
+        if !may_hold(&cg, spared) || k.cgroup_frozen(&cg).unwrap_or(true) {
+            st.unheld = true;
             continue;
         }
         st.held.push(cg.clone());
@@ -401,11 +805,14 @@ fn hold(
         }
         if k.cgroup_freeze(&cg, true).is_err() {
             st.held.pop();
+            let _ = k.cgroup_note_held(&st.cgroup, &st.held);
+            st.unheld = true;
             continue;
         }
+        k.gets_on();
         froze = true;
         let left = settle_by.saturating_duration_since(std::time::Instant::now());
-        k.cgroup_settle(&cg, left);
+        st.settled &= k.cgroup_settle(&cg, left);
     }
     froze
 }
@@ -415,8 +822,80 @@ fn hold(
 fn take_tree(
     k: &mut dyn Kernel,
     tree: &Tree,
+    table: &Table,
     src: &dyn ProcSource,
     kill: bool,
+    ahead: &mut dyn FnMut() -> Vec<Fork>,
+    st: &mut Partial,
+) -> Result<(), KernelError> {
+    let tries = if tree.again { 1 } else { HOLD_TRIES };
+    let dropped = k.drops().ok();
+    for _ in 0..tries {
+        k.hold_anew();
+        take_held(k, tree, table, src, ahead, st)?;
+        // Let go of in the middle, the tree ran on meanwhile: what was seen
+        // of it is out of date. And what still ran at the last look is given
+        // away by its fork's record only, if none was dropped.
+        st.leaky = !k.still_held()
+            || st.late()
+            || st.partial
+            || !(st.settled || k.drops().ok() == dropped);
+        if !st.leaky {
+            break;
+        }
+        // All of it thaws before it is held anew: what is found frozen counts
+        // as somebody else's.
+        st.let_go(k);
+        if st.late() {
+            break;
+        }
+    }
+
+    // The quarantine holds the tree, frozen: everything else may run again.
+    st.let_go(k);
+
+    // What it holds now, a child forked in it included, and not what was
+    // moved: a process that has ended moves nowhere, and may still have a
+    // number.
+    st.inside = match k.cgroup_procs(&st.cgroup) {
+        Ok(pids) => pids,
+        Err(_) => st.moved.clone(),
+    };
+    // One that lost its hold may find the tree yet: `Daemon` looks after it.
+    if st.inside.is_empty() && !st.leaky && !tree.again {
+        // A quarantine of nothing is no success; §6's failure path (a
+        // critical alert naming the error) is the honest answer.
+        let lost = if complete(k, tree.on) {
+            ""
+        } else {
+            ", or the records that lead to them were lost"
+        };
+        return Err(KernelError(format!(
+            "nothing to freeze: pid {} and its tree are already gone{lost}",
+            tree.on.pid
+        )));
+    }
+
+    // New connections are already denied by the LSM hooks; this closes the
+    // ones that were open before (spec §17.2). Frozen, the tree cannot use
+    // them either: one that stays open is no reason to let it go.
+    if let Err(e) = k.destroy_sockets(&st.inside) {
+        eprintln!("sentineld: {}: connections stay open: {e}", st.cgroup);
+    }
+
+    // Not with a process in it that may be somebody else's.
+    if kill && st.unsure.is_empty() {
+        k.cgroup_kill(&st.cgroup)?;
+    }
+    Ok(())
+}
+
+/// Hold the tree where it is and move it into the quarantine.
+fn take_held(
+    k: &mut dyn Kernel,
+    tree: &Tree,
+    table: &Table,
+    src: &dyn ProcSource,
     ahead: &mut dyn FnMut() -> Vec<Fork>,
     st: &mut Partial,
 ) -> Result<(), KernelError> {
@@ -429,18 +908,59 @@ fn take_tree(
         .collect();
     let settle_by = std::time::Instant::now() + ORIGIN_SETTLE;
     let mut seen = HashSet::new();
-    let mut look = |k: &dyn Kernel| {
-        let (tree, cgroups) = tree.with(&ahead());
+    let until = st.until;
+    // Where the events happened, and where the process is that it is all about,
+    // is held before each of its thousands is asked for its own: they are
+    // looked at once then, standing still, and not run on meanwhile.
+    st.settled = true;
+    st.unheld = false;
+    let (first, events) = tree.with(&ahead());
+    let first: Vec<_> = first
+        .into_iter()
+        .take(1)
+        .filter(|(pid, _)| *pid == tree.on.pid && !st.in_cgroup.contains(pid))
+        .collect();
+    let events = events.iter().filter_map(|id| k.cgroup_by_id(*id)).collect();
+    let (_, origins, _) = still_theirs(k, src, &first, events, until);
+    hold(k, st, origins, &mut seen, &spared, settle_by);
+    let mut look = |k: &dyn Kernel, inside: &HashSet<u32>| {
+        // A part of what is left, so that some is left to take them in.
+        let now = std::time::Instant::now();
+        let look_until = now + until.saturating_duration_since(now) / 4;
+        let forks = ahead();
+        let (mut tree, cgroups) = tree.with(&forks);
+        tree.retain(|(pid, _)| !inside.contains(pid));
+        k.gets_on();
         let events = cgroups.iter().filter_map(|id| k.cgroup_by_id(*id));
-        still_theirs(k, src, &tree, events.collect())
+        let (pids, origins, all) = still_theirs(k, src, &tree, events.collect(), look_until);
+        (pids, origins, forks, all)
     };
-    let (mut pids, mut origins) = look(k);
+    let (mut pids, mut origins, mut forks, mut all) = look(k, &st.in_cgroup);
+    // Of a tree that is inside already, what is left runs where that came from.
+    origins.extend(st.original.values().cloned());
+    if let (true, Some(uid)) = (origins.is_empty(), tree.on.uid) {
+        // A program can remove the cgroup it left. It is among its user's.
+        origins.insert(format!("{CGROUP_ROOT}/user.slice/user-{uid}.slice"));
+    }
+    // With records lost, one of the tree may be anywhere its user can have it
+    // moved to, and nothing leads there.
+    let user = tree.on.uid.filter(|uid| *uid != 0);
+    if let (true, false, Some(uid)) = (tree.again, complete(k, tree.on), user) {
+        origins.insert(format!("{CGROUP_ROOT}/user.slice/user-{uid}.slice"));
+        st.users = true;
+    }
+    let unseen = |k: &dyn Kernel, seen: &HashSet<String>, origins: &HashSet<String>| {
+        let roots = origins.iter().filter_map(|o| k.cgroup_of_root(o));
+        roots.into_iter().any(|cg| !seen.contains(&cg))
+    };
     for _ in 0..ORIGIN_ROUNDS {
-        if !hold(k, st, origins, &mut seen, &spared, settle_by) {
+        if !hold(k, st, origins.clone(), &mut seen, &spared, settle_by) {
             break;
         }
-        (pids, origins) = look(k);
+        (pids, origins, forks, all) = look(k, &st.in_cgroup);
     }
+
+    st.unheld |= unseen(k, &seen, &origins);
 
     // Frozen first: a process moved into a frozen cgroup is frozen on the
     // way in, so nothing of the tree runs again once it is taken. And mapped:
@@ -449,8 +969,53 @@ fn take_tree(
     st.froze = true;
     k.quarantine_add(st.cgroup_id)?;
     st.mapped = true;
-    for pid in pids {
-        attach(k, st, pid)?;
+    st.partial = !all;
+    loop {
+        take_all(k, table, src, tree.on, pids, &forks, st)?;
+        if st.settled {
+            return Ok(());
+        }
+        // Something still ran when the queue was read, if only in the kernel,
+        // at the end of a fork. Once more, and then the daemon looks after it.
+        st.settled = true;
+        for cg in &st.held {
+            st.settled &= k.cgroup_settle(cg, ORIGIN_SETTLE / 2);
+        }
+        (pids, origins, forks, all) = look(k, &st.in_cgroup);
+        st.unheld |= unseen(k, &seen, &origins);
+        st.partial = !all;
+        if !st.settled || st.late() {
+            return take_all(k, table, src, tree.on, pids, &forks, st);
+        }
+    }
+}
+
+/// Move in the tree's `pids` and all that these and the held cgroups lead to.
+fn take_all(
+    k: &mut dyn Kernel,
+    table: &Table,
+    src: &dyn ProcSource,
+    on: Trigger,
+    pids: Vec<(u32, String)>,
+    forks: &[Fork],
+    st: &mut Partial,
+) -> Result<(), KernelError> {
+    for (pid, from) in pids {
+        attach_from(k, st, pid, from)?;
+        if st.late() {
+            return Ok(());
+        }
+    }
+
+    // Whatever else of the tree runs is among what stands still and is not
+    // explained; before the rescan, which takes its children.
+    for pid in unexplained(k, table, src, on, forks, st) {
+        if st.late() {
+            return Ok(());
+        }
+        if attach(k, st, pid)? {
+            st.unsure.insert(pid);
+        }
     }
 
     // Rescan until a round adds nothing. A child forked by a process still
@@ -459,6 +1024,10 @@ fn take_tree(
     for _ in 0..RESCAN_ROUNDS {
         let mut added = 0;
         for pid in src.pids() {
+            k.gets_on();
+            if st.late() {
+                return Ok(());
+            }
             if st.in_cgroup.contains(&pid) {
                 continue;
             }
@@ -473,35 +1042,6 @@ fn take_tree(
             break;
         }
     }
-
-    // What it holds now, a child forked in it included, and not what was
-    // moved: a process that has ended moves nowhere, and may still have a
-    // number.
-    st.inside = match k.cgroup_procs(&st.cgroup) {
-        Ok(pids) => pids,
-        Err(_) => st.moved.clone(),
-    };
-    if st.inside.is_empty() {
-        // A quarantine of nothing is no success; §6's failure path (a
-        // critical alert naming the error) is the honest answer.
-        return Err(KernelError(format!(
-            "nothing to freeze: pid {} and its tree are already gone",
-            tree.on.pid
-        )));
-    }
-
-    // The quarantine holds the tree, frozen: everything else may run again.
-    st.let_go(k);
-    // New connections are already denied by the LSM hooks; this closes the
-    // ones that were open before (spec §17.2). Frozen, the tree cannot use
-    // them either: one that stays open is no reason to let it go.
-    if let Err(e) = k.destroy_sockets(&st.inside) {
-        eprintln!("sentineld: {}: connections stay open: {e}", st.cgroup);
-    }
-
-    if kill {
-        k.cgroup_kill(&st.cgroup)?;
-    }
     Ok(())
 }
 
@@ -515,6 +1055,19 @@ fn attach(k: &mut dyn Kernel, st: &mut Partial, pid: u32) -> Result<bool, Kernel
     let Ok(from) = k.cgroup_of(pid) else {
         return Ok(false);
     };
+    attach_from(k, st, pid, from)
+}
+
+/// The same, of a process that was just seen in `from`.
+fn attach_from(
+    k: &mut dyn Kernel,
+    st: &mut Partial,
+    pid: u32,
+    from: String,
+) -> Result<bool, KernelError> {
+    if st.in_cgroup.contains(&pid) {
+        return Ok(false);
+    }
     // Its end is no failure either. A program can time one, by an alarm in
     // each of a thousand children, and had the whole freeze undone.
     if !k.cgroup_attach(&st.cgroup, pid)? {
@@ -788,6 +1341,9 @@ mod tests {
                 pid: 200,
                 born_by_ns: 6_000,
                 cgroup_id: 80,
+                drops: Some(0),
+                event_ns: 6_000,
+                ..Trigger::default()
             };
             let q = freeze_with(&mut k, &t, &src, "R4", on, false, &mut Vec::new);
             let mut pids = q.unwrap().pids;
@@ -920,6 +1476,9 @@ mod tests {
             pid: 200,
             born_by_ns: 6_000,
             cgroup_id: 0,
+            drops: Some(0),
+            event_ns: 6_000,
+            ..Trigger::default()
         }
     }
 
@@ -988,6 +1547,149 @@ mod tests {
         let mut pids = q.pids.clone();
         pids.sort_unstable();
         assert_eq!(pids, vec![201, 300, 301], "{:?}", k.calls);
+    }
+
+    /// Records the full ring dropped leave a gap in a chain of forks. What runs
+    /// after it is taken, where the tree runs; what a record explains, what is
+    /// older, and what runs elsewhere is not. None of it is killed.
+    #[test]
+    fn what_no_record_explains_is_taken_when_records_were_lost() {
+        for (drops, lost) in [(Some(0), true), (None, true), (Some(7), false)] {
+            let (mut t, mut k, mut src) = orphaned();
+            k.drops_value = 7;
+            // 400 is of the chain past the gap, 401 its child; 402 was forked
+            // by a program that was there before; 403 is older, 404 a service;
+            // 405's parent has the number of one that was there, and is not it.
+            for (pid, start) in [
+                (400, 50_000_000),
+                (401, 60_000_000),
+                (402, 50_000_000),
+                (403, 1_000),
+                (404, 50_000_000),
+                (405, 60_000_000),
+            ] {
+                src.add(p(pid, 1));
+                src.starts.insert(pid, start);
+                k.pid_cgroups.insert(pid, ORIGIN.to_string());
+            }
+            k.pid_cgroups.insert(404, "/system.slice/x.service".into());
+            src.starts.insert(1, 1_000);
+            t.insert(p(250, 1));
+            src.starts.insert(250, 50_000_000);
+            let on = Trigger {
+                born_by_ns: 20_000_000,
+                event_ns: 20_000_000,
+                drops,
+                root_boot_ns: 15_000_000,
+                ..on_200()
+            };
+            let queued = vec![
+                fork(200, 300, 21_000_000),
+                fork(399, 401, 60_000_000),
+                fork(1, 402, 50_000_000),
+                fork(250, 405, 60_000_000),
+            ];
+            let q = freeze_with(&mut k, &t, &src, "G1", on, true, &mut || queued.clone()).unwrap();
+            let mut pids = q.pids.clone();
+            pids.sort_unstable();
+            let want: &[u32] = if lost {
+                &[201, 300, 400, 401, 405]
+            } else {
+                &[201, 300]
+            };
+            assert_eq!(pids, want, "{drops:?}");
+            assert_eq!(q.unsure.len(), if lost { 3 } else { 0 });
+            assert_eq!(q.killed, !lost);
+            assert_eq!(k.killed.contains(&q.cgroup), !lost);
+        }
+    }
+
+    /// What has the number of a marked process that ended is not of the tree,
+    /// nor is what it forks. And a try that fails leaves the doubt.
+    #[test]
+    fn at_large_is_only_what_is_of_the_tree() {
+        let (mut t, mut k, mut src) = setup();
+        let q = freeze_with(&mut k, &t, &src, "G3", on_200(), false, &mut Vec::new);
+        let mut q = q.unwrap();
+        t.mark(200, 1);
+        t.on_fork_at(201, 300, 10_000);
+        t.on_fork_at(201, 310, 10_000);
+        // 300 ended unseen, and its number went to another, which forked 301.
+        t.on_fork_at(300, 301, 90_000);
+        for (pid, start) in [
+            (200, 0),
+            (201, 0),
+            (300, 50_000),
+            (301, 90_000),
+            (310, 9_000),
+        ] {
+            src.starts.insert(pid, start);
+            k.pid_cgroups.insert(pid, ORIGIN.to_string());
+        }
+        // One that 300 forked before that is of the tree.
+        t.on_fork_at(300, 302, 40_000);
+        k.pid_cgroups.insert(302, ORIGIN.to_string());
+        let loose = at_large(&k, &t, &src, &q, 1, on_200(), 20_000);
+        assert_eq!(loose.running, vec![(310, 10_000), (302, 40_000)]);
+
+        // However many ended ones come before them, those are found.
+        for (pid, ppid) in [(300, 1), (302, 300), (310, 201)] {
+            src.add(p(pid, ppid));
+        }
+        for pid in 10_000..10_000 + AT_ONCE as u32 + 1 {
+            t.on_fork_at(201, pid, 5_000);
+        }
+        let all = at_large(&k, &t, &src, &q, 1, on_200(), 20_000);
+        assert_eq!(
+            (&all.running, all.ended.len()),
+            (&loose.running, AT_ONCE + 1)
+        );
+
+        q.leaky = true;
+        k.fail_on.insert(format!("cgroup_attach {} 310", q.cgroup));
+        let taken = retake(&mut k, &t, &src, &mut q, &loose, on_200(), &mut Vec::new);
+        assert!(taken.is_err() && q.leaky);
+    }
+
+    /// With no time at all, the process it is about is still taken, and each
+    /// try takes more.
+    #[test]
+    fn a_tree_too_big_for_the_time_is_taken_bit_by_bit() {
+        let (mut t, mut k, mut src) = setup();
+        for pid in 300..310 {
+            t.on_fork_at(200, pid, 1_000);
+            src.add(p(pid, 200));
+            k.pid_cgroups.insert(pid, ORIGIN.to_string());
+        }
+        let on = Trigger {
+            take_for: Some(std::time::Duration::ZERO),
+            ..on_200()
+        };
+        let q = freeze_with(&mut k, &t, &src, "G4", on, false, &mut Vec::new);
+        let mut q = q.unwrap();
+        assert!(q.leaky && q.pids == vec![200]);
+        t.mark(200, 1);
+        for held in 2..5 {
+            let loose = at_large(&k, &t, &src, &q, 1, on, 20_000);
+            retake(&mut k, &t, &src, &mut q, &loose, on, &mut Vec::new).unwrap();
+            assert_eq!(q.pids.len(), held);
+            assert!(q.leaky);
+        }
+    }
+
+    /// What was let go of in the middle is held and looked at again; when that
+    /// happens each time, the quarantine says so.
+    #[test]
+    fn a_tree_let_go_of_in_the_middle_is_held_again() {
+        for (times, leaky) in [(0, false), (1, false), (2, false), (3, true)] {
+            let (t, mut k, src) = setup();
+            k.lets_go.set(times);
+            let q = freeze_with(&mut k, &t, &src, "G2", on_200(), false, &mut Vec::new).unwrap();
+            let on = format!("cgroup_freeze {ORIGIN} on");
+            let held = k.calls.iter().filter(|c| **c == on).count();
+            assert_eq!((held, q.leaky), ((times + 1).min(3), leaky));
+            assert!(!k.frozen.contains(ORIGIN), "everything else runs again");
+        }
     }
 
     /// A pid the queue shows given to a new process whose parent is outside
@@ -1271,6 +1973,80 @@ mod tests {
         assert_eq!(q.pids, vec![200, 201, 202]);
     }
 
+    /// Should the time not be enough for all of a tree, it is for what goes on:
+    /// the last link of a chain, or the one that starts all the others.
+    #[test]
+    fn what_was_active_last_is_taken_first() {
+        let on = Trigger {
+            pid: 200,
+            to_boot: 1_000,
+            ..Trigger::default()
+        };
+        let mut t = Table::default();
+        t.insert(p(200, 1));
+        for (parent, child, at) in [(200, 201, 10), (200, 202, 20), (201, 203, 30)] {
+            t.on_fork_at(parent, child, at);
+        }
+        let known = || [200, 201, 202, 203].into_iter();
+        let tree = Tree {
+            running: HashSet::new(),
+            ended: HashSet::new(),
+            active: last_active(&t, on, known()),
+            known: known().map(|pid| (pid, 5_000)).collect(),
+            on,
+            again: false,
+        };
+        let order_of = |tree: &Tree, forks: &[Fork]| -> Vec<u32> {
+            tree.with(forks).0.into_iter().map(|(pid, _)| pid).collect()
+        };
+        let order = |forks: &[Fork]| order_of(&tree, forks);
+        assert_eq!(order(&[]), [200, 201, 203, 202]);
+        let queued = Fork {
+            parent: 202,
+            child: 204,
+            ts_ns: 1_040,
+            cgroup_id: 0,
+        };
+        assert_eq!(order(&[queued]), [200, 202, 204, 201, 203]);
+
+        // One that is seen to run is not kept waiting by any number that have
+        // ended, however long ago it last forked, nor by the queue.
+        let again = Tree {
+            running: HashSet::from([201]),
+            ended: HashSet::from([200, 202, 203]),
+            again: true,
+            on: Trigger { pid: 1, ..on },
+            ..tree
+        };
+        assert_eq!(order_of(&again, &[queued]), [201, 204, 202, 203, 200]);
+    }
+
+    /// One look at a cgroup tells of all that run in it. One whose main thread
+    /// has ended is not in that list and may run elsewhere: it is asked.
+    #[test]
+    fn a_cgroup_is_asked_once_for_all_its_processes() {
+        let mut k = FakeKernel::default();
+        let mut src = FakeProc::default();
+        for pid in [200, 201, 202] {
+            src.starts.insert(pid, 1);
+        }
+        k.pid_cgroups.insert(200, "/a".into());
+        k.pid_cgroups.insert(202, "/b".into());
+        k.cgroup_tids.insert("/a".into(), vec![200, 201]);
+        let tree = [(200, 5), (201, 5), (202, 5)];
+        let until = std::time::Instant::now() + TAKE_FOR;
+        let (pids, origins, all) = still_theirs(&k, &src, &tree, HashSet::new(), until);
+        let at = |pid, path: &str| (pid, path.to_string());
+        assert_eq!(pids, [at(200, "/a"), at(201, "/a"), at(202, "/b")]);
+        assert_eq!(origins, HashSet::from(["/a".into(), "/b".into()]));
+        assert!(all);
+
+        // It ended after that look: the list has it still, but it is nowhere.
+        src.starts.remove(&201);
+        let (pids, ..) = still_theirs(&k, &src, &tree, HashSet::new(), until);
+        assert_eq!(pids, [at(200, "/a"), at(202, "/b")]);
+    }
+
     /// A process the quarantine holds that is no moved pid -- one forked
     /// in it -- has its sockets destroyed too.
     #[test]
@@ -1479,6 +2255,7 @@ mod tests {
         let (t, mut k, src) = setup();
         let mut q = freeze(&mut k, &t, &src, "S2", 200, false, u64::MAX).unwrap();
         q.frozen_at_ns = 5;
+        q.on = None;
         q.deadline_ns = Some(30_000_000_005);
         let text = serde_json::to_string(&q).unwrap();
         assert!(text.contains("\"alertId\":\"S2\""), "{text}");
@@ -1499,6 +2276,9 @@ mod tests {
             killed: false,
             frozen_at_ns: 0,
             deadline_ns: Some(1),
+            unsure: Vec::new(),
+            leaky: false,
+            on: None,
         };
         let e = release(&mut k, &q, &mut Vec::new()).unwrap_err();
         assert!(e.to_string().contains("without a record"), "{e}");

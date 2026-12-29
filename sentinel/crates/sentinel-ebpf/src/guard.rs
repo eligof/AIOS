@@ -336,7 +336,7 @@ pub unsafe fn report(reason: GuardReason, refused: bool) {
     } else {
         (*p).hdr.guard = reason as u8;
     }
-    e.submit(0);
+    e.submit(crate::emit::WAKES);
 }
 
 /// Refuse with -EPERM, and report it.
@@ -496,7 +496,7 @@ unsafe fn refuse_signal_to(target: *mut task_struct, sig: u32) -> i32 {
                 (*p).payload.signal.target_pid = core.pid;
                 (*p).payload.signal.sig = sig;
                 mark_refused(p, GuardReason::Signal);
-                e.submit(0);
+                e.submit(crate::emit::WAKES);
             }
             None => e.discard(0),
         }
@@ -1219,7 +1219,7 @@ pub unsafe fn deny_quarantined(hook: u32) -> i32 {
             (*p).payload.net.port = 0;
             (*p).payload.net._pad = 0;
             (*p).hdr.kverdict = sentinel_common::wire::KVerdict::Denied as u8;
-            e.submit(0);
+            e.submit(crate::emit::WAKES);
         } else {
             e.discard(0);
         }
@@ -1337,7 +1337,7 @@ unsafe fn refuse_bpf_as(cmd: u32, prog_type: u32, id: u32, reason: GuardReason) 
                 (*p).payload.bpf.id = id;
                 (*p).payload.bpf._pad = 0;
                 mark_refused(p, reason);
-                e.submit(0);
+                e.submit(crate::emit::WAKES);
             }
             None => e.discard(0),
         }

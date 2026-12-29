@@ -56,7 +56,7 @@ unsafe fn try_exec(ctx: &LsmContext) -> Result<i32, i32> {
                     facts_kern::set_uid_facts(p, core.uid);
                     exec_payload(p, bprm, mnt_id, fs);
                     (*p).hdr.kverdict = KVerdict::Denied as u8;
-                    e.submit(0);
+                    e.submit(emit::WAKES);
                 }
                 None => e.discard(0),
             }
@@ -80,7 +80,7 @@ unsafe fn try_exec(ctx: &LsmContext) -> Result<i32, i32> {
             if facts_kern::fill_header_judged(p, EventKind::Exec as u8, &j) {
                 exec_payload(p, bprm, mnt_id, fs);
                 crate::engine::record_verdict(p, &v, deny.is_some());
-                e.submit(0);
+                e.submit(emit::WAKES);
             } else {
                 e.discard(0);
             }
@@ -446,7 +446,7 @@ unsafe fn decide_dest(a: &shim::SockAddr, slot: u32, record_all: bool) -> Result
                     facts_kern::set_uid_facts(p, core.uid);
                     net_payload(p, a, port);
                     (*p).hdr.kverdict = KVerdict::Denied as u8;
-                    e.submit(0);
+                    e.submit(emit::WAKES);
                 }
                 None => e.discard(0),
             }
@@ -464,7 +464,7 @@ unsafe fn decide_dest(a: &shim::SockAddr, slot: u32, record_all: bool) -> Result
             if facts_kern::fill_header_judged(p, EventKind::Connect as u8, &j) {
                 net_payload(p, a, port);
                 crate::engine::record_verdict(p, &v, deny.is_some());
-                e.submit(0);
+                e.submit(emit::WAKES);
             } else {
                 e.discard(0);
             }
@@ -593,7 +593,7 @@ unsafe fn judge_listener(a: &shim::SockAddr) -> Result<i32, i32> {
         if facts_kern::fill_header_judged(p, EventKind::Listen as u8, &j) {
             net_payload(p, a, port);
             crate::engine::record_verdict(p, &v, deny.is_some());
-            e.submit(0);
+            e.submit(emit::WAKES);
         } else {
             e.discard(0);
         }
@@ -782,7 +782,7 @@ unsafe fn try_open(ctx: &LsmContext) -> Result<i32, i32> {
                 i += 1;
             }
             crate::engine::record_verdict(p, &v, deny.is_some());
-            e.submit(0);
+            e.submit(emit::WAKES);
         } else {
             e.discard(0);
         }
@@ -823,7 +823,7 @@ unsafe fn try_memfd(ctx: &TracePointContext) -> u32 {
     (*p).payload.memfd.flags = flags as u32;
     (*p).payload.memfd._pad = 0;
     (*p).hdr.matched_rule = crate::engine::evaluate_event(p).matched;
-    e.submit(0);
+    e.submit(emit::WAKES);
     0
 }
 
@@ -905,7 +905,7 @@ unsafe fn try_ptrace(ctx: &LsmContext) -> Result<i32, i32> {
             if guard_target {
                 crate::guard::mark_refused(p, GuardReason::Ptrace);
             }
-            e.submit(0);
+            e.submit(emit::WAKES);
         } else {
             e.discard(0);
         }
@@ -993,7 +993,7 @@ unsafe fn report_module(id: u32, file: Option<*const c_void>) {
     }
     (*p).payload.module.read_id = id;
     (*p).hdr.matched_rule = crate::engine::evaluate_event(p).matched;
-    e.submit(0);
+    e.submit(emit::WAKES);
 }
 
 /// kernel_module_request(char *kmod_name, ret@1) (S5 §3.5): the kernel is
@@ -1033,7 +1033,7 @@ unsafe fn emit_module_request(name: *const u8) {
     (*p).payload.module.source = MODULE_REQUEST;
     (*p).hdr.facts[G_FLAGS] |= F_MODULE_REQUEST;
     (*p).hdr.matched_rule = crate::engine::evaluate_event(p).matched;
-    e.submit(0);
+    e.submit(emit::WAKES);
 }
 
 #[lsm(hook = "bpf")]
@@ -1090,7 +1090,7 @@ unsafe fn try_bpf(ctx: &LsmContext) -> Result<i32, i32> {
             if let Some(r) = refusal {
                 crate::guard::mark_refused(p, r);
             }
-            e.submit(0);
+            e.submit(emit::WAKES);
         } else {
             e.discard(0);
         }
@@ -1152,7 +1152,7 @@ unsafe fn try_signal(ctx: &LsmContext) -> Result<i32, i32> {
             if refuse {
                 crate::guard::mark_refused(p, GuardReason::Signal);
             }
-            e.submit(0);
+            e.submit(emit::WAKES);
         } else {
             e.discard(0);
         }
@@ -1222,7 +1222,7 @@ unsafe fn try_write_refused(ctx: &FExitContext) -> Result<(), ()> {
         path.path_len = n as u16;
     }
     (*p).hdr.matched_rule = crate::engine::evaluate_event(p).matched;
-    e.submit(0);
+    e.submit(emit::WAKES);
     Ok(())
 }
 
@@ -1305,6 +1305,6 @@ unsafe fn report_refusal(m: *const c_void) -> Result<(), ()> {
     o.mode = 0;
     o.mount_root = id;
     (*p).hdr.matched_rule = crate::engine::evaluate_event(p).matched;
-    e.submit(0);
+    e.submit(emit::WAKES);
     Ok(())
 }

@@ -10,8 +10,7 @@
 #      a freeze is let go of in the middle, here after 100 ms and after 5.
 # Held to: a chain that runs on is told of, by a critical alert that says
 # "failed" or by a `freeze-escaped`, and is taken in the end all the same. With
-# 5 ms, which no freeze here can keep to, and with 100 ms on a slow computer,
-# "failed" may be all there is. Sentinel itself waits 2 s.
+# 5 ms, which no freeze here can keep to, "failed" may be all there is.
 #   hold_load.sh [ROUNDS] (default 2 of each kind)
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -202,8 +201,6 @@ held() {
         while n=$now && sleep 0.5 && now=$(count $D/n) && [ "$now" != "$n" ]; do
             i=$((i + 1))
             [ "$2" != 5 ] || [ "$said" != "critical failed" ] || break
-            # Nor may every freeze get on within 100 ms, on a slower computer.
-            [ "$2" = 2000 ] || [ "$i" -le 20 ] || [ "$said" != "critical failed" ] || break
             # As long as Sentinel itself goes on trying.
             [ "$i" -le 120 ] || {
                 asked | grep "\"message\": \"[^\"]" | sort | uniq -c | cut -c1-300 | tail -8
@@ -221,29 +218,19 @@ held() {
             fail "$1: said \"$said\", the chain ran on for a while, and no alert says so" $D/err
         late=$((late + 1))
     fi
-    # A look afterwards may hold the user's programs once more, for a moment.
-    i=0
-    while still=$(frozen) && [ -n "$still" ]; do
-        i=$((i + 1))
-        [ "$i" -le 50 ] || fail "$1: still frozen: $still" $D/err
-        sleep 0.1
-    done
+    [ -z "$(frozen)" ] || fail "$1: still frozen: $(frozen)"
     if [ "$3" != chain ] && [ "$3" != lost ]; then
         asked | python3 -c 'import json, sys
 sys.exit(not any(a["id"] == sys.argv[1] and "no record says who started" in a["message"]
                  for a in json.load(sys.stdin)))' "$qid" ||
             [ "$said" = "critical failed" ] ||
             fail "$1: a record tells of the worker: this tests nothing" $D/err
-        # As with the chain: late is told of, never is the hole.
-        i=0
-        while w=$(count $D/w) && sleep 0.5 && [ "$(count $D/w)" != "$w" ]; do
-            i=$((i + 1))
-            [ "$said" = "critical failed" ] && [ "$i" -le 120 ] || {
-                cli show "$qid"
-                fail "$1: said \"$said\", and the worker runs on" $D/err
-            }
-        done
-        [ "$i" = 0 ] || echo "$1: the worker ran on for $i looks"
+        w=$(count $D/w)
+        sleep 0.5
+        [ "$(count $D/w)" = "$w" ] || {
+            cli show "$qid"
+            fail "$1: said \"$said\", and the worker runs on" $D/err
+        }
     fi
     kill $probe
     [ ! -s $D/refused ] || fail "$1: the lockdown armed" $D/err
@@ -298,20 +285,16 @@ until was=$(overflows) && [ "${was% *}" -gt "${told% *}" ]; do
     [ "$i" -le 40 ] || fail "the new daemon does not tell of the old losses" $D/err
     sleep 0.5
 done
-# Twice at most: a computer that stands still for a moment loses some as well.
-for try in 1 2; do
-    counter $D/f
-    setpriv --reuid 1001 --regid 1001 --clear-groups $D/flood $D/f 400 &
-    sleep 8
-    pkill -9 -x flood || true
-    # It looks for losses every 4 s when little happens.
-    sleep 6
-    now=$(overflows)
-    echo "handled $(count $D/f) forks of another user's meanwhile, ${was#* } lost before, ${now#* } after"
-    [ "${now#* }" != "${was#* }" ] || break
-    [ $try = 1 ] || fail "looking after a big tree costs records" $D/err
-    was=$now
-done
+counter $D/f
+setpriv --reuid 1001 --regid 1001 --clear-groups $D/flood $D/f 400 &
+sleep 8
+pkill -9 -x flood || true
+echo "handled $(count $D/f) forks of another user's meanwhile"
+# It looks for losses every 4 s when little happens.
+sleep 6
+now=$(overflows)
+[ "${now#* }" = "${was#* }" ] ||
+    fail "looking after a big tree costs records: ${was#* } before, ${now#* } after" $D/err
 CROWD=2000
 hogs 1001 12
 r=0

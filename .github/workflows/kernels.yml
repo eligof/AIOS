@@ -48,7 +48,7 @@ jobs:
           echo "kernels=[$kernels]" | tee -a "$GITHUB_OUTPUT"
 
   scenarios:
-    name: ${{ matrix.kernel }}
+    name: ${{ matrix.kernel }}${{ matrix.level == 0 && ' (unoptimised, blocks nothing)' || '' }}
     needs: list
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -56,6 +56,10 @@ jobs:
       fail-fast: false
       matrix:
         kernel: ${{ fromJSON(needs.list.outputs.kernels) }}
+        # Slower, Sentinel shows faults in its timing that the build that ships only shows
+        # on a slower computer: 0 runs the scenarios about that, and fails nothing.
+        level: [2, 0]
+    continue-on-error: ${{ matrix.level == 0 }}
     # The VM runs on the files of this container: CachyOS's user space, as on AIOS, and as
     # it is today, so neither the image nor a package is pinned. The job holds no secret,
     # and its token can only read this public repository. Privileged for /dev/kvm.
@@ -64,6 +68,7 @@ jobs:
       options: --privileged
     env:
       KERNEL: ${{ matrix.kernel }}
+      CARGO_PROFILE_DEV_OPT_LEVEL: ${{ matrix.level }}
     steps:
       - name: Look for KVM
         run: test -w /dev/kvm
@@ -89,7 +94,19 @@ jobs:
           rustup default stable
           make tools
 
+      - name: Run the scenarios about timing
+        if: matrix.level == 0
+        run: |
+          cd sentinel
+          export PATH="$HOME/.cargo/bin:$PATH"
+          failed=0
+          for scenario in hold hold_load; do
+            cargo run -p xtask -- vmtest "$scenario" || failed=1
+          done
+          exit "$failed"
+
       - name: Run the scenarios
+        if: matrix.level != 0
         run: |
           log=$RUNNER_TEMP/vmtest.log
           # The run's page then says which kernel it was and what failed.

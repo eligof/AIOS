@@ -159,6 +159,12 @@ pub trait Kernel: Send {
     /// The processes that run in `path`, those that ended their main thread
     /// included.
     fn cgroup_procs(&self, path: &str) -> Result<Vec<u32>, KernelError>;
+    /// The threads that run in `path` itself, in one look. A main thread that
+    /// has ended is not among them, so a process whose number is runs there.
+    /// None when that cannot be told: each is to be asked then.
+    fn cgroup_threads(&self, _path: &str) -> Vec<u32> {
+        Vec::new()
+    }
     /// A cgroup's id (its inode): the key of the `QUARANTINE` map.
     fn cgroup_id(&self, path: &str) -> Result<u64, KernelError>;
 
@@ -215,6 +221,8 @@ pub struct FakeKernel {
     pub pid_cgroups: HashMap<u32, String>,
     /// What `cgroup_procs` answers, per cgroup path.
     pub cgroup_pids: HashMap<String, Vec<u32>>,
+    /// What `cgroup.threads` of a path has.
+    pub cgroup_tids: HashMap<String, Vec<u32>>,
     /// Pids `cgroup_attach` and `cgroup_return` find gone, and ones that end
     /// around the write of the latter.
     pub gone: std::collections::HashSet<u32>,
@@ -468,6 +476,9 @@ impl Kernel for FakeKernel {
             .collect();
         v.sort();
         Ok(v)
+    }
+    fn cgroup_threads(&self, path: &str) -> Vec<u32> {
+        self.cgroup_tids.get(path).cloned().unwrap_or_default()
     }
     fn cgroup_procs(&self, path: &str) -> Result<Vec<u32>, KernelError> {
         Ok(self.cgroup_pids.get(path).cloned().unwrap_or_default())

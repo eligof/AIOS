@@ -3621,6 +3621,11 @@ impl Kernel for RealKernel {
             .map_err(|e| KernelError(format!("cgroup_children {path}: {e}")))
     }
 
+    fn cgroup_threads(&self, path: &str) -> Vec<u32> {
+        let all = std::fs::read_to_string(cgroup_file(path, "cgroup.threads"));
+        HOLD.gets_on();
+        all.map(|body| parse_procs(&body)).unwrap_or_default()
+    }
     fn cgroup_procs(&self, path: &str) -> Result<Vec<u32>, KernelError> {
         members(path).map_err(|e| KernelError(format!("cgroup_procs {path}: {e}")))
     }

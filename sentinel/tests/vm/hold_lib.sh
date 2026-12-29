@@ -119,7 +119,9 @@ while True:
     n += 1
     m[:16] = n.to_bytes(8, "little") + longest.to_bytes(8, "little")
 PY
-counter() { head -c 16 /dev/zero >"$1" && chmod 666 "$1"; }
+# A file of its own each time: a chain of an earlier round that is still there,
+# as after a daemon was killed, does not count for this one.
+counter() { rm -f "$1" && head -c 16 /dev/zero >"$1" && chmod 666 "$1"; }
 count() { od -An -tu8 -N8 "$1" | tr -d ' '; }
 counter $D/other.n
 python3 $D/as_user.py app.slice/other.service python3 $D/other.py $D/other.n &
@@ -137,7 +139,14 @@ for a in json.load(sys.stdin):
 CROWD=
 chain() {
     counter $D/n
+    # Not while it holds the user's programs, for an earlier chain: stopped, it
+    # would never let go of them.
     kill -STOP $DAEMON
+    until [ -z "$(frozen)" ]; do
+        kill -CONT $DAEMON
+        sleep 0.05
+        kill -STOP $DAEMON
+    done
     python3 $D/as_user.py "$1" ${CROWD:+$D/crowd $CROWD} $D/chain $D/n ${2:+"$2"} &
     until [ "$(count $D/n)" -gt 300 ]; do sleep 0.01; done
     kill -CONT $DAEMON

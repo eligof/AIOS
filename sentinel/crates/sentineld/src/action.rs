@@ -311,6 +311,7 @@ pub fn freeze_with(
 
     let known = table.descendants(on.pid);
     let tree = Tree {
+        active: last_active(table, on, known.iter().copied()),
         known: known.into_iter().map(|p| (p, on.born_by_ns)).collect(),
         on,
         again: false,
@@ -417,6 +418,7 @@ pub fn retake(
     // One that was killed may have been removed.
     q.cgroup_id = k.cgroup_create(&q.cgroup)?;
     let tree = Tree {
+        active: last_active(table, on, known.iter().map(|(pid, _)| *pid)),
         known,
         on,
         again: true,
@@ -452,14 +454,36 @@ struct Tree {
     /// The process of the triggering event and its live descendants, as of
     /// that event, each with the latest start its process may have.
     known: Vec<(u32, u64)>,
+    /// See [`last_active`].
+    active: HashMap<u32, u64>,
     on: Trigger,
     /// A [`retake`].
     again: bool,
 }
 
+/// When each of `pids` last forked or was forked, in `CLOCK_BOOTTIME` ns, as
+/// far as the table knows.
+fn last_active(table: &Table, on: Trigger, pids: impl Iterator<Item = u32>) -> HashMap<u32, u64> {
+    let mut active = HashMap::new();
+    for pid in pids {
+        let at = match table.met_ns(pid) {
+            0 => 0,
+            ns => ns.saturating_add(on.to_boot),
+        };
+        let parent = table.get(pid).map(|p| p.ppid);
+        for of in [Some(pid), parent].into_iter().flatten() {
+            let last: &mut u64 = active.entry(of).or_default();
+            *last = at.max(*last);
+        }
+    }
+    active
+}
+
 impl Tree {
-    /// Every pid of the tree, the table's first, then the children `forks`
-    /// add in order, each with the latest start its process may have: the
+    /// Every pid of the tree, the triggering process first, then those that
+    /// forked or were forked last: should the time not be enough for all, it is
+    /// for what goes on, not for thousands that sleep. `forks` add their
+    /// children. Each has the latest start its process may have: the
     /// triggering event for the table's, its own fork for a queued child.
     /// A pid the queue shows given to a child of a process outside the tree
     /// is the tree's no longer: its old process exited. With them, the ids of
@@ -482,6 +506,15 @@ impl Tree {
                 born.remove(&f.child);
             }
         }
+        let mut active = self.active.clone();
+        for f in forks {
+            for pid in [f.parent, f.child] {
+                let last = active.entry(pid).or_default();
+                *last = f.ts_ns.max(*last);
+            }
+        }
+        let last = |pid: &u32| active.get(pid).copied().unwrap_or(0);
+        order.sort_by_cached_key(|p| (*p != self.on.pid, std::cmp::Reverse(last(p))));
         let mut seen = HashSet::new();
         let pids = order
             .into_iter()
@@ -511,10 +544,26 @@ fn still_theirs(
     tree: &[(u32, u64)],
     mut origins: HashSet<String>,
     until: std::time::Instant,
-) -> (Vec<u32>, HashSet<String>, bool) {
+) -> (Vec<(u32, String)>, HashSet<String>, bool) {
     let mut pids = Vec::new();
     let mut unsure = Vec::new();
     let mut all = true;
+    // Of thousands in one cgroup, one is asked for it, and it for the others.
+    let mut cgroups: Vec<String> = Vec::new();
+    let mut within: HashMap<u32, usize> = HashMap::new();
+    let mut cgroup_of = |pid: u32| {
+        if let Some(i) = within.get(&pid) {
+            return Some(cgroups[*i].clone());
+        }
+        let path = k.cgroup_of(pid).ok()?;
+        if !cgroups.contains(&path) {
+            for tid in k.cgroup_threads(&path) {
+                within.insert(tid, cgroups.len());
+            }
+            cgroups.push(path.clone());
+        }
+        Some(path)
+    };
     for (i, (pid, born_by)) in tree.iter().enumerate() {
         // The first is what it is all about.
         if i > 0 && std::time::Instant::now() >= until {
@@ -522,16 +571,17 @@ fn still_theirs(
             break;
         }
         let start = src.start_boot_ns(*pid);
+        k.gets_on();
         if start.is_some_and(|s| s > *born_by) {
             continue;
         }
         // One that is gone is in none.
-        let Ok(from) = k.cgroup_of(*pid) else {
+        let Some(from) = cgroup_of(*pid) else {
             continue;
         };
         if start.is_some() {
-            pids.push(*pid);
-            origins.insert(from);
+            origins.insert(from.clone());
+            pids.push((*pid, from));
         } else {
             unsure.push((*pid, from));
         }
@@ -544,8 +594,8 @@ fn still_theirs(
     let theirs: HashSet<String> = origins.iter().filter_map(&mut held_for).collect();
     for (pid, from) in unsure {
         if theirs.is_empty() || held_for(&from).is_some_and(|c| theirs.contains(&c)) {
-            pids.push(pid);
-            origins.insert(from);
+            origins.insert(from.clone());
+            pids.push((pid, from));
         }
     }
     (pids, origins, all)
@@ -584,6 +634,7 @@ fn unexplained(
     }
     let lost = !complete(k, on);
     let cut_off = table.cut_off();
+    k.gets_on();
     let suspect = |pid: u32| cut_off.get(&pid).is_some_and(|at| *at >= on.root_ns);
     let pids = if lost {
         src.pids()
@@ -707,6 +758,7 @@ fn hold(
             let _ = k.cgroup_note_held(&st.cgroup, &st.held);
             continue;
         }
+        k.gets_on();
         froze = true;
         let left = settle_by.saturating_duration_since(std::time::Instant::now());
         st.settled &= k.cgroup_settle(&cg, left);
@@ -748,6 +800,9 @@ fn take_tree(
         }
     }
 
+    // The quarantine holds the tree, frozen: everything else may run again.
+    st.let_go(k);
+
     // What it holds now, a child forked in it included, and not what was
     // moved: a process that has ended moves nowhere, and may still have a
     // number.
@@ -770,8 +825,6 @@ fn take_tree(
         )));
     }
 
-    // The quarantine holds the tree, frozen: everything else may run again.
-    st.let_go(k);
     // New connections are already denied by the LSM hooks; this closes the
     // ones that were open before (spec §17.2). Frozen, the tree cannot use
     // them either: one that stays open is no reason to let it go.
@@ -805,6 +858,19 @@ fn take_held(
     let settle_by = std::time::Instant::now() + ORIGIN_SETTLE;
     let mut seen = HashSet::new();
     let until = st.until;
+    // Where the events happened, and where the process is that it is all about,
+    // is held before each of its thousands is asked for its own: they are
+    // looked at once then, standing still, and not run on meanwhile.
+    st.settled = true;
+    let (first, events) = tree.with(&ahead());
+    let first: Vec<_> = first
+        .into_iter()
+        .take(1)
+        .filter(|(pid, _)| *pid == tree.on.pid && !st.in_cgroup.contains(pid))
+        .collect();
+    let events = events.iter().filter_map(|id| k.cgroup_by_id(*id)).collect();
+    let (_, origins, _) = still_theirs(k, src, &first, events, until);
+    hold(k, st, origins, &mut seen, &spared, settle_by);
     let mut look = |k: &dyn Kernel, inside: &HashSet<u32>| {
         // A part of what is left, so that some is left to take them in.
         let now = std::time::Instant::now();
@@ -812,6 +878,7 @@ fn take_held(
         let forks = ahead();
         let (mut tree, cgroups) = tree.with(&forks);
         tree.retain(|(pid, _)| !inside.contains(pid));
+        k.gets_on();
         let events = cgroups.iter().filter_map(|id| k.cgroup_by_id(*id));
         let (pids, origins, all) = still_theirs(k, src, &tree, events.collect(), look_until);
         (pids, origins, forks, all)
@@ -823,7 +890,6 @@ fn take_held(
         // A program can remove the cgroup it left. It is among its user's.
         origins.insert(format!("{CGROUP_ROOT}/user.slice/user-{uid}.slice"));
     }
-    st.settled = true;
     for _ in 0..ORIGIN_ROUNDS {
         if !hold(k, st, origins, &mut seen, &spared, settle_by) {
             break;
@@ -864,12 +930,12 @@ fn take_all(
     table: &Table,
     src: &dyn ProcSource,
     on: Trigger,
-    pids: Vec<u32>,
+    pids: Vec<(u32, String)>,
     forks: &[Fork],
     st: &mut Partial,
 ) -> Result<(), KernelError> {
-    for pid in pids {
-        attach(k, st, pid)?;
+    for (pid, from) in pids {
+        attach_from(k, st, pid, from)?;
         if st.late() {
             return Ok(());
         }
@@ -923,6 +989,19 @@ fn attach(k: &mut dyn Kernel, st: &mut Partial, pid: u32) -> Result<bool, Kernel
     let Ok(from) = k.cgroup_of(pid) else {
         return Ok(false);
     };
+    attach_from(k, st, pid, from)
+}
+
+/// The same, of a process that was just seen in `from`.
+fn attach_from(
+    k: &mut dyn Kernel,
+    st: &mut Partial,
+    pid: u32,
+    from: String,
+) -> Result<bool, KernelError> {
+    if st.in_cgroup.contains(&pid) {
+        return Ok(false);
+    }
     // Its end is no failure either. A program can time one, by an alarm in
     // each of a thousand children, and had the whole freeze undone.
     if !k.cgroup_attach(&st.cgroup, pid)? {
@@ -1827,6 +1906,61 @@ mod tests {
         k.pid_cgroups.insert(202, ORIGIN.to_string());
         let q = freeze(&mut k, &t, &Locked(src), "F19", 200, false, u64::MAX).unwrap();
         assert_eq!(q.pids, vec![200, 201, 202]);
+    }
+
+    /// Should the time not be enough for all of a tree, it is for what goes on:
+    /// the last link of a chain, or the one that starts all the others.
+    #[test]
+    fn what_was_active_last_is_taken_first() {
+        let on = Trigger {
+            pid: 200,
+            to_boot: 1_000,
+            ..Trigger::default()
+        };
+        let mut t = Table::default();
+        t.insert(p(200, 1));
+        for (parent, child, at) in [(200, 201, 10), (200, 202, 20), (201, 203, 30)] {
+            t.on_fork_at(parent, child, at);
+        }
+        let known = || [200, 201, 202, 203].into_iter();
+        let tree = Tree {
+            active: last_active(&t, on, known()),
+            known: known().map(|pid| (pid, 5_000)).collect(),
+            on,
+            again: false,
+        };
+        let order = |forks: &[Fork]| -> Vec<u32> {
+            tree.with(forks).0.into_iter().map(|(pid, _)| pid).collect()
+        };
+        assert_eq!(order(&[]), [200, 201, 203, 202]);
+        let queued = Fork {
+            parent: 202,
+            child: 204,
+            ts_ns: 1_040,
+            cgroup_id: 0,
+        };
+        assert_eq!(order(&[queued]), [200, 202, 204, 201, 203]);
+    }
+
+    /// One look at a cgroup tells of all that run in it. One whose main thread
+    /// has ended is not in that list and may run elsewhere: it is asked.
+    #[test]
+    fn a_cgroup_is_asked_once_for_all_its_processes() {
+        let mut k = FakeKernel::default();
+        let mut src = FakeProc::default();
+        for pid in [200, 201, 202] {
+            src.starts.insert(pid, 1);
+        }
+        k.pid_cgroups.insert(200, "/a".into());
+        k.pid_cgroups.insert(202, "/b".into());
+        k.cgroup_tids.insert("/a".into(), vec![200, 201]);
+        let tree = [(200, 5), (201, 5), (202, 5)];
+        let until = std::time::Instant::now() + TAKE_FOR;
+        let (pids, origins, all) = still_theirs(&k, &src, &tree, HashSet::new(), until);
+        let at = |pid, path: &str| (pid, path.to_string());
+        assert_eq!(pids, [at(200, "/a"), at(201, "/a"), at(202, "/b")]);
+        assert_eq!(origins, HashSet::from(["/a".into(), "/b".into()]));
+        assert!(all);
     }
 
     /// A process the quarantine holds that is no moved pid -- one forked

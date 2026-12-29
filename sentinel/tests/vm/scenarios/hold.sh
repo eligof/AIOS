@@ -17,8 +17,9 @@
 # does
 #   7. after a daemon was killed at ten moments of a freeze, once the next runs.
 # And a chain is frozen
-#   8. with two thousand processes of its own around it. That takes longer than a
-#      freeze may hang before a thread of the daemon's lets go for it, here.
+#   8. with thousands of processes of its own around it, up to eight, at the
+#      first try. That takes longer than a freeze may hang before a thread of the
+#      daemon's lets go for it, here.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 SENTINEL=$(cd "$HERE/../../.." && pwd)
@@ -109,7 +110,13 @@ killed() {
         [ "$i" -le 30 ] || fail "killed after ($1) ms: still frozen: $(frozen)" $D/err
         sleep 0.1
     done
-    pkill -9 -x chain || true
+    # One that forks just then outlives a single kill.
+    i=0
+    while pkill -9 -x chain; do
+        i=$((i + 1))
+        [ "$i" -le 500 ] || fail "killed after ($1) ms: the chain does not end"
+        sleep 0.01
+    done
     # Thousands of forks happened without a daemon. It gets through them before
     # the next round, or that ends before it hears of its chain.
     sleep 1
@@ -125,8 +132,16 @@ echo "killed 13 times, $held of them while it held the user's programs"
 kill -9 $DAEMON
 wait $DAEMON 2>/dev/null || true
 start --test-longest-hold-ms 100
-CROWD=2000
-caught "with two thousand processes" app.slice/a.service 200
+echo 60000 >/proc/sys/kernel/threads-max
+ulimit -u 50000
+for CROWD in 2000 4000 8000; do
+    caught "with $CROWD processes" app.slice/a.service 200
+    # At the first try, all of it.
+    said=$(cli show "$qid" | sed -n 's/^ *"outcome": "\(.*\)",*$/\1/p')
+    [ "$said" = frozen ] || fail "with $CROWD processes: said \"$said\"" $D/err
+    pkill -9 -x crowd || true
+    sleep 2
+done
 ! grep "let go of" $D/err || fail "the daemon let go of it in the middle"
 
 cli verify
